@@ -27,13 +27,16 @@ export function apply(ctx, config = {}) {
   if (!ctx?.connection?.fetch?.register || !ctx?.effect) {
     throw new Error('flybot-workspace-web: dsh connection fetch registry is required')
   }
-  const dataDir = config.dataDir ?? process.env.DSH_HOME ?? '/data'
-  const identity = loadIdentity({ env: process.env, dataDir })
+  // config.env lets a caller (tests, embedders) run the plugin against an explicit
+  // environment instead of whatever the host process happens to export.
+  const env = config.env ?? process.env
+  const dataDir = config.dataDir ?? env.DSH_HOME ?? '/data'
+  const identity = loadIdentity({ env, dataDir })
   const pagesDir = config.pagesDir ?? join(HERE, 'pages')
   const pageSettings = Promise.withResolvers()
   const chatDirectory = Promise.withResolvers()
   const features = loadFeatures({
-    dir: config.featuresDir ?? join(HERE, 'features'), identity, dataDir,
+    dir: config.featuresDir ?? join(HERE, 'features'), identity, dataDir, env,
     onRegistered(name, table, loaded) {
       if (name === 'settings') pageSettings.resolve(table['settings/get'])
       if (name === 'teams' && CHAT_DIRECTORY_FEATURES.every(feature => loaded.includes(feature))) {

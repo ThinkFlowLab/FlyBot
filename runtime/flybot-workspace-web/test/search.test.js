@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { boot, bootMemory, deliverBundle, key, volume, WS } from './helpers.js'
+import { boot, bootMemory, deliverBundle, key, TEST_ENV, volume, WS } from './helpers.js'
 import { digest } from '../featurekit/http.js'
 import { setSharedBotSocial } from '../lib/c/bot-social.js'
 import { loadIdentity } from '../src/identity.js'
@@ -75,7 +75,7 @@ test('message search runs in DS-Bot over this owner\'s own conversations', async
 
 test('target-bound imported history is searchable with stable source IDs, workspace scoping and keyset paging', async () => {
   const vol = volume()
-  const owner = loadIdentity({env: process.env, dataDir: vol.data})
+  const owner = loadIdentity({env: TEST_ENV, dataDir: vol.data})
   const instance = owner.routingInstanceId ?? owner.instanceId
   const otherWorkspace = 'b'.repeat(32)
   const agent = '1'.repeat(32)

@@ -31,9 +31,18 @@ export function volume() {
   return { root, pages, data }
 }
 
-export async function boot(vol = volume()) {
+// The environment these tests run the plugin with: an explicit object, not the
+// developer's shell. The key paths point at files that cannot exist, because an
+// unset or empty value falls back to the host's /run/secrets defaults inside
+// lib/b4/seal.js and flybot-image/agent-bootstrap.mjs.
+export const TEST_ENV = Object.freeze({
+  FLYBOT_WORKSPACE_RUNTIME_KEY_FILE: '/nonexistent/flybot-workspace-runtime-key.json',
+  FLYBOT_WORKSPACE_SEAL_KEY_FILE: '/nonexistent/flybot-workspace-seal.key',
+})
+
+export async function boot(vol = volume(), { env = TEST_ENV } = {}) {
   const ctx = fakeCtx()
-  const result = apply(ctx, { pagesDir: vol.pages, dataDir: vol.data })
+  const result = apply(ctx, { pagesDir: vol.pages, dataDir: vol.data, env })
   const features = await result.features
   const api = ctx.routes.get(API_PATH)
   async function endpoint(name, payload) {
@@ -57,9 +66,9 @@ export function legacyBundles(features) {
   return JSON.parse(run.stdout)
 }
 
-export function deliverBundle(vol, name, text) {
+export function deliverBundle(vol, name, text, env = TEST_ENV) {
   const dir = join(vol.data, 'flybot-workspace', 'import')
-  const {routingInstanceId, instanceId} = loadIdentity({env:process.env, dataDir:vol.data})
+  const {routingInstanceId, instanceId} = loadIdentity({env, dataDir:vol.data})
   const bundle = JSON.parse(text)
   bundle.instance_id ??= routingInstanceId ?? instanceId
   mkdirSync(dir, { recursive: true })

@@ -9,12 +9,13 @@ import { createAgents } from '../features/agents/index.js'
 import { loadFeatures } from '../src/features.js'
 import { attachRuntime, detachRuntime } from '../src/host.js'
 import { tokens, rank } from '../features/chat/recall.js'
+import { TEST_ENV } from './helpers.js'
 
 const dir = join(fileURLToPath(new URL('.', import.meta.url)), '..', 'features')
 const identity = { instanceId: 'd'.repeat(32) }
 
 async function load(data = mkdtempSync(join(tmpdir(), 'ot-chat-'))) {
-  const { table, failed } = await loadFeatures({ dir, identity, dataDir: data, log: () => {} })
+  const { table, failed } = await loadFeatures({ dir, identity, dataDir: data, env: TEST_ENV, log: () => {} })
   assert.deepEqual(failed, [])
   return table
 }

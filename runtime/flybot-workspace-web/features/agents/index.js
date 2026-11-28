@@ -1661,7 +1661,7 @@ export default async function agents(host) {
   const binding = await endpoints['personal-binding']()
   if (!binding) {
     let bootstrap
-    try { bootstrap = loadPersonalAgentBootstrap() } catch {
+    try { bootstrap = loadPersonalAgentBootstrap(host.env) } catch {
       throw new Error('Personal agent bootstrap configuration is unreadable')
     }
     if (bootstrap) {
@@ -1674,7 +1674,7 @@ export default async function agents(host) {
   const timer = setTimeout(async () => {
     if (binding) {
       try {
-        const bootstrap = loadPersonalAgentBootstrap()
+        const bootstrap = loadPersonalAgentBootstrap(host.env)
         if (bootstrap?.instance_id && bootstrap.instance_id === (host.identity?.routingInstanceId || host.identity?.instanceId)) {
           await rebrandBuiltinAssistant(bootstrap, binding)
         }

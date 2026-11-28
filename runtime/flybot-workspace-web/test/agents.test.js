@@ -9,6 +9,7 @@ import { createAgents, composePrompt, CATEGORIES } from '../features/agents/inde
 import { loadFeatures } from '../src/features.js'
 import { asksToSetUpTeam } from '../features/agents/team-creation.js'
 import { nativeAgentFixture } from './native-agent-fixture.js'
+import { TEST_ENV } from './helpers.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const W = 'a'.repeat(32)
@@ -312,7 +313,7 @@ test('legacy import is idempotent; persona header order matches the server', asy
 
 test('agents load through the extension point', async () => {
   process.env.FLYBOT_WORKSPACE_AUTOMATIONS_CLOCK = '0'
-  const { table, loaded } = await loadFeatures({ dir: join(HERE, '../features'), identity: { instanceId: 'e'.repeat(32) }, dataDir: mkdtempSync(join(tmpdir(), 'ot-agents-load-')), log: () => {} })
+  const { table, loaded } = await loadFeatures({ dir: join(HERE, '../features'), identity: { instanceId: 'e'.repeat(32) }, dataDir: mkdtempSync(join(tmpdir(), 'ot-agents-load-')), env: TEST_ENV, log: () => {} })
   assert.ok(loaded.includes('agents'))
   assert.ok(table['agents/turn'] && table['agents/send'] && table['agents/conversation-create'])
 })
