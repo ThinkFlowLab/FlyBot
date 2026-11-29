@@ -109,6 +109,20 @@ class AutoProvisionTests(unittest.TestCase):
         self.assertEqual(alice.call('GET', '/v1/auth/runtime-readiness')['body']['state'], 'unmanaged')
         self.assert_chat_execution_stays_in_dsbot(alice, personal)
 
+    def test_account_runtime_is_visible_before_the_gateway_mounts(self):
+        self.make_app()
+        alice = self.user('alice', '127.0.0.1')
+        state = self.ensure(alice)['runtime_provisioning']
+        self.assertEqual(state['state'], 'provisioned')
+        self.assertEqual(self.count("SELECT COUNT(*) FROM sqlite_master WHERE name='dsbot_upstreams'"), 0)
+        self.assertEqual(alice.call('GET', '/v1/auth/runtime-readiness')['body']['state'], 'starting')
+        started = alice.call('POST', '/v1/auth/runtime-start', {})
+        self.assertEqual((started['status'], started['body']), (200, {'state': 'starting'}))
+        # A running container without a gateway upstream row is not ready yet.
+        self.run_job(state['instance_id'], 'stopped')
+        self.run_job(state['instance_id'], 'running', process_ref='a' * 32)
+        self.assertEqual(alice.call('GET', '/v1/auth/runtime-readiness')['body']['state'], 'starting')
+
     def test_provision_bind_idempotent_and_isolated(self):
         self.make_app()
         alice, bob = self.user('alice', '127.0.0.1'), self.user('bob', '127.0.0.2')
