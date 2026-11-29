@@ -248,6 +248,10 @@ def gateway_call(uri, authorization):
 
 
 def _upstream_row(db, instance_id):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dsbot_upstreams' AND type='table'").fetchone():
+        # The gateway has not mounted yet, so no instance can be ready; the caller
+        # still reads the instance state instead of reporting the whole surface absent.
+        raise GatewayError(503, 'dsbot_not_ready')
     row = db.execute(
         "SELECT i.id, u.address, u.auth_cookie, i.owner_id FROM instances i JOIN dsbot_upstreams u ON u.instance_id=i.id "
         "WHERE i.id=? AND i.retired_at IS NULL AND i.desired='running' AND i.observed='running' AND i.health='healthy' "
@@ -260,8 +264,6 @@ def _upstream_row(db, instance_id):
 
 def owner_runtime_readiness(db, user_id, manager_id=None, *, manager_auth=None):
     """The browser receives a state only, never the address or runtime cookie."""
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dsbot_upstreams' AND type='table'").fetchone():
-        return 'unmanaged'
     try:
         iid = owned_instance(db, user_id)
     except RuntimeFault:
