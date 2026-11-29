@@ -51,6 +51,7 @@ docker build \
 在仓库根目录运行管理端用例。运行 DS-Bot 插件测试时使用 Node.js 22 或 24。
 
 ```sh
+python3 -m pip install 'PyYAML==6.0.2'  # isolated Bot Social overlay contract test
 python3 -m unittest discover -s tests
 node --test tests/chat_page.test.mjs tests/discover_page.test.mjs
 node --test runtime/flybot-workspace-web/test/*.test.js
