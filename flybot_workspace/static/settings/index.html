@@ -232,26 +232,26 @@
     <form id="settings-form" method="post" action="/v1/settings">
       <div lang="zh-CN" data-settings-page="appearance" hidden>
         <header class="settings-subhead">
-          <a href="/settings" class="settings-back" aria-label="返回设置">‹ 外观</a>
+          <a href="/settings" class="settings-back" aria-label="返回设置" data-ui-label="settings.back" data-ui-text="settings.appearance.back">‹ 外观</a>
         </header>
-        <p class="settings-lead">选择应用在此设备上的显示外观。</p>
+        <p class="settings-lead" data-ui-text="settings.appearance.lead">选择应用在此设备上的显示外观。</p>
         <fieldset id="appearance" class="settings-card">
-          <legend class="visually-hidden">外观</legend>
-          <label class="choice"><input type="radio" name="appearance" value="light"> <span>浅色<span class="hint">始终使用浅色主题。</span></span></label>
-          <label class="choice"><input type="radio" name="appearance" value="dark"> <span>深色<span class="hint">始终使用深色主题。</span></span></label>
-          <label class="choice"><input type="radio" name="appearance" value="auto"> <span>自动<span class="hint">白天浅色、夜间深色。按下面的时段或你设定的时间切换。</span></span></label>
-          <label class="choice"><input type="radio" name="appearance" value="system"> <span>跟随系统<span class="hint">与设备的浅色或深色设置保持一致。</span></span></label>
+          <legend class="visually-hidden" data-ui-text="settings.appearance">外观</legend>
+          <label class="choice"><input type="radio" name="appearance" value="light"> <span><span data-ui-text="settings.appearance.light">浅色</span><span class="hint" data-ui-text="settings.appearance.light-hint">始终使用浅色主题。</span></span></label>
+          <label class="choice"><input type="radio" name="appearance" value="dark"> <span><span data-ui-text="settings.appearance.dark">深色</span><span class="hint" data-ui-text="settings.appearance.dark-hint">始终使用深色主题。</span></span></label>
+          <label class="choice"><input type="radio" name="appearance" value="auto"> <span><span data-ui-text="settings.appearance.auto">自动</span><span class="hint" data-ui-text="settings.appearance.auto-hint">白天浅色、夜间深色。按下面的时段或你设定的时间切换。</span></span></label>
+          <label class="choice"><input type="radio" name="appearance" value="system"> <span><span data-ui-text="settings.appearance.system">跟随系统</span><span class="hint" data-ui-text="settings.appearance.system-hint">与设备的浅色或深色设置保持一致。</span></span></label>
         </fieldset>
         <fieldset id="appearance-schedule-card" class="settings-card">
-          <legend class="visually-hidden">自动切换</legend>
-          <h2 class="settings-card-title">自动切换</h2>
-          <label class="choice"><input type="radio" name="appearance_schedule" value="sunset_sunrise"> <span>默认夜间时段<span class="hint">22:00 至次日 06:00 使用深色主题。</span></span></label>
-          <label class="choice"><input type="radio" name="appearance_schedule" value="custom"> <span>自定义时段<span class="hint">在你设定的时间切换。</span></span></label>
+          <legend class="visually-hidden" data-ui-text="settings.appearance.schedule">自动切换</legend>
+          <h2 data-ui-text="settings.appearance.schedule" class="settings-card-title">自动切换</h2>
+          <label class="choice"><input type="radio" name="appearance_schedule" value="sunset_sunrise"> <span><span data-ui-text="settings.appearance.schedule-default">默认夜间时段</span><span class="hint" data-ui-text="settings.appearance.schedule-default-hint">22:00 至次日 06:00 使用深色主题。</span></span></label>
+          <label class="choice"><input type="radio" name="appearance_schedule" value="custom"> <span><span data-ui-text="settings.appearance.schedule-custom">自定义时段</span><span class="hint" data-ui-text="settings.appearance.schedule-custom-hint">在你设定的时间切换。</span></span></label>
           <div id="custom-period-fields" hidden>
-            <label>开始 <input type="time" name="appearance_start"></label>
-            <label>结束 <input type="time" name="appearance_end"></label>
+            <label><span data-ui-text="settings.appearance.start">开始</span> <input type="time" name="appearance_start"></label>
+            <label><span data-ui-text="settings.appearance.end">结束</span> <input type="time" name="appearance_end"></label>
           </div>
-          <p class="note">时区为 <span id="appearance-time-zone">Asia/Shanghai</span>。重新打开页面时，按当前时间显示主题。</p>
+          <p class="note"><span data-ui-text="settings.appearance.timezone">时区为</span> <span id="appearance-time-zone">Asia/Shanghai</span><span data-ui-text="settings.appearance.timezone-note">。重新打开页面时，按当前时间显示主题。</span></p>
           <p id="appearance-status" class="settings-appearance-status" role="status"></p>
         </fieldset>
       </div>

@@ -196,7 +196,7 @@ test('syncAppearanceExtras hides schedule controls until auto is selected', () =
 test('appearance choices keep the radio beside the title when the hint wraps', () => {
   const html = readFileSync(new URL('../flybot_workspace/static/settings/index.html', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../flybot_workspace/static/settings/app.css', import.meta.url), 'utf8');
-  const autoHint = html.match(/value="auto">\s*<span>自动<span class="hint">([^<]+)<\/span>/);
+  const autoHint = html.match(/value="auto">\s*<span><span[^>]*>自动<\/span><span class="hint"[^>]*>([^<]+)<\/span>/);
   assert.ok(autoHint, 'auto option has a title and hint');
   assert.match(autoHint[1], /白天浅色、夜间深色。按下面的时段或你设定的时间切换。/);
   assert.doesNotMatch(autoHint[1], /22:00|日落/);
