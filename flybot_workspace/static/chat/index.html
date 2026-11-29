@@ -157,7 +157,7 @@
     <section class="session-group" id="conversation-group">
       <div class="inbox-conversations-head">
         <h2 id="conversation-heading" tabindex="-1"><span data-ui-text="chat.sessions.conversations">对话</span></h2>
-        <button type="button" id="private-archive-open" aria-haspopup="dialog" hidden>已归档</button>
+        <button type="button" id="private-archive-open" aria-haspopup="dialog" hidden data-ui-text="chat.sessions.archived">已归档</button>
         <button type="button" id="conversations-read-all" hidden data-ui-text="chat.sessions.mark_read">单聊和群聊已读</button>
       </div>
       <button type="button" id="session-filter-clear" hidden>
@@ -166,7 +166,7 @@
       </button>
       <div id="session-transition" class="session-transition" hidden>
         <p id="session-transition-status" role="status"></p>
-        <button id="session-transition-retry" type="button" hidden>重试</button>
+        <button id="session-transition-retry" type="button" hidden data-ui-text="chat.retry">重试</button>
       </div>
       <ul id="conversation-list"></ul>
       <p id="conversations-status" class="note" role="status" hidden></p>
@@ -189,7 +189,7 @@
         </header>
         <div id="compose-dialog-body" class="compose-dialog-body">
           <div id="compose-custom-panel" class="compose-dialog-panel" role="tabpanel" aria-labelledby="compose-mode-custom">
-            <p id="compose-intro" class="compose-intro">选择联系人或智能体加入群组。</p>
+            <p id="compose-intro" class="compose-intro" data-ui-text="chat.group.custom_intro">选择联系人或智能体加入群组。</p>
             <label id="compose-title-label"><span data-ui-text="chat.group.name">群组名称</span> <input id="compose-title" maxlength="80" autocomplete="off" placeholder="输入群组名称（可选）" data-ui-placeholder="chat.group.name_optional"></label>
             <div id="compose-member-picker">
               <fieldset>
@@ -252,7 +252,7 @@
         <span class="chat-identity-text"><h1 id="chat-title" tabindex="-1"><span data-ui-text="chat.nav.chat">聊天</span></h1><span id="chat-subtitle" class="chat-subtitle" hidden></span></span>
       </div>
       <div class="chat-actions">
-        <button type="button" id="bot-computer-open" class="icon-action" title="Bot 电脑" aria-label="Bot 电脑" aria-controls="chat-bot-computer" aria-expanded="false" hidden><svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></svg></button>
+        <button type="button" id="bot-computer-open" class="icon-action" title="Bot 电脑" data-ui-title="chat.bot_computer" aria-label="Bot 电脑" data-ui-label="chat.bot_computer" aria-controls="chat-bot-computer" aria-expanded="false" hidden><svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></svg></button>
         <button type="button" id="chat-call" hidden aria-label="通话" aria-haspopup="dialog" title="语音或视频通话" data-ui-title="chat.call.audio_or_video" data-ui-label="chat.call.call"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h3l2 5-3 2a14 14 0 0 0 6 6l2-3 5 2v3a3 3 0 0 1-3 3C9 20 4 15 3 6a3 3 0 0 1 3-3Z"/></svg><span class="sr-only" data-ui-text="chat.call.call">通话</span></button>
         <button type="button" id="group-reply-shortcut" class="icon-action" aria-label="谁来回复" data-ui-label="chat.group.reply_policy" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11h6m-6-3h4M20 12a7 7 0 0 1-7 7h-1l-4 2v-3a7 7 0 0 1 4-13h1a7 7 0 0 1 7 7Z"/><path d="M19 3v4m-2-2h4"/></svg></button>
         <button type="button" id="group-info-toggle" class="icon-action" hidden aria-expanded="false" aria-controls="group-info-panel" title="群信息" aria-label="群信息" data-ui-title="chat.group.info" data-ui-label="chat.group.info"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z M15 5v14"/></svg><span class="sr-only" data-ui-text="chat.group.info">群信息</span></button>
@@ -263,8 +263,8 @@
           <button type="button" id="multi-select-toggle" hidden aria-pressed="false" title="选择多条消息后转发" data-ui-title="chat.messages.multi_select_help"><span data-ui-text="chat.messages.multi_select">多选</span></button>
           <button type="button" id="pin-conversation" hidden><span data-ui-text="chat.sessions.pin">置顶会话</span></button>
           <button type="button" id="mute-conversation" aria-pressed="false" title="静音后隐藏此会话的未读角标和通知，未读状态保留。" data-ui-title="chat.group.mute_help" hidden><span data-ui-text="chat.sessions.mute">免打扰</span></button>
-          <button type="button" id="private-thread-rename" aria-haspopup="dialog" hidden>重命名</button>
-          <button type="button" id="private-thread-archive" hidden>归档</button>
+          <button type="button" id="private-thread-rename" aria-haspopup="dialog" hidden data-ui-text="chat.sessions.rename">重命名</button>
+          <button type="button" id="private-thread-archive" hidden data-ui-text="chat.sessions.archive">归档</button>
           <button type="button" id="conversation-search-open" class="icon-action" aria-controls="conversation-search-panel" aria-expanded="false" title="搜索当前会话" aria-label="搜索当前会话" data-ui-title="chat.search.conversation" data-ui-label="chat.search.conversation"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16 10a6 6 0 1 0-12 0 6 6 0 0 0 12 0Z m-1 5 6 6"/></svg><span class="chat-action-label" data-ui-text="chat.search.conversation">搜索当前会话</span></button>
           <button type="button" id="message-search" class="icon-action" title="在侧栏搜索消息" aria-label="在侧栏搜索消息" data-ui-title="chat.search.from_sidebar" data-ui-label="chat.search.from_sidebar"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3z M9 4v16 M13 9h5 M13 13h4"/></svg><span class="chat-action-label" data-ui-text="chat.search.from_sidebar">在侧栏搜索消息</span></button>
           <button type="button" id="history-capture-open" aria-haspopup="dialog" hidden data-ui-text="chat.memory.capture_history">提炼历史记忆</button>
@@ -273,9 +273,9 @@
       </div>
     </header>
     <div id="chat-studio-discussion-source" class="chat-strip" hidden><a id="chat-studio-discussion-link"></a></div>
-    <section id="private-thread-archived-state" aria-label="归档对话" hidden>
-      <p id="private-thread-archived-note">此对话已归档。</p>
-      <button type="button" id="private-thread-restore">恢复对话</button>
+    <section id="private-thread-archived-state" aria-label="归档对话" data-ui-label="chat.sessions.archived_state" hidden>
+      <p id="private-thread-archived-note" data-ui-text="chat.sessions.archived_note">此对话已归档。</p>
+      <button type="button" id="private-thread-restore" data-ui-text="chat.sessions.restore">恢复对话</button>
     </section>
     <section id="agent-quick-starts" aria-labelledby="agent-quick-starts-label" hidden>
       <h2 id="agent-quick-starts-label" data-ui-text="chat.agent.quick_starts">快捷开场</h2>
@@ -394,18 +394,18 @@
         <label><span class="sr-only" data-ui-text="chat.group.search_eligible">搜索可添加的工作区成员</span><input type="search" id="group-invite-query" placeholder="搜索工作区成员" maxlength="80" autocomplete="off" data-ui-placeholder="chat.group.search_workspace"></label>
         <div id="group-invite-selection" hidden>
           <p id="group-invite-selected-count" role="status"></p>
-          <button type="button" id="group-invite-review" aria-pressed="false" aria-controls="group-invite-choices">仅显示已选</button>
+          <button type="button" id="group-invite-review" aria-pressed="false" aria-controls="group-invite-choices" data-ui-text="chat.group.review_selected">仅显示已选</button>
         </div>
         <div class="member-choices" id="group-invite-choices"></div>
         <p id="group-invite-status" role="status"></p>
         <section id="group-invite-link-panel" hidden aria-labelledby="group-invite-link-heading">
-          <h3 id="group-invite-link-heading">群邀请链接</h3>
+          <h3 id="group-invite-link-heading" data-ui-text="chat.group.invite_link">群邀请链接</h3>
           <div class="group-invite-link-actions">
-            <button type="button" id="group-invite-link-create">生成群邀请链接</button>
-            <button type="button" id="group-invite-link-revoke" hidden>停用链接</button>
+            <button type="button" id="group-invite-link-create" data-ui-text="chat.group.invite_link_create">生成群邀请链接</button>
+            <button type="button" id="group-invite-link-revoke" hidden data-ui-text="chat.group.invite_link_revoke">停用链接</button>
           </div>
-          <input id="group-invite-link" type="text" aria-label="群邀请链接" readonly hidden>
-          <button type="button" id="group-invite-link-copy" hidden>复制链接</button>
+          <input id="group-invite-link" type="text" aria-label="群邀请链接" data-ui-label="chat.group.invite_link" readonly hidden>
+          <button type="button" id="group-invite-link-copy" hidden data-ui-text="chat.invite.copy_link">复制链接</button>
           <p id="group-invite-link-status" class="note" role="status"></p>
         </section>
         <div class="actions">
@@ -809,8 +809,8 @@
       <textarea id="public-draft-recovery-text" rows="3" readonly aria-label="首页草稿" data-ui-label="chat.draft.homepage"></textarea>
       <button type="button" id="public-draft-recovery-clear" data-ui-text="chat.draft.clear_homepage">清除首页草稿</button>
     </details>
-    <section id="group-action-cards" class="chat-action-cards" aria-label="群聊待处理卡片" hidden></section>
-    <section id="private-action-cards" class="chat-action-cards" aria-label="私聊待处理卡片" hidden></section>
+    <section id="group-action-cards" class="chat-action-cards" aria-label="群聊待处理卡片" data-ui-label="chat.cards.group" hidden></section>
+    <section id="private-action-cards" class="chat-action-cards" aria-label="私聊待处理卡片" data-ui-label="chat.cards.private" hidden></section>
     <form id="chat-form" method="post" action="/v1/workspaces" novalidate>
       <p id="group-bot-activity" role="status" aria-atomic="true"></p>
       <p id="chat-app-approvals" class="chat-approval-notice" role="status" aria-atomic="true" hidden>
@@ -895,7 +895,7 @@
             </div>
           </div>
           <button type="button" id="composer-emoji-open" title="表情和贴纸" aria-haspopup="dialog" data-ui-title="chat.emoji.picker"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z M8 9h1 M15 9h1 M7 14a6 6 0 0 0 10 0"/></svg><span class="sr-only" data-ui-text="chat.emoji.emoji">表情</span></button>
-          <button type="button" id="chat-prompt-templates" title="提示词模板" aria-label="提示词模板" aria-haspopup="dialog" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 8h8M8 12h5m3 2v4m-2-2h4"/></svg></button>
+          <button type="button" id="chat-prompt-templates" title="提示词模板" data-ui-title="chat.prompts.title" aria-label="提示词模板" data-ui-label="chat.prompts.title" aria-haspopup="dialog" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 8h8M8 12h5m3 2v4m-2-2h4"/></svg></button>
           <button type="button" id="voice-record" aria-label="录制语音" title="录制语音" hidden data-ui-title="chat.voice.record" data-ui-label="chat.voice.record"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0V6Z M5 11v2a7 7 0 0 0 14 0v-2 M12 20v3"/></svg><span class="sr-only" data-ui-text="chat.voice.record">录制语音</span></button>
           <button type="button" id="chat-agent-picker-open" aria-haspopup="dialog" aria-label="请智能体回复" title="请智能体回复" data-ui-title="chat.group.ask_agents" data-ui-label="chat.group.ask_agents" hidden><span aria-hidden="true">@</span><span class="chat-agent-picker-label" aria-hidden="true" data-ui-text="chat.nav.agents">智能体</span></button>
           <div class="composer-actions">
@@ -913,7 +913,7 @@
       <p id="chat-note" class="note" hidden></p>
     </section>
   </section>
-  <aside id="chat-bot-computer" class="bot-computer-dock" aria-label="Bot 电脑" hidden></aside>
+  <aside id="chat-bot-computer" class="bot-computer-dock" aria-label="Bot 电脑" data-ui-label="chat.bot_computer" hidden></aside>
   </main>
 
 <dialog id="chat-agent-picker" aria-labelledby="chat-agent-picker-title" aria-describedby="chat-agent-picker-help">
@@ -950,20 +950,20 @@
 
 <dialog id="chat-prompt-dialog" aria-labelledby="chat-prompt-heading">
   <header class="chat-prompt-dialog-header">
-    <h2 id="chat-prompt-heading">提示词模板</h2>
-    <button id="chat-prompt-close" type="button" aria-label="关闭">×</button>
+    <h2 id="chat-prompt-heading" data-ui-text="chat.prompts.title">提示词模板</h2>
+    <button id="chat-prompt-close" type="button" aria-label="关闭" data-ui-label="chat.close">×</button>
   </header>
   <form id="chat-prompt-insert-form">
-    <label id="chat-prompt-select-label" for="chat-prompt-select">已保存的模板</label>
+    <label id="chat-prompt-select-label" for="chat-prompt-select" data-ui-text="chat.prompts.saved">已保存的模板</label>
     <select id="chat-prompt-select" required></select>
     <div id="chat-prompt-values"></div>
-    <button id="chat-prompt-insert" type="submit" disabled>插入草稿</button>
+    <button id="chat-prompt-insert" type="submit" disabled data-ui-text="chat.prompts.insert">插入草稿</button>
   </form>
   <form id="chat-prompt-save-form">
-    <label id="chat-prompt-title-label" for="chat-prompt-title">新模板名称</label>
+    <label id="chat-prompt-title-label" for="chat-prompt-title" data-ui-text="chat.prompts.new_name">新模板名称</label>
     <input id="chat-prompt-title" maxlength="200" autocomplete="off" required aria-describedby="chat-prompt-syntax">
-    <small id="chat-prompt-syntax">将可替换内容写成 {{topic}}。</small>
-    <button id="chat-prompt-save" type="submit">保存当前草稿为模板</button>
+    <small id="chat-prompt-syntax" data-ui-text="chat.prompts.syntax">将可替换内容写成 {{topic}}。</small>
+    <button id="chat-prompt-save" type="submit" data-ui-text="chat.prompts.save">保存当前草稿为模板</button>
   </form>
   <p id="chat-prompt-status" class="note" role="status"></p>
 </dialog>
@@ -997,14 +997,14 @@
     <button type="button" id="chat-call-play" hidden data-ui-text="chat.call.play_audio">播放声音</button>
   </div>
   <section id="chat-call-recording" aria-labelledby="chat-call-record-label" hidden>
-    <h3 id="chat-call-record-label">录制通话音频</h3>
-    <p class="note">当前参会者全部同意后才开始。音频仅由发起者保留在此设备。</p>
+    <h3 id="chat-call-record-label" data-ui-text="chat.call.record_title">录制通话音频</h3>
+    <p class="note" data-ui-text="chat.call.record_help">当前参会者全部同意后才开始。音频仅由发起者保留在此设备。</p>
     <p id="chat-call-record-status" role="status"></p>
     <div class="actions">
-      <button type="button" id="chat-call-record-request">请求录音</button>
-      <button type="button" id="chat-call-record-allow" hidden>同意录音</button>
-      <button type="button" id="chat-call-record-decline" hidden>不同意</button>
-      <button type="button" id="chat-call-record-stop" hidden>停止并保留</button>
+      <button type="button" id="chat-call-record-request" data-ui-text="chat.call.record_request">请求录音</button>
+      <button type="button" id="chat-call-record-allow" hidden data-ui-text="chat.call.record_allow">同意录音</button>
+      <button type="button" id="chat-call-record-decline" hidden data-ui-text="chat.call.record_decline">不同意</button>
+      <button type="button" id="chat-call-record-stop" hidden data-ui-text="chat.call.record_stop">停止并保留</button>
     </div>
   </section>
   <div id="chat-meeting-share" hidden>
@@ -1020,9 +1020,9 @@
     <button type="button" id="chat-meeting-end" hidden data-ui-text="chat.meetings.end">结束会议</button>
     <button type="button" id="chat-meeting-hangup" hidden data-ui-text="chat.meetings.leave">离开会议</button>
     <button type="button" id="chat-call-close" data-ui-text="chat.close">关闭</button>
-    <button type="button" id="chat-meeting-notes-copy" hidden>复制纪要入口</button>
+    <button type="button" id="chat-meeting-notes-copy" hidden data-ui-text="chat.meetings.copy_notes_link">复制纪要入口</button>
     <a id="chat-meeting-notes" data-ui-text="chat.meetings.organize" hidden>整理会议纪要</a>
-    <button type="button" id="chat-meeting-notes-without-audio" hidden>仅打开纪要</button>
+    <button type="button" id="chat-meeting-notes-without-audio" hidden data-ui-text="chat.meetings.notes_only">仅打开纪要</button>
     <button type="submit" form="chat-meeting-form" id="chat-meeting-submit" hidden><span data-ui-text="chat.meetings.join">加入会议</span></button>
   </div>
 </dialog>
@@ -1078,24 +1078,24 @@
 </dialog>
 <dialog id="private-thread-dialog" aria-labelledby="private-thread-heading">
   <form id="private-thread-form">
-    <h2 id="private-thread-heading">重命名对话</h2>
-    <label><span id="private-thread-name-label">对话名称</span><input id="private-thread-name" required maxlength="120" autocomplete="off"></label>
+    <h2 id="private-thread-heading" data-ui-text="chat.sessions.rename_title">重命名对话</h2>
+    <label><span id="private-thread-name-label" data-ui-text="chat.sessions.name_label">对话名称</span><input id="private-thread-name" required maxlength="120" autocomplete="off"></label>
     <p id="private-thread-name-status" class="note" role="status"></p>
     <div class="private-thread-actions">
-      <button type="button" id="private-thread-cancel-name">取消</button>
-      <button type="submit" id="private-thread-save-name">保存</button>
+      <button type="button" id="private-thread-cancel-name" data-ui-text="chat.cancel">取消</button>
+      <button type="submit" id="private-thread-save-name" data-ui-text="chat.save">保存</button>
     </div>
   </form>
 </dialog>
 
 <dialog id="private-archive-dialog" aria-labelledby="private-archive-heading">
   <header class="private-archive-header">
-    <h2 id="private-archive-heading" tabindex="-1">已归档的私聊</h2>
-    <button type="button" id="private-archive-close">关闭</button>
+    <h2 id="private-archive-heading" tabindex="-1" data-ui-text="chat.sessions.archive_title">已归档的私聊</h2>
+    <button type="button" id="private-archive-close" data-ui-text="chat.close">关闭</button>
   </header>
   <p id="private-archive-status" class="note" role="status"></p>
   <ul id="private-archive-list"></ul>
-  <button type="button" id="private-archive-more" hidden>加载更多</button>
+  <button type="button" id="private-archive-more" hidden data-ui-text="chat.load_more">加载更多</button>
 </dialog>
 <dialog id="chat-contacts-dialog" aria-labelledby="chat-contacts-heading">
   <header class="chat-contacts-heading">
@@ -1117,7 +1117,7 @@
       <button type="button" data-section="pending" aria-pressed="false"><span data-ui-text="chat.contacts.requests">申请</span><span id="request-count" hidden></span></button>
     </div>
     <section id="contacts-results" aria-label="联系人" data-ui-label="chat.nav.contacts" aria-busy="true">
-      <p id="contacts-state" role="status">正在加载联系人…</p>
+      <p id="contacts-state" role="status" data-ui-text="chat.contacts.loading">正在加载联系人…</p>
       <button type="button" id="reload-contacts" hidden data-ui-text="chat.retry">重试</button>
       <button type="button" id="chat-contacts-retry" hidden data-ui-text="chat.retry">重试</button>
       <ul id="contacts-list"></ul>
@@ -1139,7 +1139,7 @@
     <div id="lookup-result" class="contact-person" hidden>
       <span class="contact-avatar" id="lookup-avatar" aria-hidden="true"></span>
       <div class="contact-info"><strong id="lookup-name"></strong><span id="lookup-handle"></span><span id="lookup-relationship" hidden></span></div>
-      <button type="button" id="request-contact">发送申请</button>
+      <button type="button" id="request-contact" data-ui-text="chat.contacts.send_request">发送申请</button>
     </div>
   </dialog>
 </dialog>

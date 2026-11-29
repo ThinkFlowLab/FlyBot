@@ -62,3 +62,17 @@ test('Native English Chat localizes controls and leaves dynamic identity slots o
   assert.match(html, /<nav class="mobile-primary-nav"[^>]*aria-label="Main navigation"/);
   assert.match(html, /<ol id="message-list"><\/ol>/);
 });
+
+test('English Chat render leaves no Chinese behind outside scripts and styles', async () => {
+  const page = createPageHandler({pagesDir: fileURLToPath(staticUrl), identity: {instanceId: 'a'.repeat(32)},
+    getSystemLanguage: async () => 'en'});
+  const response = await page(new Request('http://localhost/api/flybot-workspace/page?path=/chat'));
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  const visible = html
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '');
+  const leftovers = [...visible.matchAll(/[\u4e00-\u9fff]+/g)].map(match => match[0]);
+  assert.deepEqual(leftovers, [],
+    'Every Chinese phrase in the Chat markup needs a data-ui-* marker so the English render is fully English');
+});
