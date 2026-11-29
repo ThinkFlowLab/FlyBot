@@ -394,7 +394,12 @@ test('automatic group capture has its own cursor and can be paused during extrac
     assert.deepEqual(await toggle(true),{enabled:true})
     assert.deepEqual(await toggle(true),{enabled:true},'a retried enable preserves the cursor')
     assert.equal((await list()).body.group_capture,true)
-    await Promise.race([extracting,delay(6000,null,{ref:false}).then(()=>assert.fail('Group capture did not start'))])
+    // Same shape as above: neither the capture scheduler nor the race timer
+    // holds the loop open, so keep it alive until the race settles.
+    const keepAlive = setTimeout(()=>{},6000)
+    try {
+      await Promise.race([extracting,delay(6000,null,{ref:false}).then(()=>assert.fail('Group capture did not start'))])
+    } finally { clearTimeout(keepAlive) }
     assert.deepEqual(reads,[42])
     await list('POST',{enabled:false})
     assert.equal((await list()).body.queued,1,'the private-chat preference is independent')

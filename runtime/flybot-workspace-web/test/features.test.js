@@ -155,7 +155,15 @@ test('duplicate and malformed endpoints are refused', () => {
 
 test('runtime() resolves once the DS-Bot wrapper attaches, and times out otherwise', async () => {
   detachRuntime()
-  await assert.rejects(runtime({ timeoutMs: 20 }), /not attached/)
+  // This assertion's rejection timer is unref'd, so on a host with nothing else
+  // holding the loop open the timer never fires and the test is cancelled
+  // instead of passing. Keep the loop alive until the rejection lands.
+  const keepAlive = setTimeout(() => {}, 1000)
+  try {
+    await assert.rejects(runtime({ timeoutMs: 20 }), /not attached/)
+  } finally {
+    clearTimeout(keepAlive)
+  }
   const pending = runtime({ timeoutMs: 1000 })
   const rt = { bots: [] }
   const ctx = {}
