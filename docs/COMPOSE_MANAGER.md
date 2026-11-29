@@ -303,6 +303,7 @@ resume, data deletion or purge. Owner may explicitly start only after STOP conve
 # Safe temporary SQLite + local HTTP + actual subprocess STUB only:
 scripts/accept-compose-manager-stub.sh
 # Full original + new suite (Node planner requires trusted Node per runtime docs):
+python3 -m pip install 'PyYAML==6.0.2'  # isolated Bot Social overlay contract test
 FLYBOT_WORKSPACE_PLANNER_NODE="$(command -v node)" python3 -m unittest discover -s tests -v
 node --test manager/compose-planner/compose-command-planner.test.js
 ```
