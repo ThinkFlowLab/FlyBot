@@ -444,7 +444,8 @@ class SettingsPageTests(unittest.TestCase):
         html = self.raw.call('GET', '/settings/appearance')['body'].decode()
         self.assertIn('settings-card-title">自动切换', html)
         self.assertIn('22:00 至次日 06:00 使用深色主题。', html)
-        self.assertIn('自定义时段<span class="hint">在你设定的时间切换。', html)
+        self.assertEqual(len(re.findall(
+            r'>自定义时段</span><span class="hint"[^>]*>在你设定的时间切换。', html)), 1)
         self.assertIn('id="appearance-status"', html)
         self.assertIn('class="settings-appearance-status"', html)
         self.assertIn('白天浅色、夜间深色。按下面的时段或你设定的时间切换。', html)
