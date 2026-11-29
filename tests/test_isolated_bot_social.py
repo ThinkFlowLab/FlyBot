@@ -1,17 +1,18 @@
-"""Isolated FlyBot Bot Social overlay: additive, loopback-only, no FlyBot hooks."""
+"""Isolated FlyBot Bot Social overlay: additive, loopback-only, no FlyBot hooks.
+
+The overlay contract is a YAML parse, so PyYAML is a hard requirement: if the parser is missing,
+this module must fail to import instead of skipping the only test that checks the contract. CI
+installs the pinned version in .github/workflows/tests.yml.
+"""
 import unittest
 from pathlib import Path
 
-try:
-    import yaml
-except ImportError:  # pragma: no cover - PyYAML is in the usual test env
-    yaml = None
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 OVERLAY = ROOT / 'deploy' / 'isolated' / 'bot-social.compose.yml'
 
 
-@unittest.skipUnless(yaml, 'PyYAML is required to parse the overlay')
 class IsolatedBotSocialOverlayTests(unittest.TestCase):
     def test_overlay_adds_only_bot_social_on_loopback(self):
         text = OVERLAY.read_text()

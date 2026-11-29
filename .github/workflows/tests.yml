@@ -50,6 +50,11 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
+      # tests/test_isolated_bot_social.py parses the isolated overlay with PyYAML, so the
+      # dependency is pinned here rather than skipped: a missing parser must fail this job.
+      # Both matrix versions (3.11, 3.13) have manylinux x86_64 wheels at this pin.
+      - name: Install the pinned YAML parser for the overlay contract
+        run: python -m pip install --disable-pip-version-check 'PyYAML==6.0.2'
       - name: Python tests with explicit trusted runner Node
         run: |
           install -d -m 0700 "$RUNNER_TEMP/flybot-workspace-planner-bin"
