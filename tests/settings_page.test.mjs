@@ -447,10 +447,12 @@ test('settings connectors markup lists the catalog as disconnected without leaki
   assert.equal((html.match(/class="connector-row"/g) || []).length, 39);
   // Before the signed-in Composio state loads, every row is disabled: 31 rows
   // map to a Composio toolkit and say 未配置 Composio, 8 have no toolkit (未接通).
-  assert.equal((html.match(/<span class="connector-status" data-state="loading">正在读取…<\/span>/g) || []).length, 31);
-  assert.equal((html.match(/<span class="connector-status" data-state="unavailable">未接通<\/span>/g) || []).length, 8);
-  assert.equal((html.match(/data-composio-action="connect" disabled title="正在读取连接配置。">\+ 连接<\/button>/g) || []).length, 31);
-  assert.equal((html.match(/disabled title="未接通：Composio 没有这个应用，暂时不能连接。">\+ 连接<\/button>/g) || []).length, 8);
+  // Every connector control also carries data-ui-* locale markers, so these tag
+  // literals allow extra attributes but still pin the Chinese text and action.
+  assert.equal((html.match(/<span class="connector-status" data-state="loading"[^>]*>正在读取…<\/span>/g) || []).length, 31);
+  assert.equal((html.match(/<span class="connector-status" data-state="unavailable"[^>]*>未接通<\/span>/g) || []).length, 8);
+  assert.equal((html.match(/data-composio-action="connect"[^>]*\stitle="正在读取连接配置。">\+ 连接<\/button>/g) || []).length, 31);
+  assert.equal((html.match(/disabled[^>]*\stitle="未接通：Composio 没有这个应用，暂时不能连接。">\+ 连接<\/button>/g) || []).length, 8);
   assert.match(html, /id="composio-key-input" name="api_key" type="password"/);
   assert.match(html, /id="connectors-key-jump" href="#composio-key-input" hidden/);
   const groups = [...html.matchAll(/data-connector-group="([^"]+)"/g)].map((match) => match[1]);

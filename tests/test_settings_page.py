@@ -414,12 +414,14 @@ class SettingsPageTests(unittest.TestCase):
         self.assertIn('公开 HTTPS:443 Streamable HTTP', connectors)
         self.assertIn('class="connector-search-icon"', connectors)
         self.assertEqual(connectors.count('class="connector-row"'), 39)
-        # Rows start disabled until the user's own Composio key is loaded.
-        self.assertEqual(connectors.count('data-state="loading">正在读取…<'), 31)
+        # Rows start disabled until the user's own Composio key is loaded. Every
+        # connector control also carries data-ui-* locale markers, so these
+        # patterns allow extra attributes but still pin the Chinese text.
+        self.assertEqual(len(re.findall(r'data-state="loading"[^>]*>正在读取…<', connectors)), 31)
         self.assertIn('id="composio-retry" class="secondary" hidden>重试读取状态</button>', connectors)
-        self.assertEqual(connectors.count('data-state="unavailable">未接通<'), 8)
-        self.assertEqual(connectors.count('disabled title="正在读取连接配置。">+ 连接'), 31)
-        self.assertEqual(connectors.count('disabled title="未接通：Composio 没有这个应用，暂时不能连接。">+ 连接'), 8)
+        self.assertEqual(len(re.findall(r'data-state="unavailable"[^>]*>未接通<', connectors)), 8)
+        self.assertEqual(len(re.findall(r'disabled[^>]*\stitle="正在读取连接配置。">\+ 连接', connectors)), 31)
+        self.assertEqual(len(re.findall(r'disabled[^>]*\stitle="未接通：Composio 没有这个应用，暂时不能连接。">\+ 连接', connectors)), 8)
         self.assertIn('id="composio-key-form"', connectors)
         self.assertIn('id="connectors-catalog"', connectors)
         self.assertIn('没有匹配的应用。', connectors)
