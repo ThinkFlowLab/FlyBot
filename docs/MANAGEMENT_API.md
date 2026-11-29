@@ -6,9 +6,10 @@ Related: #2 (lifecycle MVP, **not completed**) and #1 (full parity). This PR is 
 
 ## Stack and execution
 
-Python 3.11+ standard library, SQLite, WSGI, unittest. No pip packages, copied upstream source or private control-plane implementation. POSIX file ownership/mode and `O_NOFOLLOW` support are required. Local tests use Python 3.13; CI exercises 3.11/3.13 separately.
+Python 3.11+ standard library, SQLite, WSGI, unittest. No pip packages at runtime, copied upstream source or private control-plane implementation; the test suite alone installs PyYAML 6.0.2 to parse the isolated Bot Social overlay. POSIX file ownership/mode and `O_NOFOLLOW` support are required. Local tests use Python 3.13; CI exercises 3.11/3.13 separately.
 
 ```sh
+python3 -m pip install 'PyYAML==6.0.2'  # isolated Bot Social overlay contract test
 python3 -m unittest discover -s tests -v
 python3 -m compileall -q flybot-workspace tests
 python3 -m flybot_workspace.server --help
