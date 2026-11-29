@@ -11,7 +11,7 @@ Python 3.11+ standard library, SQLite, WSGI, unittest. No pip packages at runtim
 ```sh
 python3 -m pip install 'PyYAML==6.0.2'  # isolated Bot Social overlay contract test
 python3 -m unittest discover -s tests -v
-python3 -m compileall -q flybot-workspace tests
+python3 -m compileall -q flybot_workspace tests
 python3 -m flybot_workspace.server --help
 # Optional local development, run by the operator; not started by tests:
 python3 -m flybot_workspace.server --data-dir .state \
