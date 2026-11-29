@@ -230,7 +230,7 @@
     </nav>
     </div>
     <form id="settings-form" method="post" action="/v1/settings">
-      <div lang="zh-CN" data-settings-page="appearance" hidden>
+      <div data-settings-page="appearance" hidden>
         <header class="settings-subhead">
           <a href="/settings" class="settings-back" aria-label="返回设置" data-ui-label="settings.back" data-ui-text="settings.appearance.back">‹ 外观</a>
         </header>
@@ -313,7 +313,7 @@
           <label class="settings-check"><input type="checkbox" name="auto_translate"> <span data-ui-text="settings.language.auto-translate">自动翻译消息</span></label>
         </fieldset>
       </div>
-      <div lang="zh-CN" data-settings-page="shortcuts" hidden>
+      <div data-settings-page="shortcuts" hidden>
         <header class="settings-subhead">
           <a href="/settings" class="settings-back" aria-label="返回设置">‹ 快捷键</a>
         </header>
@@ -333,7 +333,7 @@
           </div>
         </section>
       </div>
-      <div lang="zh-CN" data-settings-page="privacy" hidden>
+      <div data-settings-page="privacy" hidden>
         <header class="settings-subhead">
           <a href="/settings" class="settings-back" aria-label="返回设置">‹ 隐私设置</a>
         </header>
@@ -392,7 +392,7 @@
         </fieldset>
       </details>
     </form>
-    <form id="image-api-form" method="post" action="/v1/model-api/image" lang="zh-CN">
+    <form id="image-api-form" method="post" action="/v1/model-api/image">
       <fieldset id="image-api" class="settings-card" disabled>
         <legend>图片生成</legend>
         <p class="note">使用支持图片生成的 OpenAI 兼容 HTTPS API。密钥仅用于这个账号的图片任务。</p>
@@ -406,7 +406,7 @@
         </div>
       </fieldset>
     </form>
-    <form id="video-api-form" method="post" action="/v1/model-api/video" lang="zh-CN">
+    <form id="video-api-form" method="post" action="/v1/model-api/video">
       <fieldset id="video-api" class="settings-card" disabled>
         <legend>视频模型</legend>
         <p class="note">使用 Runway Gen-4.5 生成 5 秒视频。此密钥仅用于当前账号的视频任务。</p>
@@ -418,7 +418,7 @@
         </div>
       </fieldset>
     </form>
-    <form id="music-api-form" method="post" action="/v1/model-api/music" lang="zh-CN">
+    <form id="music-api-form" method="post" action="/v1/model-api/music">
       <fieldset id="music-api" class="settings-card" disabled>
         <legend>音乐模型</legend>
         <p class="note">使用 ElevenLabs Music 生成纯音乐或带人声的歌曲。此密钥仅用于当前账号的音乐任务。</p>
@@ -430,7 +430,7 @@
         </div>
       </fieldset>
     </form>
-    <form id="model3d-api-form" method="post" action="/v1/model-api/model3d" lang="zh-CN">
+    <form id="model3d-api-form" method="post" action="/v1/model-api/model3d">
       <fieldset id="model3d-api" class="settings-card" disabled>
         <legend>3D 模型</legend>
         <p class="note">使用 Meshy 7.1 将描述或参考图生成 GLB 文件。此密钥仅用于当前账号的 3D 生成任务。</p>
@@ -443,7 +443,7 @@
       </fieldset>
     </form>
     </div>
-    <div lang="zh-CN" data-settings-page="skill-configuration" hidden>
+    <div data-settings-page="skill-configuration" hidden>
         <header class="settings-subhead">
           <a href="/settings" class="settings-back" aria-label="返回设置">‹ 技能配置</a>
         </header>
@@ -491,7 +491,7 @@
       </fieldset>
     </form>
     </div>
-    <div lang="zh-CN" data-settings-page="channels" hidden>
+    <div data-settings-page="channels" hidden>
         <header class="settings-subhead">
           <a href="/settings" class="settings-back" aria-label="返回设置">‹ Agent 渠道</a>
         </header>
@@ -519,7 +519,7 @@
           </li>
         </ul>
     </div>
-    <div lang="zh-CN" data-settings-page="agent-access" hidden>
+    <div data-settings-page="agent-access" hidden>
         <header class="settings-subhead">
           <a href="/settings" class="settings-back" aria-label="返回设置">‹ Agent API</a>
         </header>
@@ -531,7 +531,7 @@
         </div>
         <p class="note">外部程序目前通过调用密钥授权。AI 客户端授权和跨智能体密钥汇总尚未开放。</p>
     </div>
-    <div lang="zh-CN" data-settings-page="connectors" hidden>
+    <div data-settings-page="connectors" hidden>
         <header class="settings-subhead">
           <a href="/settings" class="settings-back" aria-label="返回设置">‹ 应用连接器</a>
         </header>
