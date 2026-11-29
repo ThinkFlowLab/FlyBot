@@ -51,7 +51,7 @@ Python3.11+; **Node18+ is additionally needed for planner integration/tests** (l
 python3 -m pip install 'PyYAML==6.0.2'  # isolated Bot Social overlay contract test
 python3 -m unittest discover -s tests -v
 node --test manager/compose-planner/compose-command-planner.test.js
-python3 -m compileall -q flybot-workspace tests
+python3 -m compileall -q flybot_workspace tests
 python3 -m flybot_workspace.server --help
 ```
 
