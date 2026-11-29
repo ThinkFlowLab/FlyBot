@@ -9,6 +9,7 @@ import { createAgents } from '../features/agents/index.js'
 import { createAgentApi } from '../features/agent-api/index.js'
 import { loadFeatures } from '../src/features.js'
 import { nativeAgentFixture } from './native-agent-fixture.js'
+import { TEST_ENV } from './helpers.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const W = 'a'.repeat(32)
@@ -90,7 +91,7 @@ test('a DS-Bot failure is recorded on the invocation', async () => {
 
 test('agent-api loads through the extension point next to agents', async () => {
   process.env.FLYBOT_WORKSPACE_AUTOMATIONS_CLOCK = '0'
-  const { table, loaded } = await loadFeatures({ dir: join(HERE, '../features'), identity: { instanceId: INSTANCE }, dataDir: mkdtempSync(join(tmpdir(), 'ot-api-load-')), log: () => {} })
+  const { table, loaded } = await loadFeatures({ dir: join(HERE, '../features'), identity: { instanceId: INSTANCE }, dataDir: mkdtempSync(join(tmpdir(), 'ot-api-load-')), env: TEST_ENV, log: () => {} })
   assert.ok(loaded.includes('agent-api') && loaded.includes('agents'))
   assert.ok(table['agent-api/invoke'])
 })

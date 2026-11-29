@@ -30,7 +30,9 @@ test('seal round trip, purpose binding, corrupt blobs refused', () => {
 test('seal key: private volume fallback is created once and reused', () => {
   const dir = tmp()
   const file = join(dir, 'k', 'seal.key')
-  const env = { FLYBOT_WORKSPACE_SEAL_KEY_FILE: '' }
+  // A path that cannot exist means "no operator key"; an empty string would be
+  // falsy in lib/b4/seal.js and fall back to the host's /run/secrets key file.
+  const env = { FLYBOT_WORKSPACE_SEAL_KEY_FILE: join(dir, 'k', 'no-operator.key') }
   const a = loadSealKey({ env, fallbackFile: file })
   assert.equal(statSync(file).mode & 0o777, 0o600)
   assert.deepEqual(loadSealKey({ env, fallbackFile: file }), a)

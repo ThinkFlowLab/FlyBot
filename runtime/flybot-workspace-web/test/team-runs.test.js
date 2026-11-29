@@ -10,6 +10,7 @@ import { createTeamRuns, stages } from '../features/team-runs/index.js'
 import { teamRunWorkKey } from '../features/shares/team-run-source.js'
 import artifacts from '../features/artifacts/index.js'
 import { featureHost, loadFeatures, registerFeature } from '../src/features.js'
+import { TEST_ENV } from './helpers.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const W = 'a'.repeat(32)
@@ -449,7 +450,7 @@ test('workspace membership is checked on reads, writes, and outstanding step dis
 
 test('team-runs loads through the extension point', async () => {
   process.env.FLYBOT_WORKSPACE_AUTOMATIONS_CLOCK = '0'
-  const { table, loaded } = await loadFeatures({ dir: join(HERE, '../features'), identity: { instanceId: 'e'.repeat(32) }, dataDir: mkdtempSync(join(tmpdir(), 'ot-tr-load-')), log: () => {} })
+  const { table, loaded } = await loadFeatures({ dir: join(HERE, '../features'), identity: { instanceId: 'e'.repeat(32) }, dataDir: mkdtempSync(join(tmpdir(), 'ot-tr-load-')), env: TEST_ENV, log: () => {} })
   assert.ok(loaded.includes('team-runs'))
   assert.ok(table['team-runs/create'] && table['team-runs/retry'] && table['team-runs/v1'] && table['team-runs/step-artifact'])
 })

@@ -10,7 +10,7 @@ import { PAGE_PATH } from '../src/pages.js'
 import { loadFeatures, registerFeature } from '../src/features.js'
 import { attachRuntime, detachRuntime, runtime } from '../src/host.js'
 import { createDispatch, LEGACY_PATH } from '../src/dispatch.js'
-import { deliverBundle, fakeCtx, volume } from './helpers.js'
+import { deliverBundle, fakeCtx, TEST_ENV, volume } from './helpers.js'
 
 const identity = { instanceId: 'c'.repeat(32) }
 
@@ -32,7 +32,7 @@ test('features register namespaced endpoints; a broken feature is skipped, other
   })
   const data = mkdtempSync(join(tmpdir(), 'ot-data-'))
   const logs = []
-  const { table, loaded, failed } = await loadFeatures({ dir, identity, dataDir: data, log: (m) => logs.push(m) })
+  const { table, loaded, failed } = await loadFeatures({ dir, identity, dataDir: data, env: TEST_ENV, log: (m) => logs.push(m) })
   assert.deepEqual(loaded, ['alpha'])
   assert.deepEqual(failed.map((f) => f.name).sort(), ['Bad_Name', 'broken', 'nofactory'])
   assert.deepEqual(Object.keys(table), ['alpha/ping'])
@@ -56,7 +56,7 @@ test('native documents include saved appearance without waiting for another feat
     effect: fn => fn(),
   }
   const pagesDir = fileURLToPath(new URL('../../../flybot_workspace/static/', import.meta.url))
-  const {features} = apply(ctx, {pagesDir, featuresDir:dir, dataDir:coordination})
+  const {features} = apply(ctx, {pagesDir, featuresDir:dir, dataDir:coordination, env: TEST_ENV})
   try {
     await latch.entered.promise
     const response = await Promise.race([
@@ -106,7 +106,7 @@ test('native Chat serves the migrated owner directory while unrelated features i
   deliverBundle(vol, 'agents.bundle', JSON.stringify({format:'flybot-workspace-dsbot-import', version:1, feature:'agents', tables, manifest}))
 
   const ctx = fakeCtx()
-  const {features} = apply(ctx, {dataDir:vol.data, featuresDir:dir})
+  const {features} = apply(ctx, {dataDir:vol.data, featuresDir:dir, env: TEST_ENV})
   const fetch = (query, method = 'GET') => ctx.routes.get(LEGACY_PATH).fetch(new Request(`http://bot${LEGACY_PATH}?` +
     new URLSearchParams({feature:'teams', path:'/v1/workspaces', query}), {method, headers:{'x-ot-owner-username':'directory-owner'}}))
   const query = 'scope=personal&include=chat'

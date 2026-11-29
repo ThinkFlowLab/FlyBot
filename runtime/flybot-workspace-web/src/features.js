@@ -26,11 +26,12 @@ export const OP_NAME = /^[a-z][a-zA-Z0-9-]{0,63}$/
 export const CHAT_DIRECTORY_FEATURES = ['chat', 'agents', 'personal', 'teams']
 const startupFeatures = ['settings', ...CHAT_DIRECTORY_FEATURES]
 
-export function featureHost({ name, identity, dataDir, log = () => {}, table = {} }) {
+export function featureHost({ name, identity, dataDir, env = process.env, log = () => {}, table = {} }) {
   const host = Object.freeze({
     name,
     identity,
     dataDir,
+    env,
     featureDir() {
       const dir = join(dataDir, 'flybot-workspace', 'features', name)
       mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -64,7 +65,7 @@ export function registerFeature(table, name, spec) {
 
 // Load every features/<name>/index.js. A feature that fails to load is reported and
 // skipped; the others and the core keep working.
-export async function loadFeatures({ dir, identity, dataDir, log = console.error, onRegistered = () => {} }) {
+export async function loadFeatures({ dir, identity, dataDir, env = process.env, log = console.error, onRegistered = () => {} }) {
   const table = {}
   const loaded = []
   const failed = []
@@ -82,7 +83,7 @@ export async function loadFeatures({ dir, identity, dataDir, log = console.error
       const mod = await import(pathToFileURL(join(dir, name, 'index.js')).href)
       const factory = mod.default
       if (typeof factory !== 'function') throw new Error('default export must be a factory function')
-      const host = featureHost({ name, identity, dataDir, log, table })
+      const host = featureHost({ name, identity, dataDir, env, log, table })
       registerFeature(table, name, await factory(host))
       loaded.push(name)
       onRegistered(name, table, loaded)

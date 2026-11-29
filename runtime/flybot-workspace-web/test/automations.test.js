@@ -10,6 +10,7 @@ import { createAutomations, dsBotTurn } from '../features/automations/automation
 import { TEMPLATES } from '../features/automations/templates.js'
 import { featureHost, loadFeatures, registerFeature } from '../src/features.js'
 import artifactsFeature from '../features/artifacts/index.js'
+import { TEST_ENV } from './helpers.js'
 import { attachRuntime, detachRuntime } from '../src/host.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -1206,7 +1207,7 @@ test('legacy import is idempotent and never re-fires the already-run slot', () =
 test('the feature loads through the extension point and runs turns via the DS-Bot chatTurn service', async () => {
   process.env.FLYBOT_WORKSPACE_AUTOMATIONS_CLOCK = '0'
   const data = mkdtempSync(join(tmpdir(), 'ot-auto-load-'))
-  const { table, loaded } = await loadFeatures({ dir: join(HERE, '../features'), identity: { instanceId: 'e'.repeat(32) }, dataDir: data, log: () => {} })
+  const { table, loaded } = await loadFeatures({ dir: join(HERE, '../features'), identity: { instanceId: 'e'.repeat(32) }, dataDir: data, env: TEST_ENV, log: () => {} })
   assert.ok(loaded.includes('automations'))
   const made = await table['automations/create']({ workspace_id: W, title: 'X', template_id: 'custom', prompt: 'p', schedule: { kind: 'now', time_zone: 'UTC' }, participants: ['alice'], idempotency_key: 'l'.repeat(16) })
   assert.equal(made.status, 201)
