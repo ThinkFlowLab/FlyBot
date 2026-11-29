@@ -143,9 +143,15 @@ for rollback.
 
 1. With an already-preloaded compatible image, start the management development API
    with `--compose-image "$IMAGE"` and normal private storage/origin options from
-   [MANAGEMENT_API.md](MANAGEMENT_API.md). Create an account, workspace and instance
-   through the authenticated/CSRF owner API; retain its 32-hex `INSTANCE_ID`. No
-   request may choose paths, commands, image, environment or mounts.
+   [MANAGEMENT_API.md](MANAGEMENT_API.md). Register and sign in, then create the
+   workspace and instance through the authenticated/CSRF owner API; retain its
+   32-hex `INSTANCE_ID`. `POST /v1/personal-agent` (see
+   [PERSONAL_AGENT.md](PERSONAL_AGENT.md)) answers 201 on its first call and returns
+   `personal_agent.workspace.id`, and `POST /v1/workspaces/{id}/instances` with a
+   16–64 character `Idempotency-Key` header returns the new instance id.
+   `POST /v1/workspaces` no longer creates workspaces: it answers 410
+   `moved_to_dsbot`. No request may choose paths, commands, image, environment or
+   mounts.
 2. In a new operator-owned private parent directory, create disabled configuration:
 
    ```sh
