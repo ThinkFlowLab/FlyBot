@@ -25,9 +25,12 @@ jobs:
         with:
           node-version: '22'
       # The ls guard is not decoration: node --test treats a pattern that matches no file as zero
-      # tests and exits 0 (measured on Node 24.22), so without it this step would go green if the
-      # script tests ever disappeared.
-      - run: ls .github/scripts/*.test.mjs > /dev/null && node --test tests/*.test.mjs .github/scripts/*.test.mjs manager/compose-planner/compose-command-planner.test.js
+      # tests and exits 0 (measured on Node 24.22 and 22.23.5), so every input is listed before the
+      # run. A rename or a move of any of the three now fails this step instead of passing with no
+      # tests at all.
+      - run: |
+          ls tests/*.test.mjs .github/scripts/*.test.mjs manager/compose-planner/compose-command-planner.test.js > /dev/null
+          node --test tests/*.test.mjs .github/scripts/*.test.mjs manager/compose-planner/compose-command-planner.test.js
 
   management:
     name: Management API · Python ${{ matrix.python }}
