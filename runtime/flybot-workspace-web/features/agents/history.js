@@ -4,6 +4,15 @@ import {createRequire} from 'node:module'
 import {pathToFileURL} from 'node:url'
 import { addPrivateChat, livePrivateChat, ownsPrivateChatPart, privateChatThread } from '../../lib/native-chat.js'
 
+// diag8: trace which await the isolated gateway never returns from. Probes must
+// never throw or await, so a hang is reported instead of being masked.
+const b1 = (stage, detail = '') => { try {
+  const at = Date.now()
+  if (globalThis.__b1Since === undefined) globalThis.__b1Since = at
+  globalThis.__b1Stage = stage
+  console.error(`B1 ${stage}${detail ? ': ' + detail : ''} elapsed=${at - globalThis.__b1Since}ms turn=${globalThis.__b1Turn ?? 'none'} at=${at}`)
+} catch {} }
+
 export const NATIVE_EVENT_LEDGER = `CREATE TABLE IF NOT EXISTS native_agent_events(
   message_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,event_seq INTEGER,source TEXT NOT NULL);
   CREATE INDEX IF NOT EXISTS native_agent_event_lookup ON native_agent_events(session_id,event_seq);`
@@ -43,6 +52,7 @@ export async function importHistory({ db, rt, ctx, bot, conversationId, sessionI
       return !meta.nativePending && !meta.nativeInterrupted && !meta.cancelledWhileQueued &&
         !(row.role === 'assistant' && row.status === 'failed' && row.text === '' && meta.clientKey && meta.error)
     })
+  b1('import@rows', `rows=${rows.length}`)
   if (!rows.length) return { imported:0, matched:0 }
   const scan = new Set()
   for (const sid of [sessionId, ...secondarySessionIds].filter(Boolean)) {
@@ -62,11 +72,16 @@ export async function importHistory({ db, rt, ctx, bot, conversationId, sessionI
     return false
   })
   let matched = rows.length - missing.length
+  b1('import@missing', `rows=${rows.length} missing=${missing.length} scan=${scan.size}`)
   if (!missing.length) return { imported:0, matched }
 
   const events = []
   for (const id of scan) {
-    const agent = await rt.resolveAgent(id); await ctx.sessions.flush(agent.session)
+    b1('import@resolve', `id=${id}`)
+    const agent = await rt.resolveAgent(id)
+    b1('import@flush', `id=${id}`)
+    await ctx.sessions.flush(agent.session)
+    b1('import@scan', `id=${id}`)
     for await (const event of rt.eventsBackwards(id, AbortSignal.timeout(15000), Infinity)) {
       if (!['user/message','assistant/message','flybot-workspace/message-status','plugin:flybot-workspace/message-status'].includes(event.type)) continue
       const role = ['flybot-workspace/message-status','plugin:flybot-workspace/message-status'].includes(event.type) ? event.data.role : event.type === 'user/message' ? 'user' : 'assistant'
@@ -76,6 +91,7 @@ export async function importHistory({ db, rt, ctx, bot, conversationId, sessionI
       if (role === 'user' && text.includes('\n\nUser: ')) text = text.slice(text.lastIndexOf('\n\nUser: ')+8)
       events.push({ role,text,id,seq:event.seq,time:event.time,tag:event.data.source?.flybotWorkspaceMessageId,rpc:event.data.source?.rpcId })
     }
+    b1('import@scanned', `id=${id} events=${events.length}`)
   }
   events.sort((a,b)=>a.time-b.time || a.seq-b.seq)
   const recorded = db.prepare('SELECT 1 FROM native_agent_events WHERE session_id=? AND event_seq=?')
@@ -97,17 +113,23 @@ export async function importHistory({ db, rt, ctx, bot, conversationId, sessionI
   if (!imports.length) return { imported:0, matched }
 
   const writeSessionId = privateChatThread(bot, sessionId)?.sessionId ?? sessionId
+  b1('import@resolveWrite', `id=${writeSessionId} imports=${imports.length}`)
   const agent = await rt.resolveAgent(writeSessionId)
   // Queue native input behind the import while the transcript is being flushed.
+  b1('import@idle', 'enter')
   await agent.whenIdle()
+  b1('import@idle', 'return')
+  b1('import@maintenance', 'enter')
   return agent.runMaintenance(async signal => {
     let imported = 0
+    b1('import@maintenance', 'running')
     // A native system head must precede the first surface message. This is an
     // EMPTY current initialization, not a historical prompt or model response.
     // Native execution replaces it with the actual scoped prompt before inference.
     const nextTurn = () => ctx.agents.turnBoundaryOf(agent.session).lastTurn + 1
     const initializeHead = async () => {
       if (agent.session.surface.nodes.length) return
+      b1('import@head', 'enter')
       const native = await import(pathToFileURL(createRequire('/usr/local/lib/node_modules/@deepseek-ai/dsh/package.json').resolve('@deepseek-ai/dsh-llm')).href)
       const source={kind:'flybot-workspace-initialization',reason:'protect-native-history-head',noModelCall:true}
       signal.throwIfAborted()
@@ -117,10 +139,13 @@ export async function importHistory({ db, rt, ctx, bot, conversationId, sessionI
       agent.session.append('system/message',{turn,step:1,message:native.createSystemMessage('')},{surfaceOp:'append'})
       agent.session.append('step/end',{turn,step:1,source})
       agent.session.append('turn/end',{turn,source})
+      b1('import@head', 'flush')
       await ctx.sessions.flush(agent.session)
+      b1('import@head', 'return')
     }
     for (const row of imports) {
       signal.throwIfAborted()
+      b1('import@row', `role=${row.role} status=${row.status} n=${imported + 1}`)
       await initializeHead()
       signal.throwIfAborted()
       // Failed/empty messages remain visible diagnostic events, not fabricated replies.
@@ -145,9 +170,12 @@ export async function importHistory({ db, rt, ctx, bot, conversationId, sessionI
         agent.session.append('turn/end',{turn,source:history,imported:true})
       }
       // Flush BEFORE mapping: a crash between these is recovered by event source id.
+      b1('import@rowFlush', `n=${imported + 1} seq=${event.seq}`)
       await ctx.sessions.flush(agent.session)
+      b1('import@rowFlushed', `n=${imported + 1}`)
       put.run(row.id,writeSessionId,event.seq,'imported'); imported++
     }
+    b1('import@done', `imported=${imported} matched=${matched}`)
     return { imported,matched }
   })
 }

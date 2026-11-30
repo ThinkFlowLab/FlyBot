@@ -22,6 +22,24 @@ import { replyStream, waitForReplyChange } from './reply-stream.js'
 import { PrivateSteer } from '../../lib/native-chat.js'
 import { rank, noteBlock, personalizationBlock } from '../chat/recall.js'
 
+// diag8: trace which await the isolated gateway never returns from. Probes must
+// never throw or await, so a hang is reported instead of being masked.
+const b1 = (stage, detail = '') => { try {
+  const at = Date.now()
+  if (globalThis.__b1Since === undefined) globalThis.__b1Since = at
+  globalThis.__b1Stage = stage
+  console.error(`B1 ${stage}${detail ? ': ' + detail : ''} elapsed=${at - globalThis.__b1Since}ms turn=${globalThis.__b1Turn ?? 'none'} at=${at}`)
+} catch {} }
+const b1watch = (tag, ticks = 5) => { try {
+  let left = ticks
+  const timer = setInterval(() => { try {
+    if (left-- <= 0) { clearInterval(timer); return }
+    console.error(`B1 wait: stage=${globalThis.__b1Stage ?? 'none'} elapsed=${Date.now() - (globalThis.__b1Since ?? Date.now())}ms turn=${globalThis.__b1Turn ?? 'none'} tag=${tag}`)
+  } catch {} }, 60_000)
+  timer.unref?.()
+  return timer
+} catch { return undefined } }
+
 export const CATEGORIES = ['content-creation', 'customer-support', 'data-analysis', 'design', 'education', 'engineering',
   'finance', 'it-security', 'investment', 'legal', 'life', 'marketing', 'operations', 'product', 'recruiting', 'research', 'sales']
 export const LIMITS = { name: 80, summary: 500, instructions: 16000, quickStarts: 5, quickStart: 80, agents: 200, text: PRIVATE_TEXT_LIMIT }
@@ -416,6 +434,8 @@ export function createAgents({ db, host }) {
 
   // One DS-Bot turn as this agent. Shared by the external API and team runs.
   async function turn({ agent_id: agentId, key, text, request_id: requestId, reply_language: lang, context }, options) {
+    const b1timer = b1watch('turn')
+    b1('turn@enter', `agent=${agentId} key=${key}`)
     options?.signal?.throwIfAborted()
     const agent = await native.ensure(loadAny(agentId))
     if (agent.archived) fail('archived', 'Agent is archived', 409)
@@ -424,15 +444,22 @@ export function createAgents({ db, host }) {
     if (typeof services?.chatTurn !== 'function') fail('runtime-unavailable', 'DS-Bot chat service unavailable', 503)
     const sessionKey = `agent:${agent.id}:${typeof key === 'string' && /^[A-Za-z0-9:_-]{1,96}$/.test(key) ? key : 'default'}`
     await host.call('skills/materialForScope', { scope: agent.workspace_id + ':' + agent.id, bot_id: agent.native_bot_id })
+    b1('bind@enter', `key=${sessionKey}`)
     const mapping = await native.session(agent, sessionKey, agent.name)
+    b1('bind@return', `session=${mapping.native_session_id}`)
     if (typeof services.nativeTurn !== 'function') fail('runtime-unavailable', 'Native Bot turn service unavailable', 503)
     const prompt = [typeof context === 'string' ? context.slice(0, CONTEXT_LIMIT) : '', lang ? `Reply in ${lang}.\n\n${text}` : text].filter(Boolean).join('\n\n')
     const args = [mapping.native_bot_id, mapping.native_session_id, prompt, requestId || `ot-agent:${newId()}`]
     options?.signal?.throwIfAborted()
     if (options) args.push(options)
+    globalThis.__b1Turn = args[3]
+    b1('turn@native', `session=${mapping.native_session_id}`)
     const reply = await services.nativeTurn(...args)
+    b1('turn@returned', `session=${reply?.sessionId ?? 'none'} tid=${reply?.turnId ?? 'none'}`)
     const out = String(reply?.text ?? '').trim()
     if (!out) fail('empty-reply', 'DS-Bot turn ended without a reply', 502)
+    b1('turn@reply', `chars=${out.length}`)
+    clearInterval(b1timer)
     return { text: out, agent_id: agent.id, agent_name: agent.name, engine: 'ds-bot', session_key: sessionKey, session_id: reply.sessionId ?? null, turn_id: reply.turnId ?? null }
   }
 
