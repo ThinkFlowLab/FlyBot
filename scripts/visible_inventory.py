@@ -49,7 +49,7 @@ def profile(name):
 class Controls(HTMLParser):
     def __init__(self, path, offset=0, surface=None):
         super().__init__()
-        self.path, self.offset, self.surface = path, offset, surface or path.parent.name
+        self.path, self.line_offset, self.surface = path, offset, surface or path.parent.name
         self.rows, self.active = [], []
 
     def handle_starttag(self, tag, attrs):
@@ -58,7 +58,7 @@ class Controls(HTMLParser):
         attrs = dict(attrs)
         if tag == 'a' and not attrs.get('href'):
             return
-        row = {'source': str(self.path), 'line': self.getpos()[0] + self.offset, 'tag': tag,
+        row = {'source': str(self.path), 'line': self.getpos()[0] + self.line_offset, 'tag': tag,
                'id': attrs.get('id'), 'name': attrs.get('name'), 'href': attrs.get('href'),
                'type': attrs.get('type'), 'label': attrs.get('aria-label') or attrs.get('title') or '',
                'initially_disabled': 'disabled' in attrs,
@@ -117,7 +117,7 @@ def generate():
         'method': 'Source census of static HTML, dynamic JS construction sites and Python HTML string/template fragments. '
                   'Hidden/initially disabled entries retained; no completed-control percentage. Shared chrome repeats. '
                   'Python interpolation is symbolic, never evaluated. Runtime template expansion, attribute mutation and '
-                  'permission/loading/error variants still need scene execution. Labels are repository UI, not account captures.',
+                  'permission/loading/error variants still need scene execution. Labels are repository UI, not account captures. Where a Python fragment is assembled from adjacent string literals the row names the line of the merged constant rather than the tag line itself.',
         'execution_profiles': {name: profile(name) for name in PROFILES},
         'controls': controls, 'dynamic_sites': generated, 'server_template_controls': templates, 'routes': routes,
     }
