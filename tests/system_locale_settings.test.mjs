@@ -73,3 +73,54 @@ test('English Settings render localizes every connector row and leaves no Chines
     assert.equal(occurrences(html, chinese), 0, `${key} left ${chinese} in the English render`);
   }
 });
+
+test('English Settings render localizes the media, skill and channel panels and keeps only native language names', async () => {
+  const page = createPageHandler({pagesDir: fileURLToPath(staticUrl), identity: {instanceId: 'a'.repeat(32)},
+    getSystemLanguage: async () => 'en'});
+  const response = await page(new Request('http://localhost/api/flybot-workspace/page?path=/settings'));
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-language'), 'en');
+  const html = await response.text();
+
+  const slots = [
+    ['settings.image-api.key-placeholder', 'data-ui-placeholder', 'Leave blank to keep the saved key', '留空保留已保存密钥'],
+    ['settings.image-api.save', 'data-ui-text', 'Save image configuration', '保存图片配置'],
+    ['settings.skills-secrets.back', 'data-ui-text', '‹ Skill configuration', '‹ 技能配置'],
+    ['settings.back', 'data-ui-label', 'Back to settings', '返回设置'],
+    ['settings.channels.whatsapp-label', 'data-ui-label', 'WhatsApp setup guide', 'WhatsApp 接入说明'],
+    ['settings.channels.help', 'data-ui-text', 'Setup guide', '接入说明'],
+    ['shell.account.menu', 'data-ui-label', 'Account menu', '账户菜单'],
+  ];
+  for (const [key, marker, english, chinese] of slots) {
+    assert.ok(occurrences(html, `${marker}="${key}"`) > 0, `${key} has no marker in the render`);
+    assert.ok(occurrences(html, english) > 0, `${key} rendered no English phrase`);
+    assert.equal(occurrences(html, chinese), 0, `${key} left ${chinese} in the English render`);
+  }
+  assert.match(html, /id="appearance-toggle"[^>]*><span data-ui-text="settings.appearance.light">Light<\/span>/);
+  assert.doesNotMatch(html, />浅色</);
+
+  const visible = html
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?<\/style>/gi, '');
+  // Language names stay in their native script on purpose: they are option labels.
+  const languageName = /<option value="(?:zh-CN|zh-HK|zh-TW|zh-Hant|ja)">[^<]*<\/option>/g;
+  assert.equal([...visible.matchAll(languageName)].length, 7, 'both language pickers keep their native names');
+  const leftovers = [...visible.replace(languageName, '').matchAll(/[\u4e00-\u9fff]+/g)].map(match => match[0]);
+  assert.deepEqual(leftovers, [],
+    'Every other Chinese phrase in the Settings markup needs a data-ui-* marker so the English render is fully English');
+});
+
+test('Chinese Settings render keeps every phrase the new markers wrap', async () => {
+  const page = createPageHandler({pagesDir: fileURLToPath(staticUrl), identity: {instanceId: 'a'.repeat(32)},
+    getSystemLanguage: async () => 'zh-CN'});
+  const response = await page(new Request('http://localhost/api/flybot-workspace/page?path=/settings'));
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  for (const chinese of ['图片 API 密钥', '保存图片配置', '视频 API 密钥', '音乐 API 密钥', 'Meshy API 密钥',
+    '我的密钥', '+ 添加密钥', '保存技能密钥', '‹ 技能配置', '‹ Agent 渠道',
+    'WhatsApp 接入说明', '接入说明', '正在编写 Skill?', '账户菜单', '浅色']) {
+    assert.ok(occurrences(html, chinese) > 0, `${chinese} disappeared from the Chinese render`);
+  }
+  const cjkLines = text => text.split('\n').filter(line => /[\u4e00-\u9fff]/.test(line)).length;
+  assert.equal(cjkLines(html), cjkLines(settingsHtml), 'the Chinese render keeps every Chinese line of the markup');
+});
