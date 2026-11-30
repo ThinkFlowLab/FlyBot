@@ -11,18 +11,25 @@ async function post(base: string, path: string, body: unknown): Promise<{ status
   return { status: r.status, body: await r.json().catch(() => null) };
 }
 
+/** The refusal counts its ten-minute window from the burst's first attempt, so a loaded machine can be seconds
+ *  into it by the time the refusal is written; a wait shorter than that is the burst being slow, not a defect. */
+function assertWaitLeft(retryAfter: unknown, elapsedMs: number) {
+  const lowest = 600 - Math.ceil(elapsedMs / 1000) - 1;
+  assert.ok(typeof retryAfter === "number" && retryAfter >= lowest && retryAfter <= 600, `retry_after ${retryAfter} after ${elapsedMs} ms`);
+}
+
 test("a refused account burst says how long the wait is and that it is the account's", async () => {
   const S = await startServer();
   try {
     // A successful sign-up leaves the new account's bucket empty, so the five failures below are the whole budget.
     assert.equal((await post(S.base, "/v1/owners", { username: "burst", password: "secret-pw" })).status, 201);
+    const started = Date.now();
     for (let i = 1; i <= 5; i++) assert.equal((await post(S.base, "/v1/auth/login", { username: "burst", password: "wrong-pw" })).status, 401, `failed attempt ${i} passes the limiter`);
     const blocked = await post(S.base, "/v1/auth/login", { username: "burst", password: "wrong-pw" });
     assert.equal(blocked.status, 429);
     assert.equal(blocked.body.error.code, "rate_limited");
     assert.equal(blocked.body.error.scope, "account");
-    // The window starts at the first attempt, so a slow runner may already be a second into it.
-    assert.ok(blocked.body.error.retry_after >= 599 && blocked.body.error.retry_after <= 600, `retry_after ${blocked.body.error.retry_after}`);
+    assertWaitLeft(blocked.body.error.retry_after, Date.now() - started);
     const { errText } = loadConsole(["errText"]);
     assert.equal(
       errText(blocked.body.error.code, blocked.body.error.message, blocked.status, blocked.body),
@@ -35,12 +42,13 @@ test("a refused address burst says the wait and that it is the network's", async
   const S = await startServer();
   try {
     // Distinct unknown usernames, so only the address bucket can refuse.
+    const started = Date.now();
     for (let i = 1; i <= 10; i++) assert.equal((await post(S.base, "/v1/auth/login", { username: `nobody${i}`, password: "wrong-pw" })).status, 401, `attempt ${i} passes the limiter`);
     const blocked = await post(S.base, "/v1/auth/login", { username: "nobody11", password: "wrong-pw" });
     assert.equal(blocked.status, 429);
     assert.equal(blocked.body.error.code, "rate_limited");
     assert.equal(blocked.body.error.scope, "ip");
-    assert.ok(blocked.body.error.retry_after >= 599 && blocked.body.error.retry_after <= 600, `retry_after ${blocked.body.error.retry_after}`);
+    assertWaitLeft(blocked.body.error.retry_after, Date.now() - started);
     const { errText } = loadConsole(["errText"]);
     assert.equal(
       errText(blocked.body.error.code, blocked.body.error.message, blocked.status, blocked.body),

@@ -1737,7 +1737,7 @@
         "scripts/install.sh",
         "scripts/mcp-smoke.ts"
       ],
-      "file_count": 437
+      "file_count": 436
     }
   },
   "not_imported": {
@@ -2258,6 +2258,16 @@
       "license_notice": "MIT (Bot Social snapshot)",
       "new_sha256": "2a477b7e35cdf1d1245486e6980aeb4769d85fc05c82dac774b32814f6325785",
       "bytes": 22655
+    },
+    "services/bot-social/test/console_rate_limit_notice.test.ts": {
+      "destination": "services/bot-social",
+      "path": "test/console_rate_limit_notice.test.ts",
+      "original_sha256": "a777773772b1adabb3166f7de71af787775aef5ba7a6a35e3bd250f50b552254",
+      "original_git_blob_sha": "2de42441cb7147c9035e664cec6dd48a4e748803",
+      "new_sha256": "38ba94d50b44b4a4bf1fbc59e6f4fd95b56137d1488dd62c2c1bee55efc8941c",
+      "bytes": 3982,
+      "reason": "Derived the rate-limit notice lower bound from the burst's own duration so the tests stop failing when the suite loads the machine; the rendered sentence and product code are untouched.",
+      "license_notice": "Apache-2.0 (FlyBot) or MIT (Bot Social) file modified in this snapshot; see ORIGIN.md."
     }
   },
   "core_fork_removed": {
