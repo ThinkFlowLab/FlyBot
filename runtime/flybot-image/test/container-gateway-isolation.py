@@ -508,8 +508,9 @@ def main():
           assert.equal(turns.filter(event => event.data.source?.kind==='flybot-workspace-history').length,1)
         """, history['conversation']['native_session_id'])
 
-        steer_conversation = api(token_a, 'POST', conversations, {'title':'CI native steer'}, expected=201)['conversation']
-        steer_chat = f'{conversations}/{steer_conversation["id"]}'
+        personal_conversations = f'{agents}/{a["personal_agent_id"]}/conversations'
+        steer_conversation = api(token_a, 'POST', personal_conversations, {'title':'CI native steer'}, expected=201)['conversation']
+        steer_chat = f'{personal_conversations}/{steer_conversation["id"]}'
         def send_steer(marker):
             return api(token_a, 'POST', f'{steer_chat}/messages', {
                 'body':marker, 'accept_pending':True, 'interrupt_current':True,
