@@ -3609,7 +3609,7 @@ body.app-workspace .mobile-inbox-heading h1 {
 #chat-send.composer-send { background: var(--chat-action-fill) !important; }
 #chat-send.composer-send:hover:not(:disabled) { filter: brightness(1.06); }
 #chat-send.composer-send:disabled { opacity: .52; }
-#group-bot-activity {
+:is(#group-bot-activity, #private-computer-activity) {
   box-sizing: border-box;
   max-width: var(--chat-reading-width);
   position: relative;
@@ -3620,8 +3620,8 @@ body.app-workspace .mobile-inbox-heading h1 {
   line-height: 1.4;
   overflow-wrap: anywhere;
 }
-#group-bot-activity:empty { display: none; }
-#group-bot-activity:not(:empty)::before {
+:is(#group-bot-activity, #private-computer-activity):empty { display: none; }
+:is(#group-bot-activity, #private-computer-activity):not(:empty)::before {
   content: '';
   position: absolute;
   inset-inline-start: .65rem;

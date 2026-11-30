@@ -70,13 +70,20 @@ export function apply(ctx, config = {}) {
         },
       },
       async execute(args, exec) {
-        const bot = privateBot(exec.agent?.id)
+        const session = exec.agent?.id
+        const bot = privateBot(session)
         if (!bot) throw new Error('Open this Bot’s private chat to use its computer.')
-        const result = await computers.botAction({id:bot.id,name:bot.name,cwd:rt.workDirOf({botId:bot.id})},args,exec.signal)
-        if (typeof result === 'string') return result
-        return JSON.stringify(await ctx.get('attachments').saveImage({
-          mediaType:'image/png',name:'Bot computer screenshot',data:result,
-        }))
+        const live = rt.live.get(session)
+        const turn = live?.turn
+        const isCurrent = () => turn !== undefined && rt.live.get(session) === live && live.turn === turn
+          && livePrivateChat(rt,bot.id,session) === session
+        return computers.trackActivity(bot.id, args.action, isCurrent, async () => {
+          const result = await computers.botAction({id:bot.id,name:bot.name,cwd:rt.workDirOf({botId:bot.id})},args,exec.signal)
+          if (typeof result === 'string') return result
+          return JSON.stringify(await ctx.get('attachments').saveImage({
+            mediaType:'image/png',name:'Bot computer screenshot',data:result,
+          }))
+        })
       },
     })
     ctx.effect(() => ctx.tools.register(desktop, {

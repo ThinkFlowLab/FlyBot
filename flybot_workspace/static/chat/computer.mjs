@@ -1,6 +1,15 @@
 const endpoint = '/b/api/flybot-workspace/computer';
 const asset = endpoint + '?op=asset&name=core%2Frfb.js';
 const id = /^[a-f0-9]{32}$/;
+const progressLabels = {
+  screenshot: ['正在截取桌面画面…', 'Taking a screenshot…', '已截取桌面画面', 'Screenshot taken'],
+  open: ['正在打开应用…', 'Opening an app…', '已启动应用', 'App launched'],
+  windows: ['正在查看窗口…', 'Looking for windows…', '已查看窗口列表', 'Window list checked'],
+  inspect: ['正在查看窗口内容…', 'Inspecting a window…', '已查看窗口内容', 'Window inspected'],
+  click: ['正在点击桌面…', 'Clicking on the desktop…', '已点击桌面', 'Desktop click completed'],
+  key: ['正在操作键盘…', 'Using the keyboard…', '已执行按键操作', 'Keystroke sent'],
+  type: ['正在输入内容…', 'Typing…', '已输入内容', 'Text entered'],
+};
 
 function connectChannel(url, onClose) {
   const stop = new AbortController();
@@ -74,7 +83,10 @@ export function mountBotComputer(document, button, {fetcher = fetch, dock = null
   if (!button) return noOp;
   const en = () => document.documentElement.lang?.startsWith('en');
   const copy = (zh, english) => en() ? english : zh;
+  const activity = document.getElementById('private-computer-activity');
+  const window = document.defaultView;
   let target = null;
+  let statusWatch = null;
   let view = null;
   let panel, modal, heading, state, image, screen, take, handBack, close, retry, full, placeholder;
   const path = (owner, op, extra = {}) => endpoint + '?' + new URLSearchParams({
@@ -85,6 +97,51 @@ export function mountBotComputer(document, button, {fetcher = fetch, dock = null
     const response = await fetcher(path(owner, op), options);
     if (!response.ok || response.redirected) throw Object.assign(new Error('Desktop request failed'), {status:response.status});
     return response;
+  }
+
+  function showProgress(progress) {
+    if (!activity) return;
+    let text = '';
+    if (progress && Object.hasOwn(progressLabels, progress.action)) {
+      const [workingZh, workingEn, doneZh, doneEn] = progressLabels[progress.action];
+      if (progress.state === 'working') text = copy(workingZh, workingEn);
+      if (progress.state === 'done') text = copy(doneZh, doneEn);
+      if (progress.state === 'failed') text = copy('电脑操作遇到问题', 'Desktop action encountered a problem');
+    }
+    if (activity.textContent !== text) activity.textContent = text;
+  }
+
+  function stopStatus() {
+    const previous = statusWatch;
+    statusWatch = null;
+    previous?.abort.abort();
+    if (previous) window?.clearTimeout?.(previous.timer);
+    showProgress();
+  }
+
+  function watchStatus() {
+    stopStatus();
+    if (!target || document.visibilityState === 'hidden') return;
+    const watch = {target, abort:new AbortController(), timer:null};
+    statusWatch = watch;
+    async function refresh() {
+      let interval = 5000;
+      try {
+        const signal = AbortSignal.any([watch.abort.signal, AbortSignal.timeout(8000)]);
+        const response = await request(watch.target, 'status', {signal});
+        const status = await response.json();
+        if (statusWatch !== watch) return;
+        button.hidden = !status.available;
+        showProgress(status.available ? status.activity : undefined);
+        if (status.activity) interval = 3000;
+      } catch {
+        if (statusWatch !== watch) return;
+        showProgress();
+        interval = 15000;
+      }
+      if (activity) watch.timer = window?.setTimeout?.(() => void refresh(), interval);
+    }
+    void refresh();
   }
 
   function say(zh, english) { state.textContent = copy(zh, english); }
@@ -307,7 +364,12 @@ export function mountBotComputer(document, button, {fetcher = fetch, dock = null
     }
     void start();
   });
-  document.defaultView?.addEventListener?.('pagehide', stopView);
+  window?.addEventListener?.('pagehide', stopView);
+  window?.addEventListener?.('pagehide', stopStatus);
+  window?.addEventListener?.('pageshow', () => {
+    if (!statusWatch) watchStatus();
+  });
+  document.addEventListener?.('visibilitychange', watchStatus);
   return {
     setTarget(agent) {
       const next = agent && !agent.archived && !agent.native_deleted && id.test(agent.id) && id.test(agent.workspace_id)
@@ -316,9 +378,7 @@ export function mountBotComputer(document, button, {fetcher = fetch, dock = null
       dismiss();
       target = next;
       button.hidden = true;
-      if (next) void request(next,'status').then(() => {
-        if (next === target) button.hidden = false;
-      }, () => {});
+      watchStatus();
     },
     close: dismiss,
   };
