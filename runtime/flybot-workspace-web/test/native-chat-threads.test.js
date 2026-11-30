@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createBridge, MODEL_OVERRIDE, prepareNativeChat, runTurn, startBridge } from '../../flybot-image/ds-bot-bridge.mjs'
-import { addPrivateChat, livePrivateChat } from '../lib/native-chat.js'
+import { addPrivateChat, livePrivateChat, PrivateSteer } from '../lib/native-chat.js'
 import { adoptThread } from '../features/agents/history.js'
 
 function fixture() {
@@ -181,10 +181,10 @@ test('cancellation stays bound to the selected live Session and a later turn can
   assert.equal(bot.sessionId, 'foreground')
 })
 
-function bridgedTurn({sendAcknowledgment, ...options} = {}) {
+function bridgedTurn({sendAcknowledgment, sessionController, ...options} = {}) {
   const {rt, bot} = fixture()
   const events = new EventEmitter()
-  const ctx = {on(name, fn) { events.on(name, fn); return () => events.off(name, fn) }}
+  const ctx = {sessionController,on(name, fn) { events.on(name, fn); return () => events.off(name, fn) }}
   const session = {id:bot.sessionId}
   const sessionEvent = (type, data, target = session) => events.emit('session/event', target, {type,data})
   const echo = (rpcId = 'my-request', target = session) => sessionEvent('user/message', {source:{rpcId}}, target)
@@ -195,8 +195,44 @@ function bridgedTurn({sendAcknowledgment, ...options} = {}) {
     await sendAcknowledgment
   }
   const reply = runTurn(rt, ctx, bot.id, 'first', 'my-request', 100, [], {sessionId:session.id, ...options})
-  return {rt, bot, events, session, sessionEvent, echo, reply}
+  return {rt, bot, ctx, events, session, sessionEvent, echo, reply}
 }
+
+test('a replacement steers the live native Session before its previous turn ends', {timeout:2000}, async () => {
+  for (const cut of [true,false]) {
+    const controller = new AbortController()
+    const steer = new PrivateSteer()
+    const calls = []
+    const f = bridgedTurn({interactive:true,signal:controller.signal,sessionController:{
+      async prompt(args) {
+        calls.push(args)
+        assert.equal(f.rt.live.get(f.session.id)?.turn,1)
+        if (cut) {
+          f.sessionEvent('turn/end',{turn:1,reason:{kind:'aborted',reason:{kind:'hook',reason:'ds-bot/steer'}}})
+          f.rt.live.set(f.session.id,{turn:2})
+          f.sessionEvent('turn/start',{turn:2})
+        }
+        const turn = cut ? 2 : 1
+        f.echo('correction')
+        f.sessionEvent('assistant/message',{turn,text:'corrected answer'})
+        f.sessionEvent('turn/end',{turn,turnId:'corrected'})
+      },
+    }})
+    f.rt.resolveAgent = () => assert.fail('Native steer must not call Stop')
+    f.echo()
+    const superseded = assert.rejects(f.reply,error => error === steer)
+    controller.abort(steer)
+    await superseded
+    assert.equal(steer.native.session,f.session)
+    const result = await runTurn(f.rt,f.ctx,f.bot.id,'use the correction','correction',100,[],{
+      sessionId:f.session.id,interactive:true,steer,
+    })
+    assert.deepEqual(calls,[{sessionId:f.session.id,requestId:'correction',mode:'steer',
+      content:[{type:'text',text:'use the correction'}]}])
+    assert.deepEqual(result,{text:'corrected answer',sessionId:f.session.id,turnId:'corrected'})
+    assert.equal(steer.native,undefined)
+  }
+})
 
 test('an interactive reply can stream and finish after the admission deadline', async t => {
   t.mock.timers.enable({apis:['setTimeout']})
