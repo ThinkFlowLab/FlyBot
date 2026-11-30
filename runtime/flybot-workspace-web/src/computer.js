@@ -16,6 +16,7 @@ const CAPACITY = 8
 const IDLE = 30 * 60_000
 const CONTROL_IDLE = 25_000
 const CHUNK = 64 * 1024
+const PROGRESS_ACTIONS = new Set(['screenshot','open','click','key','type','windows','inspect'])
 
 function fault(status, message) {
   return Object.assign(new Error(message), {status})
@@ -67,6 +68,7 @@ function touch(desktop, lease) {
 
 export function createComputers(dataDir, {available = computerAvailable} = {}) {
   const sessions = new Map()
+  const activity = new Map()
   let nextDisplay = 80
 
   function stop(desktop) {
@@ -246,6 +248,9 @@ export function createComputers(dataDir, {available = computerAvailable} = {}) {
 
   const timer = setInterval(() => {
     const now = Date.now()
+    for (const [id, entry] of activity) {
+      if (!entry.isCurrent()) activity.delete(id)
+    }
     for (const desktop of sessions.values()) {
       if (desktop.env && !desktop.lease && !desktop.bot && now - desktop.last > IDLE) stop(desktop)
     }
@@ -256,7 +261,21 @@ export function createComputers(dataDir, {available = computerAvailable} = {}) {
     available,
     close() {
       clearInterval(timer)
+      activity.clear()
       for (const desktop of sessions.values()) stop(desktop)
+    },
+    async trackActivity(id, action, isCurrent, perform) {
+      if (!PROGRESS_ACTIONS.has(action) || !isCurrent()) return perform()
+      const entry = {action, state:'working', isCurrent}
+      activity.set(id, entry)
+      try {
+        const result = await perform()
+        entry.state = 'done'
+        return result
+      } catch (error) {
+        entry.state = 'failed'
+        throw error
+      }
     },
     async botAction(target, args, signal) {
       signal?.throwIfAborted()
@@ -346,7 +365,12 @@ export function createComputers(dataDir, {available = computerAvailable} = {}) {
           if (!ID.test(workspace || '') || !ID.test(id || '')) throw fault(404,'Unknown Bot')
           const target = await resolve(workspace,id)
           if (!target || !/^[a-zA-Z0-9_-]{1,80}$/.test(target.id)) throw fault(404,'Unknown Bot')
-          if (method === 'GET' && op === 'status') return reply({available:true})
+          if (method === 'GET' && op === 'status') {
+            const entry = activity.get(target.id)
+            if (entry?.isCurrent()) return reply({available:true, activity:{action:entry.action, state:entry.state}})
+            activity.delete(target.id)
+            return reply({available:true})
+          }
           if (method === 'POST' && op === 'start') {
             await get(target)
             return reply({started:true})
