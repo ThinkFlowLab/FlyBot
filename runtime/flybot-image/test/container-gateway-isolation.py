@@ -124,8 +124,8 @@ require('node:http').createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer ci-fake-model-key') { res.writeHead(401); res.end('{}'); return }
     let body = {}
     try { body = JSON.parse(raw) } catch {}
-    const newest = body.messages?.findLast(message => message.role === 'user')
-    const steerProbe = JSON.stringify(newest?.content)
+    const steerProbe = body.messages?.map(message => JSON.stringify(message.content))
+      .findLast(content => /CI-STEER-(ORIGINAL|CORRECTION)/.test(content))
     const team = computerResponse(body) ?? teamResponse(body)
     const text = steerProbe?.includes('CI-STEER-ORIGINAL') ? 'CI-STEER-PARTIAL'
       : steerProbe?.includes('CI-STEER-CORRECTION') ? 'CI-STEER-COMPLETED'
