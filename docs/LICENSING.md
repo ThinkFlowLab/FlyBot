@@ -9,7 +9,7 @@ relicense imported upstream trees.
 | New FlyBot code and docs (`flybot_workspace/`, `manager/`, `tests/`, `docs/` except copied upstream docs, `scripts/` authored here, `runtime/flybot-social-host/`, `runtime/flybot-web-slots/`, `runtime/flybot-image/`) | MIT | [`LICENSE`](../LICENSE) | FlyBot contributors |
 | `runtime/flybot/` (except `ORIGIN.md` and `OPENTEAMILY.md`) | Apache License 2.0 | [`runtime/flybot/LICENSE`](../runtime/flybot/LICENSE), [`runtime/flybot/NOTICE`](../runtime/flybot/NOTICE) | NOTICE: DS Bot, Copyright 2026 Fei2411 and the DS Bot contributors |
 | `services/bot-social/` (except `ORIGIN.md` and `OPENTEAMILY.md`) | MIT | [`services/bot-social/LICENSE`](../services/bot-social/LICENSE) | Copyright (c) 2026 Birfy |
-| `runtime/ds-bot-upstream/` (except `UPSTREAM.md`) | Apache License 2.0 | [`runtime/ds-bot-upstream/LICENSE`](../runtime/ds-bot-upstream/LICENSE), [`runtime/ds-bot-upstream/NOTICE`](../runtime/ds-bot-upstream/NOTICE) | Unmodified pinned copy of [Fei2411/DS-Bot](https://github.com/Fei2411/DS-Bot) v0.3.10 (`d104d9ca18d69a35460f14e15dff4d553181433a`); LICENSE and NOTICE retained |
+| `runtime/ds-bot-upstream/` (except `UPSTREAM.md`) | Apache License 2.0 | [`runtime/ds-bot-upstream/LICENSE`](../runtime/ds-bot-upstream/LICENSE), [`runtime/ds-bot-upstream/NOTICE`](../runtime/ds-bot-upstream/NOTICE) | Unmodified pinned copy of [Fei2411/DS-Bot](https://github.com/Fei2411/DS-Bot) v0.4.3 (`5a9dc8d3dc9e2dc22679a97e7028476ace62640c`); LICENSE and NOTICE retained |
 
 `ORIGIN.md` and `OPENTEAMILY.md` files inside imported FlyBot and Bot Social
 trees, and `UPSTREAM.md` inside `runtime/ds-bot-upstream/`, are documentation overlays from the original

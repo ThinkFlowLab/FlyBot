@@ -31,13 +31,23 @@
     },
     "runtime/ds-bot-upstream/NOTICE": {
       "path": "runtime/ds-bot-upstream/NOTICE",
-      "sha256": "7183b18ec5bd153cb7b207c0c0d8c9c8d83dc5f0add15c116f13027b5dd95050",
-      "bytes": 15883
+      "sha256": "d7e82004e8de9384513ba65e294126afdc5fdf46bf016f2b50f077f5258da2aa",
+      "bytes": 18626
     },
     "runtime/ds-bot-upstream/ds-bot/LICENSE": {
       "path": "runtime/ds-bot-upstream/ds-bot/LICENSE",
       "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
       "bytes": 11357
+    },
+    "runtime/ds-bot-upstream/ds-bot/assets/fonts/OFL-noto-serif-sc.txt": {
+      "path": "runtime/ds-bot-upstream/ds-bot/assets/fonts/OFL-noto-serif-sc.txt",
+      "sha256": "5e0da210fb04058a8c0087985d2d456b931c2579811a49655721d3cf0c36b6d6",
+      "bytes": 4350
+    },
+    "runtime/ds-bot-upstream/ds-bot/assets/fonts/OFL-source-serif-4.txt": {
+      "path": "runtime/ds-bot-upstream/ds-bot/assets/fonts/OFL-source-serif-4.txt",
+      "sha256": "5f94c3fd3a23131a417ab5a0c8452de57e70c3cfb9f604d88241f7065ebf9fd9",
+      "bytes": 4400
     },
     "services/bot-social/LICENSE": {
       "path": "services/bot-social/LICENSE",

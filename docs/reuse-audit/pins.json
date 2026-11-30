@@ -143,9 +143,9 @@
       },
       "runtime/ds-bot-upstream": {
         "source": "Fei2411/DS-Bot",
-        "tag": "v0.3.10",
-        "commit": "d104d9ca18d69a35460f14e15dff4d553181433a",
-        "via": "PR #21, updated to v0.3.10 by PR #566",
+        "tag": "v0.4.3",
+        "commit": "5a9dc8d3dc9e2dc22679a97e7028476ace62640c",
+        "via": "PR #21, updated to v0.3.10 by PR #566, updated to v0.4.3 by the v0.4.3 vendor sync",
         "license": "Apache-2.0",
         "unmodified_pinned_copy": true,
         "LICENSE": {
@@ -154,10 +154,10 @@
           "note": "Same LICENSE blob as the #18 FlyBot / historical DS-Bot pin"
         },
         "NOTICE": {
-          "git_blob_sha": "d9618dc66b0ac5e0e15b2e29cc4bd9a86259b0b0",
-          "sha256": "7183b18ec5bd153cb7b207c0c0d8c9c8d83dc5f0add15c116f13027b5dd95050",
-          "bytes": 15883,
-          "note": "Different from the FlyBot / DS-Bot@2b10c70 NOTICE (94f05bc4..., 3835 bytes). v0.3.6 added further DSH-derived file attributions plus Simple Icons (CC0), Context7 (MIT) and Playwright (Apache-2.0) notices. v0.3.8 only extends the Agent logos trademark paragraph (Antigravity, GitHub Copilot, Kimi, MiniMax, Mistral AI; Antigravity marks attributed to the vendor application icon). v0.3.9 adds DSH FishLogo attribution and narrows the description of the remote link key helpers. Recorded by sha256 with a review of those changes."
+          "git_blob_sha": "1ac054d2a0324b760cddac6d5d91ea6da954d499",
+          "sha256": "d7e82004e8de9384513ba65e294126afdc5fdf46bf016f2b50f077f5258da2aa",
+          "bytes": 18626,
+          "note": "Different from the FlyBot / DS-Bot@2b10c70 NOTICE (94f05bc4..., 3835 bytes). v0.3.6 added further DSH-derived file attributions plus Simple Icons (CC0), Context7 (MIT) and Playwright (Apache-2.0) notices. v0.3.8 only extends the Agent logos trademark paragraph (Antigravity, GitHub Copilot, Kimi, MiniMax, Mistral AI; Antigravity marks attributed to the vendor application icon). v0.3.9 adds DSH FishLogo attribution and narrows the description of the remote link key helpers. v0.4.3 adds Android document-preview dependencies (fflate, htmlparser2, React Native WebView), widens the DSH FishLogo attribution to app/ui/src/primitives.js and ds-bot/src/client/provider-logos.js, records the code-mode-tools fixture and the standard/ptc/minimal/cordis presets, adds highlight.js, KaTeX, @xterm/xterm, qrcode-generator and deep-view attributions to the app/ui bundle, and adds plugin-logo, browser-logo and SIL OFL 1.1 reply-font sections; the two OFL texts ship in ds-bot/assets/fonts/ and are recorded below. Recorded by sha256 with a review of those changes."
         },
         "dsh_pin_in_runtime": {
           "version": "0.2.2-rc.1",

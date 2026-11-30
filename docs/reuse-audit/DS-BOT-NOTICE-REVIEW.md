@@ -37,3 +37,21 @@ The only change from the v0.3.6 text reviewed above is the closing “Agent logo
 ## v0.3.9 addendum (2026-11-23, Asia/Shanghai)
 
 The upstream NOTICE at Fei2411/DS-Bot v0.3.9 (`881b57b54046fb355095e9c11f7918bd62b8bf1e`) is 15883 bytes, with SHA-256 `7183b18ec5bd153cb7b207c0c0d8c9c8d83dc5f0add15c116f13027b5dd95050`. The difference from v0.3.8 adds DSH FishLogo attribution for the mobile app and narrows the DSH Remote key helper attribution to the key pair and Base64URL functions.
+
+## v0.4.3 addendum (2026-11-30, Asia/Shanghai)
+
+The upstream NOTICE at Fei2411/DS-Bot v0.4.3 (`5a9dc8d3dc9e2dc22679a97e7028476ace62640c`) is 18626 bytes, with SHA-256
+`d7e82004e8de9384513ba65e294126afdc5fdf46bf016f2b50f077f5258da2aa` and git blob `1ac054d2a0324b760cddac6d5d91ea6da954d499`.
+
+Changes against the v0.3.10 text reviewed above: it adds the MIT-licensed Android document-preview
+dependencies (fflate, htmlparser2, React Native WebView); widens the DSH FishLogo attribution from the
+phone app to `app/ui/src/primitives.js` and `ds-bot/src/client/provider-logos.js`; adds the
+`ds-bot/test/fixtures/code-mode-tools.json` capture note, the standard/ptc/minimal/cordis preset copies,
+and `ds-bot/src/host/workspace-panel.js`; extends the app/ui bundle paragraph with highlight.js
+(BSD-3-Clause), KaTeX, @xterm/xterm, qrcode-generator and deep-view (Apache-2.0); adds the plugin-logo
+(Playwright, Chrome) and browser-logo trademark sections; and adds a SIL Open Font License 1.1 section
+for the Reply fonts in `ds-bot/assets/fonts/`, whose two OFL texts ship next to the fonts and are now
+recorded in `docs/reuse-audit/shipped-pins.json`.
+
+This records bytes and the shape of the changes; it is not a legal opinion and does not close the
+transitive DSH obligations tracked on issue 3.
