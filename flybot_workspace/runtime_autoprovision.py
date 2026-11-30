@@ -34,6 +34,7 @@ MANAGER_ID = re.compile(r'[a-z][a-z0-9-]{0,31}')
 STARTING, CAPACITY, UNAVAILABLE = 'runtime_starting', 'runtime_capacity', 'runtime_unavailable'
 PARKED = 'runtime_parked'
 PARKED_MESSAGE = 'The personal runtime is paused by the operator'
+CAPACITY_MESSAGE = 'Automatic runtime capacity is full'
 
 
 @dataclass(frozen=True)
@@ -185,7 +186,7 @@ def set_parked(db, policy, instance_id, expected_revision, parked, now):
         db.execute('INSERT INTO runtime_auto_capacity_holds VALUES(?,?)', (instance_id, now))
     else:
         if at_capacity(db, policy):
-            fail(429, CAPACITY, 'Automatic runtime capacity is full')
+            fail(429, CAPACITY, CAPACITY_MESSAGE)
         db.execute('DELETE FROM runtime_auto_capacity_holds WHERE instance_id=?', (instance_id,))
     return True
 
