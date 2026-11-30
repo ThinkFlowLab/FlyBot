@@ -844,6 +844,8 @@ class App:
                 return 200, {'state': state}, []
             if state == 'parked':
                 refuse(409, runtime_autoprovision.PARKED, runtime_autoprovision.PARKED_MESSAGE)
+            if state == 'capacity':
+                refuse(409, runtime_autoprovision.CAPACITY, runtime_autoprovision.CAPACITY_MESSAGE)
             if state != 'stopped':
                 refuse(409, 'runtime_unavailable', 'The personal runtime cannot be started here')
             instance = runtime_autoprovision.resumable_instance(

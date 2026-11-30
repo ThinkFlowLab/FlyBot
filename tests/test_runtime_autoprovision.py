@@ -269,6 +269,12 @@ class AutoProvisionTests(unittest.TestCase):
             self.assertEqual(bob.call('GET', '/v1/auth/session?include=home')['body']['home'],
                              {'runtime_state': 'capacity', 'personal_agent': None})
         self.assertEqual(self.count('SELECT COUNT(*) FROM personal_agents'), 1)
+        refused = bob.call('POST', '/v1/auth/runtime-start', {})
+        self.assertEqual(refused['status'], 409)
+        self.assertEqual(refused['body']['error'],
+                         {'code': 'runtime_capacity', 'message': 'Automatic runtime capacity is full'})
+        self.assertEqual(self.count('SELECT COUNT(*) FROM personal_agents'), 1)
+        self.assertEqual(self.count('SELECT COUNT(*) FROM instances'), 1)
         self.assertEqual(alice.call('GET', path)['body']['state'], 'starting')
         bob_personal = self.ensure(bob)
         self.assertEqual(bob_personal['runtime_provisioning']['state'], 'capacity')
@@ -291,6 +297,8 @@ class AutoProvisionTests(unittest.TestCase):
         alice, bob = self.user('alice', '127.0.0.1'), self.user('bob', '127.0.0.2')
         self.ensure(alice)
         self.assertEqual(bob.call('GET', '/v1/auth/runtime-readiness')['body']['state'], 'capacity')
+        refused = bob.call('POST', '/v1/auth/runtime-start', {})
+        self.assertEqual((refused['status'], refused['body']['error']['code']), (409, 'runtime_capacity'))
         self.assertEqual(self.ensure(bob)['runtime_provisioning']['state'], 'capacity')
 
     def test_paused_owner_keeps_runtime_and_releases_one_reservation(self):
