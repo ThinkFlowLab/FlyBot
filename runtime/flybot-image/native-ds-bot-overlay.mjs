@@ -47,7 +47,7 @@ const files = {
   ],
   'src/host/parts.js': [
     '1dce61688ae66ab495be277d235510ad0fc543993e97f964a76e877c2580d78c',
-    '8895dad8c39f00c3148a8e9916ebd89136b144d6f1c9ee9a244fa0fa2e3315ee',
+    '95d9da416b79ddf5f0c01ecd45edeabf250d4ea3698a1555114b66fe0b8968bc',
   ],
   'src/host/store.js': [
     'c06fa5dbbd0da64ddae7b5cf26b028f6fa442ffb7829ead941671041721edbcf',
