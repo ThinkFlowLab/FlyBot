@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { applyComposioRows, applyConnectorSearch, applySettingsView, composioMessage, composioRowState, connectorsText, pickConnection, CONNECTOR_CATALOG, csrfCookie, describeAppearance, diff, filterConnectorCatalog, mount, newlineBinding, privacyChanges, readForm, renderModelApi, settingsViewFromLocation, syncAppearanceExtras, syncOverviewCurrentValues, syncMcpDialog, syncPrivacySaveButton, syncShortcutRows } from '../flybot_workspace/static/settings/app.mjs';
+import { applyComposioRows, applyConnectorSearch, applySettingsView, composioMessage, composioRowState, connectorsText, pickConnection, CONNECTOR_CATALOG, csrfCookie, describeAppearance, diff, filterConnectorCatalog, mount, newlineBinding, privacyChanges, readForm, removeSecretPrompt, renderModelApi, settingsText, settingsViewFromLocation, syncAppearanceExtras, syncOverviewCurrentValues, syncMcpDialog, syncPrivacySaveButton, syncShortcutRows } from '../flybot_workspace/static/settings/app.mjs';
 import { mountToolApprovals } from '../flybot_workspace/static/settings/connected-tools.mjs';
 
 test('csrfCookie reads host-bound and development cookie names only', () => {
@@ -1104,6 +1104,44 @@ test('connector state strings follow the system locale', () => {
   assert.equal(amap.status.textContent, '未接通');
   assert.equal(count.textContent, '1 个已连接');
   assert.equal(composioMessage({code: 'composio_conflict'}, ''), 'Composio 报告连接冲突。请刷新页面查看当前连接，再重试。');
+});
+
+test('settings runtime strings follow the system locale', () => {
+  const document = {documentElement: {lang: 'en'}};
+  const afternoon = new Date(2026, 10, 18, 15, 0, 0);
+  assert.equal(describeAppearance({appearance: 'light'}, undefined, undefined, document), 'Light now.');
+  assert.equal(describeAppearance({appearance: 'dark'}, undefined, undefined, document), 'Dark now.');
+  assert.equal(
+    describeAppearance({appearance: 'auto', appearance_schedule: 'sunset_sunrise'}, afternoon, undefined, document),
+    'Light until 22:00.',
+  );
+  assert.equal(describeAppearance({appearance: 'system'}, afternoon, {matches: false}, document),
+               'Light (following the system).');
+  assert.deepEqual(removeSecretPrompt({name: 'alpha'}, document),
+                   {question: 'Delete the skill key “alpha”?', confirmLabel: 'Delete'});
+  assert.equal(settingsText(document, 'settings.runtime.image.key-saved'), 'The image key is saved.');
+  assert.equal(settingsText(document, 'settings.runtime.media.updated-elsewhere', {noun: 'video'}),
+               'The video configuration changed in another window. Enter the key again.');
+  assert.equal(settingsText(document, 'settings.runtime.media.key-required', {noun: '3D model'}),
+               'Enter the 3D model API key.');
+  assert.equal(settingsText(document, 'settings.runtime.form.conflict'),
+               'Settings changed elsewhere and were reloaded. Save once more.');
+  assert.equal(settingsText(document, 'settings.saved'), 'Saved.');
+
+  document.documentElement.lang = 'zh-CN';
+  assert.equal(describeAppearance({appearance: 'light'}, undefined, undefined, document), '当前为浅色。');
+  assert.equal(
+    describeAppearance({appearance: 'auto', appearance_schedule: 'sunset_sunrise'}, afternoon, undefined, document),
+    '浅色，直到 22:00。',
+  );
+  assert.equal(describeAppearance({appearance: 'system'}, afternoon, {matches: true}, document), '当前为深色（跟随系统）。');
+  assert.deepEqual(removeSecretPrompt({name: 'alpha'}, document),
+                   {question: '删除技能密钥「alpha」？', confirmLabel: '确认删除'});
+  assert.equal(settingsText(document, 'settings.runtime.media.key-required', {noun: '视频'}), '请输入视频 API 密钥。');
+  assert.equal(settingsText(document, 'settings.runtime.form.conflict'),
+               '设置已在别处更新，已重新加载，请再保存一次。');
+  assert.equal(settingsText(document, 'settings.runtime.signin.with', {label: 'GitHub'}), '使用 GitHub 登录');
+  assert.equal(describeAppearance({appearance: 'light'}), '当前为浅色。');
 });
 
 
