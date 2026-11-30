@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { applyComposioRows, applyConnectorSearch, applySettingsView, composioMessage, composioRowState, pickConnection, CONNECTOR_CATALOG, csrfCookie, describeAppearance, diff, filterConnectorCatalog, mount, newlineBinding, privacyChanges, readForm, renderModelApi, settingsViewFromLocation, syncAppearanceExtras, syncOverviewCurrentValues, syncMcpDialog, syncPrivacySaveButton, syncShortcutRows } from '../flybot_workspace/static/settings/app.mjs';
+import { applyComposioRows, applyConnectorSearch, applySettingsView, composioMessage, composioRowState, connectorsText, pickConnection, CONNECTOR_CATALOG, csrfCookie, describeAppearance, diff, filterConnectorCatalog, mount, newlineBinding, privacyChanges, readForm, renderModelApi, settingsViewFromLocation, syncAppearanceExtras, syncOverviewCurrentValues, syncMcpDialog, syncPrivacySaveButton, syncShortcutRows } from '../flybot_workspace/static/settings/app.mjs';
 import { mountToolApprovals } from '../flybot_workspace/static/settings/connected-tools.mjs';
 
 test('csrfCookie reads host-bound and development cookie names only', () => {
@@ -1073,6 +1073,37 @@ test('applyComposioRows updates status, button and connection id from server dat
   assert.equal(github.button.attrs['data-composio-action'], 'focus-key');
   assert.equal(count.textContent, '0 个已连接');
   assert.equal(github.button.attrs['data-connection-id'], undefined);
+});
+
+test('connector state strings follow the system locale', () => {
+  function node(attrs) {
+    const status = {textContent: '', attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }};
+    const button = {textContent: '', disabled: true, title: '', attrs: {},
+                    setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; }};
+    return {status, button, getAttribute: k => attrs[k] ?? null,
+            querySelector: sel => sel === 'button' ? button : status};
+  }
+  const github = node({'data-connector-id': 'github', 'data-composio-toolkit': 'github', 'data-composio-managed': 'yes'});
+  const amap = node({'data-connector-id': 'amap'});
+  const count = {hidden: true};
+  const nodes = {'connectors-catalog': {querySelectorAll: () => [github, amap]}, 'connectors-connected-count': count};
+  const document = {documentElement: {lang: 'en'}, getElementById: id => nodes[id]};
+  applyComposioRows(document, true, [{id: 'c1', toolkit: 'github', state: 'connected', created_at: 1}]);
+  assert.equal(github.status.textContent, 'Connected');
+  assert.equal(github.button.textContent, 'Disconnect');
+  assert.match(github.button.title, /^Disconnecting deletes this connection/);
+  assert.equal(amap.status.textContent, 'Not available');
+  assert.match(amap.button.title, /^Not available: Composio does not have this app/);
+  assert.equal(count.textContent, '1 connected');
+  assert.equal(connectorsText(document, 'settings.connectors.connect'), '+ Connect');
+  assert.match(composioMessage({code: 'composio_conflict'}, '', key => connectorsText(document, key)),
+               /^Composio reported a connection conflict/);
+  document.documentElement.lang = 'zh-CN';
+  applyComposioRows(document, true, [{id: 'c1', toolkit: 'github', state: 'connected', created_at: 1}]);
+  assert.equal(github.status.textContent, '已连接');
+  assert.equal(amap.status.textContent, '未接通');
+  assert.equal(count.textContent, '1 个已连接');
+  assert.equal(composioMessage({code: 'composio_conflict'}, ''), 'Composio 报告连接冲突。请刷新页面查看当前连接，再重试。');
 });
 
 
