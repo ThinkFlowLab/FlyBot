@@ -23,7 +23,7 @@ test('the native shared round relays local → remote → local without opening 
   ])
   const loader = registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (context.parentURL?.endsWith('/src/host/groups.js') && stubs.has(specifier)) {
+      if (stubs.has(specifier)) {
         return {url:'data:text/javascript,' + encodeURIComponent(stubs.get(specifier)), shortCircuit:true}
       }
       return nextResolve(specifier, context)
