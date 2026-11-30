@@ -1941,7 +1941,7 @@ index 20392be..128d994 100644
 +  ctx.on('llm/stream', function setupOnlyTools(options, next) {
 +    if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || !Array.isArray(options.tools) || options.tools.length === 0) return next()
 +    const setup = rt.flybotWorkspaceTeam?.setupTools(options.sessionId)
-+    if (setup === undefined || setup.size === 0) return next()
++    if (!setup || setup.size === 0) return next()
 +    const hidden = hiddenSessionTools(options.sessionId)
 +    if (![...setup].every(name => options.tools.some(tool => tool.name === name && !hidden.has(name)))) return next()
 +    const tools = options.tools.filter(tool => setup.has(tool.name))

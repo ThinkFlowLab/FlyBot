@@ -63,7 +63,7 @@ const files = {
   ],
   'src/host/tools.js': [
     'f49dfec1bf2bbd563222b323ac8fc6a939fd169073df3bbbbe9a4fd9cc5736f3',
-    '37e847d3ca019d3e7c8190985664392b67410fb9646cc4d5903ad3c1388faf2d',
+    'd6d75ca0fd6f85d783b2c674ffe8613403f46c9a31b5504920509c86d11c38d8',
   ],
   'src/host/roster.js': [
     '4fa6481af0c5c93587e7f6f837679c427afa560d6a8bffa06eb5b13bb72255ab',
