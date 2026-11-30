@@ -2,36 +2,36 @@
   "repo": "Fei2411/DS-Bot",
   "url": "https://github.com/Fei2411/DS-Bot",
   "license": "Apache-2.0",
-  "tag": "v0.3.10",
-  "commit": "d104d9ca18d69a35460f14e15dff4d553181433a",
-  "committed": "2026-11-22T18:25:36+08:00",
-  "version": "0.3.10",
-  "dsh": "0.2.2-rc.1",
+  "tag": "v0.4.3",
+  "commit": "5a9dc8d3dc9e2dc22679a97e7028476ace62640c",
+  "committed": "2026-11-29T22:37:49+00:00",
+  "version": "0.4.3",
+  "dsh": "0.2.2-rc.5",
   "note": "runtime/ds-bot-upstream/<path> is byte-identical to upstream <commit>:<path> (git object ids below). Never edit it; FlyBot changes live outside it (see runtime/ds-bot-upstream/UPSTREAM.md). Update with: node scripts/ds-bot-upstream.mjs sync <tag>",
   "paths": {
     "ds-bot": {
       "type": "tree",
-      "id": "ef97b8b191631f100cbfc2426dc97d19f1dc61e6",
+      "id": "434a917889081cb83bdde0c18cd54702587fd91e",
       "mode": "040000"
     },
     "link": {
       "type": "tree",
-      "id": "2e8f3f56ce98c91d8a31cbb9088abefd03470ccd",
+      "id": "313b7904c0364483ed516fc34041a2f344ca2889",
       "mode": "040000"
     },
     "app/package.json": {
       "type": "blob",
-      "id": "38b90037c04eb7cb81f460fa60c96a78071c7023",
+      "id": "ef99e26354316c6e2e9939e8e9adcc3828f795d9",
       "mode": "100644"
     },
     "app/ui/src": {
       "type": "tree",
-      "id": "f814feec0cfcb2b12c816f10897a036138817a89",
+      "id": "3926d002e4f23c8fb6766688fe27d2368b8ea8e6",
       "mode": "040000"
     },
     "mobile/src/team/gated.ts": {
       "type": "blob",
-      "id": "962134406c3bb87df2fe97a4720995164a5ea81a",
+      "id": "fc59c4950e64dfa77b182d4409bc2f48ed6074ed",
       "mode": "100644"
     },
     "start.ps1": {
@@ -41,7 +41,7 @@
     },
     "docker/Dockerfile": {
       "type": "blob",
-      "id": "a9ae387faa21e080914619111c4005c3f22ef6bb",
+      "id": "dda4a5407e49082ca38f8ecb6a2aa4f1108a010b",
       "mode": "100644"
     },
     "docker/entrypoint.sh": {
@@ -66,7 +66,7 @@
     },
     "NOTICE": {
       "type": "blob",
-      "id": "d9618dc66b0ac5e0e15b2e29cc4bd9a86259b0b0",
+      "id": "1ac054d2a0324b760cddac6d5d91ea6da954d499",
       "mode": "100644"
     }
   }

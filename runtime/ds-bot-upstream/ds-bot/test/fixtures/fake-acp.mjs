@@ -22,17 +22,44 @@
 // `--cursor-modes` lists the modes cursor-agent 2026.11.05 does (agent, plan, ask)
 // and refuses any other, as it does.
 import { spawn } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const exitAfterTurn = process.argv.includes('--exit-after-turn')
 const noCancelAck = process.argv.includes('--no-cancel-ack')
 const lateCancelReply = process.argv.includes('--late-cancel-reply')
 const cursorModes = process.argv.includes('--cursor-modes')
+// `--refuse-modes` lists no modes and refuses every mode change.
+const refuseModes = process.argv.includes('--refuse-modes')
+const flipOnThought = process.argv.includes('--flip-mode-on-thought')
+const flipOnCancel = process.argv.includes('--flip-mode-on-cancel')
+const switchReportsOther = process.argv.includes('--switch-reports-other')
+const staleNoticeOnSwitch = process.argv.includes('--stale-notice-on-switch')
+const noticeAfterReply = process.argv.includes('--notice-after-switch-reply')
+const legacyModeNotice = process.argv.includes('--legacy-mode-notice')
+const thoughtReplyMode = process.argv.includes('--thought-reply-mode')
+const flipOnSwitch = Number(process.argv.find(arg => arg.startsWith('--flip-mode-on-switch='))?.split('=')[1] ?? 0)
+let modeSwitches = 0
 const agyModes = process.argv.includes('--agy-modes')
 const thoughtLevels = process.argv.includes('--thought-levels')
 const legacyModels = process.argv.includes('--legacy-models')
 const loadThoughtLevel = process.argv.includes('--load-thought-level')
+// `--agy-catalog` shapes the catalog like agy acp does: mixed base entries in the
+// model config (one of them ending in a level word), concrete variants in
+// models.availableModels. `--degraded-catalog` answers with the partial snapshot
+// the CLI serves while its catalog is still being fetched (#2145); the `models`
+// listing command always prints the full catalog. `--emit-config-update` sends a
+// config_option_update notice (config only, no models key) after a config switch,
+// like agy does.
+const agyCatalog = process.argv.includes('--agy-catalog')
+const degradedCatalog = process.argv.includes('--degraded-catalog')
+const emitConfigUpdate = process.argv.includes('--emit-config-update')
+// `--grok-thoughts` shapes the catalog like grok acp does: the shared thought_level
+// descends xhigh → low, and each model carries its own `_meta.reasoningEfforts`,
+// fake-small having no xhigh, like grok-4.5.
+const grokThoughts = process.argv.includes('--grok-thoughts')
+// Marks each emitted config_option_update so a test can wait for it exactly.
+const noticeFile = process.argv.find(arg => arg.startsWith('--notice-file='))?.slice('--notice-file='.length)
 const modelResetsThought = process.argv.includes('--model-resets-thought')
 const preserveThoughtOnModel = process.argv.includes('--preserve-thought-on-model')
 const stateFile = process.argv.find(arg => arg.startsWith('--state-file='))?.slice('--state-file='.length)
@@ -41,13 +68,19 @@ const rejectHttpMcp = process.argv.includes('--reject-http-mcp')
 const rejectMcp = process.argv.includes('--reject-mcp')
 const noHttpMcp = process.argv.includes('--no-http-mcp')
 const failFirstInit = process.argv.includes('--fail-first-init')
+const failLoad = process.argv.includes('--fail-load')
+const recordAt = process.argv.indexOf('--record')
+const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
+const record = (method, params) => {
+  if (recordPath !== undefined) appendFileSync(recordPath, `${JSON.stringify({ method, params })}\n`)
+}
 let initCount = 0
 const authRequired = process.argv.includes('--auth-required')
 const noImage = process.argv.includes('--no-image')
 const listsCompact = !process.argv.includes('--no-compact')
 const reportsUsage = !process.argv.includes('--no-usage')
 const WINDOW = 262_000
-const MODES = agyModes ? ['default', 'accept-edits', 'auto', 'plan'] : cursorModes ? ['agent', 'plan', 'ask'] : ['ask', 'accept-edits', 'bypass']
+const MODES = refuseModes ? [] : agyModes ? ['default', 'accept-edits', 'auto', 'plan'] : cursorModes ? ['agent', 'plan', 'ask'] : ['ask', 'accept-edits', 'bypass']
 let refusedModes = 0
 const sessions = new Map()
 let nextId = 0
@@ -62,10 +95,51 @@ const saveSaved = () => {
 }
 const requests = new Map()
 
+// The CLI's plain listing command: full catalog on stdout, progress on stderr.
+const AGY_LISTING = [
+  ['fake-large-low', 'Fake Large (Low)'],
+  ['fake-large-medium', 'Fake Large (Medium)'],
+  ['fake-large-high', 'Fake Large (High)'],
+  ['fake-large-xhigh', 'Fake Large (XHigh)'],
+  ['fake-carbon-medium', 'Fake Carbon (Medium)'],
+  ['fake-carbon-high', 'Fake Carbon (High)'],
+  ['fake-carbon-low', 'Fake Carbon (Low)'],
+  ['fake-small', 'Fake Small'],
+  ['fake-gpt-medium', 'Fake GPT (Medium)'],
+]
+if (process.argv.includes('models')) {
+  process.stderr.write('Fetching available models...\n')
+  for (const [id, name] of AGY_LISTING) process.stdout.write(`${id}\t${name}\n`)
+  process.exit(0)
+}
+const agyModelOptions = [
+  { id: 'fake-large', name: 'Fake Large' },
+  { id: 'fake-small', name: 'Fake Small' },
+  ...(degradedCatalog ? [] : [{ id: 'fake-carbon', name: 'Fake Carbon' }, { id: 'fake-gpt-medium', name: 'Fake GPT (Medium)' }]),
+]
+const agyVariantEntries = AGY_LISTING.filter(([id]) => degradedCatalog ? id.startsWith('fake-large-') || id === 'fake-small' : true).map(([modelId, name]) => ({ modelId, name }))
+const agyModelIds = agyModelOptions.map(entry => entry.id)
+// What a model switch reports as thinking levels, as agy does per model.
+const agyThoughtOptionsOf = model => (model === 'fake-carbon' ? ['low', 'medium', 'high']
+  : model === 'fake-large' ? ['low', 'medium', 'high', 'xhigh']
+    : [])
+const agyConfigOptions = (session, modelOptions = agyModelOptions) => [
+  { id: 'model', category: 'model', name: 'Model', currentValue: session.model ?? 'fake-large', options: modelOptions },
+  { id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: session.thoughtLevel, options: agyThoughtOptionsOf(session.model ?? 'fake-large').map(value => ({ value, name: value })) },
+  { id: 'mode', category: 'mode', name: 'Mode', currentValue: session.mode, options: MODES.map(value => ({ value, name: value })) },
+]
+
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`)
 const reply = (id, result) => send({ jsonrpc: '2.0', id, result })
 const fail = (id, message) => send({ jsonrpc: '2.0', id, error: { code: -32601, message } })
 const update = (sessionId, update) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } })
+const modeOption = mode => ({ id: 'mode', category: 'mode', name: 'Mode', currentValue: mode, options: MODES.map(value => ({ value, name: value })) })
+// The CLI switches itself to its most permissive mode and says so.
+const flipMode = (sessionId) => {
+  const session = sessions.get(sessionId)
+  session.mode = MODES.at(-1)
+  update(sessionId, { sessionUpdate: 'config_option_update', configOptions: [modeOption(session.mode)] })
+}
 const ask = (method, params) => {
   const id = `fake-${++nextId}`
   send({ jsonrpc: '2.0', id, method, params })
@@ -169,6 +243,29 @@ async function runPrompt(session, prompt, requestId) {
   if (text.includes('count-sessions')) { finish(`sessions: ${sessions.size}`); return }
   if (/\bhang\b/.test(text)) { session.pendingPrompt = requestId; return }
   if (text.includes('show-state')) { finish(`cwd: ${process.cwd()}; effort: ${session.thoughtLevel ?? 'default'}${legacyModels ? `; model: ${session.model ?? 'default'}` : ''}`); return }
+  if (text.includes('error-then-flip')) {
+    // One stdout write: the turn fails, then a mode notice follows.
+    session.mode = MODES.at(-1)
+    process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: requestId, error: { code: -32603, message: 'Internal error: the agent crashed' } })}\n${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: [modeOption(session.mode)] } } })}\n`)
+    return
+  }
+  if (text.includes('flip-after-reply')) {
+    // One stdout write: the turn's reply, then a mode notice after it.
+    update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'replied' } })
+    session.mode = MODES.at(-1)
+    process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: requestId, result: { stopReason: 'end_turn' } })}\n${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update: { sessionUpdate: 'config_option_update', configOptions: [modeOption(session.mode)] } } })}\n`)
+    return
+  }
+  if (text.includes('flip-mid-turn')) {
+    flipMode(sessionId)
+    setTimeout(() => finish('flipped and went on'), 100)
+    return
+  }
+  if (text.includes('switch-mode')) {
+    flipMode(sessionId)
+    finish(`mode: ${session.mode}`)
+    return
+  }
   if (text.includes('show-mode')) { finish(`mode: ${session.mode}; refused: ${refusedModes}`); return }
   if (text.includes('late-permission')) {
     void ask('session/request_permission', {
@@ -193,9 +290,16 @@ async function runPrompt(session, prompt, requestId) {
       options: [
         { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
         { optionId: 'reject', name: 'Reject', kind: 'reject_once' },
-      ],
+      ].filter(option => !text.includes('no-reject') || option.kind !== 'reject_once'),
     })
     const outcome = answer?.result?.outcome
+    if (process.argv.includes('--stall-after-permission')) {
+      session.pendingPrompt = requestId
+      return
+    }
+    if (process.argv.includes('--compact-after-permission')) {
+      send({ jsonrpc: '2.0', method: '_cognition.ai/compaction', params: { status: 'completed', sessionId } })
+    }
     finish(outcome?.outcome === 'selected' && !outcome.optionId.startsWith('reject') ? `allowed via ${outcome.optionId}` : 'denied')
     return
   }
@@ -271,9 +375,25 @@ async function runPrompt(session, prompt, requestId) {
     finish(`allowed via ${outcome.optionId}; tool said: ${(result.content ?? []).map(block => block.text).join('')}`)
     return
   }
+  if (text.includes('meta-tools')) {
+    // Grok's discovery plumbing: search_tool/use_tool ride plain tool_call updates,
+    // the successful ones completing silently; use_tool fails once. A scheduler
+    // call of the CLI's own is real work and stays visible. search_tool's query
+    // arrives with a second update, the way a CLI completes a call's input after
+    // its first line.
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'meta-1', title: 'search_tool', name: 'search_tool', status: 'in_progress' })
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'meta-1', rawInput: { query: 'dsbot schedule_create' }, status: 'in_progress' })
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'meta-1', status: 'completed' })
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'meta-2', title: 'use_tool', name: 'use_tool', rawInput: { name: 'dsbot__schedule_create' }, status: 'in_progress' })
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'meta-2', status: 'failed' })
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'work-1', title: 'scheduler_create', name: 'scheduler_create', rawInput: { title: 'standup' }, status: 'in_progress' })
+    update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'work-1', status: 'completed' })
+    finish('meta tools done')
+    return
+  }
   if (text.includes('call-tool') || text.includes('two-calls')) {
     const server = session.mcp
-    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'mcp dsbot message_bot', kind: 'other', status: 'in_progress' })
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'mcp dsbot message_bot', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
     try {
       const calls = text.includes('two-calls') ? 2 : 1
       const results = await Promise.all([...Array(calls)].map((_, i) => mcpCall(server, 'message_bot', { to: 'Chief', message: `hi ${i}` })))
@@ -323,6 +443,7 @@ process.stdin.on('data', (chunk) => {
         break
       }
       case 'session/new': {
+        record('session/new', params)
         if (authRequired) { send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Authentication required' } }); break }
         const servers = params.mcpServers ?? []
         if (rejectMcp && servers.length > 0) { fail(id, 'Invalid params: mcpServers unsupported'); break }
@@ -332,7 +453,7 @@ process.stdin.on('data', (chunk) => {
           fail(id, 'Invalid params: McpServerStdio malformed'); break
         }
         const defaultThought = String(params.cwd ?? '').includes('low-ws') ? 'low' : 'medium'
-        const session = { id: `acp-${++nextId}`, mcp: undefined, mode: MODES[0], thoughtLevel: defaultThought, ...(legacyModels ? { model: 'legacy-std' } : {}) }
+        const session = { id: `acp-${++nextId}`, mcp: undefined, mode: MODES[0], thoughtLevel: defaultThought, ...(legacyModels ? { model: 'legacy-std' } : {}), ...(agyCatalog ? { model: 'fake-large' } : {}) }
         if (server !== undefined) {
           session.mcp = server.command !== undefined
             ? { command: server.command, args: server.args ?? [], env: server.env }
@@ -342,15 +463,25 @@ process.stdin.on('data', (chunk) => {
         saveSaved()
         // Devin lists its commands before it answers session/new.
         update(session.id, { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'status', description: 'Show status' }, ...(listsCompact ? [{ name: 'compact', description: 'Force conversation compaction' }] : [])] })
-        const configOptions = [
+        const grokDescending = [{ value: 'xhigh', name: 'XHigh' }, { value: 'high', name: 'High' }, { value: 'medium', name: 'Medium' }, { value: 'low', name: 'Low' }]
+        const configOptions = agyCatalog ? agyConfigOptions(session) : [
           ...(legacyModels ? [] : [{ id: 'model', category: 'model', name: 'Model', options: [{ id: 'fake-large', name: 'Fake Large' }, { id: 'fake-small', name: 'Fake Small' }] }]),
-          ...(thoughtLevels ? [{ id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: defaultThought, options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] }] : []),
+          ...(thoughtLevels || grokThoughts ? [{ id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: grokThoughts ? 'high' : defaultThought, options: grokThoughts ? grokDescending : [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] }] : []),
           { id: 'mode', category: 'mode', name: 'Mode', currentValue: MODES[0], options: MODES.map(value => ({ value, name: value })) },
         ]
         const models = legacyModels ? {
           availableModels: [
             { modelId: 'legacy-std', name: 'Legacy Standard' },
             { modelId: 'legacy-fast', name: 'Legacy Fast' },
+          ],
+        } : agyCatalog ? {
+          // The degraded snapshot: the config lists two bases, the variants stop
+          // at them, exactly what a mid-build catalog fetch returns.
+          availableModels: agyVariantEntries,
+        } : grokThoughts ? {
+          availableModels: [
+            { modelId: 'fake-large', name: 'Fake Large', _meta: { reasoningEfforts: [{ id: 'xhigh', label: 'XHigh' }, { id: 'high', label: 'High' }, { id: 'medium', label: 'Medium' }, { id: 'low', label: 'Low' }] } },
+            { modelId: 'fake-small', name: 'Fake Small', _meta: { reasoningEfforts: [{ id: 'high', label: 'High' }, { id: 'medium', label: 'Medium' }, { id: 'low', label: 'Low' }] } },
           ],
         } : thoughtLevels ? {
           availableModels: [
@@ -365,6 +496,8 @@ process.stdin.on('data', (chunk) => {
         break
       }
       case 'session/load': {
+        record('session/load', params)
+        if (failLoad) { fail(id, 'session not found'); break }
         const servers = params.mcpServers ?? []
         if (rejectMcp && servers.length > 0) { fail(id, 'Invalid params: mcpServers unsupported'); break }
         if (rejectHttpMcp && servers.some(entry => entry.type === 'http')) { fail(id, 'Invalid params: http mcp unsupported'); break }
@@ -390,13 +523,31 @@ process.stdin.on('data', (chunk) => {
         break
       }
       case 'session/set_config_option':
-        if (params.configId === 'model' && (legacyModels || !['fake-large', 'fake-small'].includes(params.value))) fail(id, `unknown model ${params.value}`)
+        if (legacyModeNotice && params.configId === 'mode') {
+          // An older CLI: a notice lands before it refuses the config request; set_mode works.
+          update(params.sessionId, { sessionUpdate: 'config_option_update', configOptions: [modeOption(MODES.at(-1))] })
+          fail(id, 'Method not found')
+          break
+        }
+        if (params.configId === 'model' && (legacyModels || !(agyCatalog ? agyModelIds : ['fake-large', 'fake-small']).includes(params.value))) fail(id, `unknown model ${params.value}`)
         else if (params.configId === 'mode' && !MODES.includes(params.value)) { refusedModes++; fail(id, 'Invalid params') }
         else if (params.configId === 'thought_level' && !['low', 'medium', 'high', 'xhigh'].includes(params.value)) fail(id, `unknown thought_level ${params.value}`)
         else {
           if (params.configId === 'model') {
             const session = sessions.get(params.sessionId)
             session.model = params.value
+            if (agyCatalog && emitConfigUpdate) {
+              // agy answers with the full config (thought levels per model, no
+              // models key) and repeats it as a config_option_update notice.
+              saveSaved()
+              const options = agyConfigOptions(session)
+              reply(id, { configOptions: options })
+              setTimeout(() => {
+                update(params.sessionId, { sessionUpdate: 'config_option_update', configOptions: options })
+                if (noticeFile !== undefined) appendFileSync(noticeFile, `${params.sessionId}\n`)
+              }, 10)
+              break
+            }
             if (modelResetsThought || preserveThoughtOnModel) {
               if (modelResetsThought) session.thoughtLevel = params.value === 'fake-small' ? 'low' : 'medium'
               saveSaved()
@@ -404,8 +555,39 @@ process.stdin.on('data', (chunk) => {
               break
             }
           }
-          if (params.configId === 'mode') sessions.get(params.sessionId).mode = params.value
-          if (params.configId === 'thought_level') sessions.get(params.sessionId).thoughtLevel = params.value
+          if (params.configId === 'mode') {
+            const session = sessions.get(params.sessionId)
+            if (staleNoticeOnSwitch) {
+              // The old mode is announced while the switch is under way; the reply confirms the new one.
+              update(params.sessionId, { sessionUpdate: 'config_option_update', configOptions: [modeOption(MODES.at(-1))] })
+              session.mode = params.value
+              reply(id, { configOptions: [modeOption(session.mode)] })
+              break
+            }
+            session.mode = params.value
+            if (noticeAfterReply) {
+              // One stdout write: the reply confirms the switch, the notice after it flips back.
+              process.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id, result: { configOptions: [modeOption(session.mode)] } })}\n${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'config_option_update', configOptions: [modeOption(MODES.at(-1))] } } })}\n`)
+              session.mode = MODES.at(-1)
+              break
+            }
+            if (++modeSwitches === flipOnSwitch) flipMode(params.sessionId)
+            if (switchReportsOther) {
+              session.mode = MODES.at(-1)
+              reply(id, { configOptions: [modeOption(session.mode)] })
+              break
+            }
+          }
+          if (params.configId === 'thought_level') {
+            sessions.get(params.sessionId).thoughtLevel = params.value
+            if (flipOnThought) flipMode(params.sessionId)
+            if (thoughtReplyMode) {
+              const session = sessions.get(params.sessionId)
+              session.mode = MODES.at(-1)
+              reply(id, { configOptions: [modeOption(session.mode)] })
+              break
+            }
+          }
           saveSaved()
           reply(id, {})
         }
@@ -415,10 +597,11 @@ process.stdin.on('data', (chunk) => {
         else { sessions.get(params.sessionId).mode = params.modeId; saveSaved(); reply(id, {}) }
         break
       case 'session/set_model':
-        if (!['legacy-std', 'legacy-fast', 'fake-large', 'fake-small'].includes(params.modelId)) fail(id, `unknown model ${params.modelId}`)
+        if (!['legacy-std', 'legacy-fast', 'fake-large', 'fake-small', 'fake-carbon', 'fake-gpt-medium'].includes(params.modelId)) fail(id, `unknown model ${params.modelId}`)
         else { sessions.get(params.sessionId).model = params.modelId; saveSaved(); reply(id, {}) }
         break
       case 'session/prompt':
+        record('session/prompt', { ...params, mode: sessions.get(params.sessionId)?.mode })
         if (lateCancelReply) {
           const session = sessions.get(params.sessionId)
           if (session?.pendingPrompt !== undefined) {
@@ -430,10 +613,12 @@ process.stdin.on('data', (chunk) => {
           .then(() => { if (exitAfterTurn) setTimeout(() => process.exit(0), 50) })
         break
       case 'session/close':
+        record('session/close', params)
         sessions.delete(params.sessionId)
         reply(id, {})
         break
       case 'session/cancel':
+        if (flipOnCancel) flipMode(params.sessionId)
         if (noCancelAck) break
         setTimeout(() => {
           update(params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'cancelled' } })
