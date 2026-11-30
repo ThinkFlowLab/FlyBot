@@ -647,12 +647,6 @@
     "mode": "100644",
     "bytes": 6173
   },
-  "test/console_rate_limit_notice.test.ts": {
-    "sha256": "a777773772b1adabb3166f7de71af787775aef5ba7a6a35e3bd250f50b552254",
-    "git_blob_sha": "2de42441cb7147c9035e664cec6dd48a4e748803",
-    "mode": "100644",
-    "bytes": 3662
-  },
   "test/quiet_summary_names_only_pending_cards.test.ts": {
     "sha256": "ef06aba830b613503c2bb373e85b0c67d2e77f9754295b0cf5e6fd6f9e7e70e0",
     "git_blob_sha": "be18d51ce1f89cf829b759fc86f4ebea7aba4d35",
