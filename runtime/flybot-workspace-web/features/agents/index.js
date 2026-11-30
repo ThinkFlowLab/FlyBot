@@ -19,6 +19,7 @@ import { PRIVATE_FILE_COUNT, privateFiles, fingerprintAttachments } from './file
 import { importOfficialBundle, verifyOfficial } from './migrate.js'
 import { PRIVATE_TEXT_LIMIT, sendId, textReplyKey, textReplyAttempt, unconfirmedNativeReply } from './private-reply.js'
 import { replyStream, waitForReplyChange } from './reply-stream.js'
+import { PrivateSteer } from '../../lib/native-chat.js'
 import { rank, noteBlock, personalizationBlock } from '../chat/recall.js'
 
 export const CATEGORIES = ['content-creation', 'customer-support', 'data-analysis', 'design', 'education', 'engineering',
@@ -500,15 +501,16 @@ export function createAgents({ db, host }) {
     return stopped
   }
 
-  function abortReply(progress) {
-    progress.stop.abort()
+  function abortReply(progress, steer) {
+    if (steer) steer.native ??= progress.steer?.take()
+    progress.stop.abort(steer)
     for (const waiter of progress.waiters) waiter()
   }
 
-  async function trackSend(conversationId, userId, replyId, perform, {onAccepted, stop, interrupt}) {
+  async function trackSend(conversationId, userId, replyId, perform, {onAccepted, stop, steer}) {
     const previous = conversationTurns.get(conversationId)
-    const progress = {text:'', phase:previous ? (interrupt ? 'interrupting' : 'queued') : 'preparing',
-      started:false, revision:0, waiters:new Set(), stop, conversationId, userId,
+    const progress = {text:'', phase:previous ? (steer ? 'interrupting' : 'queued') : 'preparing',
+      started:false, revision:0, waiters:new Set(), stop, steer, conversationId, userId,
       ...(onAccepted ? {onAccepted:new Set([onAccepted])} : {})}
     const wake = () => { for (const waiter of progress.waiters) waiter() }
     liveReplies.set(replyId, progress)
@@ -537,6 +539,9 @@ export function createAgents({ db, host }) {
     conversationTurns.set(conversationId, promise)
     activeTurns.set(userId, promise)
     try { return await promise } finally {
+      // A preparation failure or user stop may leave a predecessor without a
+      // correction. Stop that exact native turn if no newer send took it.
+      await steer?.take()?.cancel()
       liveReplies.delete(replyId)
       activeTurns.delete(userId)
       if (conversationTurns.get(conversationId) === promise) conversationTurns.delete(conversationId)
@@ -544,7 +549,7 @@ export function createAgents({ db, host }) {
     }
   }
 
-  function runTextReply({agent, convo, userId, replyId, text, userMeta, replyMeta, attempt, extra, returnFailed, interactive = false, interrupt = false}) {
+  function runTextReply({agent, convo, userId, replyId, text, userMeta, replyMeta, attempt, extra, returnFailed, interactive = false, steer}) {
     const stop = new AbortController()
     const {signal} = stop
     return trackSend(convo.id, userId, replyId, async (onProgress, onPhase) => {
@@ -552,7 +557,7 @@ export function createAgents({ db, host }) {
         const {context, refs, personalWorkspace, remember} = await privateContext(agent, convo, text, extra)
         const requestId = attempt === 1 ? `ot-agent:${userId}` : `ot-agent:${userId}:retry:${attempt}`
         const reply = await turn({agent_id:agent.id,key:convo.id,text,request_id:requestId,reply_language:userMeta.replyLanguage,context},
-          {onProgress,onPhase,signal,interactive,personalTeamScope:personalTeamScope(agent,text)})
+          {onProgress,onPhase,signal,interactive,steer,personalTeamScope:personalTeamScope(agent,text)})
         if (signal.aborted) return sentPair(userId, replyId)
         run('UPDATE agent_messages SET meta=? WHERE id=?', JSON.stringify({...userMeta,session_id:reply.session_id}), userId)
         run('UPDATE agent_messages SET text=?, status=?, meta=? WHERE id=?', reply.text, 'succeeded',
@@ -569,7 +574,7 @@ export function createAgents({ db, host }) {
         if (!signal.aborted) run('UPDATE agent_conversations SET updated=? WHERE id=?', now(), convo.id)
       }
       return sentPair(userId, replyId)
-    }, {stop, interrupt})
+    }, {stop, steer})
   }
 
   async function sendWithAttachments(p, agent, convo, text, reference) {
@@ -1373,9 +1378,10 @@ export function createAgents({ db, host }) {
         db.exec('COMMIT')
       } catch (error) { db.exec('ROLLBACK'); throw error }
 
-      for (const progress of stopped) abortReply(progress)
+      const steer = interrupt ? new PrivateSteer() : undefined
+      for (const progress of stopped) abortReply(progress,steer)
       const sending = runTextReply({agent,convo,userId,replyId,text,userMeta,replyMeta,attempt:1,extra:p.context,
-        returnFailed:p.return_failed === true,interactive:!!accepted,interrupt})
+        returnFailed:p.return_failed === true,interactive:!!accepted,steer})
       accepted?.()
       return interrupt ? sending.then(result) : sending
     },

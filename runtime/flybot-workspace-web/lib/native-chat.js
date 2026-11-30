@@ -1,5 +1,15 @@
 // FlyBot private chats are Bot-owned native Session chains. Keep their
 // stable saved ID separate from the live head that receives the next turn.
+export class PrivateSteer {
+  native
+
+  take() {
+    const native = this.native
+    this.native = undefined
+    return native
+  }
+}
+
 export const currentSession = bot => bot?.sessionId ?? bot?.id
 const segmentsOf = part => Array.isArray(part?.segments)
   ? part.segments.filter(segment => typeof segment?.sessionId === 'string' && segment.sessionId)

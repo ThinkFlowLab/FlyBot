@@ -124,8 +124,12 @@ require('node:http').createServer((req, res) => {
     if (req.headers.authorization !== 'Bearer ci-fake-model-key') { res.writeHead(401); res.end('{}'); return }
     let body = {}
     try { body = JSON.parse(raw) } catch {}
+    const newest = body.messages?.findLast(message => message.role === 'user')
+    const steerProbe = JSON.stringify(newest?.content)
     const team = computerResponse(body) ?? teamResponse(body)
-    const text = team.text ?? 'CI-DSBOT-REPLY profile=' + (raw.includes('CI-PROFILE-MARK') ? 'yes' : 'no')
+    const text = steerProbe?.includes('CI-STEER-ORIGINAL') ? 'CI-STEER-PARTIAL'
+      : steerProbe?.includes('CI-STEER-CORRECTION') ? 'CI-STEER-COMPLETED'
+      : team.text ?? 'CI-DSBOT-REPLY profile=' + (raw.includes('CI-PROFILE-MARK') ? 'yes' : 'no')
     const call = team.call && { id: 'ci-team-call-' + team.step, type: 'function', function: team.call }
     const finish = call ? 'tool_calls' : 'stop'
     const base = { id: 'chatcmpl-ci', object: 'chat.completion.chunk', created: Math.floor(Date.now() / 1000), model: 'fake-model' }
@@ -134,6 +138,11 @@ require('node:http').createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
       const delta = call ? { role: 'assistant', tool_calls: [{ index: 0, ...call }] } : { role: 'assistant', content: text }
       res.write('data: ' + JSON.stringify({ ...base, choices: [{ index: 0, delta, finish_reason: null }] }) + '\n\n')
+      if (text === 'CI-STEER-PARTIAL') {
+        // Keep the first model request live until the native steer cuts it.
+        res.once('close', () => require('node:fs').writeFileSync('/tmp/ci-steer-provider-closed','yes'))
+        return
+      }
       res.write('data: ' + JSON.stringify({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finish }], usage }) + '\n\n')
       res.end('data: [DONE]\n\n')
       return
@@ -498,6 +507,36 @@ def main():
           assert.deepEqual(turns.map(event => event.data.turn),[1,2,3,4])
           assert.equal(turns.filter(event => event.data.source?.kind==='flybot-workspace-history').length,1)
         """, history['conversation']['native_session_id'])
+
+        steer_conversation = api(token_a, 'POST', conversations, {'title':'CI native steer'}, expected=201)['conversation']
+        steer_chat = f'{conversations}/{steer_conversation["id"]}'
+        def send_steer(marker):
+            return api(token_a, 'POST', f'{steer_chat}/messages', {
+                'body':marker, 'accept_pending':True, 'interrupt_current':True,
+            }, expected=202)
+        first = send_steer('CI-STEER-ORIGINAL')['reply']
+        progress = f'{steer_chat}/reply-progress?key={first["client_key"]}'
+        wait_for(lambda: 'CI-STEER-PARTIAL' in api(token_a, 'GET', progress)['text'], 'original native model stream')
+        replacement = send_steer('CI-STEER-CORRECTION')
+        cancelled, = replacement['interrupted_replies']
+        assert cancelled['id'] == first['id'] and cancelled['interrupted_by_message']
+        assert cancelled['status'] == 'cancelled' and 'CI-STEER-PARTIAL' in cancelled['body']
+        def steer_finished():
+            chat = api(token_a, 'GET', steer_chat)
+            return chat if any(m['id'] == replacement['reply']['id'] and m['status'] == 'succeeded' and
+                               m['body'] == 'CI-STEER-COMPLETED' for m in chat['items']) else None
+        steered = wait_for(steer_finished, 'corrected native reply', seconds=45)
+        docker('exec', a['name'], 'test', '-f', '/tmp/ci-steer-provider-closed')
+        docker('exec', a['name'], 'node', '--input-type=module', '-e', r"""
+          import assert from 'node:assert/strict'
+          import {globSync,readFileSync} from 'node:fs'
+          import {zstdDecompressSync} from 'node:zlib'
+          const [journal] = globSync('/data/sessions/**/' + process.argv[1] + '/session.v4.jsonl.zstd')
+          const events = zstdDecompressSync(readFileSync(journal)).toString().trim().split('\n').slice(1).map(JSON.parse)
+          assert.ok(events.some(event => event.type === 'turn/end' &&
+            event.data.reason?.kind === 'aborted' && event.data.reason.reason?.kind === 'hook' &&
+            event.data.reason.reason.reason === 'ds-bot/steer'), 'the pinned native steer hook cut the model')
+        """, steered['conversation']['native_session_id'])
 
         def plugin(token, endpoint, payload=None, kind='flybot-workspace'):
             status, _h, response = browse(token, 'POST', f'/b/api/{kind}',

@@ -7,7 +7,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import { readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { splitRef } from '../ds-bot-upstream/ds-bot/src/host/text.js'
-import { addPrivateChat, livePrivateChat } from '../flybot-workspace-web/lib/native-chat.js'
+import { addPrivateChat, livePrivateChat, PrivateSteer } from '../flybot-workspace-web/lib/native-chat.js'
 import { request as httpsRequest } from 'node:https'
 import { STREAM_LIMIT, streamHttpTask, validateModelEndpoint } from './model-http-policy.mjs'
 import { loadModelApi, redact } from './model-api.js'
@@ -270,7 +270,9 @@ export async function prepareNativeChat(rt, botId, savedSessionId) {
 
 // Join progress to the native request echo and durable turn. The settled display
 // items remain the source of truth for the returned reply.
-export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, files = [], { onProgress, onPhase, sessionId, signal, managedGroup = false, interactive = false } = {}) {
+export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, files = [], {
+  onProgress, onPhase, sessionId, signal, managedGroup = false, interactive = false, steer, maySteer = true,
+} = {}) {
   if (signal?.aborted) return Promise.reject(signal.reason)
   if (typeof requestId !== 'string' || !requestId) return Promise.reject(new Error('DS-Bot request identifier is required'))
   if (sessionId !== undefined && !ownsLiveChat(rt, botId, sessionId)) return Promise.reject(new Error('Mapped native chat is no longer active'))
@@ -278,6 +280,8 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
   const admissionOnly = interactive && !managedGroup
   const bindings = admissionOnly ? privateBindings(rt) : undefined
   const activeSessionId = () => admissionOnly ? livePrivateChat(rt, botId, sessionId) : sessionId
+  const predecessor = steer?.native
+  const useSteer = predecessor?.botId === botId && predecessor.session.id === sessionId && predecessor.current()
   return new Promise((resolve, reject) => {
     const progress = turnProgress(onProgress)
     let observedTurn, observedSession, boundTurn, boundSession, attempt, lastAgent
@@ -415,6 +419,29 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
     }
     function cancelNative() {
       if (settled || stopping) return
+      const replacement = signal?.reason
+      if (admissionOnly && maySteer && replacement instanceof PrivateSteer && boundSession &&
+          boundTurn !== undefined && typeof ctx.sessionController?.prompt === 'function') {
+        const session = boundSession, turn = boundTurn
+        const ownsTurn = () => activeSessionId() === session.id && rt.live?.get(session.id)?.turn === turn &&
+          !rt.isSwitchingPart?.(session.id) && !rt.isHandingOff?.(session.id)
+        const current = () => ownsTurn() && !rt.shouldMoveForeground?.(rt.botOf(botId),session.id)
+        if (current()) {
+          replacement.native = {botId,session,turn,current, async cancel() {
+            try {
+              const agent = await rt.resolveAgent(session.id)
+              if (agent?.session !== session || !ownsTurn()) return
+              const children = rt.stopSubagents?.(session.id)
+              agent.cancel({kind:'user'})
+              await children
+            } catch {}
+          }}
+          // The next send will use DS-Bot's next-step input while this turn
+          // is still running. Release only FlyBot's reply observer and lock.
+          finish(replacement)
+          return
+        }
+      }
       if (admissionOnly && !stopDeadline) {
         // Bound the wait for native cancellation even between parts, where
         // neither the old active turn nor the next inbox entry may exist.
@@ -485,7 +512,9 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
         const handoff = awaitingHandoff && source?.resume === true && source.flybotPrivateReply === requestId
         if (source?.rpcId === requestId || handoff) {
           boundSession = session
-          boundTurn = session === observedSession ? observedTurn : undefined
+          boundTurn = session === observedSession ? observedTurn
+            : useSteer && session === predecessor.session ? rt.live?.get(session.id)?.turn : undefined
+          if (useSteer && steer.native === predecessor) steer.take()
           if (admissionOnly && boundTurn !== undefined) {
             admitted = true
             armWatchdog()
@@ -559,7 +588,13 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
           }
         }, { global: true }))
       }
-      Promise.resolve(rt.sendUser({ sessionId, content: [{ type: 'text', text }, ...files], requestId }))
+      const content = [{type:'text',text}, ...files]
+      const timeout = useSteer ? AbortSignal.timeout(30_000) : undefined
+      const submit = useSteer
+        ? ctx.sessionController.prompt({sessionId,content,requestId,mode:'steer'},
+          signal ? AbortSignal.any([signal,timeout]) : timeout)
+        : rt.sendUser({sessionId,content,requestId})
+      Promise.resolve(submit)
         .then(() => {
           // Acknowledgment alone does not prove that the input started.
           if (admissionOnly && !settled) {

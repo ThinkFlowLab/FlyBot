@@ -128,7 +128,11 @@ export function apply(ctx, config = {}) {
     const attachmentStore = () => ctx.get?.('attachments')
     const nativeTurn = (botId, savedSessionId, text, requestId, options = {}) => bridge.exclusive(async () => {
       options.signal?.throwIfAborted()
-      const sessionId = await prepareMappedChat(botId, savedSessionId)
+      const predecessor = options.steer?.native
+      const live = predecessor?.botId === botId && predecessor.session.id === livePrivateChat(rt,botId,savedSessionId) &&
+        !options.personalTeamScope && predecessor.current()
+      if (!live) await options.steer?.take()?.cancel()
+      const sessionId = live ? predecessor.session.id : await prepareMappedChat(botId, savedSessionId)
       options.signal?.throwIfAborted()
       const parts = [], stored = []
       const uploads = ctx.get?.('fileUploads')
@@ -151,7 +155,8 @@ export function apply(ctx, config = {}) {
       bridge.requireModel(botId)
       const turn = () => runTurn(rt, ctx, botId, text, requestId, undefined, parts, {
         sessionId, onProgress: options.onProgress, onPhase: options.onPhase, signal: options.signal,
-        managedGroup: options.managedGroup, interactive: options.interactive,
+        managedGroup: options.managedGroup, interactive: options.interactive, steer:options.steer,
+        maySteer:!options.personalTeamScope,
       })
       return options.personalTeamScope && rt.flybotWorkspaceTeam
         ? rt.flybotWorkspaceTeam.run({botId,sessionId,requestId,scope:options.personalTeamScope}, turn)
