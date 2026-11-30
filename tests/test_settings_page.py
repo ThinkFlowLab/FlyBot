@@ -349,7 +349,8 @@ class SettingsPageTests(unittest.TestCase):
                      '/settings/privacy',
                      '/settings/shortcuts', '/settings/channels',
                      '/settings/agent-access', '/settings/connectors',
-                     '/settings/skill-configuration'):
+                     '/settings/skill-configuration',
+                     '/settings/model-api'):
             page = self.raw.call('GET', path)
             self.assertEqual(page['status'], 200, path)
             html = page['body'].decode()

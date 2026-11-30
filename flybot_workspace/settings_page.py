@@ -45,6 +45,7 @@ class SettingsPage:
         '/settings/agent-access': ('settings', 'index.html', 'text/html; charset=utf-8'),
         '/settings/connectors': ('settings', 'index.html', 'text/html; charset=utf-8'),
         '/settings/skill-configuration': ('settings', 'index.html', 'text/html; charset=utf-8'),
+        '/settings/model-api': ('settings', 'index.html', 'text/html; charset=utf-8'),
         '/settings/custom-mcp.mjs': ('settings', 'custom-mcp.mjs', 'text/javascript; charset=utf-8'),
         '/settings/connected-tools.mjs': ('settings', 'connected-tools.mjs', 'text/javascript; charset=utf-8'),
         '/settings/app.mjs': ('settings', 'app.mjs', 'text/javascript; charset=utf-8'),
