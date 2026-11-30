@@ -12,6 +12,24 @@ import { request as httpsRequest } from 'node:https'
 import { STREAM_LIMIT, streamHttpTask, validateModelEndpoint } from './model-http-policy.mjs'
 import { loadModelApi, redact } from './model-api.js'
 
+// diag8: trace which await the isolated gateway never returns from. Probes must
+// never throw or await, so a hang is reported instead of being masked.
+const b1 = (stage, detail = '') => { try {
+  const at = Date.now()
+  if (globalThis.__b1Since === undefined) globalThis.__b1Since = at
+  globalThis.__b1Stage = stage
+  console.error(`B1 ${stage}${detail ? ': ' + detail : ''} elapsed=${at - globalThis.__b1Since}ms turn=${globalThis.__b1Turn ?? 'none'} at=${at}`)
+} catch {} }
+const b1watch = (tag, ticks = 5) => { try {
+  let left = ticks
+  const timer = setInterval(() => { try {
+    if (left-- <= 0) { clearInterval(timer); return }
+    console.error(`B1 wait: stage=${globalThis.__b1Stage ?? 'none'} elapsed=${Date.now() - (globalThis.__b1Since ?? Date.now())}ms turn=${globalThis.__b1Turn ?? 'none'} tag=${tag}`)
+  } catch {} }, 60_000)
+  timer.unref?.()
+  return timer
+} catch { return undefined } }
+
 export const MODEL_OVERRIDE = Symbol.for('flybot-workspace.model-api.override')
 export function userModelOverride(scope = globalThis) {
   const resolve = scope[MODEL_OVERRIDE]
@@ -282,6 +300,8 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
   const activeSessionId = () => admissionOnly ? livePrivateChat(rt, botId, sessionId) : sessionId
   const predecessor = steer?.native
   const useSteer = predecessor?.botId === botId && predecessor.session.id === sessionId && predecessor.current()
+  b1('prompt@enter', `bot=${botId} session=${sessionId} req=${requestId}`)
+  const b1timer = b1watch('runTurn')
   return new Promise((resolve, reject) => {
     const progress = turnProgress(onProgress)
     let observedTurn, observedSession, boundTurn, boundSession, attempt, lastAgent
@@ -300,6 +320,8 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
     const finish = (error, value) => {
       if (settled) return
       settled = true
+      b1('prompt@finish', error ? `error=${error?.code ?? error?.name ?? 'error'}` : 'ok')
+      clearInterval(b1timer)
       clearTimeout(timer)
       progress?.dispose()
       signal?.removeEventListener('abort', cancelNative)
@@ -335,6 +357,7 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
     }
     function completeTurn(session, event) {
       const reason = event.data?.reason
+      b1('prompt@complete', `reason=${JSON.stringify(reason ?? null)} parts=${parts.length} turn=${event.data?.turnId ?? event.turnId ?? 'none'}`)
       if ((reason?.kind !== 'completed' || !parts.length) && resuming(session.id)) {
         resetTurn(true)
         if (signal?.aborted) cancelQueued()
@@ -516,6 +539,7 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
             : useSteer && session === predecessor.session ? rt.live?.get(session.id)?.turn : undefined
           if (useSteer && steer.native === predecessor) steer.take()
           if (admissionOnly && boundTurn !== undefined) {
+            b1('prompt@admitted', `turn=${boundTurn}`)
             admitted = true
             armWatchdog()
             binding = {sessionId:session.id, turn:boundTurn, requestId}
@@ -594,8 +618,10 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
         ? ctx.sessionController.prompt({sessionId,content,requestId,mode:'steer'},
           signal ? AbortSignal.any([signal,timeout]) : timeout)
         : rt.sendUser({sessionId,content,requestId})
+      b1('prompt@submit', `steer=${useSteer} session=${sessionId}`)
       Promise.resolve(submit)
         .then(() => {
+          b1('prompt@ack', `settled=${settled} admitted=${admitted} bound=${boundTurn ?? 'none'}`)
           // Acknowledgment alone does not prove that the input started.
           if (admissionOnly && !settled) {
             admitted = true

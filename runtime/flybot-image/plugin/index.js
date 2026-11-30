@@ -19,6 +19,15 @@ import { boundName } from '../../flybot-workspace-web/features/skills/index.js'
 import { nativeSkillFilter, reconcileStartupSkills } from '../../flybot-workspace-web/features/skills/library.js'
 import { assertNativeConsentOverlay } from '../native-ds-bot-overlay.mjs'
 
+// diag8: trace which await the isolated gateway never returns from. Probes must
+// never throw or await, so a hang is reported instead of being masked.
+const b1 = (stage, detail = '') => { try {
+  const at = Date.now()
+  if (globalThis.__b1Since === undefined) globalThis.__b1Since = at
+  globalThis.__b1Stage = stage
+  console.error(`B1 ${stage}${detail ? ': ' + detail : ''} elapsed=${at - globalThis.__b1Since}ms turn=${globalThis.__b1Turn ?? 'none'} at=${at}`)
+} catch {} }
+
 // This wrapper stands in for DS-Bot and also reads the native turn
 // boundary projection when importing FlyBot's previous chat history.
 export const name = 'flybot-workspace-flybot'
@@ -122,11 +131,18 @@ export function apply(ctx, config = {}) {
     }
     const mainBot = async () => { await bridge.setup(); return bridge.botId }
     const prepareMappedChat = async (botId, sessionId) => {
+      b1('prepare@enter', `session=${sessionId}`)
       await bridge.prepareModel()
-      return prepareNativeChat(rt, botId, sessionId)
+      b1('prepare@model', `session=${sessionId}`)
+      const mapped = await prepareNativeChat(rt, botId, sessionId)
+      b1('prepare@return', `session=${mapped}`)
+      return mapped
     }
     const attachmentStore = () => ctx.get?.('attachments')
-    const nativeTurn = (botId, savedSessionId, text, requestId, options = {}) => bridge.exclusive(async () => {
+    const nativeTurn = (botId, savedSessionId, text, requestId, options = {}) => {
+    b1('turn@request', `bot=${botId} session=${savedSessionId} req=${requestId}`)
+    return bridge.exclusive(async () => {
+      b1('turn@exclusive', `bot=${botId} session=${savedSessionId}`)
       options.signal?.throwIfAborted()
       const predecessor = options.steer?.native
       const maySteer = options.personalTeamScope?.setupPending !== true
@@ -134,6 +150,7 @@ export function apply(ctx, config = {}) {
         maySteer && predecessor.current()
       if (!live) await options.steer?.take()?.cancel()
       const sessionId = live ? predecessor.session.id : await prepareMappedChat(botId, savedSessionId)
+      b1('turn@prepared', `session=${sessionId} steer=${live}`)
       options.signal?.throwIfAborted()
       const parts = [], stored = []
       const uploads = ctx.get?.('fileUploads')
@@ -154,6 +171,7 @@ export function apply(ctx, config = {}) {
       if (stored.length) options.onStaged?.(stored)
       options.signal?.throwIfAborted()
       bridge.requireModel(botId)
+      b1('turn@model', `bot=${botId} parts=${parts.length}`)
       const turn = () => runTurn(rt, ctx, botId, text, requestId, undefined, parts, {
         sessionId, onProgress: options.onProgress, onPhase: options.onPhase, signal: options.signal,
         managedGroup: options.managedGroup, interactive: options.interactive, steer:options.steer, maySteer,
@@ -162,6 +180,7 @@ export function apply(ctx, config = {}) {
         ? rt.flybotWorkspaceTeam.run({botId,sessionId,requestId,scope:options.personalTeamScope}, turn)
         : turn()
     }, botId)
+    }
     const readNativeAttachment = async file => {
       const store = attachmentStore()
       if (!store) throw new Error('Native attachment service unavailable')
