@@ -420,7 +420,7 @@ class SettingsPageTests(unittest.TestCase):
         # connector control also carries data-ui-* locale markers, so these
         # patterns allow extra attributes but still pin the Chinese text.
         self.assertEqual(len(re.findall(r'data-state="loading"[^>]*>正在读取…<', connectors)), 31)
-        self.assertIn('id="composio-retry" class="secondary" hidden>重试读取状态</button>', connectors)
+        self.assertRegex(connectors, r'id="composio-retry"[^>]*\bhidden[^>]*>重试读取状态</button>')
         self.assertEqual(len(re.findall(r'data-state="unavailable"[^>]*>未接通<', connectors)), 8)
         self.assertEqual(len(re.findall(r'disabled[^>]*\stitle="正在读取连接配置。">\+ 连接', connectors)), 31)
         self.assertEqual(len(re.findall(r'disabled[^>]*\stitle="未接通：Composio 没有这个应用，暂时不能连接。">\+ 连接', connectors)), 8)
