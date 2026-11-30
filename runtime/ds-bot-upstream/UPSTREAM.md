@@ -27,15 +27,22 @@ object ids the pin records, or if an unpinned file appears here.
 | `ds-bot/` (whole) | The DSH plugin that is the Bot runtime: host (`src/host`), web client bundle (`client.js`), its unit tests, the DSH test-harness pin (`dev/harness`), and the mock LLM used by its smoke test. The whole directory is taken so its single tree id proves the copy. |
 | `link/` (whole) | ds-bot's tests import `link/server`, and `ds-bot/link.js` is built from `link/src`. It is needed to run upstream's suite unchanged. The phone app itself is not an OpenTeamily target; see below. |
 | `app/ui/src/`, `app/package.json` | Desktop UI source for the DS-Bot frontend assertions and its upstream module boundary. |
+| `app/src/chatgpt-relay.mjs`, `app/src/locale-match.mjs`, `scripts/check-pure-base-sync.mjs`, `scripts/check-release-milestone.mjs`, `scripts/scan.mjs`, `telemetry/src/validate.js` | Single files the vendored `ds-bot` suite imports or spawns: the desktop ChatGPT relay, the locale matcher that `app/ui/src/locale.js` imports, two release checks, the source scanner (`ds-bot/test/scan-script.test.js` copies it into a fixture and runs it), and the telemetry payload validator. Taken one file at a time, not by directory: the rest of `app/src/`, `scripts/` and `telemetry/` is the desktop app and upstream's release tooling, which the Bot runtime does not use. |
 | `mobile/src/team/gated.ts`, `start.ps1` | Source read by upstream mobile access-control and Windows launcher tests. |
 | `docker/Dockerfile`, `docker/entrypoint.sh`, `docker/docker.patch.yml` | Upstream's image: DSH `0.2.2-rc.1` plus the packed plugin, served by `dsh web` on port 3080. |
 | `docker/test.mjs` | Upstream's container startup test. It builds no network (`--network none`), migrates data ownership, starts `dsh web`, logs in with the printed token, and asserts that the DS Bot `/api/bot` `state` endpoint answers. CI uses it as the runtime smoke test. |
 | `LICENSE`, `NOTICE` | Binding license and attribution. |
 
 **Not taken:** the rest of the Electron desktop and Android apps, `browser-plugins/`, `docs/`,
-upstream `scripts/`, `docker/Dockerfile.dev`, the dev compose files, `.github/`, and the upstream
-git history (`sync` fetches one commit at depth 1 and copies trees; no upstream commits enter
-this repository's history).
+the rest of upstream `scripts/`, `app/src/` and `telemetry/`, `docker/Dockerfile.dev`, the dev
+compose files, `.github/`, and the upstream git history (`sync` fetches one commit at depth 1 and
+copies trees; no upstream commits enter this repository's history). Of these only `.github/` is
+read by the suite: `ds-bot/test/ci-workflows.test.js` runs against the repository root to check
+upstream's own release pipeline, so that one file is excluded from the CI run.
+`scripts/upstream-test-exclusions.json` lists it with its reason, and
+`scripts/upstream-test-selection.mjs` fails when the entry goes stale, when an excluded file stops
+being a `test/*.test.js`, or when another selected test starts importing or spawning something
+outside the pin.
 
 ## Updating
 
@@ -46,8 +53,9 @@ node scripts/ds-bot-upstream.mjs check
 ```
 
 The scheduled workflow `.github/workflows/ds-bot-upstream-track.yml` does this daily and on demand.
-It runs the full suite on the new version and opens a pull request with the results. It never
-merges anything.
+It runs the pinned suite on the new version, pushes the `upstream/ds-bot-vX.Y.Z` branch, and leaves
+the branch name, the pin before and after, and the suite result in the run summary for a maintainer
+to open the pull request. It never opens a pull request itself and never merges anything.
 
 ## OpenTeamily changes go on top, not in here
 

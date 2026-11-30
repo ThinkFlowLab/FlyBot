@@ -30,11 +30,18 @@ const UPSTREAM_URL = 'https://github.com/Fei2411/DS-Bot.git'
 //   link/    the shared phone-link code: ds-bot's tests import it and ds-bot/link.js is built
 //            from it (the phone feature itself is not an FlyBot target, see UPSTREAM.md)
 //   app/ui/src and app/package.json  desktop source and its module scope read by the Bot frontend tests
+//   app/src/, scripts/, telemetry/src/  single files upstream's `ds-bot` tests import or spawn
+//            (a relay, the locale matcher its own app/ui source imports, two release checks, the
+//            source scanner, and the telemetry payload validator). Taken one file at a time: the
+//            rest of those directories is upstream's desktop app and release tooling.
 //   mobile/src/team/gated.ts and start.ps1  inputs read by the phone and Windows launcher tests
 //   docker/  the image build, entrypoint, DSH web patch, and the startup smoke test
 //   LICENSE, NOTICE  Apache-2.0 text and upstream NOTICE; both must travel with the code
 const PATHS = [
   'ds-bot', 'link', 'app/package.json', 'app/ui/src', 'mobile/src/team/gated.ts', 'start.ps1',
+  'app/src/chatgpt-relay.mjs', 'app/src/locale-match.mjs',
+  'scripts/check-pure-base-sync.mjs', 'scripts/check-release-milestone.mjs', 'scripts/scan.mjs',
+  'telemetry/src/validate.js',
   'docker/Dockerfile', 'docker/entrypoint.sh', 'docker/docker.patch.yml', 'docker/test.mjs',
   'LICENSE', 'NOTICE',
 ]

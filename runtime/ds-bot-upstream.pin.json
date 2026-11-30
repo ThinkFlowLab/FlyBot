@@ -29,6 +29,16 @@
       "id": "3926d002e4f23c8fb6766688fe27d2368b8ea8e6",
       "mode": "040000"
     },
+    "app/src/chatgpt-relay.mjs": {
+      "type": "blob",
+      "id": "b3607618637c234fd6e2f6d34d804b5f432e8b27",
+      "mode": "100644"
+    },
+    "app/src/locale-match.mjs": {
+      "type": "blob",
+      "id": "98bfd5a6dd3f6b495f19bfc077d2708fb3bc40d1",
+      "mode": "100644"
+    },
     "mobile/src/team/gated.ts": {
       "type": "blob",
       "id": "fc59c4950e64dfa77b182d4409bc2f48ed6074ed",
@@ -37,6 +47,26 @@
     "start.ps1": {
       "type": "blob",
       "id": "8b9fa46128bf866b8b8f7b4812a0ab696e84a8ec",
+      "mode": "100644"
+    },
+    "scripts/check-pure-base-sync.mjs": {
+      "type": "blob",
+      "id": "1b1c1c970b26570837ad675e22aaa08300f2bf61",
+      "mode": "100644"
+    },
+    "scripts/check-release-milestone.mjs": {
+      "type": "blob",
+      "id": "cdfa4a3b70b2e2a80f2424aa2cc01f2fc351bf53",
+      "mode": "100644"
+    },
+    "scripts/scan.mjs": {
+      "type": "blob",
+      "id": "907b3d55a493a00003fa40543e1aea015c182295",
+      "mode": "100644"
+    },
+    "telemetry/src/validate.js": {
+      "type": "blob",
+      "id": "fcd163c762c7f84656d0e8ec4c9ab593cf22962a",
       "mode": "100644"
     },
     "docker/Dockerfile": {
