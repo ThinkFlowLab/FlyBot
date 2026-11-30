@@ -315,19 +315,19 @@
       </div>
       <div data-settings-page="shortcuts" hidden>
         <header class="settings-subhead">
-          <a href="/settings" class="settings-back" aria-label="返回设置">‹ 快捷键</a>
+          <a href="/settings" class="settings-back" aria-label="返回设置" data-ui-label="settings.back" data-ui-text="settings.shortcuts.back">‹ 快捷键</a>
         </header>
         <section id="send-shortcut" class="settings-card">
-          <h2 class="settings-card-title">消息</h2>
-          <label class="settings-shortcut-row">发送消息
-            <select name="send_shortcut" aria-label="发送消息">
+          <h2 class="settings-card-title" data-ui-text="settings.shortcuts.messages">消息</h2>
+          <label class="settings-shortcut-row"><span data-ui-text="settings.shortcuts.send">发送消息</span>
+            <select name="send_shortcut" aria-label="发送消息" data-ui-label="settings.shortcuts.send">
               <option value="enter">Enter</option>
               <option value="mod_enter">Ctrl + Enter</option>
             </select>
           </label>
           <div class="settings-shortcut-row">
-            <span>换行</span>
-            <span id="newline-keys" class="shortcut-keys" aria-label="换行快捷键">
+            <span data-ui-text="settings.shortcuts.newline">换行</span>
+            <span id="newline-keys" class="shortcut-keys" aria-label="换行快捷键" data-ui-label="settings.shortcuts.newline-keys">
               <kbd>Shift</kbd><span class="shortcut-plus">+</span><kbd>Enter</kbd>
             </span>
           </div>
@@ -335,26 +335,26 @@
       </div>
       <div data-settings-page="privacy" hidden>
         <header class="settings-subhead">
-          <a href="/settings" class="settings-back" aria-label="返回设置">‹ 隐私设置</a>
+          <a href="/settings" class="settings-back" aria-label="返回设置" data-ui-label="settings.back" data-ui-text="settings.privacy.back">‹ 隐私设置</a>
         </header>
         <fieldset id="privacy" class="settings-card">
-          <legend class="visually-hidden">隐私设置</legend>
-          <p class="settings-card-intro">管理你的社交动态对他人的可见性</p>
+          <legend class="visually-hidden" data-ui-text="settings.privacy">隐私设置</legend>
+          <p class="settings-card-intro" data-ui-text="settings.privacy.intro">管理你的社交动态对他人的可见性</p>
           <label class="settings-row settings-toggle">
             <span class="settings-row-copy">
-              <span class="settings-row-title">点赞列表</span>
-              <span class="hint">允许他人查看你点赞的内容</span>
+              <span class="settings-row-title" data-ui-text="settings.privacy.likes">点赞列表</span>
+              <span class="hint" data-ui-text="settings.privacy.likes-hint">允许他人查看你点赞的内容</span>
             </span>
             <input type="checkbox" name="likes_visible" role="switch">
           </label>
           <label class="settings-row settings-toggle">
             <span class="settings-row-copy">
-              <span class="settings-row-title">收藏列表</span>
-              <span class="hint">允许他人查看你收藏的内容</span>
+              <span class="settings-row-title" data-ui-text="settings.privacy.favorites">收藏列表</span>
+              <span class="hint" data-ui-text="settings.privacy.favorites-hint">允许他人查看你收藏的内容</span>
             </span>
             <input type="checkbox" name="favorites_visible" role="switch">
           </label>
-          <button type="submit" id="save" disabled>保存更改</button>
+          <button type="submit" id="save" data-ui-text="settings.privacy.save" disabled>保存更改</button>
         </fieldset>
       </div>
     </form>
@@ -521,15 +521,15 @@
     </div>
     <div data-settings-page="agent-access" hidden>
         <header class="settings-subhead">
-          <a href="/settings" class="settings-back" aria-label="返回设置">‹ Agent API</a>
+          <a href="/settings" class="settings-back" aria-label="返回设置" data-ui-label="settings.back">‹ Agent API</a>
         </header>
-        <p class="settings-lead">为智能体生成调用密钥后，外部程序可以通过 Agent API 发起对话。</p>
-        <h2 class="settings-section-title">调用密钥管理</h2>
+        <p class="settings-lead" data-ui-text="settings.agent-access.lead">为智能体生成调用密钥后，外部程序可以通过 Agent API 发起对话。</p>
+        <h2 class="settings-section-title" data-ui-text="settings.agent-access.title">调用密钥管理</h2>
         <div class="settings-card">
-          <p>选择智能体，在「外部 API 访问」中查看有效密钥、生成新密钥或撤销已有密钥。</p>
-          <a class="settings-link" href="/agents">前往智能体管理密钥</a>
+          <p data-ui-text="settings.agent-access.choose">选择智能体，在「外部 API 访问」中查看有效密钥、生成新密钥或撤销已有密钥。</p>
+          <a class="settings-link" href="/agents" data-ui-text="settings.agent-access.link">前往智能体管理密钥</a>
         </div>
-        <p class="note">外部程序目前通过调用密钥授权。AI 客户端授权和跨智能体密钥汇总尚未开放。</p>
+        <p class="note" data-ui-text="settings.agent-access.note">外部程序目前通过调用密钥授权。AI 客户端授权和跨智能体密钥汇总尚未开放。</p>
     </div>
     <div data-settings-page="connectors" hidden>
         <header class="settings-subhead">
