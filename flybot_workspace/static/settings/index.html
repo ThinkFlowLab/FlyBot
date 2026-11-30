@@ -25,9 +25,9 @@
       <a href="/discover" title="发现" aria-label="发现" data-ui-title="shell.discover" data-ui-label="shell.discover"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18Z m4 5-2 6-6 2 2-6 6-2Z"/></svg><span class="rail-label" data-ui-text="shell.discover">发现</span></a>
       <a href="/space" title="资料空间" aria-label="资料空间" data-ui-title="shell.space" data-ui-label="shell.space"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 9 5-9 5-9-5 9-5Z M3 12l9 5 9-5 M3 16l9 5 9-5"/></svg><span class="rail-label" data-ui-text="shell.space">资料空间</span></a>
     </div>
-    <button data-ui-title="shell.appearance.hint" type="button" id="appearance-toggle" class="rail-link rail-signed-in" hidden title="切换浅色或深色。">浅色</button>
+    <button data-ui-title="shell.appearance.hint" type="button" id="appearance-toggle" class="rail-link rail-signed-in" hidden title="切换浅色或深色。"><span data-ui-text="settings.appearance.light">浅色</span></button>
     <div class="account-slot" hidden>
-      <button data-ui-title="shell.account.menu" type="button" id="account-menu-button" class="account-trigger" data-account-icon aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" aria-label="账户菜单" title="账户菜单">
+      <button data-ui-title="shell.account.menu" type="button" id="account-menu-button" class="account-trigger" data-account-icon aria-haspopup="menu" aria-expanded="false" aria-controls="account-menu" data-ui-label="shell.account.menu" aria-label="账户菜单" title="账户菜单">
         <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7a4 4 0 1 0 8 0 4 4 0 0 0-8 0 M4 21v-2a8 8 0 0 1 16 0v2"/></svg>
       </button>
       <div id="account-menu" class="account-menu" role="menu" hidden>
@@ -394,66 +394,66 @@
     </form>
     <form id="image-api-form" method="post" action="/v1/model-api/image">
       <fieldset id="image-api" class="settings-card" disabled>
-        <legend>图片生成</legend>
-        <p class="note">使用支持图片生成的 OpenAI 兼容 HTTPS API。密钥仅用于这个账号的图片任务。</p>
-        <label>接口地址 <input type="url" name="base_url" maxlength="512" autocomplete="off" required></label>
-        <label>图片模型 <input type="text" name="model" maxlength="128" autocomplete="off" required></label>
-        <label>图片 API 密钥 <input type="password" name="api_key" maxlength="4096" autocomplete="new-password" placeholder="留空保留已保存密钥"></label>
+        <legend data-ui-text="settings.image-api.legend">图片生成</legend>
+        <p class="note" data-ui-text="settings.image-api.note">使用支持图片生成的 OpenAI 兼容 HTTPS API。密钥仅用于这个账号的图片任务。</p>
+        <label><span data-ui-text="settings.image-api.base-url">接口地址</span> <input type="url" name="base_url" maxlength="512" autocomplete="off" required></label>
+        <label><span data-ui-text="settings.image-api.model">图片模型</span> <input type="text" name="model" maxlength="128" autocomplete="off" required></label>
+        <label><span data-ui-text="settings.image-api.key">图片 API 密钥</span> <input type="password" name="api_key" maxlength="4096" autocomplete="new-password" data-ui-placeholder="settings.image-api.key-placeholder" placeholder="留空保留已保存密钥"></label>
         <p id="image-api-status" class="note" role="status"></p>
         <div class="settings-form-actions">
-          <button type="submit" id="save-image-api">保存图片配置</button>
-          <button type="button" id="clear-image-api" hidden>移除图片密钥</button>
+          <button type="submit" id="save-image-api" data-ui-text="settings.image-api.save">保存图片配置</button>
+          <button type="button" id="clear-image-api" data-ui-text="settings.image-api.clear" hidden>移除图片密钥</button>
         </div>
       </fieldset>
     </form>
     <form id="video-api-form" method="post" action="/v1/model-api/video">
       <fieldset id="video-api" class="settings-card" disabled>
-        <legend>视频模型</legend>
-        <p class="note">使用 Runway Gen-4.5 生成 5 秒视频。此密钥仅用于当前账号的视频任务。</p>
-        <label>视频 API 密钥 <input type="password" name="api_key" maxlength="4096" autocomplete="new-password"></label>
+        <legend data-ui-text="settings.video-api.legend">视频模型</legend>
+        <p class="note" data-ui-text="settings.video-api.note">使用 Runway Gen-4.5 生成 5 秒视频。此密钥仅用于当前账号的视频任务。</p>
+        <label><span data-ui-text="settings.video-api.key">视频 API 密钥</span> <input type="password" name="api_key" maxlength="4096" autocomplete="new-password"></label>
         <p id="video-api-status" class="note" role="status"></p>
         <div class="settings-form-actions">
-          <button type="submit" id="save-video-api">保存视频配置</button>
-          <button type="button" id="clear-video-api" hidden>移除视频密钥</button>
+          <button type="submit" id="save-video-api" data-ui-text="settings.video-api.save">保存视频配置</button>
+          <button type="button" id="clear-video-api" data-ui-text="settings.video-api.clear" hidden>移除视频密钥</button>
         </div>
       </fieldset>
     </form>
     <form id="music-api-form" method="post" action="/v1/model-api/music">
       <fieldset id="music-api" class="settings-card" disabled>
-        <legend>音乐模型</legend>
-        <p class="note">使用 ElevenLabs Music 生成纯音乐或带人声的歌曲。此密钥仅用于当前账号的音乐任务。</p>
-        <label>音乐 API 密钥 <input type="password" name="api_key" maxlength="4096" autocomplete="new-password"></label>
+        <legend data-ui-text="settings.music-api.legend">音乐模型</legend>
+        <p class="note" data-ui-text="settings.music-api.note">使用 ElevenLabs Music 生成纯音乐或带人声的歌曲。此密钥仅用于当前账号的音乐任务。</p>
+        <label><span data-ui-text="settings.music-api.key">音乐 API 密钥</span> <input type="password" name="api_key" maxlength="4096" autocomplete="new-password"></label>
         <p id="music-api-status" class="note" role="status"></p>
         <div class="settings-form-actions">
-          <button type="submit" id="save-music-api">保存音乐配置</button>
-          <button type="button" id="clear-music-api" hidden>移除音乐密钥</button>
+          <button type="submit" id="save-music-api" data-ui-text="settings.music-api.save">保存音乐配置</button>
+          <button type="button" id="clear-music-api" data-ui-text="settings.music-api.clear" hidden>移除音乐密钥</button>
         </div>
       </fieldset>
     </form>
     <form id="model3d-api-form" method="post" action="/v1/model-api/model3d">
       <fieldset id="model3d-api" class="settings-card" disabled>
-        <legend>3D 模型</legend>
-        <p class="note">使用 Meshy 7.1 将描述或参考图生成 GLB 文件。此密钥仅用于当前账号的 3D 生成任务。</p>
-        <label>Meshy API 密钥 <input type="password" name="api_key" maxlength="4096" autocomplete="new-password"></label>
+        <legend data-ui-text="settings.model3d-api.legend">3D 模型</legend>
+        <p class="note" data-ui-text="settings.model3d-api.note">使用 Meshy 7.1 将描述或参考图生成 GLB 文件。此密钥仅用于当前账号的 3D 生成任务。</p>
+        <label><span data-ui-text="settings.model3d-api.key">Meshy API 密钥</span> <input type="password" name="api_key" maxlength="4096" autocomplete="new-password"></label>
         <p id="model3d-api-status" class="note" role="status"></p>
         <div class="settings-form-actions">
-          <button type="submit" id="save-model3d-api">保存 3D 配置</button>
-          <button type="button" id="clear-model3d-api" hidden>移除 3D 密钥</button>
+          <button type="submit" id="save-model3d-api" data-ui-text="settings.model3d-api.save">保存 3D 配置</button>
+          <button type="button" id="clear-model3d-api" data-ui-text="settings.model3d-api.clear" hidden>移除 3D 密钥</button>
         </div>
       </fieldset>
     </form>
     </div>
     <div data-settings-page="skill-configuration" hidden>
         <header class="settings-subhead">
-          <a href="/settings" class="settings-back" aria-label="返回设置">‹ 技能配置</a>
+          <a href="/settings" class="settings-back" aria-label="返回设置" data-ui-label="settings.back" data-ui-text="settings.skills-secrets.back">‹ 技能配置</a>
         </header>
         <div class="skill-banner" role="note">
           <span class="skill-banner-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 5 3.2 7.6 7 9 3.8-1.4 7-4 7-9V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></svg>
           </span>
           <div>
-            <p class="skill-banner-title">用于技能授权</p>
-            <p class="skill-banner-body">部分技能需要 API Key 才能调用第三方服务。请在此添加密钥，名称须与技能声明的名称完全一致（区分大小写，例如 MY_API_KEY）。配置值加密存储，仅在技能运行时使用，不会在对话中展示。</p>
+            <p class="skill-banner-title" data-ui-text="settings.skills-secrets.banner-title">用于技能授权</p>
+            <p class="skill-banner-body" data-ui-text="settings.skills-secrets.banner-body">部分技能需要 API Key 才能调用第三方服务。请在此添加密钥，名称须与技能声明的名称完全一致（区分大小写，例如 MY_API_KEY）。配置值加密存储，仅在技能运行时使用，不会在对话中展示。</p>
           </div>
         </div>
         <details class="skill-help">
@@ -461,61 +461,61 @@
             <span class="skill-help-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6 M10 22h4 M12 2a7 7 0 0 0-4 13c.6.5 1 1.2 1 2h6c0-.8.4-1.5 1-2A7 7 0 0 0 12 2Z"/></svg>
             </span>
-            正在编写 Skill?
+            <span data-ui-text="settings.skills-secrets.help">正在编写 Skill?</span>
             <span class="skill-help-chevron" aria-hidden="true">▾</span>
           </summary>
-          <p class="note">密钥名称只能用大写字母、数字和下划线，并且必须以字母开头。值保存后不会回显。这是本实例自己的技能密钥页，不复制外部编写教程。</p>
+          <p class="note" data-ui-text="settings.skills-secrets.help-note">密钥名称只能用大写字母、数字和下划线，并且必须以字母开头。值保存后不会回显。这是本实例自己的技能密钥页，不复制外部编写教程。</p>
         </details>
         <div class="skill-head">
-          <h2 class="skill-head-title">我的密钥</h2>
-          <button type="button" id="skill-add-open" class="skill-add">+ 添加密钥</button>
+          <h2 class="skill-head-title" data-ui-text="settings.skills-secrets.title">我的密钥</h2>
+          <button type="button" id="skill-add-open" class="skill-add" data-ui-text="settings.skills-secrets.add">+ 添加密钥</button>
         </div>
         <div id="skill-empty" class="skill-empty">
           <span class="skill-empty-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="10" r="3.2"/><path d="M11 11.5 20 20 M16.5 16.5 19 19 M14 18.5h3"/></svg>
           </span>
-          <p class="skill-empty-title">暂无密钥</p>
-          <p class="skill-empty-body">添加智能体技能所需的密钥，即可免去在对话中输入密钥。</p>
+          <p class="skill-empty-title" data-ui-text="settings.skills-secrets.empty-title">暂无密钥</p>
+          <p class="skill-empty-body" data-ui-text="settings.skills-secrets.empty-body">添加智能体技能所需的密钥，即可免去在对话中输入密钥。</p>
         </div>
     <form id="skill-secrets-form" method="post" action="/v1/skill-secrets" hidden>
       <fieldset id="skill-secrets" class="settings-card skill-form-card">
-        <legend class="visually-hidden">技能密钥</legend>
-        <p class="note">名称只能用大写字母、数字和下划线，并且必须以字母开头。值保存后不会回显。</p>
+        <legend class="visually-hidden" data-ui-text="settings.skills-secrets.legend">技能密钥</legend>
+        <p class="note" data-ui-text="settings.skills-secrets.note">名称只能用大写字母、数字和下划线，并且必须以字母开头。值保存后不会回显。</p>
         <ul id="skill-secret-list"></ul>
-        <label>名称 <input name="name" maxlength="64" autocomplete="off" spellcheck="false"></label>
-        <label>值 <input name="value" type="password" maxlength="4096" autocomplete="new-password"></label>
+        <label><span data-ui-text="settings.skills-secrets.name">名称</span> <input name="name" maxlength="64" autocomplete="off" spellcheck="false"></label>
+        <label><span data-ui-text="settings.skills-secrets.value">值</span> <input name="value" type="password" maxlength="4096" autocomplete="new-password"></label>
         <div class="skill-form-actions">
-          <button type="button" id="skill-add-cancel" class="secondary">取消</button>
-          <button type="submit" id="save-skill-secret">保存技能密钥</button>
+          <button type="button" id="skill-add-cancel" class="secondary" data-ui-text="settings.skills-secrets.cancel">取消</button>
+          <button type="submit" id="save-skill-secret" data-ui-text="settings.skills-secrets.save">保存技能密钥</button>
         </div>
       </fieldset>
     </form>
     </div>
     <div data-settings-page="channels" hidden>
         <header class="settings-subhead">
-          <a href="/settings" class="settings-back" aria-label="返回设置">‹ Agent 渠道</a>
+          <a href="/settings" class="settings-back" aria-label="返回设置" data-ui-label="settings.back" data-ui-text="settings.channels.back">‹ Agent 渠道</a>
         </header>
-        <p class="settings-lead">外部渠道暂未开放连接。可在下方查看接入说明。</p>
+        <p class="settings-lead" data-ui-text="settings.channels.intro">外部渠道暂未开放连接。可在下方查看接入说明。</p>
         <ul class="settings-card channel-list">
           <li class="channel-row" data-channel="wechat">
             <span class="channel-mark" data-mark="wechat" aria-hidden="true"></span>
             <span class="channel-name">WeChat Official Account</span>
-            <a class="channel-link" href="/help#channel-wechat" aria-label="微信公众号接入说明">接入说明</a>
+            <a class="channel-link" href="/help#channel-wechat" aria-label="微信公众号接入说明" data-ui-label="settings.channels.wechat-label" data-ui-text="settings.channels.help">接入说明</a>
           </li>
           <li class="channel-row" data-channel="imessage">
             <span class="channel-mark" data-mark="imessage" aria-hidden="true"></span>
             <span class="channel-name">Apple iMessage</span>
-            <a class="channel-link" href="/help#channel-imessage" aria-label="iMessage 接入说明">接入说明</a>
+            <a class="channel-link" href="/help#channel-imessage" aria-label="iMessage 接入说明" data-ui-label="settings.channels.imessage-label" data-ui-text="settings.channels.help">接入说明</a>
           </li>
           <li class="channel-row" data-channel="slack">
             <span class="channel-mark" data-mark="slack" aria-hidden="true"></span>
             <span class="channel-name">Slack</span>
-            <a class="channel-link" href="/help#channel-slack" aria-label="Slack 接入说明">接入说明</a>
+            <a class="channel-link" href="/help#channel-slack" aria-label="Slack 接入说明" data-ui-label="settings.channels.slack-label" data-ui-text="settings.channels.help">接入说明</a>
           </li>
           <li class="channel-row" data-channel="whatsapp">
             <span class="channel-mark" data-mark="whatsapp" aria-hidden="true"></span>
             <span class="channel-name">WhatsApp</span>
-            <a class="channel-link" href="/help#channel-whatsapp" aria-label="WhatsApp 接入说明">接入说明</a>
+            <a class="channel-link" href="/help#channel-whatsapp" aria-label="WhatsApp 接入说明" data-ui-label="settings.channels.whatsapp-label" data-ui-text="settings.channels.help">接入说明</a>
           </li>
         </ul>
     </div>
