@@ -533,55 +533,55 @@
     </div>
     <div data-settings-page="connectors" hidden>
         <header class="settings-subhead">
-          <a href="/settings" class="settings-back" aria-label="返回设置">‹ 应用连接器</a>
+          <a href="/settings" class="settings-back" aria-label="返回设置" data-ui-label="settings.back" data-ui-text="settings.connectors.back">‹ 应用连接器</a>
         </header>
         <section class="composio-key-card" id="composio-key-card" aria-labelledby="composio-key-title">
           <div class="composio-key-head">
             <span class="composio-key-mark" aria-hidden="true"></span>
             <div class="composio-key-copy">
               <h2 id="composio-key-title" class="composio-key-title">Composio API key</h2>
-              <p class="composio-key-lead">应用连接通过你自己的 Composio 项目授权。到 Composio 项目设置里复制 API key 填到这里。密钥只保存在本实例，保存后不再显示原文。每个人只用自己的 key。</p>
+              <p class="composio-key-lead" data-ui-text="settings.connectors.key_lead">应用连接通过你自己的 Composio 项目授权。到 Composio 项目设置里复制 API key 填到这里。密钥只保存在本实例，保存后不再显示原文。每个人只用自己的 key。</p>
             </div>
-            <span id="composio-key-state" class="connector-status" data-state="loading">正在读取配置…</span>
+            <span id="composio-key-state" class="connector-status" data-state="loading" data-ui-text="settings.connectors.key_state_loading">正在读取配置…</span>
           </div>
           <form id="composio-key-form" class="composio-key-form" autocomplete="off">
             <label class="visually-hidden" for="composio-key-input">Composio API key</label>
-            <input id="composio-key-input" name="api_key" type="password" maxlength="512" placeholder="粘贴你的 Composio API key" autocomplete="off" spellcheck="false" disabled>
-            <button type="submit" id="composio-key-save" disabled>保存</button>
-            <button type="button" id="composio-key-remove" hidden>移除</button>
+            <input id="composio-key-input" name="api_key" type="password" maxlength="512" placeholder="粘贴你的 Composio API key" data-ui-placeholder="settings.connectors.key_placeholder" autocomplete="off" spellcheck="false" disabled>
+            <button type="submit" id="composio-key-save" disabled data-ui-text="settings.connectors.key_save">保存</button>
+            <button type="button" id="composio-key-remove" hidden data-ui-text="settings.connectors.key_remove">移除</button>
           </form>
           <p id="composio-key-message" class="composio-key-message" role="status" aria-live="polite"></p>
           <p id="composio-read-message" class="composio-key-message" role="status" aria-live="polite"></p>
-          <button type="button" id="composio-retry" class="secondary" hidden>重试读取状态</button>
+          <button type="button" id="composio-retry" class="secondary" hidden data-ui-text="settings.connectors.retry">重试读取状态</button>
         </section>
         <div class="connectors-overview">
           <p>
             <span id="connectors-catalog-count"></span>
             <span id="connectors-connected-count" role="status" hidden></span>
           </p>
-          <a id="connectors-key-jump" href="#composio-key-input" hidden>配置 Composio 密钥</a>
+          <a id="connectors-key-jump" href="#composio-key-input" hidden data-ui-text="settings.connectors.key_jump">配置 Composio 密钥</a>
         </div>
         <div class="connectors-toolbar">
-          <label class="visually-hidden" for="connector-search">搜索应用</label>
+          <label class="visually-hidden" for="connector-search" data-ui-text="settings.connectors.search_label">搜索应用</label>
           <div class="connector-search-field">
             <svg class="connector-search-icon" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false">
               <circle cx="6.5" cy="6.5" r="4.25" fill="none" stroke="currentColor" stroke-width="1.5"></circle>
               <path d="M9.75 9.75 L13.25 13.25" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"></path>
             </svg>
-            <input id="connector-search" type="search" placeholder="搜索应用…" maxlength="80" autocomplete="off">
+            <input id="connector-search" type="search" placeholder="搜索应用…" data-ui-placeholder="settings.connectors.search_placeholder" maxlength="80" autocomplete="off">
           </div>
-          <button type="button" id="add-mcp-server" aria-haspopup="dialog" aria-controls="mcp-dialog" aria-expanded="false">+ 添加 MCP 服务器</button>
+          <button type="button" id="add-mcp-server" aria-haspopup="dialog" aria-controls="mcp-dialog" aria-expanded="false" data-ui-text="settings.connectors.add_mcp">+ 添加 MCP 服务器</button>
         </div>
-        <div id="connectors-filters" class="connectors-filters" role="group" aria-label="按分类筛选" hidden>
-          <button type="button" data-connector-group="all" aria-pressed="true">全部 <span></span></button>
-          <button type="button" data-connector-group="dev" aria-pressed="false">开发 <span></span></button>
-          <button type="button" data-connector-group="docs" aria-pressed="false">文档 <span></span></button>
-          <button type="button" data-connector-group="work" aria-pressed="false">办公 <span></span></button>
-          <button type="button" data-connector-group="commerce" aria-pressed="false">商业 <span></span></button>
-          <button type="button" data-connector-group="data" aria-pressed="false">数据 <span></span></button>
-          <button type="button" data-connector-group="design" aria-pressed="false">设计 <span></span></button>
-          <button type="button" data-connector-group="search" aria-pressed="false">搜索与地图 <span></span></button>
-          <button type="button" data-connector-group="mail" aria-pressed="false">邮件 <span></span></button>
+        <div id="connectors-filters" class="connectors-filters" role="group" aria-label="按分类筛选" data-ui-label="settings.connectors.filters_label" hidden>
+          <button type="button" data-connector-group="all" aria-pressed="true"><span data-ui-text="settings.connectors.group_all">全部</span> <span data-count></span></button>
+          <button type="button" data-connector-group="dev" aria-pressed="false"><span data-ui-text="settings.connectors.group_dev">开发</span> <span data-count></span></button>
+          <button type="button" data-connector-group="docs" aria-pressed="false"><span data-ui-text="settings.connectors.group_docs">文档</span> <span data-count></span></button>
+          <button type="button" data-connector-group="work" aria-pressed="false"><span data-ui-text="settings.connectors.group_work">办公</span> <span data-count></span></button>
+          <button type="button" data-connector-group="commerce" aria-pressed="false"><span data-ui-text="settings.connectors.group_commerce">商业</span> <span data-count></span></button>
+          <button type="button" data-connector-group="data" aria-pressed="false"><span data-ui-text="settings.connectors.group_data">数据</span> <span data-count></span></button>
+          <button type="button" data-connector-group="design" aria-pressed="false"><span data-ui-text="settings.connectors.group_design">设计</span> <span data-count></span></button>
+          <button type="button" data-connector-group="search" aria-pressed="false"><span data-ui-text="settings.connectors.group_search">搜索与地图</span> <span data-count></span></button>
+          <button type="button" data-connector-group="mail" aria-pressed="false"><span data-ui-text="settings.connectors.group_mail">邮件</span> <span data-count></span></button>
         </div>
         <ul id="connectors-catalog" class="connector-list">
           <li class="connector-row" data-connector-id="github" data-composio-toolkit="github" data-composio-managed="yes" data-category="dev">
@@ -1014,26 +1014,26 @@
             <button type="button" disabled data-ui-title="settings.connectors.unavailable_hint" data-ui-text="settings.connectors.connect" title="未接通：Composio 没有这个应用，暂时不能连接。">+ 连接</button>
           </li>
         </ul>
-        <p id="connectors-empty" class="settings-card settings-empty" role="status" hidden>没有匹配的应用。</p>
+        <p id="connectors-empty" class="settings-card settings-empty" role="status" hidden data-ui-text="settings.connectors.empty">没有匹配的应用。</p>
         <section class="composio-key-card" id="custom-mcp-card">
-          <h2>自定义 MCP 服务器 · 仅当前账号</h2>
-          <p>公开 HTTPS:443 Streamable HTTP；不支持本地命令、私网、重定向或 URL 查询参数。凭据仅加密保存在管理服务，不会交给 DS-Bot。自定义 MCP 的每次调用都需要在上方确认。</p>
+          <h2 data-ui-text="settings.connectors.mcp_title">自定义 MCP 服务器 · 仅当前账号</h2>
+          <p data-ui-text="settings.connectors.mcp_lead">公开 HTTPS:443 Streamable HTTP；不支持本地命令、私网、重定向或 URL 查询参数。凭据仅加密保存在管理服务，不会交给 DS-Bot。自定义 MCP 的每次调用都需要在上方确认。</p>
           <div id="custom-mcp-list" aria-live="polite"></div>
           <form id="custom-mcp-form" autocomplete="off">
-            <label>名称 <input name="name" required maxlength="60"></label>
-            <label>MCP HTTPS 地址 <input name="url" type="url" required maxlength="512" placeholder="https://mcp.example.com/mcp"></label>
-            <label>Bearer token（可空） <input name="bearer_token" type="password" maxlength="4096" autocomplete="new-password"></label>
-            <button type="submit">保存到我的 DS-Bot</button>
+            <label><span data-ui-text="settings.connectors.mcp_name">名称</span> <input name="name" required maxlength="60"></label>
+            <label><span data-ui-text="settings.connectors.mcp_url">MCP HTTPS 地址</span> <input name="url" type="url" required maxlength="512" placeholder="https://mcp.example.com/mcp"></label>
+            <label><span data-ui-text="settings.connectors.mcp_token">Bearer token（可空）</span> <input name="bearer_token" type="password" maxlength="4096" autocomplete="new-password"></label>
+            <button type="submit" data-ui-text="settings.connectors.mcp_save">保存到我的 DS-Bot</button>
           </form>
           <p id="custom-mcp-status" role="status"></p>
         </section>
-        <p class="note">自定义 MCP 工具会在下一条私人聊天中由你的 DS-Bot 原生 MCP 工具桥加载；断开连接会使尚未执行的授权失效。</p>
+        <p class="note" data-ui-text="settings.connectors.mcp_note">自定义 MCP 工具会在下一条私人聊天中由你的 DS-Bot 原生 MCP 工具桥加载；断开连接会使尚未执行的授权失效。</p>
         <div id="mcp-dialog" class="mcp-dialog" hidden role="dialog" aria-modal="true" aria-labelledby="mcp-dialog-title">
           <div class="mcp-dialog-card">
-            <h2 id="mcp-dialog-title">在智能体里添加自定义 MCP 服务器</h2>
-            <p>在本页「自定义 MCP 服务器」填写公开 HTTPS 地址和可选 Bearer token，保存后开始私人聊天。工具由你的 DS-Bot 加载，调用须在本页逐次批准。</p>
+            <h2 id="mcp-dialog-title" data-ui-text="settings.connectors.dialog_title">在智能体里添加自定义 MCP 服务器</h2>
+            <p data-ui-text="settings.connectors.dialog_lead">在本页「自定义 MCP 服务器」填写公开 HTTPS 地址和可选 Bearer token，保存后开始私人聊天。工具由你的 DS-Bot 加载，调用须在本页逐次批准。</p>
             <div class="mcp-dialog-actions">
-              <button type="button" id="mcp-dialog-ack">知道了</button>
+              <button type="button" id="mcp-dialog-ack" data-ui-text="settings.connectors.dialog_ack">知道了</button>
             </div>
           </div>
         </div>
