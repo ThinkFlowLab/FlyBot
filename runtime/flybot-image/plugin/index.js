@@ -129,8 +129,9 @@ export function apply(ctx, config = {}) {
     const nativeTurn = (botId, savedSessionId, text, requestId, options = {}) => bridge.exclusive(async () => {
       options.signal?.throwIfAborted()
       const predecessor = options.steer?.native
+      const maySteer = options.personalTeamScope?.setupPending !== true
       const live = predecessor?.botId === botId && predecessor.session.id === livePrivateChat(rt,botId,savedSessionId) &&
-        !options.personalTeamScope && predecessor.current()
+        maySteer && predecessor.current()
       if (!live) await options.steer?.take()?.cancel()
       const sessionId = live ? predecessor.session.id : await prepareMappedChat(botId, savedSessionId)
       options.signal?.throwIfAborted()
@@ -155,8 +156,7 @@ export function apply(ctx, config = {}) {
       bridge.requireModel(botId)
       const turn = () => runTurn(rt, ctx, botId, text, requestId, undefined, parts, {
         sessionId, onProgress: options.onProgress, onPhase: options.onPhase, signal: options.signal,
-        managedGroup: options.managedGroup, interactive: options.interactive, steer:options.steer,
-        maySteer:!options.personalTeamScope,
+        managedGroup: options.managedGroup, interactive: options.interactive, steer:options.steer, maySteer,
       })
       return options.personalTeamScope && rt.flybotWorkspaceTeam
         ? rt.flybotWorkspaceTeam.run({botId,sessionId,requestId,scope:options.personalTeamScope}, turn)
