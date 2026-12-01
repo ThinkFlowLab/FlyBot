@@ -110,6 +110,7 @@ class SettingsPage:
         '/shell/system-locale.mjs': ('shell', 'system-locale.mjs', 'text/javascript; charset=utf-8'),
         '/shell/system-locale-catalog.mjs': ('shell', 'system-locale-catalog.mjs', 'text/javascript; charset=utf-8'),
         '/shell/system-locale-chat.mjs': ('shell', 'system-locale-chat.mjs', 'text/javascript; charset=utf-8'),
+        '/shell/system-locale-pages.mjs': ('shell', 'system-locale-pages.mjs', 'text/javascript; charset=utf-8'),
         '/shell/markdown.mjs': ('shell', 'markdown.mjs', 'text/javascript; charset=utf-8'),
         '/shell/markdown-table.mjs': ('shell', 'markdown-table.mjs', 'text/javascript; charset=utf-8'),
         '/shell/rich-editor.mjs': ('shell', 'rich-editor.mjs', 'text/javascript; charset=utf-8'),
