@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>下载 · FlyBot</title>
+  <title data-ui-text="download.page_title">下载 · FlyBot</title>
   <link rel="icon" href="/shell/flybot-logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/shell/app.css">
   <script type="module" src="/shell/app.mjs"></script>
@@ -49,36 +49,36 @@
   <p id="status" role="status"></p>
   <main id="main">
   <section id="login-panel" hidden>
-    <h2>登录</h2>
+    <h2 data-ui-text="common.auth.sign_in">登录</h2>
     <form id="login-form" method="post" action="/v1/auth/login">
-      <label>用户名 <input type="text" id="username" name="username" required autocomplete="username" maxlength="64"></label>
-      <label>密码 <input id="password" name="password" type="password" required autocomplete="current-password" minlength="12" maxlength="256"></label>
-      <button type="submit">登录</button>
+      <label><span data-ui-text="common.auth.username">用户名</span> <input type="text" id="username" name="username" required autocomplete="username" maxlength="64"></label>
+      <label><span data-ui-text="common.auth.password">密码</span> <input id="password" name="password" type="password" required autocomplete="current-password" minlength="12" maxlength="256"></label>
+      <button type="submit" data-ui-text="common.auth.sign_in">登录</button>
     </form>
   </section>
   <section id="main-panel" hidden>
     <header class="page-top">
-      <h1>下载</h1>
-      <p class="note">通过浏览器使用 FlyBot，并按需添加到主屏幕。</p>
+      <h1 data-ui-text="download.heading">下载</h1>
+      <p class="note" data-ui-text="download.lead">通过浏览器使用 FlyBot，并按需添加到主屏幕。</p>
     </header>
     <p id="whoami"></p>
-    <p id="download-platform" class="note">当前平台：<span id="download-platform-value">未知平台</span>（按浏览器信息识别，不是服务端上报）。</p>
+    <p id="download-platform" class="note"><span data-ui-text="download.platform_label">当前平台：</span><span id="download-platform-value" data-ui-text="download.platform_unknown">未知平台</span><span data-ui-text="download.platform_note">（按浏览器信息识别，不是服务端上报）。</span></p>
     <section id="download-web">
-      <h2>网页版</h2>
-      <p>当前就是浏览器里的 FlyBot / FlyBot 管理面，没有单独的安装包。</p>
+      <h2 data-ui-text="download.web_heading">网页版</h2>
+      <p data-ui-text="download.web_body">当前就是浏览器里的 FlyBot / FlyBot 管理面，没有单独的安装包。</p>
     </section>
     <section id="download-runtime">
-      <h2>你的 DS-Bot</h2>
-      <p class="note">注册后平台会为你单独开一个 DS-Bot，对话、技能、自动化和连接器都在它上面运行，不需要下载或自己连接运行时。</p>
+      <h2 data-ui-text="download.runtime_heading">你的 DS-Bot</h2>
+      <p class="note" data-ui-text="download.runtime_body">注册后平台会为你单独开一个 DS-Bot，对话、技能、自动化和连接器都在它上面运行，不需要下载或自己连接运行时。</p>
     </section>
     <section id="download-unavailable">
-      <h2>尚未提供</h2>
-      <p class="note">未实现：没有 FlyBot 的 iOS、Android、macOS 或 Windows 官方客户端。</p>
+      <h2 data-ui-text="download.unavailable_heading">尚未提供</h2>
+      <p class="note" data-ui-text="download.unavailable_body">未实现：没有 FlyBot 的 iOS、Android、macOS 或 Windows 官方客户端。</p>
       <p>
-        <button type="button" disabled title="未实现：没有 FlyBot iOS 客户端">iOS</button>
-        <button type="button" disabled title="未实现：没有 FlyBot Android 客户端">Android</button>
-        <button type="button" disabled title="未实现：没有 FlyBot macOS 客户端">macOS</button>
-        <button type="button" disabled title="未实现：没有 FlyBot Windows 客户端">Windows</button>
+        <button type="button" disabled title="未实现：没有 FlyBot iOS 客户端" data-ui-title="download.ios_title">iOS</button>
+        <button type="button" disabled title="未实现：没有 FlyBot Android 客户端" data-ui-title="download.android_title">Android</button>
+        <button type="button" disabled title="未实现：没有 FlyBot macOS 客户端" data-ui-title="download.macos_title">macOS</button>
+        <button type="button" disabled title="未实现：没有 FlyBot Windows 客户端" data-ui-title="download.windows_title">Windows</button>
       </p>
     </section>
   </section>

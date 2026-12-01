@@ -54,7 +54,7 @@ class ProfileDownloadPageTests(unittest.TestCase):
         self.assertEqual(page['status'], 200)
         html = page['body'].decode()
         self.assertIn('id="download-runtime"', html)
-        self.assertIn('<h2>你的 DS-Bot</h2>', html)
+        self.assertIn('<h2 data-ui-text="download.runtime_heading">你的 DS-Bot</h2>', html)
         self.assertIn('注册后平台会为你单独开一个 DS-Bot', html)
         self.assertNotIn('href="/install/flybot.pyz"', html)
         self.assertEqual(self.client.call('GET', '/install/flybot.pyz')['status'], 404)

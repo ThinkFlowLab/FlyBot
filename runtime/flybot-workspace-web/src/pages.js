@@ -39,6 +39,11 @@ const PAGE_MANIFEST = '.chat-assets-v1.json'
 const PAGE_PACKAGE_PATH = /^\/chat\/assets\/([a-f0-9]{32})(\/[^?#]+)$/
 const PAGE_ENTRY_RESOURCE = /((?:src|href)=")(\/[a-z][a-z-]*\/[A-Za-z0-9._-]+\.(?:css|mjs|js))"/g
 const CHAT_STARTUP_ENTRY = '<script type="module" src="/chat/startup.mjs" async fetchpriority="high"></script>'
+// Pages whose index.html the runtime may render in the system language. chat
+// and settings carry their own dictionaries; contacts, guide and download
+// share the page dictionary below.
+const LOCALE_PAGES = new Set(['chat', 'settings', 'contacts', 'guide', 'download'])
+const PAGE_MESSAGE_PAGES = new Set(['contacts', 'guide', 'download'])
 
 function matchesValidator(request, etag) {
   return (request.headers.get('if-none-match')?.split(',') ?? []).some(value => {
@@ -164,7 +169,7 @@ function markShellAppearance(html, values) {
 }
 
 export function createPageHandler({ pagesDir, identity, getSystemLanguage, getShellSettings }) {
-  let root, localeModule, chatMessages, pagePackage, chatStartup
+  let root, localeModule, chatMessages, pagesDictionary, pagePackage, chatStartup
   const packageFor = pageRoot => pagePackage ??= loadPagePackage(pageRoot).catch(() => {
     pagePackage = undefined
     return null
@@ -231,7 +236,7 @@ export function createPageHandler({ pagesDir, identity, getSystemLanguage, getSh
           html = html.replace(CHAT_STARTUP_ENTRY, () => `<script type="module" async>${startup.source}</script>`)
           headers['content-security-policy'] = startup.policy
         }
-        if ((shell || getSystemLanguage) && indexPage && ['chat', 'settings'].includes(parts[0])) {
+        if ((shell || getSystemLanguage) && indexPage && LOCALE_PAGES.has(parts[0])) {
           localeModule ??= import(pathToFileURL(join(pageRoot, 'shell', 'system-locale.mjs')).href).catch(() => null)
           const renderer = await localeModule
           if (renderer) {
@@ -242,6 +247,11 @@ export function createPageHandler({ pagesDir, identity, getSystemLanguage, getSh
               chatMessages ??= import(pathToFileURL(join(pageRoot, 'shell', 'system-locale-chat.mjs')).href)
                 .then(module => module.CHAT_MESSAGES).catch(() => undefined)
               pageMessages = await chatMessages
+              if (!pageMessages) locale = 'zh-CN'
+            } else if (locale === 'en' && PAGE_MESSAGE_PAGES.has(parts[0])) {
+              pagesDictionary ??= import(pathToFileURL(join(pageRoot, 'shell', 'system-locale-pages.mjs')).href)
+                .then(module => module.PAGE_MESSAGES).catch(() => undefined)
+              pageMessages = await pagesDictionary
               if (!pageMessages) locale = 'zh-CN'
             }
             html = renderer.renderSystemLocale(html, locale, pageMessages)
