@@ -63,3 +63,73 @@ export function livePrivateChat(rt, botId, savedSessionId) {
   }
   return thread.sessionId
 }
+
+// DS-Bot's steer hook only cuts a turn of the Bot's foreground chat
+// (src/host/steer.js isActiveForeground: chatOf(botId) === sessionId). A FlyBot
+// private chat is not that chat, so the field is borrowed for the length of one
+// user steer. What was there before is kept next to it in the workspace record,
+// so a save that runs inside the window still writes a valid foreground and a
+// restart can put the host's own value back.
+const borrowedForegrounds = new Set()
+
+export function borrowForeground(rt, botId, sessionId) {
+  const bot = rt.botOf?.(botId)
+  if (!bot || typeof sessionId !== 'string' || !sessionId) return undefined
+  if (rt.chatOf(botId) === sessionId) return undefined
+  const hadOwn = Object.hasOwn(bot, 'sessionId')
+  const previous = hadOwn ? bot.sessionId : undefined
+  bot.flybotWorkspace ??= {}
+  const marker = {hadOwn, session: sessionId, ...(hadOwn ? {previous} : {})}
+  bot.flybotWorkspace.steerForeground = marker
+  bot.sessionId = sessionId
+  let restored = false
+  const release = () => {
+    if (restored) return
+    restored = true
+    borrowedForegrounds.delete(release)
+    if (rt.botOf?.(botId) !== bot) return
+    // The marker is ours whether or not the host moved the foreground on (its
+    // threads and task handoff do); only a value still holding our borrow is
+    // put back, so a newer host value is never overwritten.
+    if (bot.flybotWorkspace?.steerForeground === marker) delete bot.flybotWorkspace.steerForeground
+    if (rt.chatOf(botId) !== sessionId) return
+    if (hadOwn) bot.sessionId = previous
+    else delete bot.sessionId
+  }
+  borrowedForegrounds.add(release)
+  return release
+}
+
+export function releaseBorrowedForegrounds() {
+  for (const release of [...borrowedForegrounds]) {
+    try { release() } catch {}
+  }
+}
+
+// A borrow left behind by a crash is undone on start: only a chat this bridge
+// mapped, only while it is still the Bot's foreground, and only with the value
+// the record says was there, so a value the host wrote for itself stays.
+export function dropBorrowedForeground(rt) {
+  let dropped = false
+  for (const id of Object.keys(rt.state?.bots ?? {})) {
+    const bot = rt.botOf?.(id)
+    const marker = bot?.flybotWorkspace?.steerForeground
+    if (marker === undefined || marker === null || typeof marker !== 'object') continue
+    const sessionId = bot.sessionId
+    if (typeof sessionId !== 'string' || !sessionId) continue
+    // The marker names the chat it borrowed. A foreground that is something
+    // else is the host's own: only the marker goes, never the value.
+    if (marker.session !== sessionId) {
+      delete bot.flybotWorkspace.steerForeground
+      dropped = true
+      continue
+    }
+    if (!ownsPrivateChatPart(rt, id, sessionId)) continue
+    if (rt.chatOf(id) !== sessionId) continue
+    if (marker.hadOwn) bot.sessionId = marker.previous
+    else delete bot.sessionId
+    delete bot.flybotWorkspace.steerForeground
+    dropped = true
+  }
+  return dropped
+}
