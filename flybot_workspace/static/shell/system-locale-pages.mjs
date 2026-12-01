@@ -1,7 +1,8 @@
 // Dictionary for the pages that carry page-level slots but no chat dictionary:
-// contacts, guide and download. The shell catalogue (system-locale-catalog.mjs)
-// already covers the shared shell; these keys are page-prefixed and are loaded
-// only for the three pages listed in PAGE_MESSAGE_PAGES (pages.js).
+// contacts, guide, download and about. The shell catalogue
+// (system-locale-catalog.mjs) already covers the shared shell; these keys are
+// page-prefixed and are loaded only for the pages listed in PAGE_MESSAGE_PAGES
+// (pages.js).
 // zh values are the shipped markup text, en is the system-language rendering.
 export const PAGE_MESSAGES = Object.freeze({
   // Shared by more than one of the three pages.
@@ -65,4 +66,28 @@ export const PAGE_MESSAGES = Object.freeze({
   "download.android_title": ["未实现：没有 FlyBot Android 客户端", "Not implemented: no FlyBot client for Android"],
   "download.macos_title": ["未实现：没有 FlyBot macOS 客户端", "Not implemented: no FlyBot client for macOS"],
   "download.windows_title": ["未实现：没有 FlyBot Windows 客户端", "Not implemented: no FlyBot client for Windows"],
+
+  // /about
+  "about.page_title": ["关于 · FlyBot", "About · FlyBot"],
+  "about.heading": ["人与 AI 智能体的协作工作区", "A collaboration workspace for people and AI agents"],
+  "about.lead": ["在可自托管的工作区里，与智能体对话，和团队推进任务，把对话成果整理成可复用的作品。",
+    "In a workspace you can host yourself, talk with agents, move work forward with your team, and turn conversations into reusable artifacts."],
+  "about.demo": ["观看特性演示", "Watch the feature tour"],
+  "about.release_notes": ["查看版本说明", "Read the release notes"],
+  "about.features_heading": ["从对话到交付", "From conversation to delivery"],
+  "about.feature_agents": ["智能体与群聊", "Agents and group chats"],
+  "about.feature_agents_body": ["与个人智能体流式对话，或邀请同事和多个智能体加入同一会话。",
+    "Chat with your personal agent as it streams, or invite colleagues and several agents into the same conversation."],
+  "about.feature_artifacts": ["作品与记忆", "Artifacts and memory"],
+  "about.feature_artifacts_body": ["把对话成果保存为作品，按需分享，并用工作区记忆延续上下文。",
+    "Save conversation results as artifacts, share them when needed, and keep context going with workspace memory."],
+  "about.feature_automations": ["会议与自动化", "Meetings and automations"],
+  "about.feature_automations_body": ["整理会议笔记和行动项，创建定时任务，跟进重复性工作。",
+    "Capture meeting notes and action items, create scheduled tasks, and keep recurring work moving."],
+  "about.deploy_heading": ["独立运行，共享协作", "Runs on its own, collaborates together"],
+  "about.deploy_body": ["每个账号使用独立的 DS-Bot 容器，Bot Social 负责共享会话与协作。管理员可以集中配置默认模型接口，账号也可使用自己的配置。",
+    "Every account runs its own DS-Bot container, while Bot Social handles shared conversations and collaboration. Administrators can configure the default model endpoint centrally, and accounts can also use their own settings."],
+  "about.self_host": ["自托管指南", "Self-hosting guide"],
+  "about.source": ["源代码", "Source code"],
+  "about.issues": ["问题反馈", "Issue tracker"],
 });

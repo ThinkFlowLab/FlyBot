@@ -11,9 +11,9 @@ import {readForm} from '../flybot_workspace/static/settings/app.mjs';
 const pagesDir = fileURLToPath(new URL('../flybot_workspace/static/', import.meta.url));
 
 test('annotated English templates render before scripts with complete keys and escaped slots', () => {
-  for (const page of ['settings', 'chat', 'contacts', 'guide', 'download']) {
+  for (const page of ['settings', 'chat', 'contacts', 'guide', 'download', 'about']) {
     const source = readFileSync(new URL('../flybot_workspace/static/' + page + '/index.html', import.meta.url), 'utf8');
-    const messages = page === 'chat' ? CHAT_MESSAGES : ['contacts', 'guide', 'download'].includes(page) ? PAGE_MESSAGES : undefined;
+    const messages = page === 'chat' ? CHAT_MESSAGES : ['contacts', 'guide', 'download', 'about'].includes(page) ? PAGE_MESSAGES : undefined;
     for (const [, key] of source.matchAll(/data-ui-(?:text|title|label|placeholder|alt|option-group)="([^"]+)"/g)) {
       assert.ok(uiText('zh-CN', key, undefined, messages), key);
       assert.ok(uiText('en', key, undefined, messages), key);

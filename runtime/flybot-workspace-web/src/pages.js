@@ -40,10 +40,10 @@ const PAGE_PACKAGE_PATH = /^\/chat\/assets\/([a-f0-9]{32})(\/[^?#]+)$/
 const PAGE_ENTRY_RESOURCE = /((?:src|href)=")(\/[a-z][a-z-]*\/[A-Za-z0-9._-]+\.(?:css|mjs|js))"/g
 const CHAT_STARTUP_ENTRY = '<script type="module" src="/chat/startup.mjs" async fetchpriority="high"></script>'
 // Pages whose index.html the runtime may render in the system language. chat
-// and settings carry their own dictionaries; contacts, guide and download
-// share the page dictionary below.
-const LOCALE_PAGES = new Set(['chat', 'settings', 'contacts', 'guide', 'download'])
-const PAGE_MESSAGE_PAGES = new Set(['contacts', 'guide', 'download'])
+// and settings carry their own dictionaries; contacts, guide, download and
+// about share the page dictionary below.
+const LOCALE_PAGES = new Set(['chat', 'settings', 'contacts', 'guide', 'download', 'about'])
+const PAGE_MESSAGE_PAGES = new Set(['contacts', 'guide', 'download', 'about'])
 
 function matchesValidator(request, etag) {
   return (request.headers.get('if-none-match')?.split(',') ?? []).some(value => {
