@@ -12,6 +12,24 @@ import { request as httpsRequest } from 'node:https'
 import { STREAM_LIMIT, streamHttpTask, validateModelEndpoint } from './model-http-policy.mjs'
 import { loadModelApi, redact } from './model-api.js'
 
+// diag8: trace which await the isolated gateway never returns from. Probes must
+// never throw or await, so a hang is reported instead of being masked.
+const b1 = (stage, detail = '') => { try {
+  const at = Date.now()
+  if (globalThis.__b1Since === undefined) globalThis.__b1Since = at
+  globalThis.__b1Stage = stage
+  console.error(`B1 ${stage}${detail ? ': ' + detail : ''} elapsed=${at - globalThis.__b1Since}ms turn=${globalThis.__b1Turn ?? 'none'} at=${at}`)
+} catch {} }
+const b1watch = (tag, ticks = 5) => { try {
+  let left = ticks
+  const timer = setInterval(() => { try {
+    if (left-- <= 0) { clearInterval(timer); return }
+    console.error(`B1 wait: stage=${globalThis.__b1Stage ?? 'none'} elapsed=${Date.now() - (globalThis.__b1Since ?? Date.now())}ms turn=${globalThis.__b1Turn ?? 'none'} tag=${tag}`)
+  } catch {} }, 60_000)
+  timer.unref?.()
+  return timer
+} catch { return undefined } }
+
 export const MODEL_OVERRIDE = Symbol.for('flybot-workspace.model-api.override')
 export function userModelOverride(scope = globalThis) {
   const resolve = scope[MODEL_OVERRIDE]
@@ -282,6 +300,8 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
   const activeSessionId = () => admissionOnly ? livePrivateChat(rt, botId, sessionId) : sessionId
   const predecessor = steer?.native
   const useSteer = predecessor?.botId === botId && predecessor.session.id === sessionId && predecessor.current()
+  b1('prompt@enter', `bot=${botId} session=${sessionId} req=${requestId}`)
+  const b1timer = b1watch('runTurn')
   return new Promise((resolve, reject) => {
     const progress = turnProgress(onProgress)
     let observedTurn, observedSession, boundTurn, boundSession, attempt, lastAgent
@@ -289,6 +309,42 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
     let timer, admitted = false, partOffset = 0
     let revision = 0
     let phase = 'preparing'
+    // diag9: live snapshots relative to the ack. Two frames are needed - one while a
+    // driver would still be starting, one long after - so "never started" and
+    // "started and waiting" cannot be confused. Never throws, never awaited.
+    const b1snap = (tag) => { try {
+      const at = Date.now()
+      // Mirror host serviceOf(): cordis ctx.get(name) first, plain property second.
+      let agentsSvc
+      try { const found = ctx.get?.('agents'); agentsSvc = found !== undefined ? found : ctx.agents } catch { try { agentsSvc = ctx.agents } catch {} }
+      const ids = []
+      for (const id of [boundSession?.id, activeSessionId(), sessionId]) {
+        if (typeof id === 'string' && id !== '' && !ids.includes(id)) ids.push(id)
+      }
+      if (!ids.length) console.error(`B1 snap@${tag}: no session`)
+      for (const id of ids) {
+        try {
+          const agent = agentsSvc?.get?.(id)
+          let lastTurn = 'na'
+          try {
+            const boundary = agentsSvc?.turnBoundaryOf?.(agent?.session)
+            if (boundary?.lastTurn !== undefined) lastTurn = String(boundary.lastTurn)
+            else if (rt.live?.get?.(id)?.turn !== undefined) lastTurn = String(rt.live.get(id).turn)
+          } catch {}
+          console.error(`B1 snap@${tag}: session=${id} agent=${agent === undefined ? 'none' : 'yes'} status=${agent?.status ?? 'na'} phase=${agent?.phase?.kind ?? phase} nextTurn=${agent?.inbox?.nextTurn?.length ?? 'na'} nextStep=${agent?.inbox?.nextStep?.length ?? 'na'} lastTurn=${lastTurn} bound=${boundTurn ?? 'none'} settled=${settled} elapsed=${at - (globalThis.__b1Since ?? at)}ms turn=${globalThis.__b1Turn ?? 'none'} at=${at}`)
+        } catch (error) {
+          console.error(`B1 snap@${tag}: session=${id} probe-error=${String(error?.message ?? error)}`)
+        }
+      }
+    } catch {} }
+    const b1snapTimers = []
+    const b1schedule = () => { try {
+      for (const delay of [2000, 45000]) {
+        const handle = setTimeout(() => { try { b1snap(`ack+${delay / 1000}s`) } catch {} }, delay)
+        handle.unref?.()
+        b1snapTimers.push(handle)
+      }
+    } catch {} }
     function emitPhase(next) {
       if (next === phase || typeof onPhase !== 'function') return
       phase = next
@@ -300,7 +356,10 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
     const finish = (error, value) => {
       if (settled) return
       settled = true
+      b1('prompt@finish', error ? `error=${error?.code ?? error?.name ?? 'error'}` : 'ok')
+      clearInterval(b1timer)
       clearTimeout(timer)
+      for (const handle of b1snapTimers) { try { clearTimeout(handle) } catch {} }
       progress?.dispose()
       signal?.removeEventListener('abort', cancelNative)
       releaseBinding()
@@ -335,6 +394,7 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
     }
     function completeTurn(session, event) {
       const reason = event.data?.reason
+      b1('prompt@complete', `reason=${JSON.stringify(reason ?? null)} parts=${parts.length} turn=${event.data?.turnId ?? event.turnId ?? 'none'}`)
       if ((reason?.kind !== 'completed' || !parts.length) && resuming(session.id)) {
         resetTurn(true)
         if (signal?.aborted) cancelQueued()
@@ -516,6 +576,7 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
             : useSteer && session === predecessor.session ? rt.live?.get(session.id)?.turn : undefined
           if (useSteer && steer.native === predecessor) steer.take()
           if (admissionOnly && boundTurn !== undefined) {
+            b1('prompt@admitted', `turn=${boundTurn}`)
             admitted = true
             armWatchdog()
             binding = {sessionId:session.id, turn:boundTurn, requestId}
@@ -547,6 +608,48 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
         }
         if (event.type === 'turn/end') completeTurn(session,event)
       }))
+      // diag9: capped, unfiltered turn/step/error view for the bound session. The
+      // filtered listener above cannot tell a filtered event from a missing one.
+      let b1eventLeft = 40
+      const b1listen = (name, callback) => { try { listeners.push(ctx.on(name, callback)) } catch {} }
+      b1listen('session/event', (session, event) => {
+        try {
+          if (settled || !event || typeof event.type !== 'string' || b1eventLeft <= 0) return
+          const id = session?.id
+          const target = boundSession?.id ?? activeSessionId() ?? sessionId
+          if (!id || id !== target) return
+          const type = event.type
+          if (type.includes('delta')) return
+          if (!(type.startsWith('turn/') || type.startsWith('step/') || type.includes('error'))) return
+          b1eventLeft--
+          console.error(`B1 event: session=${id} type=${type} turn=${event.data?.turn ?? 'none'} step=${event.data?.step ?? 'none'} seq=${event.seq ?? 'none'} bound=${boundTurn ?? 'none'} elapsed=${Date.now() - (globalThis.__b1Since ?? Date.now())}ms at=${Date.now()}`)
+        } catch {}
+      })
+      // diag9: the driver swallows its own failure (kick() has an empty catch), so a
+      // driver-side throw is only observable here.
+      // diag10: the throw site is what names the bad shape, so the first frames are
+      // printed too. The stack read is guarded on its own - a throwing getter must
+      // not cost us the line.
+      const b1frames = (error) => { try {
+        const raw = typeof error?.stack === 'string' ? error.stack : ''
+        if (!raw) return 'none'
+        const picked = []
+        for (const line of raw.split('\n')) {
+          const text = line.trim()
+          if (!text.startsWith('at ')) continue
+          picked.push(text.slice(0, 200))
+          if (picked.length >= 10) break
+        }
+        return picked.length ? picked.join(' <- ') : 'none'
+      } catch { return 'none' } }
+      b1listen('agent/error', (...args) => {
+        try {
+          const payload = args.length > 1 ? args[args.length - 1] : args[0]
+          const agent = payload?.agent ?? args[0]?.agent
+          const error = payload?.error ?? payload
+          console.error(`B1 error: session=${agent?.session?.id ?? agent?.id ?? 'none'} turn=${payload?.turn ?? 'none'} step=${payload?.step ?? 'none'} msg=${String(error?.message ?? error).slice(0, 300)} code=${error?.code ?? 'none'} stack=${b1frames(error)} elapsed=${Date.now() - (globalThis.__b1Since ?? Date.now())}ms at=${Date.now()}`)
+        } catch {}
+      })
       if (progress || typeof onPhase === 'function') {
         listeners.push(ctx.on('agent/assistant-stream', ({ agent, frame }) => {
           if (settled || !boundSession || boundTurn === undefined || agent?.id !== boundSession.id || agent?.session !== boundSession
@@ -594,8 +697,11 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
         ? ctx.sessionController.prompt({sessionId,content,requestId,mode:'steer'},
           signal ? AbortSignal.any([signal,timeout]) : timeout)
         : rt.sendUser({sessionId,content,requestId})
+      b1('prompt@submit', `steer=${useSteer} session=${sessionId}`)
       Promise.resolve(submit)
         .then(() => {
+          b1('prompt@ack', `settled=${settled} admitted=${admitted} bound=${boundTurn ?? 'none'}`)
+          b1schedule()
           // Acknowledgment alone does not prove that the input started.
           if (admissionOnly && !settled) {
             admitted = true
