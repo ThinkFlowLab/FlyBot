@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>功能指引 · FlyBot</title>
+  <title data-ui-text="guide.page_title">功能指引 · FlyBot</title>
   <link rel="icon" href="/shell/flybot-logo.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/shell/app.css">
   <link rel="stylesheet" href="/guide/app.css">
@@ -50,11 +50,11 @@
   <p id="status" role="status"></p>
   <main id="main">
   <section id="login-panel" hidden>
-    <h2>登录</h2>
+    <h2 data-ui-text="common.auth.sign_in">登录</h2>
     <form id="login-form" method="post" action="/v1/auth/login">
-      <label>用户名 <input type="text" id="username" name="username" required autocomplete="username" maxlength="64"></label>
-      <label>密码 <input id="password" name="password" type="password" required autocomplete="current-password" minlength="12" maxlength="256"></label>
-      <button type="submit">登录</button>
+      <label><span data-ui-text="common.auth.username">用户名</span> <input type="text" id="username" name="username" required autocomplete="username" maxlength="64"></label>
+      <label><span data-ui-text="common.auth.password">密码</span> <input id="password" name="password" type="password" required autocomplete="current-password" minlength="12" maxlength="256"></label>
+      <button type="submit" data-ui-text="common.auth.sign_in">登录</button>
     </form>
   </section>
   <section id="main-panel" hidden>
@@ -62,40 +62,40 @@
     <header class="guide-top">
       <h1>
         <span class="guide-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M6 3.5h9.5A2.5 2.5 0 0 1 18 6v14.2l-6-2.3-6 2.3V6A2.5 2.5 0 0 1 8.5 3.5H6zm3 3v10.1l3-1.1 3 1.1V6.5H9z"/></svg></span>
-        功能指引
+        <span data-ui-text="guide.heading">功能指引</span>
       </h1>
     </header>
     <div class="guide-toolbar">
       <label class="guide-search-label" for="guide-search">
-        <span class="visually-hidden">搜索功能指引</span>
-        <input id="guide-search" type="search" aria-label="搜索功能指引" placeholder="搜索功能，例如：添加成员" autocomplete="off" maxlength="120">
+        <span class="visually-hidden" data-ui-text="guide.search_label">搜索功能指引</span>
+        <input id="guide-search" type="search" aria-label="搜索功能指引" data-ui-label="guide.search_label" placeholder="搜索功能，例如：添加成员" data-ui-placeholder="guide.search_placeholder" autocomplete="off" maxlength="120">
       </label>
-      <div class="guide-view-toggle" role="group" aria-label="列表或图谱">
-        <button type="button" id="view-list" aria-pressed="true" title="列表视图">列表</button>
-        <button type="button" id="view-graph" disabled title="图谱视图暂不可用">图谱</button>
+      <div class="guide-view-toggle" role="group" aria-label="列表或图谱" data-ui-label="guide.view_toggle">
+        <button type="button" id="view-list" aria-pressed="true" title="列表视图" data-ui-title="guide.view_list_title" data-ui-text="guide.view_list">列表</button>
+        <button type="button" id="view-graph" disabled title="图谱视图暂不可用" data-ui-title="guide.view_graph_title" data-ui-text="guide.view_graph">图谱</button>
       </div>
     </div>
-    <p class="note guide-note">查看功能入口和使用说明。</p>
+    <p class="note guide-note" data-ui-text="guide.note">查看功能入口和使用说明。</p>
     <div class="guide-body">
-      <nav id="guide-categories" class="guide-categories" aria-label="功能分类"></nav>
+      <nav id="guide-categories" class="guide-categories" aria-label="功能分类" data-ui-label="guide.categories"></nav>
       <div class="guide-results">
         <p id="guide-count" class="guide-count"></p>
         <div id="guide-list"></div>
-        <p id="guide-empty" class="note" hidden>没有匹配的指引。</p>
+        <p id="guide-empty" class="note" hidden data-ui-text="guide.empty">没有匹配的指引。</p>
       </div>
     </div>
     <div id="guide-dialog" class="guide-dialog" hidden role="dialog" aria-modal="true" aria-labelledby="guide-dialog-title">
       <div class="guide-dialog-card">
         <header class="guide-dialog-head">
           <h2 id="guide-dialog-title"></h2>
-          <button type="button" id="guide-dialog-close" aria-label="关闭">×</button>
+          <button type="button" id="guide-dialog-close" aria-label="关闭" data-ui-label="common.close">×</button>
         </header>
         <p id="guide-dialog-body"></p>
         <div class="guide-dialog-path-wrap">
-          <p class="guide-dialog-path-label">操作路径</p>
+          <p class="guide-dialog-path-label" data-ui-text="guide.path_label">操作路径</p>
           <p id="guide-dialog-path"></p>
         </div>
-        <a id="guide-dialog-action" class="guide-dialog-action">去这里</a>
+        <a id="guide-dialog-action" class="guide-dialog-action" data-ui-text="guide.action">去这里</a>
       </div>
     </div>
   </section>

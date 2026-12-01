@@ -4,15 +4,16 @@ import test from 'node:test';
 import {fileURLToPath} from 'node:url';
 import {applySystemLocale, renderSystemLocale, systemLocale, uiText} from '../flybot_workspace/static/shell/system-locale.mjs';
 import {CHAT_MESSAGES} from '../flybot_workspace/static/shell/system-locale-chat.mjs';
+import {PAGE_MESSAGES} from '../flybot_workspace/static/shell/system-locale-pages.mjs';
 import {createPageHandler} from '../runtime/flybot-workspace-web/src/pages.js';
 import {readForm} from '../flybot_workspace/static/settings/app.mjs';
 
 const pagesDir = fileURLToPath(new URL('../flybot_workspace/static/', import.meta.url));
 
 test('annotated English templates render before scripts with complete keys and escaped slots', () => {
-  for (const page of ['settings', 'chat']) {
+  for (const page of ['settings', 'chat', 'contacts', 'guide', 'download']) {
     const source = readFileSync(new URL('../flybot_workspace/static/' + page + '/index.html', import.meta.url), 'utf8');
-    const messages = page === 'chat' ? CHAT_MESSAGES : undefined;
+    const messages = page === 'chat' ? CHAT_MESSAGES : ['contacts', 'guide', 'download'].includes(page) ? PAGE_MESSAGES : undefined;
     for (const [, key] of source.matchAll(/data-ui-(?:text|title|label|placeholder|alt|option-group)="([^"]+)"/g)) {
       assert.ok(uiText('zh-CN', key, undefined, messages), key);
       assert.ok(uiText('en', key, undefined, messages), key);
@@ -23,8 +24,10 @@ test('annotated English templates render before scripts with complete keys and e
       assert.match(english, />AI &amp; agent settings</);
       assert.match(english, />System language</);
       assert.match(english, /label="Interface translation unavailable"/);
-    } else {
+    } else if (page === 'chat') {
       assert.match(english, /id="chat-send"[^>]*aria-label="Send"/);
+    } else {
+      assert.doesNotMatch(english, /[\u4e00-\u9fff]/);
     }
     assert.equal(renderSystemLocale(source, 'ja'), source);
   }
