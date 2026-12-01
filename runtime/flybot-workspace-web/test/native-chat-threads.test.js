@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { createBridge, MODEL_OVERRIDE, prepareNativeChat, runTurn, startBridge } from '../../flybot-image/ds-bot-bridge.mjs'
-import { addPrivateChat, livePrivateChat, PrivateSteer } from '../lib/native-chat.js'
+import {
+  addPrivateChat, borrowForeground, dropBorrowedForeground, livePrivateChat, PrivateSteer,
+  releaseBorrowedForegrounds,
+} from '../lib/native-chat.js'
 import { adoptThread } from '../features/agents/history.js'
 
 function fixture() {
@@ -427,4 +430,161 @@ test('a stopped interactive reply settles if native cancellation produces no ter
   t.mock.timers.tick(30_000)
   await stopped
   assert.equal(events.eventNames().length, 0)
+})
+
+// A steer borrows the Bot's foreground for the length of one turn, because the
+// host's steer hook only cuts a turn of that chat. What was there before is
+// recorded next to the marker, so a save inside the window still writes a valid
+// foreground and a restart can put the host's own value back.
+function borrowFixture(bot) {
+  const state = {bots:{bot}, rooms:{}}
+  const rt = {
+    state,
+    botOf: () => bot,
+    chatOf: () => (typeof bot.sessionId === 'string' && bot.sessionId) || bot.id,
+    chatOwners: new Map(),
+    pastOwners: new Map(),
+  }
+  addPrivateChat(rt, bot, {sessionId: 'private-head', segments: []})
+  return {rt, state}
+}
+
+test('a steer borrow moves the foreground and gives back only what it took', () => {
+  {
+    const bot = {id: 'bot', name: 'Bot', segments: []}
+    const {rt, state} = borrowFixture(bot)
+    assert.equal(rt.chatOf(), 'bot')
+    assert.equal(Object.hasOwn(bot, 'sessionId'), false)
+    const release = borrowForeground(rt, 'bot', 'private-head')
+    assert.equal(rt.chatOf(), 'private-head', 'the steer gate sees the private chat')
+    const mid = JSON.parse(JSON.stringify(state)).bots.bot
+    assert.equal(mid.sessionId, 'private-head', 'a save inside the window keeps a real foreground')
+    assert.deepEqual(mid.flybotWorkspace.steerForeground, {hadOwn: false, session: 'private-head'})
+    release()
+    assert.equal(rt.chatOf(), 'bot')
+    assert.equal(Object.hasOwn(bot, 'sessionId'), false, 'an absent field stays absent')
+    assert.equal(bot.flybotWorkspace.steerForeground, undefined, 'the marker is gone')
+    release()
+    assert.equal(rt.chatOf(), 'bot')
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', sessionId: 'own-chat', segments: []}
+    const {rt, state} = borrowFixture(bot)
+    const release = borrowForeground(rt, 'bot', 'private-head')
+    assert.equal(rt.chatOf(), 'private-head')
+    assert.deepEqual(JSON.parse(JSON.stringify(state)).bots.bot.flybotWorkspace.steerForeground,
+      {hadOwn: true, session: 'private-head', previous: 'own-chat'})
+    release()
+    assert.equal(bot.sessionId, 'own-chat')
+    assert.equal(Object.getOwnPropertyDescriptor(bot, 'sessionId').enumerable, true)
+    assert.equal(bot.flybotWorkspace.steerForeground, undefined)
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', segments: []}
+    const {rt} = borrowFixture(bot)
+    const release = borrowForeground(rt, 'bot', 'private-head')
+    bot.sessionId = 'host-new'
+    release()
+    assert.equal(bot.sessionId, 'host-new', 'a newer host value is never overwritten')
+    assert.equal(bot.flybotWorkspace.steerForeground, undefined)
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', sessionId: 'private-head', segments: []}
+    const {rt} = borrowFixture(bot)
+    assert.equal(borrowForeground(rt, 'bot', 'private-head'), undefined)
+    assert.equal(bot.flybotWorkspace.steerForeground, undefined)
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', segments: []}
+    const {rt} = borrowFixture(bot)
+    borrowForeground(rt, 'bot', 'private-head')
+    assert.equal(rt.chatOf(), 'private-head')
+    releaseBorrowedForegrounds()
+    assert.equal(rt.chatOf(), 'bot')
+    releaseBorrowedForegrounds()
+  }
+})
+
+// A crash inside the window leaves the marker on disk. On start the Bot record
+// is the only ownership evidence there is: rt.chatOwners is filled by
+// addPrivateChat when a chat is opened, so it is still empty here.
+function bootFixture(bot) {
+  const state = {bots:{bot}, rooms:{}}
+  const rt = {
+    state,
+    botOf: () => bot,
+    chatOf: () => (typeof bot.sessionId === 'string' && bot.sessionId) || bot.id,
+    chatOwners: new Map(),
+    pastOwners: new Map(),
+  }
+  return {rt}
+}
+
+test('a borrow left by a crash is undone on start from the Bot record', () => {
+  {
+    const bot = {id: 'bot', name: 'Bot', sessionId: 'private-head', openParts: [{sessionId: 'private-head', segments: []}],
+      flybotWorkspace: {steerForeground: {hadOwn: false, session: 'private-head'}}}
+    const {rt} = bootFixture(bot)
+    assert.equal(dropBorrowedForeground(rt), true)
+    assert.equal(bot.sessionId, undefined)
+    assert.equal(bot.flybotWorkspace.steerForeground, undefined)
+    assert.equal(rt.chatOwners.size, 0, 'the heal does not create ownership entries')
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', sessionId: 'private-head', segments: [{sessionId: 'private-head', segments: []}],
+      flybotWorkspace: {steerForeground: {hadOwn: true, session: 'private-head', previous: 'own-chat'}}}
+    const {rt} = bootFixture(bot)
+    assert.equal(dropBorrowedForeground(rt), true)
+    assert.equal(bot.sessionId, 'own-chat')
+    assert.equal(bot.flybotWorkspace.steerForeground, undefined)
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', openParts: [{sessionId: 'private-head', segments: []}],
+      flybotWorkspace: {steerForeground: {hadOwn: false, session: 'private-head'}}}
+    const {rt} = bootFixture(bot)
+    assert.equal(dropBorrowedForeground(rt), true)
+    assert.equal(bot.sessionId, undefined)
+    assert.equal(bot.flybotWorkspace.steerForeground, undefined)
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', sessionId: 'host-thread', openParts: [{sessionId: 'private-head', segments: []}],
+      flybotWorkspace: {steerForeground: {hadOwn: false, session: 'host-thread'}}}
+    const {rt} = bootFixture(bot)
+    assert.equal(dropBorrowedForeground(rt), false)
+    assert.equal(bot.sessionId, 'host-thread')
+    assert.deepEqual(bot.flybotWorkspace.steerForeground, {hadOwn: false, session: 'host-thread'})
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', segments: []}
+    const {rt, state} = borrowFixture(bot)
+    bot.flybotWorkspace = {steerForeground: {hadOwn: false, session: 'private-head'}}
+    bot.sessionId = 'private-head'
+    assert.equal(dropBorrowedForeground(rt), true)
+    assert.equal(bot.sessionId, undefined)
+    assert.equal(bot.flybotWorkspace.steerForeground, undefined)
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', segments: []}
+    const {rt} = borrowFixture(bot)
+    bot.flybotWorkspace = {steerForeground: {hadOwn: false, session: 'some-host-chat'}}
+    bot.sessionId = 'some-host-chat'
+    assert.equal(dropBorrowedForeground(rt), false)
+    assert.equal(bot.sessionId, 'some-host-chat')
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', segments: []}
+    const {rt} = borrowFixture(bot)
+    bot.flybotWorkspace = {steerForeground: {hadOwn: false, session: 'private-head'}}
+    bot.sessionId = 'host-new'
+    assert.equal(dropBorrowedForeground(rt), true)
+    assert.equal(bot.sessionId, 'host-new')
+    assert.equal(bot.flybotWorkspace.steerForeground, undefined)
+  }
+  {
+    const bot = {id: 'bot', name: 'Bot', segments: []}
+    const {rt} = borrowFixture(bot)
+    bot.sessionId = 'private-head'
+    assert.equal(dropBorrowedForeground(rt), false)
+    assert.equal(bot.sessionId, 'private-head')
+  }
 })
