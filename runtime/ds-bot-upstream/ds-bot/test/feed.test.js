@@ -51,8 +51,8 @@ function start({ pages = {}, services = {}, team = TEAM } = {}) {
   return { ctx, call, stop, routes }
 }
 
-// Reads Server-Sent Events off a response, one `{ event, data }` per call.
-function reader(response) {
+// Reads Server-Sent Events off a response, one `{ event, data, id? }` per call.
+function reader(response, { withId = false } = {}) {
   const source = response.body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
@@ -64,7 +64,10 @@ function reader(response) {
         buffer = buffer.slice(end + 2)
         if (block.startsWith(':')) continue
         const field = name => block.split('\n').find(line => line.startsWith(`${name}: `))?.slice(name.length + 2)
-        return { event: field('event'), data: JSON.parse(field('data')) }
+        const id = field('id')
+        return withId
+          ? { id, event: field('event'), data: JSON.parse(field('data')) }
+          : { event: field('event'), data: JSON.parse(field('data')) }
       }
       const { value, done } = await source.read()
       if (done) return undefined
@@ -73,16 +76,132 @@ function reader(response) {
   }
 }
 
-test('state and live feed keep question and view routing metadata private', async (t) => {
+test('HTTP feed connections expire within the update deadline and reconnect with hello', async (t) => {
+  const { call, stop, routes } = start()
+  t.after(stop)
+  await call('state')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const connect = () => routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed'))
+  const next = reader(await connect())
+  assert.equal((await next()).event, 'hello')
+  let closed = false
+  const end = next().then(value => { closed = true; return value })
+  t.mock.timers.tick(5_999)
+  await Promise.resolve()
+  assert.equal(closed, false)
+  t.mock.timers.tick(1)
+  assert.equal(await end, undefined)
+  const reconnected = reader(await connect())
+  assert.equal((await reconnected()).event, 'hello')
+  t.mock.timers.tick(6_000)
+  assert.equal(await reconnected(), undefined)
+})
+
+test('an already disconnected HTTP feed closes without waiting for its lifetime', async (t) => {
+  const { stop, routes } = start()
+  t.after(stop)
+  const abort = new AbortController()
+  abort.abort()
+  const next = reader(await routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed', { signal: abort.signal })))
+  assert.equal((await next()).event, 'hello')
+  assert.equal(await next(), undefined)
+})
+
+for (const scenario of ['chunk', 'start', 'end']) {
+  test(`HTTP feed replays in-flight replies after a ${scenario} in the reconnect gap`, async (t) => {
+    const { ctx, call, stop, routes } = start()
+    t.after(stop)
+    await call('state')
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const connect = async () => reader(await routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed')))
+    const onStream = ctx.listeners.get('agent/assistant-stream').at(-1)
+    const emit = frame => onStream({ agent: { id: 'm1c' }, frame: { attemptId: 'gap', ...frame } })
+    const first = await connect()
+    assert.equal((await first()).event, 'hello')
+    if (scenario !== 'start') {
+      emit({ type: 'start', turn: 8 })
+      assert.equal((await first()).data.phase, 'start')
+      emit({ type: 'chunk', chunk: { type: 'text-delta', text: 'Before' } })
+      assert.equal((await first()).data.text, 'Before')
+    }
+    t.mock.timers.tick(6_000)
+    assert.equal(await first(), undefined)
+    if (scenario === 'start') emit({ type: 'start', turn: 8 })
+    emit({ type: 'chunk', chunk: { type: 'text-delta', text: 'Gap' } })
+    if (scenario === 'end') emit({ type: 'end', outcome: { kind: 'abandoned' } })
+    const next = await connect()
+    assert.equal((await next()).event, 'hello')
+    if (scenario !== 'end') {
+      const target = { botId: 'm1', sessionId: 'm1c', attemptId: 'gap' }
+      assert.deepEqual(await next(), { event: 'stream', data: { ...target, phase: 'start' } })
+      assert.deepEqual(await next(), { event: 'stream', data: { ...target, text: scenario === 'chunk' ? 'BeforeGap' : 'Gap' } })
+    }
+    t.mock.timers.tick(6_000)
+    assert.equal(await next(), undefined)
+  })
+}
+
+for (const outcome of [{ kind: 'committed', eventType: 'assistant/message', seq: 101 }, { kind: 'committed', eventType: 'assistant/attempt', seq: 101 }, { kind: 'abandoned' }]) {
+  test(`streaming survives HTTP feed rotation and cleans up ${outcome.eventType ?? outcome.kind} attempts`, async (t) => {
+    const { ctx, call, stop, routes } = start()
+    t.after(stop)
+    await call('state')
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const connect = async () => reader(await routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed')))
+    const onStream = ctx.listeners.get('agent/assistant-stream').at(-1)
+    const emit = frame => onStream({ agent: { id: 'm1c' }, frame: { attemptId: 'rotating', ...frame } })
+    const target = { botId: 'm1', sessionId: 'm1c', attemptId: 'rotating' }
+    const first = await connect()
+    assert.equal((await first()).event, 'hello')
+    emit({ type: 'start', turn: 8 })
+    assert.deepEqual(await first(), { event: 'stream', data: { ...target, phase: 'start' } })
+    emit({ type: 'chunk', chunk: { type: 'text-delta', text: 'Before' } })
+    assert.deepEqual(await first(), { event: 'stream', data: { ...target, text: 'Before' } })
+    t.mock.timers.tick(6_000)
+    assert.equal(await first(), undefined)
+    const second = await connect()
+    assert.equal((await second()).event, 'hello')
+    assert.deepEqual(await second(), { event: 'stream', data: { ...target, phase: 'start' } })
+    assert.deepEqual(await second(), { event: 'stream', data: { ...target, text: 'Before' } })
+    emit({ type: 'chunk', chunk: { type: 'text-delta', text: 'After' } })
+    assert.deepEqual(await second(), { event: 'stream', data: { ...target, text: 'After' } })
+    emit({ type: 'end', outcome })
+    assert.deepEqual(await second(), { event: 'stream', data: { ...target, phase: 'end' } })
+    emit({ type: 'chunk', chunk: { type: 'text-delta', text: 'Late' } })
+    emit({ type: 'end', outcome })
+    // A terminal frame without any connected client must also release its attempt.
+    emit({ type: 'start', turn: 9 })
+    assert.equal((await second()).data.phase, 'start')
+    t.mock.timers.tick(6_000)
+    assert.equal(await second(), undefined)
+    emit({ type: 'end', outcome })
+    const third = await connect()
+    assert.equal((await third()).event, 'hello')
+    emit({ type: 'chunk', chunk: { type: 'text-delta', text: 'Late again' } })
+    t.mock.timers.tick(6_000)
+    assert.equal(await third(), undefined)
+  })
+}
+
+test('state and live feed keep question, view, roomReport and imReplyOrigin routing metadata private', async (t) => {
   const imOrigin = { connId: 'private-connection', chatKey: 'private-chat', binding: 'room:r1' }
   const question = { id: 'q1', question: 'Which?', options: [{ label: 'A' }] }
   const view = { id: 'v1', title: 'Proceed?', view: { type: 'confirm', id: 'go' } }
-  const { call, stop, routes } = start({ team: { ...TEAM, questions: { m1c: { ...question, imOrigin } }, views: { b2: { ...view, imOrigin } } } })
+  const { call, stop, routes } = start({
+    team: {
+      ...TEAM,
+      questions: { m1c: { ...question, imOrigin } },
+      views: { b2: { ...view, imOrigin } },
+      roomReports: { rep1: { id: 'rep1', roomId: 'r1', botId: 'm1', name: 'Main', status: 'tracking', fromSeq: 1, passed: [], failed: [], at: 1, imOrigin } },
+      imReplyOrigins: { ex1: { ...imOrigin, at: Date.now() } },
+    },
+  })
   t.after(stop)
   const state = await call('state')
   assert.deepEqual(state.value.questions.m1c, question)
   assert.deepEqual(state.value.views.b2, view)
   assert.ok(!JSON.stringify(state).includes('imOrigin'))
+  assert.ok(!JSON.stringify(state).includes('private-connection'))
   const abort = new AbortController()
   t.after(() => abort.abort())
   const response = await routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed', { signal: abort.signal }))
@@ -90,6 +209,7 @@ test('state and live feed keep question and view routing metadata private', asyn
   const hello = await next()
   assert.equal(hello.event, 'hello')
   assert.ok(!JSON.stringify(hello).includes('imOrigin'))
+  assert.ok(!JSON.stringify(hello).includes('private-connection'))
   const changed = await call('set-prefs', { motion: 'lively' })
   assert.ok(!JSON.stringify(changed).includes('imOrigin'))
   const revision = await next()
@@ -120,7 +240,7 @@ test('the live feed tells a window about saves, new chat entries and the reply b
   onEvent({ id: 'm1' }, userMessage('old', 1))
   onEvent({ id: 'm1c' }, botMessage('hidden', 61, 7))
 
-  const [onStream] = ctx.listeners.get('agent/assistant-stream')
+  const onStream = ctx.listeners.get('agent/assistant-stream').at(-1)
   const agent = { id: 'm1c' }
   onStream({ agent, frame: { type: 'start', attemptId: 'a7', turn: 7 } })
   onStream({ agent, frame: { type: 'chunk', attemptId: 'a7', chunk: { type: 'text-delta', text: 'hidden' } } })
@@ -320,4 +440,250 @@ test('without DSH\'s session projections the run-stats endpoint has nothing to s
   t.after(stop)
   await call('state')
   assert.deepEqual(await call('run-stats', { botId: 'm1' }), { ok: true, value: null })
+})
+
+test('HTTP feed clean rotation resumes with resumed: true and zero duplicate events, and replays gap events in order', async (t) => {
+  const { ctx, call, stop, routes } = start()
+  t.after(stop)
+  await call('state')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const connect = (query = '', headers = {}) => routes['/api/bot/feed'].fetch(new Request(`http://localhost/api/bot/feed${query}`, { headers }))
+
+  // Initial connect without cursor reports resumed: false and boot-scoped SSE id `<boot>:<seq>`.
+  const first = reader(await connect(), { withId: true })
+  const hello1 = await first()
+  assert.equal(hello1.event, 'hello')
+  assert.equal(hello1.data.resumed, false)
+  assert.equal(Number.isSafeInteger(hello1.data.feedSeq), true)
+  const boot = hello1.data.boot
+  assert.equal(typeof boot, 'string')
+  assert.equal(hello1.id, `${boot}:${hello1.data.feedSeq}`)
+
+  // Rotate cleanly while idle: reconnect with ?after=&boot= returns resumed: true and replays nothing.
+  t.mock.timers.tick(6_000)
+  assert.equal(await first(), undefined)
+  const second = reader(await connect(`?after=${hello1.data.feedSeq}&boot=${encodeURIComponent(boot)}`), { withId: true })
+  const hello2 = await second()
+  assert.equal(hello2.event, 'hello')
+  assert.equal(hello2.data.resumed, true)
+  assert.equal(hello2.data.feedSeq, hello1.data.feedSeq)
+  assert.equal(hello2.id, `${boot}:${hello1.data.feedSeq}`)
+
+  // Emit a live event while connected, then rotate and emit two events during the reconnect gap.
+  const onEvent = ctx.listeners.get('session/event').at(-2)
+  onEvent({ id: 'm1c' }, userMessage('before-gap', 60))
+  const msg1 = await second()
+  assert.equal(msg1.event, 'message')
+  const seq1 = hello1.data.feedSeq + 1
+  assert.equal(msg1.id, `${boot}:${seq1}`)
+
+  t.mock.timers.tick(6_000)
+  assert.equal(await second(), undefined)
+
+  // Events occurring during the rotation gap must be retained and replayed on resume.
+  await call('set-prefs', { motion: 'lively' })
+  onEvent({ id: 'm1c' }, userMessage('during-gap', 61))
+
+  // Reconnect using boot-scoped Last-Event-ID header (without query params) also resumes cleanly.
+  const third = reader(await connect('', { 'Last-Event-ID': `${boot}:${seq1}` }), { withId: true })
+  const hello3 = await third()
+  assert.equal(hello3.event, 'hello')
+  assert.equal(hello3.data.resumed, true)
+  assert.equal(hello3.data.feedSeq, seq1)
+  const missed1 = await third()
+  const missed2 = await third()
+  assert.equal(missed1.event, 'revision')
+  assert.equal(missed1.id, `${boot}:${seq1 + 1}`)
+  assert.equal(missed2.event, 'message')
+  assert.equal(missed2.data.item.text, 'during-gap')
+  assert.equal(missed2.id, `${boot}:${seq1 + 2}`)
+  t.mock.timers.tick(6_000)
+  assert.equal(await third(), undefined)
+})
+
+test('HTTP feed rejects boot-less or old-boot cursors after host restart (resumed: false)', async (t) => {
+  // Host 1 starts and emits a boot-scoped id.
+  const host1 = start()
+  t.after(host1.stop)
+  await host1.call('state')
+  const first = reader(await host1.routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed')), { withId: true })
+  const hello1 = await first()
+  assert.equal(hello1.event, 'hello')
+  const oldBoot = hello1.data.boot
+  const oldSeq = hello1.data.feedSeq
+  assert.equal(hello1.id, `${oldBoot}:${oldSeq}`)
+
+  // Host 2 simulates a restart (new boot, feedSeq = 0).
+  const host2 = start()
+  t.after(host2.stop)
+  await host2.call('state')
+  const connect2 = (query = '', headers = {}) => host2.routes['/api/bot/feed'].fetch(new Request(`http://localhost/api/bot/feed${query}`, { headers }))
+
+  // Bare numeric Last-Event-ID: 0 (no boot) must NOT resume across restart.
+  const bareHeader = reader(await connect2('', { 'Last-Event-ID': String(oldSeq) }), { withId: true })
+  const bareHello = await bareHeader()
+  assert.equal(bareHello.event, 'hello')
+  assert.equal(bareHello.data.resumed, false, 'boot-less Last-Event-ID must never return resumed: true')
+
+  // Bare ?after=0 without boot query param must NOT resume.
+  const bareQuery = reader(await connect2(`?after=${oldSeq}`), { withId: true })
+  const bareQueryHello = await bareQuery()
+  assert.equal(bareQueryHello.event, 'hello')
+  assert.equal(bareQueryHello.data.resumed, false, 'boot-less ?after= must never return resumed: true')
+
+  // Old boot Last-Event-ID from Host 1 must NOT resume on Host 2.
+  const staleBoot = reader(await connect2('', { 'Last-Event-ID': `${oldBoot}:${oldSeq}` }), { withId: true })
+  const staleHello = await staleBoot()
+  assert.equal(staleHello.event, 'hello')
+  assert.equal(staleHello.data.resumed, false, 'previous host boot id must never return resumed: true')
+  assert.notEqual(staleHello.data.boot, oldBoot)
+})
+
+test('HTTP feed delivers full 512-event replay with concurrent live events without slow-consumer eviction', async (t) => {
+  const { ctx, call, stop, routes } = start()
+  t.after(stop)
+  await call('state')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const connect = (query = '', headers = {}) => routes['/api/bot/feed'].fetch(new Request(`http://localhost/api/bot/feed${query}`, { headers }))
+
+  const first = reader(await connect(), { withId: true })
+  const hello1 = await first()
+  const boot = hello1.data.boot
+  const startSeq = hello1.data.feedSeq
+  t.mock.timers.tick(6_000)
+  assert.equal(await first(), undefined)
+
+  // Fill the replay ring to its full 512-event capacity during the rotation gap.
+  const onEvent = ctx.listeners.get('session/event').at(-2)
+  for (let i = 1; i <= 512; i += 1) {
+    onEvent({ id: 'm1c' }, userMessage(`replay-${i}`, 100 + i))
+  }
+
+  // Reconnect with full 512-event replay pending, and publish 5 concurrent live events BEFORE the reader pulls.
+  const res = await connect(`?after=${startSeq}&boot=${encodeURIComponent(boot)}`)
+  for (let i = 1; i <= 5; i += 1) {
+    onEvent({ id: 'm1c' }, userMessage(`live-${i}`, 700 + i))
+  }
+
+  const next = reader(res, { withId: true })
+  const resumedHello = await next()
+  assert.equal(resumedHello.event, 'hello')
+  assert.equal(resumedHello.data.resumed, true)
+  assert.equal(resumedHello.data.feedSeq, startSeq)
+
+  // Drain all 512 replayed events + 5 concurrent live events in strict FIFO order without premature disconnect.
+  for (let i = 1; i <= 512; i += 1) {
+    const ev = await next()
+    assert.ok(ev, `replay event ${i} must not be dropped by slow-consumer eviction`)
+    assert.equal(ev.event, 'message')
+    assert.equal(ev.data.item.text, `replay-${i}`)
+    assert.equal(ev.id, `${boot}:${startSeq + i}`)
+  }
+  for (let i = 1; i <= 5; i += 1) {
+    const ev = await next()
+    assert.ok(ev, `concurrent live event ${i} must arrive in order after full replay`)
+    assert.equal(ev.event, 'message')
+    assert.equal(ev.data.item.text, `live-${i}`)
+    assert.equal(ev.id, `${boot}:${startSeq + 512 + i}`)
+  }
+  t.mock.timers.tick(6_000)
+  assert.equal(await next(), undefined)
+})
+
+test('HTTP feed invalidates resume after 30s local disconnect outage even with zero intervening events', async (t) => {
+  const { call, stop, routes } = start()
+  t.after(stop)
+  await call('state')
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+  const connect = (query = '', headers = {}) => routes['/api/bot/feed'].fetch(new Request(`http://localhost/api/bot/feed${query}`, { headers }))
+
+  const first = reader(await connect(), { withId: true })
+  const hello1 = await first()
+  const boot = hello1.data.boot
+  const seq = hello1.data.feedSeq
+  t.mock.timers.tick(6_000)
+  assert.equal(await first(), undefined)
+
+  // Stay disconnected for > 30s (past orphan workspace watch grace window) with zero events.
+  t.mock.timers.tick(35_000)
+  const afterOutage = reader(await connect(`?after=${seq}&boot=${encodeURIComponent(boot)}`), { withId: true })
+  const helloAfter = await afterOutage()
+  assert.equal(helloAfter.event, 'hello')
+  assert.equal(helloAfter.data.resumed, false, 'outage beyond 30s must return resumed: false so watches and state refresh')
+  t.mock.timers.tick(6_000)
+})
+
+test('HTTP feed reports resumed: false on sequence gap, future cursor, or mismatched boot', async (t) => {
+  const { ctx, call, stop, routes } = start()
+  t.after(stop)
+  await call('state')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const connect = (query = '', headers = {}) => routes['/api/bot/feed'].fetch(new Request(`http://localhost/api/bot/feed${query}`, { headers }))
+
+  const first = reader(await connect(), { withId: true })
+  const hello1 = await first()
+  const boot = hello1.data.boot
+  const startSeq = hello1.data.feedSeq
+
+  // Mismatched boot (e.g. after host restart) must never report resumed: true.
+  const wrongBoot = reader(await connect(`?after=${startSeq}&boot=different-boot`), { withId: true })
+  const wrongBootHello = await wrongBoot()
+  assert.equal(wrongBootHello.event, 'hello')
+  assert.equal(wrongBootHello.data.resumed, false)
+
+  // Future cursor (after > current feedSeq) must report resumed: false.
+  const future = reader(await connect(`?after=${startSeq + 999}&boot=${encodeURIComponent(boot)}`), { withId: true })
+  const futureHello = await future()
+  assert.equal(futureHello.event, 'hello')
+  assert.equal(futureHello.data.resumed, false)
+
+  // Overflow the replay ring (> 512 events) so startSeq is evicted -> resumed: false.
+  const onEvent = ctx.listeners.get('session/event').at(-2)
+  for (let i = 0; i < 600; i += 1) onEvent({ id: 'm1c' }, userMessage(`ev-${i}`, 100 + i))
+
+  const gapped = reader(await connect(`?after=${startSeq}&boot=${encodeURIComponent(boot)}`), { withId: true })
+  const gappedHello = await gapped()
+  assert.equal(gappedHello.event, 'hello')
+  assert.equal(gappedHello.data.resumed, false)
+  assert.equal(gappedHello.data.feedSeq >= startSeq + 600, true)
+  t.mock.timers.tick(6_000)
+})
+
+test('HTTP feed stamps per-seq block ordinal on multi-block messages including identical text blocks', async (t) => {
+  const { ctx, call, stop, routes } = start()
+  t.after(stop)
+  await call('state')
+  const abort = new AbortController()
+  t.after(() => abort.abort())
+  const response = await routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed', { signal: abort.signal }))
+  const next = reader(response)
+  assert.equal((await next()).event, 'hello')
+
+  const onEvent = ctx.listeners.get('session/event').at(-2)
+  onEvent({ id: 'm1c' }, {
+    type: 'assistant/message',
+    seq: 42,
+    time: 1200,
+    data: {
+      turn: 3,
+      message: {
+        content: [
+          { type: 'text', text: 'Ready' },
+          { type: 'tool-call', id: 'c1' },
+          { type: 'text', text: 'Set' },
+          { type: 'text', text: 'Ready' },
+        ],
+      },
+    },
+  })
+
+  const frames = [await next(), await next(), await next()]
+  assert.deepEqual(
+    frames.map(f => [f.event, f.data.item.kind, f.data.item.seq, f.data.item.block, f.data.item.text]),
+    [
+      ['message', 'bot', 42, 0, 'Ready'],
+      ['message', 'bot', 42, 1, 'Set'],
+      ['message', 'bot', 42, 2, 'Ready'],
+    ],
+  )
 })

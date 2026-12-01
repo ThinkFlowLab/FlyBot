@@ -1,0 +1,6 @@
+{
+  "note": "Pinned upstream tests that cannot run from the vendored tree. Keep this list short, versioned and justified: scripts/upstream-test-selection.mjs fails when an entry here no longer exists, and when a test that is not listed reaches a file runtime/ds-bot-upstream.pin.json does not vendor.",
+  "exclude": {
+    "test/ci-workflows.test.js": "reads the upstream repository root (.github/workflows/*.yml, CHANGELOG.md, mobile/src/), none of which is vendored and none of which belongs to the Bot runtime; it checks upstream's own release pipeline"
+  }
+}

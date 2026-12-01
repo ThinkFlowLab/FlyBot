@@ -6,7 +6,7 @@ Currently imported **needed sets** (public commits only; not whole repositories 
 
 - FlyBot `@e26895e737b1218875aafa1f74ab1d3464f287d2` → `runtime/flybot/` (Apache-2.0 + NOTICE). First import excludes `plugins/project`, `plugins/timeline`, `plugins/tree`, `plugins/workflow`, unpatched `ds-bot/` + `patches/`, official Dockerfile/compose, process automation, and unverified brand/demo images.
 - Bot Social `@8706824f53f6cce8212470bc6b442f7271cccd3e` → `services/bot-social/` (MIT). First import excludes `docs/assets/` brand/screenshot files, the marketing `docs/index.html`, upstream workflows, and `scripts/install.sh` (clones the full upstream repo).
-- Upstream DS-Bot v0.3.10 `@d104d9ca18d69a35460f14e15dff4d553181433a` → `runtime/ds-bot-upstream/` (unmodified Apache-2.0 copy; LICENSE and NOTICE retained). Do not edit that tree; FlyBot changes live outside it.
+- Upstream DS-Bot v0.4.3 `@5a9dc8d3dc9e2dc22679a97e7028476ace62640c` → `runtime/ds-bot-upstream/` (unmodified Apache-2.0 copy; LICENSE and NOTICE retained). Do not edit that tree; FlyBot changes live outside it.
 
 Provenance manifests and the offline verifier live in [docs/upstream](upstream/MIGRATION.md) and `scripts/verify-upstream-migration.py`. Upstream git history, credentials, caches, and `node_modules` are not imported. `Birfy/flybot-control-plane` must not be copied.
 

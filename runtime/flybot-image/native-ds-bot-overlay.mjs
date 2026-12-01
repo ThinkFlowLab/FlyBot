@@ -9,73 +9,73 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const sourceDir = fileURLToPath(new URL('../ds-bot-upstream/ds-bot/', import.meta.url))
 const patch = fileURLToPath(new URL('./native-ds-bot.patch', import.meta.url))
 const files = {
-  'src/host/connectors/index.js': [
-    '1b5da94a41a8bb5f849e7f54eaab23f9da3aaa1ee27111e1c33f79f5ef9a2b24',
-    '687519fce1fe28d6932e244d1970d044c143e3f68529982508f593076a9d7390',
-  ],
-  'src/host/tools.js': [
-    'a5c743b7c75c96498775808f029a5f15c7e08dbe6eaf33089d29b3c2a9ffb382',
-    '716fbaad4fb55a72ac3e52435de4fc66ee0dd50db23aa04145d7b3e3125b4d03',
-  ],
-  'src/host/roster.js': [
-    '20461d2d4aeae6ca373e3431a5802317d1130468e1940d22032189134429f984',
-    '31c4ec4f68067b79ef2d4fc967e254e15b5854cbc1928eed831c725030dd77aa',
-  ],
-  'src/host/prompt.js': [
-    'b15fd1dd8b046589533540b45388e6573e84fdf51bb09aa48a97e694c1e83c21',
-    '21d63cfed3a498fbb47661ee2d7b09dd947b7bd27a2e8ffc1e6b77587f08a2c5',
-  ],
   'client.js': [
-    '98713d86c6cbf85adab1d0a2d303140778d9ed85fb2220abdadfab377a5f539f',
-    '8e97d8e25cc1e04ec36f8b7449dc644e1d2d31ec5d6a8fe4071df35701806308',
+    '68f921462e83b86cba63d5fa3b8a762f576a089776991ce08ad7a1f808f31c8e',
+    '6049d5c62477163b50c5c64620080091768d4c1ddac745082fa82cfa62fbfa50',
   ],
   'src/client/at-menu.js': [
     'a0feee8fdb684324e7160f422c7930ec4ae032ef214d5d4651a7f6ede3c82124',
     'c140f61764159ffc74cd7a17f613b390411342d6cbd1f7cb692bf597f335ebe1',
   ],
   'src/client/group-settings.js': [
-    '4f4aa19f4972f734c6fe8d71553a6c17386d9418bd84e56106ed4e48b9b7fdca',
-    'fc8f1eb6ce8e3c7ad7f394acf4ebd9f03eb2d52bed4a6124ec5df455e08813cd',
+    'a1232c5dbf1a55e8cecc6cff69030ece57723b9c68fa3be5bf74eefa5e7e4bf6',
+    '1101751ceab354570805868838634283fa02af5e36fcc78510586f4288d99058',
   ],
-  'src/client/i18n.js': [
-    '6b9e5157267f10cf8cdb554a770c3672ae5dcfef722d4a3730c65ea8a18ab83c',
-    'd5f4aefd4f6d957772cdb20b506dda63863607cb68718cab5225ed97e044d937',
+  'src/client/locales/zh.js': [
+    'af579a0a98def9607e351cd192697d0aa107310bc57372b59b7c273bb5f1aa29',
+    '21fb15494050d16015574e0865a9a36225ff3ab67a728bfbba92d4889cbc59f3',
   ],
   'src/client/new-chat.js': [
-    '3f98f6db4cf84f6a9ad9aaef9228a6332970e0ce5bfa1533cda100faf570bf06',
-    '2e6d3e0a338060187d3192de46d93174fe66178f7c017188f5ed406055d1744c',
+    '41079183e634a9577994f6224ebbecfb51260b0563da4a225128f353e5ddbee6',
+    '5044a4961f16d7f1cc6143b9e41ed29b182038187718f9b762d14be279dfc20f',
   ],
-  'src/client/team-actions.js': [
-    '90f2dd67f80cea35d08c0a8553891b03e44cab5929130d364bbff87c9a1389dd',
-    '34f13ac9fd88cec1dc7cdf198ae6c8ba0016535a320260b4e8e125f7d03aa23f',
-  ],
-  'src/host/groups.js': [
-    '06c261868b55ee7cdc53dc3b98759779c1d0e5cd60ad6f39beeca24458e7a91c',
-    '70dd905156686d55ba233643364c27cbeb0e9cbad24540757b76cb144de3fb04',
-  ],
-  'src/host/capabilities.js': [
-    '656fcc0b0fb7fd597dfd0f62bd49522d92becd4ed1c77dd53ba016f045614c89',
-    '321be0845446f49d8e0a8a2c6fc6acc95e178042b33a5c37e93aa7f2e6c079ca',
-  ],
-  'src/host/channel.js': [
-    '34b2a23af48a7c90984cca4050d3187816a9873fd513005cfb4663a6b8a33cb8',
-    'c0a55a31890b8fbf7d6b003a65ec4b02b62a16d8c7ce70f591472c454771559e',
+  'src/client/team-core/actions.js': [
+    'b43c21963f071578e0ece00ae1550d70b040132551109d9eb414dfa9d36e1ec7',
+    'bea7fb0ee48e2596a253f8981f754e210f4d2e1a5176e7403c4982eaa3e99de4',
   ],
   'src/host/bot-tasks.js': [
-    '07701ae804298f68aa54f6fb8d69c7b98b4b99afd059d81d107d320bdc593e7e',
-    '14699f0e118a262125719294af57913e9f1e19a6ac16c454eb517abbe426bb62',
+    'e33e1cbde1523590c119624358f6912f3ea5e9b24bb26c2454e88dbae3b2b407',
+    'c88fcf3e869007e5feafaeedd40daa0bad64d653d1a6419e1648b6fd40fcb106',
+  ],
+  'src/host/capabilities.js': [
+    '059b665e25ee19f2ff48bc7d073376a72172a9d639846760b9406311db1fb480',
+    '6b13e4e6523284f68243fab4816f168adb198a2007661ea89517a859bf8d6da4',
+  ],
+  'src/host/channel.js': [
+    '0c06ce9c49e4c7816a7cea8f68385baeb90d74c5e9d9c776b596769efa60a680',
+    '379d9f809d550d64b2aa9fe8c3a7eb851c77002859de706f8ce5cb65b31057bd',
   ],
   'src/host/parts.js': [
-    'd0c762e46a00d053220eda242efaf503d24e15dbcff65ea6ac39c42f3d5234a6',
-    'ff76cb2c1d32fd7e0f8109014b1122b4746ac9888ea6efc2bdf135eb7c97f9ec',
+    '1dce61688ae66ab495be277d235510ad0fc543993e97f964a76e877c2580d78c',
+    '95d9da416b79ddf5f0c01ecd45edeabf250d4ea3698a1555114b66fe0b8968bc',
   ],
   'src/host/store.js': [
-    '6494f21fe71c208d246d56947680fdcbe55b77546c12bdf1da240854e0d5a504',
-    'f8f9577be60330c904b446ec7491c03ac542b97ed6fb11f52d424d2b05c03d79',
+    'c06fa5dbbd0da64ddae7b5cf26b028f6fa442ffb7829ead941671041721edbcf',
+    'ae4d75634fe96472ae111903b438cac7dca3c2ea67a2356bdd6f4b66a8ce1086',
   ],
   'src/host/threads.js': [
-    'e93710eacf98a2e86c74bd768f55590f1ac9af98748e4dc74148e5bc5b6e90e0',
-    '478a5ce3ae57d30c3e7af48c05c719ba7c9d3b779edac3f5723db84a9f156e35',
+    'eed00a8b47a9d6a44a57354b4710b0a6621bc9088a379edc8e77859575c4c741',
+    '104b9bf970d16467fecbb4f3c25d0c2f4e4bc6208cb20439697c24522a4ba697',
+  ],
+  'src/host/groups.js': [
+    '87699fb2b4f21f6bcca7ccd10ffaea7f6f672236034dfbc4d294b36e9f982d96',
+    '38f6e5905f5a45905f83f9e4f21984ae9b2dab87d831ab157fa820ddab8c9998',
+  ],
+  'src/host/tools.js': [
+    'f49dfec1bf2bbd563222b323ac8fc6a939fd169073df3bbbbe9a4fd9cc5736f3',
+    'd6d75ca0fd6f85d783b2c674ffe8613403f46c9a31b5504920509c86d11c38d8',
+  ],
+  'src/host/roster.js': [
+    '4fa6481af0c5c93587e7f6f837679c427afa560d6a8bffa06eb5b13bb72255ab',
+    '3f41c582b540917018e6df7a4d69bf80ee697fe9fd6ac25eaad1b5a25cc5e548',
+  ],
+  'src/host/prompt.js': [
+    'e5337052b15925d90ca031ad823d0bd296bd30a4e6915c98a285a1bb589e1a39',
+    '4243cd66d747d5288c5dbb2246a11f3137a90e18aa14d6301547f79e9d265051',
+  ],
+  'src/host/connectors/index.js': [
+    'add92ec0145f91e594e927771ef6870da31509a778e01837b61b5a6d38205eea',
+    'b80395d2b8b17416efe269e9927b4e8631523e1e3de6e7e970deb4398cface11',
   ],
 }
 

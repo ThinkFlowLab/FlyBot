@@ -46,7 +46,7 @@ function tileStatus(app) {
   return null
 }
 
-function AppTile({ app, actions, onOpen, showsSignIn, onSignIn }) {
+function AppTile({ app, actions, onOpen, showsSignIn, onSignIn, readOnly = false }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const fresh = useJustConnected(app.state)
@@ -57,6 +57,7 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn }) {
   // Connects in place when no form is needed; a browser sign-in gets its window
   // inside the click so it is not blocked.
   const connect = () => {
+    if (readOnly) return undefined
     const auth = app.auth ?? {}
     if (app.id === 'mail' || auth.kind === 'key' || (auth.kind === 'oauth' && auth.token && !auth.client?.id)) return onOpen()
     if (auth.kind === 'oauth') {
@@ -71,6 +72,7 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn }) {
   const status = error ? hostText(error) : tileStatus(app)
   const label = busy ? t('Connecting…') : ready ? t('Connected') : off ? t('Connect') : app.state === 'error' ? t('Try again') : app.state === 'needs-sign-in' ? t('Sign in again') : t('Open')
   const press = () => {
+    if (readOnly && (off || app.state === 'error')) return undefined
     if (off) return connect()
     if (app.state === 'error') return void run(actions.connectorRetry(app.id))
     return onOpen()
@@ -84,30 +86,30 @@ function AppTile({ app, actions, onOpen, showsSignIn, onSignIn }) {
       h('span', { className: 'bt-app-text' },
         h('span', { className: 'bt-app-name' }, app.name, app.custom ? h('span', { className: 'bt-tag' }, t('Added')) : null),
         status ? h('span', { className: 'bt-app-status' }, status) : null)),
-    signIn ? null : h('button', { type: 'button', className: ready ? 'bt-app-btn bt-app-btn-done' : 'bt-app-btn', disabled: busy, onClick: press },
+    signIn ? null : h('button', { type: 'button', className: ready ? 'bt-app-btn bt-app-btn-done' : 'bt-app-btn', disabled: busy || (readOnly && (off || app.state === 'error')), onClick: press },
       ready ? h(CheckIcon) : null, label),
     signIn ? h(SignInPanel, { connector: app, actions, run }) : null)
 }
 
 // An app can be listed in two sections. Only one tile draws the sign-in: the one
 // that was clicked, or after a reload the first one on the page.
-function Grid({ apps, actions, open, place = null, signInPlaces }) {
+function Grid({ apps, actions, open, place = null, signInPlaces, readOnly = false }) {
   const homePlace = app => (FEATURED.includes(app.id) ? 'featured' : app.category)
   return h('div', { className: 'bt-app-grid' }, apps.map(app => h(AppTile, {
-    key: app.id, app, actions,
+    key: app.id, app, actions, readOnly,
     onOpen: () => open(app.id),
     showsSignIn: place === null || place === (signInPlaces.current[app.id] ?? homePlace(app)),
     onSignIn: () => { signInPlaces.current[app.id] = place },
   })))
 }
 
-function Section({ title, apps, actions, open, onAll, place, signInPlaces, tour = null }) {
+function Section({ title, apps, actions, open, onAll, place, signInPlaces, readOnly = false, tour = null }) {
   if (apps.length === 0) return null
   return h('section', { className: 'bt-app-section', 'data-tour': tour || undefined },
     h('div', { className: 'bt-app-section-head' },
       h('h3', null, title),
       onAll && apps.length > PREVIEW ? h('button', { type: 'button', className: 'bt-app-all', onClick: onAll }, t('See all')) : null),
-    h(Grid, { apps: onAll ? apps.slice(0, PREVIEW) : apps, actions, open, place, signInPlaces }))
+    h(Grid, { apps: onAll ? apps.slice(0, PREVIEW) : apps, actions, open, place, signInPlaces, readOnly }))
 }
 
 function Subview({ title, onBack, children }) {
@@ -126,6 +128,7 @@ function ConnectedSummary({ apps, count, onClick }) {
 }
 
 export function ConnectorsPage({ roster, actions }) {
+  const readOnly = Boolean(roster?.readOnly)
   const [query, setQuery] = useState('')
   const [category, setCategory] = useState('')
   const [view, setView] = useState(null)
@@ -151,15 +154,15 @@ export function ConnectorsPage({ roster, actions }) {
   if (view?.app === 'mail') {
     return h(Subview, { title: t('Mailbox'), onBack: back }, banner,
       h('div', { className: 'bt-set-card bt-connectors-card' },
-        accounts.map(account => h(MailAccount, { key: account.id, account, actions, run })),
+        accounts.map(account => h(MailAccount, { key: account.id, account, actions, run, readOnly })),
         (mail.pending ?? []).map(p => h(MailPending, { key: p.address ?? 'google', pending: p })),
-        h(MailCatalogRow, { mail, actions }),
-        h(MailRules, { mail, bots: roster?.bots, actions, run })))
+        h(MailCatalogRow, { mail, actions, readOnly }),
+        h(MailRules, { mail, bots: roster?.bots, actions, run, readOnly })))
   }
   const shown = view?.app ? apps.find(app => app.id === view.app) : null
   if (shown) {
     return h(Subview, { title: shown.name, onBack: back },
-      h('div', { className: 'bt-set-card bt-connectors-card bt-app-detail' }, h(ConnectorRow, { connector: shown, actions })),
+      h('div', { className: 'bt-set-card bt-connectors-card bt-app-detail' }, h(ConnectorRow, { connector: shown, actions, readOnly })),
       shown.about ? h('p', { className: 'bt-app-about' }, t(shown.about)) : null)
   }
   if (view === 'connected') {
@@ -167,14 +170,14 @@ export function ConnectorsPage({ roster, actions }) {
     return h(Subview, { title: t('Connected'), onBack: back }, banner,
       h('div', { className: 'bt-set-card bt-connectors-card' },
         count === 0 ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No connectors connected'))) : null,
-        rows.map(app => h(ConnectorRow, { key: app.id, connector: app, actions })),
-        accounts.map(account => h(MailAccount, { key: account.id, account, actions, run })),
+        rows.map(app => h(ConnectorRow, { key: app.id, connector: app, actions, readOnly })),
+        accounts.map(account => h(MailAccount, { key: account.id, account, actions, run, readOnly })),
         (mail.pending ?? []).map(p => h(MailPending, { key: p.address ?? 'google', pending: p })),
-        h(MailRules, { mail, bots: roster?.bots, actions, run })))
+        h(MailRules, { mail, bots: roster?.bots, actions, run, readOnly })))
   }
   if (view === 'custom') {
     return h(Subview, { title: t('Other MCP server'), onBack: back }, banner,
-      h('div', { className: 'bt-set-card bt-connectors-card' }, h(AddMenu, { actions, run })))
+      h('div', { className: 'bt-set-card bt-connectors-card' }, h(AddMenu, { actions, run, initialKind: 'url', onCancel: back, readOnly })))
   }
 
   const inCategory = id => apps.filter(app => app.category === id)
@@ -184,16 +187,16 @@ export function ConnectorsPage({ roster, actions }) {
   if (searching || category !== '') {
     body = found.length === 0
       ? h('p', { className: 'bt-app-empty' }, t('Nothing matches'))
-      : h(Grid, { apps: found, actions, open, signInPlaces })
+      : h(Grid, { apps: found, actions, open, signInPlaces, readOnly })
   } else {
     const featured = FEATURED.map(id => apps.find(app => app.id === id)).filter(Boolean)
     body = [
-      h(Section, { key: 'featured', place: 'featured', signInPlaces, title: t('Recommended'), apps: featured, actions, open, tour: 'conn-grid' }),
-      ...CATEGORIES.map(([id, label]) => h(Section, { key: id, place: id, signInPlaces, title: t(label), apps: inCategory(id), actions, open, onAll: () => setCategory(id) })),
+      h(Section, { key: 'featured', place: 'featured', signInPlaces, readOnly, title: t('Recommended'), apps: featured, actions, open, tour: 'conn-grid' }),
+      ...CATEGORIES.map(([id, label]) => h(Section, { key: id, place: id, signInPlaces, readOnly, title: t(label), apps: inCategory(id), actions, open, onAll: () => setCategory(id) })),
       // An added server has no catalog category. Without its own section a new OAuth
       // entry, which stays off until its sign-in finishes, would be on neither the
       // default page nor Connected, leaving Connect and Remove reachable by search only.
-      h(Section, { key: 'custom', place: 'custom', signInPlaces, title: t('Other MCP server'), apps: inCategory('custom'), actions, open, onAll: () => setCategory('custom') }),
+      h(Section, { key: 'custom', place: 'custom', signInPlaces, readOnly, title: t('Other MCP server'), apps: inCategory('custom'), actions, open, onAll: () => setCategory('custom') }),
     ]
   }
   return h('div', { className: 'bt-apps' },
@@ -202,7 +205,7 @@ export function ConnectorsPage({ roster, actions }) {
       h('label', { className: 'bt-app-search' },
         h(SearchIcon),
         h('input', { type: 'search', 'aria-label': t('Search connectors'), placeholder: t('Search connectors'), value: query, onChange: e => setQuery(e.target.value) })),
-      h('button', { type: 'button', className: 'bt-app-pill', onClick: () => setView('custom') }, h(PlusIcon), t('Custom')),
+      h('button', { type: 'button', className: 'bt-app-pill', disabled: readOnly, onClick: () => { if (!readOnly) setView('custom') } }, h(PlusIcon), t('Custom')),
       h(ConnectedSummary, { apps: marks, count, onClick: () => setView('connected') })),
     h('div', { className: 'bt-app-chips', role: 'group', 'aria-label': t('Category') },
       [['', 'All'], ...CATEGORIES].map(([id, label]) => h('button', { key: id || 'all', type: 'button', 'aria-pressed': category === id, onClick: () => setCategory(id) }, t(label)))),
@@ -231,13 +234,14 @@ export const CONNECTORS_PAGE_CSS = `
 .bt-app-chips button:hover{background:var(--bt-active)}
 .bt-app-chips button[aria-pressed=true]{background:var(--bt-ink);color:var(--bt-main)}
 .bt-app-section{display:flex;flex-direction:column;gap:4px;margin-top:6px}
-.bt-app-section-head{display:flex;align-items:center;justify-content:space-between;min-height:24px}
+.bt-app-section-head{display:flex;align-items:center;justify-content:space-between;min-height:28px}
 .bt-app-section-head h3{margin:0;font-size:14px;line-height:20px;font-weight:600}
-.bt-app-all{border:0;background:none;padding:2px 4px;color:var(--bt-ink-3);font:inherit;font-size:12px;cursor:pointer}
-.bt-app-all:hover{color:var(--bt-ink)}
-.bt-app-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:28px;align-items:start}
+.bt-app-all{display:inline-flex;align-items:center;min-height:28px;border:0;border-radius:6px;background:none;padding:0 8px;margin-right:-8px;color:var(--bt-ink-3);font:inherit;font-size:12px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-app-all:hover{color:var(--bt-ink);background:var(--bt-hover)}
+.bt-app-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;align-items:start}
 @container (max-width:520px){.bt-app-grid{grid-template-columns:minmax(0,1fr)}}
-.bt-app{position:relative;display:flex;align-items:center;gap:10px;min-height:60px;border-radius:12px}
+.bt-app{position:relative;display:flex;align-items:center;gap:10px;min-height:60px;padding:10px 12px;border:.5px solid var(--bt-glass-rim);border-radius:12px;background:var(--bt-card);box-shadow:var(--bt-card-shadow);box-sizing:border-box;transition:border-color .14s ease,background-color .14s ease}
+.bt-app:hover{border-color:var(--bt-line-2);background:color-mix(in srgb,var(--bt-hover) 45%,var(--bt-card))}
 .bt-app-main{flex:1;min-width:0;display:flex;align-items:center;gap:12px;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .bt-app-icon{--bt-mark-ink:var(--bt-ink);flex:none;display:inline-flex;align-items:center;justify-content:center;border-radius:10px;background:var(--bt-card);box-shadow:inset 0 0 0 .5px var(--bt-line-2)}
 .bt-app-icon svg{width:22px;height:22px}

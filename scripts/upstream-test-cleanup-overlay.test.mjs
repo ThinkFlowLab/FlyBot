@@ -1,100 +1,89 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {spawnSync} from 'node:child_process';
 import {
- deliveryMarker,deliveryReplacements,deliveryTarget,marker,replacements,target,
+ deliveryMarker,deliveryRequired,deliveryTarget,marker,required,target,
  transformDeliveryFixture,transformRestartFixture,
 } from './upstream-test-cleanup-overlay.mjs';
 import {load} from './upstream-test-clock-loader.mjs';
 const original=readFileSync(new URL(target),'utf8');
-const patched=transformRestartFixture(original);
-function hooks(source,stop,remove){
- const begin=source.indexOf(marker),end=source.indexOf('\n})',begin)+3;
- const block=source.slice(begin,end),registered=[];
- const prefix=block.slice(block.indexOf('  const { call,'),block.indexOf('  const room ='));
- const late=block.includes('stopRestarted =')?'stopRestarted = () => again.stop({ keep: true })':'t.after(() => again.stop({ keep: true }))';
- // Execute the exact pinned/transformed cleanup registrations, not a reworded
- // imitation. Runtime behavior is represented by a deliberately pending stop.
- Function('start','t','rmSync','again',prefix+';'+late)(()=>({home:'synthetic-only',stop}),{after:fn=>registered.push(fn)},remove,{stop});
- return registered;
+const delivered=readFileSync(new URL(deliveryTarget),'utf8');
+
+function bodyOf(source,start){
+ const begin=source.indexOf(start);
+ assert.ok(begin>=0,'marker not found');
+ return source.slice(begin,source.indexOf('\n})',begin));
 }
-test('actual Node after hooks run in registration order, matching the red Node22 cleanup stack',()=>{
- const code=`import test from 'node:test';const order=[];await test('order',t=>{t.after(()=>order.push('remove'));t.after(()=>order.push('stop'));});console.log('TRACE '+order.join(','));`;
- const child=spawnSync(process.execPath,['--input-type=module','-e',code],{encoding:'utf8',timeout:3000});
- assert.equal(child.status,0,child.stderr);assert.match(child.stdout,/TRACE remove,stop/);
-});
-test('original exact fixture removes while restarted runtime is still live',async()=>{
- let stopped=false;
- const callbacks=hooks(original,async()=>{stopped=true},()=>{assert.equal(stopped,false);throw Error('synthetic ENOTEMPTY: writer still live')});
- assert.equal(callbacks.length,2);assert.throws(callbacks[0],/writer still live/);
- await callbacks[1]();assert.equal(stopped,true);
-});
-test('same awaited disposer must finish before any directory removal; stop/removal failures remain failures',async()=>{
- let release,removed=0,stopped=false;
- const callbacks=hooks(patched,async()=>{await new Promise(resolve=>{release=resolve});stopped=true},()=>{assert.equal(stopped,true);removed++});
- assert.equal(callbacks.length,1);const pending=callbacks[0]();assert.equal(typeof release,'function');assert.equal(removed,0);
- release();await pending;assert.equal(removed,1);
- const failed=hooks(patched,async()=>{throw Error('stop failed')},()=>assert.fail('must not remove while shutdown failed'));
- await assert.rejects(failed[0](),/stop failed/);
- const cleanupFailure=hooks(patched,async()=>{},()=>{throw Error('rm failed')});await assert.rejects(cleanupFailure[0](),/rm failed/);
-});
-test('overlay retains every assertion byte, reverses exactly, rejects drift and never touches other modules',async()=>{
- assert.deepEqual(patched.split('\n').filter(line=>line.includes('assert.')),original.split('\n').filter(line=>line.includes('assert.')));
- let restored=patched;for(const [before,after]of [...replacements].reverse())restored=restored.replace(after,before);assert.equal(restored,original);
- assert.throws(()=>transformRestartFixture(original+'\n'),/fixture changed/);
- assert.throws(()=>transformRestartFixture(original.replace('assert.equal(new Set(seqs).size, seqs.length)','assert.equal(true, true)')),/fixture changed/);
- assert.equal((await load(target,{},async()=>({format:'module',source:Buffer.from(original)}))).source,patched);
- const other={format:'module',source:'untouched'};assert.equal(await load('file:///production.js',{},async()=>other),other);
+
+test('the pinned fixtures already drain each runtime before removing its home, so the overlay is an identity check',()=>{
+ assert.equal(transformRestartFixture(original),original);
+ assert.equal(transformDeliveryFixture(delivered),delivered);
+ const rounds=bodyOf(original,marker);
+ for(const snippet of required)assert.ok(rounds.includes(snippet),'rounds cleanup wiring missing');
+ const dedup=bodyOf(delivered,deliveryMarker);
+ for(const snippet of deliveryRequired)assert.ok(dedup.includes(snippet),'dedup cleanup wiring missing');
 });
 
-
-async function deliveryHooks(source, stop, remove) {
- const start = source.indexOf('  const home =', source.indexOf(deliveryMarker));
- const end = source.indexOf('  const agent =', start);
- const registered = [];
- const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
- const register = new AsyncFunction(
-  't', 'mkdtempSync', 'join', 'tmpdir', 'rmSync', 'writeFileSync', 'baseSeed', 'createRestartHost',
-  source.slice(start, end),
+function restartHook(source,order){
+ const rounds=bodyOf(source,marker);
+ const prefix=rounds.slice(rounds.indexOf('  const { call,'),rounds.indexOf('  const room ='));
+ const registered=[];
+ Function('start','t','rmSync',prefix)(
+  ()=>({home:'synthetic-only',stop:async()=>{await new Promise(resolve=>{order.release=resolve});order.log.push('stop')}}),
+  {after:fn=>registered.push(fn)},
+  ()=>{assert.deepEqual(order.log,['stop']);order.log.push('remove')},
  );
- const context = {after: callback => registered.push(callback)};
- await register(context, () => '/tmp/delivery', () => '', () => '', remove, () => {}, () => ({}), async () => ({stop}));
- return registered;
+ assert.equal(registered.length,1);
+ return registered[0];
 }
 
-test('dedup fixture drains the existing runtime before its original directory removal', async () => {
- const original = readFileSync(new URL(deliveryTarget), 'utf8');
- const patched = transformDeliveryFixture(original);
- const order = [];
- const originalHooks = await deliveryHooks(original, () => order.push('stop'), () => order.push('remove'));
- assert.equal(originalHooks.length, 2);
- for (const callback of originalHooks) await callback();
- assert.deepEqual(order, ['remove', 'stop']);
+test('the pinned rounds hook awaits both disposers before any directory removal',async()=>{
+ const order={log:[],release:undefined};
+ const hook=restartHook(original,order);
+ const pending=hook();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(typeof order.release,'function');
+ assert.deepEqual(order.log,[]);
+ order.release();
+ await pending;
+ assert.deepEqual(order.log,['stop','remove']);
+});
 
- let stopped = false;
- let removed = 0;
+async function deliveryHook(source,stop,remove){
+ const start=source.indexOf('  const home =',source.indexOf(deliveryMarker));
+ const tail='  host = await createRestartHost(t, home, new Map())\n';
+ const end=source.indexOf(tail,start)+tail.length;
+ const registered=[];
+ const AsyncFunction=Object.getPrototypeOf(async()=>{}).constructor;
+ const register=new AsyncFunction('t','mkdtempSync','join','tmpdir','rmSync','writeFileSync','baseSeed','createRestartHost',source.slice(start,end));
+ await register({after:callback=>registered.push(callback)},()=>'/tmp/delivery',()=>'',()=>'',remove,()=>{},()=>({}),async()=>({stop}));
+ assert.equal(registered.length,1);
+ return registered[0];
+}
+
+test('the pinned dedup hook drains the runtime before its directory removal',async()=>{
+ const order=[];
  let release;
- const patchedHooks = await deliveryHooks(patched, async () => {
-  await new Promise(resolve => { release = resolve; });
-  stopped = true;
- }, (directory, options) => {
-  assert.equal(stopped, true);
-  assert.equal(directory, '/tmp/delivery');
-  assert.deepEqual(options, {recursive: true, force: true, maxRetries: 5, retryDelay: 20});
-  removed++;
+ const hook=await deliveryHook(delivered,async()=>{await new Promise(resolve=>{release=resolve});order.push('stop')},(directory,options)=>{
+  assert.equal(directory,'/tmp/delivery');
+  assert.deepEqual(options,{recursive:true,force:true,maxRetries:5,retryDelay:20});
+  order.push('remove');
  });
- assert.equal(patchedHooks.length, 1);
- const pending = patchedHooks[0]();
- assert.equal(typeof release, 'function');
- assert.equal(removed, 0);
+ const pending=hook();
+ assert.equal(typeof release,'function');
+ assert.deepEqual(order,[]);
  release();
  await pending;
- assert.equal(removed, 1);
+ assert.deepEqual(order,['stop','remove']);
+});
 
- let restored = patched;
- for (const [before, after] of [...deliveryReplacements].reverse()) restored = restored.replace(after, before);
- assert.equal(restored, original);
- assert.throws(() => transformDeliveryFixture(original + '\n'), /fixture changed/);
- assert.equal((await load(deliveryTarget, {}, async () => ({format: 'module', source: Buffer.from(original)}))).source, patched);
+test('fixture drift fails closed and the loader leaves unrelated modules untouched',async()=>{
+ assert.throws(()=>transformRestartFixture(original+'\n'),/fixture changed/);
+ assert.throws(()=>transformRestartFixture(original.replace('assert.equal(new Set(seqs).size, seqs.length)','assert.equal(true, true)')),/fixture changed/);
+ assert.throws(()=>transformDeliveryFixture(delivered+'\n'),/fixture changed/);
+ assert.throws(()=>transformDeliveryFixture(delivered.replace("assert.equal(r2.deduplicated, true, 'duplicate dedupKey must be deduplicated in SQLite inbox')","assert.equal(true, true)")),/fixture changed/);
+ assert.equal((await load(target,{},async()=>({format:'module',source:Buffer.from(original)}))).source,original);
+ assert.equal((await load(deliveryTarget,{},async()=>({format:'module',source:Buffer.from(delivered)}))).source,delivered);
+ const other={format:'module',source:'untouched'};
+ assert.equal(await load('file:///production.js',{},async()=>other),other);
 });

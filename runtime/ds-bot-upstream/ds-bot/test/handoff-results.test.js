@@ -9,6 +9,7 @@ import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 import { SOURCE_KIND } from '../src/host/constants.js'
+import { openCoordinationDb } from '../src/host/coordination-db.js'
 import { install as installHandoffs } from '../src/host/handoffs.js'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 
@@ -34,7 +35,7 @@ const seed = () => ({
 
 // A host over the plugin's own folder. Starting the same folder again is a restart:
 // the first host is closed before the second one starts.
-async function startHost(home, team) {
+async function startHost(home, team, configure) {
   if (team !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(team))
   const ctx = fakeContext()
   const agents = new Map()
@@ -91,8 +92,11 @@ async function startHost(home, team) {
     return register(options)
   }
   rt = createRuntime(ctx, { home })
+  configure?.(rt)
   let seq = 0
   const emit = (id, type, data) => {
+    if (type === 'turn/start') agentOf(id).status = 'running'
+    if (type === 'turn/end') agentOf(id).status = 'idle'
     for (const listener of ctx.listeners.get('session/event') ?? []) {
       if (listener.length >= 2) listener({ id }, { type, seq: ++seq, data })
     }
@@ -110,7 +114,7 @@ async function startHost(home, team) {
   }))).json()
   // Loading once fills the Session-owner indexes turns.js filters events by.
   await tool('list_bots', {}, 'a')
-  return { ctx, agents, agentOf, emit, emitScoped, tool, call, home, stop: () => ctx.dispose() }
+  return { rt, ctx, agents, agentOf, emit, emitScoped, tool, call, home, stop: () => ctx.dispose() }
 }
 
 // The plugin folder of a test, and the hosts over it. A second host over the same
@@ -122,7 +126,7 @@ function bench(t) {
     for (const host of hosts.reverse()) await host.stop()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   })
-  return { home, start: async team => { const host = await startHost(home, team); hosts.push(host); return host } }
+  return { home, start: async (team, configure) => { const host = await startHost(home, team, configure); hosts.push(host); return host } }
 }
 
 const textBlock = content => [{ type: 'text', text: content }]
@@ -155,10 +159,39 @@ function turnTaker(agents, emit) {
   return { take, open, end, userTurn }
 }
 
-// The works the team file holds, once the saves made so far are done.
-const worksIn = async ({ call, home }) => {
-  await call('set-prefs', {})
-  return JSON.parse(readFileSync(join(home, 'state.json'), 'utf8')).works ?? {}
+// Active non-foreground works in SQLite `coordDb`, mapped with open child waits and settled child results.
+const worksIn = async ({ rt }) => {
+  const db = rt.coordDb
+  const out = {}
+  for (const work of db.listWorks({ activeOnly: true, limit: 500 })) {
+    if (work.kind === 'foreground' || work.originKind === 'request_dedup') continue
+    const open = db.listWaits({ workId: work.workId, kind: 'call', status: 'open', limit: 100 })
+      .map(wait => wait.targetWorkId)
+      .filter(Boolean)
+    const results = db.listCalls({ parentWorkId: work.workId, limit: 100 })
+      .filter(call => call.status !== 'open')
+      .map((call) => {
+        const child = db.getWork(call.childWorkId)
+        return {
+          id: call.childWorkId,
+          text: call.resultSummary ?? '',
+          file: call.resultRef ?? undefined,
+          length: child?.apiMeta?.resultLength ?? (call.resultRef ? readFileSync(join(rt.home, 'handoff-results', call.resultRef), 'utf8').length : undefined),
+          abandoned: call.error?.abandoned === true,
+          child: child?.meta?.child,
+          name: child?.apiMeta?.name ?? child?.meta?.name,
+        }
+      })
+    out[work.workId] = {
+      ...work,
+      to: work.botId,
+      child: work.meta?.child,
+      name: work.apiMeta?.name ?? work.meta?.name,
+      open,
+      results,
+    }
+  }
+  return out
 }
 const keptIn = home => (existsSync(join(home, 'handoff-results')) ? readdirSync(join(home, 'handoff-results')) : [])
 
@@ -168,10 +201,10 @@ async function handedOn({ start }, review) {
   const { agents, emit, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('message_bot', { to: 'Writer', message: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
-  await tool('message_bot', { to: 'Tester', message: 'review my work' }, 'b')
+  await tool('delegate_work', { to: 'Tester', goal: 'review my work' }, 'b')
   turns.end('b', 'handed it on')
   turns.take('c')
   turns.end('c', review)
@@ -221,13 +254,13 @@ test('a result inside a result survives a restart too', async (t) => {
   const { agents, emit, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('message_bot', { to: 'Writer', message: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
-  await tool('message_bot', { to: 'Tester', message: 'review my work' }, 'b')
+  await tool('delegate_work', { to: 'Tester', goal: 'review my work' }, 'b')
   turns.end('b', 'handed it on')
   turns.take('c')
-  await tool('message_bot', { to: 'Editor', message: 'proofread it' }, 'c')
+  await tool('delegate_work', { to: 'Editor', goal: 'proofread it' }, 'c')
   turns.end('c', 'handed it on')
   turns.take('d')
   turns.end('d', LONG)
@@ -241,7 +274,16 @@ test('a result inside a result survives a restart too', async (t) => {
 
   // The host restarts before the Tester answers.
   await first.stop()
-  const second = await start()
+  // Both work settlements can finish while the startup sweep is still pending.
+  const startupSweep = Promise.withResolvers()
+  t.after(() => startupSweep.resolve())
+  const second = await start(undefined, (runtime) => {
+    const adoptLiveWork = runtime.adoptLiveWork
+    runtime.adoptLiveWork = async options => {
+      await adoptLiveWork(options)
+      await startupSweep.promise
+    }
+  })
   const again = turnTaker(second.agents, second.emit)
   again.open('c', fromEditor)
   again.end('c', 'the review is done')
@@ -249,7 +291,7 @@ test('a result inside a result survives a restart too', async (t) => {
   const toWriter = callsOf(second.agents, 'b')[0][1]
   assert.ok(textOf(toWriter.content).includes(LONG), 'the result inside the result goes up')
   // The old copy goes only after the replacement state has been saved.
-  await settled(() => keptIn(home).length === 1 && keptIn(home)[0] === `${testerId}.txt`)
+  await second.rt.waitForResultPrunes()
   assert.deepEqual(keptIn(home), [`${testerId}.txt`])
 
   // The Writer picks that up and answers the Chief.
@@ -260,7 +302,7 @@ test('a result inside a result survives a restart too', async (t) => {
   const toChief = textOf(callsOf(second.agents, 'a')[0][1].content)
   assert.ok(toChief.includes(LONG), 'the result inside the result is still there')
   assert.ok(toChief.includes('the review is done'))
-  await settled(() => keptIn(home).length === 0)
+  await second.rt.waitForResultPrunes()
   assert.deepEqual(keptIn(home), [])
 })
 
@@ -317,53 +359,52 @@ test('a result that could not be written is not claimed, and is reported after a
   assert.match(answer, /\[cut; 5000 characters in all, the rest was not kept\]/)
 })
 
-test('closing or dropping work retains result files until its state save succeeds', async (t) => {
+test('closing or dropping work keeps durable result files in coordination.sqlite across restart', async (t) => {
   const { home } = bench(t)
-  const rt = { home, state: { works: {} }, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
+  const db1 = openCoordinationDb({ home })
+  t.after(() => { try { db1.close() } catch {} })
+  const rt = { home, coordDb: db1, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
   installHandoffs(rt)
   rt.openWork('parent', { from: 'a', to: 'b' })
   rt.openWork('child', { from: 'b', to: 'c', parent: 'parent' })
   rt.closeWork('child', 'Tester', LONG)
-  await delay(0)
-  const saved = JSON.parse(JSON.stringify(rt.state))
-  writeFileSync(join(home, 'state.json'), JSON.stringify(saved))
   assert.deepEqual(keptIn(home), ['child.txt'])
-  let rejectSave
-  rt.save = () => new Promise((resolve, reject) => { rejectSave = reject })
-  rt.closeWork('parent', 'Writer', LONG)
-  assert.deepEqual(keptIn(home), ['child.txt'])
-  rejectSave(new Error('disk full'))
-  await delay(0)
-  assert.deepEqual(keptIn(home), ['child.txt'])
-  const restarted = { ...rt, state: saved, save: async () => {} }
-  installHandoffs(restarted)
-  assert.ok(restarted.answerText('parent', 'done', 'Writer').includes(LONG))
-  let finishSave
-  restarted.save = () => new Promise(resolve => { finishSave = resolve })
-  restarted.dropWork('parent')
-  assert.deepEqual(keptIn(home), ['child.txt'])
-  writeFileSync(join(home, 'state.json'), JSON.stringify(restarted.state))
-  finishSave()
-  await delay(0)
-  assert.deepEqual(keptIn(home), [])
+  db1.close()
+
+  const db2 = openCoordinationDb({ home })
+  const restarted = { home, coordDb: db2, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
+  try {
+    installHandoffs(restarted)
+    assert.ok(restarted.answerText('parent', 'done', 'Writer').includes(LONG))
+    restarted.dropWork('parent')
+    assert.deepEqual(keptIn(home), ['child.txt'])
+  } finally {
+    db2.close()
+  }
 })
 
-test('a save that resolves without writing during shutdown keeps the durable result', async (t) => {
+test('a durable result written on closeWork survives process restart in handoff-results', async (t) => {
   const { home } = bench(t)
-  const rt = { home, state: { works: {} }, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
-  installHandoffs(rt)
-  rt.openWork('parent', { from: 'a', to: 'b' })
-  rt.openWork('child', { from: 'b', to: 'c', parent: 'parent' })
-  rt.closeWork('child', 'Tester', LONG)
-  await delay(0)
-  const saved = JSON.parse(JSON.stringify(rt.state))
-  writeFileSync(join(home, 'state.json'), JSON.stringify(saved))
-  rt.closeWork('parent', 'Writer', LONG)
-  await delay(0)
-  assert.deepEqual(keptIn(home), ['child.txt'])
-  const restarted = { ...rt, state: saved }
-  installHandoffs(restarted)
-  assert.ok(restarted.answerText('parent', 'done', 'Writer').includes(LONG))
+  const db1 = openCoordinationDb({ home })
+  try {
+    const rt = { home, coordDb: db1, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
+    installHandoffs(rt)
+    rt.openWork('parent', { from: 'a', to: 'b' })
+    rt.openWork('child', { from: 'b', to: 'c', parent: 'parent' })
+    rt.closeWork('child', 'Tester', LONG)
+    assert.deepEqual(keptIn(home), ['child.txt'])
+  } finally {
+    db1.close()
+  }
+
+  const db2 = openCoordinationDb({ home })
+  try {
+    const restarted = { home, coordDb: db2, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
+    installHandoffs(restarted)
+    assert.ok(restarted.answerText('parent', 'done', 'Writer').includes(LONG))
+  } finally {
+    db2.close()
+  }
 })
 
 test('a team saved before the result was kept whole still answers, and says what is missing', async (t) => {
@@ -388,7 +429,7 @@ test('a subagent a Bot delegated to hands its result into the work the turn answ
   const { agents, emit, emitScoped, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('message_bot', { to: 'Writer', message: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
   // Writer delegates part of the work to a subagent instead of another Bot.
@@ -428,7 +469,7 @@ test('a subagent that ends after its wait was given up still hands over its clos
   const { agents, emit, emitScoped, tool, call } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('message_bot', { to: 'Writer', message: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
   emit('b', 'tool/call', { callId: 'call1', name: 'subagent', arguments: JSON.stringify({ description: 'deep review', prompt: 'review the plan' }) })
@@ -451,7 +492,7 @@ test('a subagent that ends after its wait was given up still hands over its clos
   await settled(() => callsOf(agents, 'b').length === before + 2)
   const late = callsOf(agents, 'b').at(-1)[1]
   const body = textOf(late.content)
-  assert.match(body, /^\[Reply from subagent deep review\]\n\[Late answer: the user had already given up waiting for this work/)
+  assert.match(body, /^\[Work completed by subagent deep review[^\n]*\]\n\[Late answer: the user had already given up waiting for this work/)
   assert.match(body, /reviewed: three findings/)
   assert.equal(late.source.work, undefined)
   // It settles nothing twice: the one given-up result stays, and no wait is back.
@@ -482,7 +523,7 @@ for (const stopReason of ['aborted', 'error']) test(`a subagent ending with ${st
   const { agents, emit, emitScoped, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('message_bot', { to: 'Writer', message: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
   emit('b', 'tool/call', { callId: 'call1', name: 'subagent', arguments: JSON.stringify({ description: 'deep review', prompt: 'review the plan' }) })
@@ -509,7 +550,7 @@ test('parallel delegations get each call\'s own description for its child', asyn
   const { agents, emit, emitScoped, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('message_bot', { to: 'Writer', message: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
   emit('b', 'tool/call', { callId: 'call1', name: 'subagent', arguments: JSON.stringify({ description: 'deep review', prompt: 'review the plan' }) })
@@ -553,7 +594,7 @@ test('a continued subagent hands up each run\'s own result', async (t) => {
   const { agents, emit, emitScoped, tool } = first
   const turns = turnTaker(agents, emit)
   turns.userTurn('a', 'have Writer do it')
-  await tool('message_bot', { to: 'Writer', message: 'carry out the plan' }, 'a')
+  await tool('delegate_work', { to: 'Writer', goal: 'carry out the plan' }, 'a')
   turns.end('a', 'asked Writer')
   turns.take('b')
   emit('b', 'tool/call', { callId: 'call1', name: 'subagent', arguments: JSON.stringify({ description: 'checks', prompt: 'check the plan' }) })

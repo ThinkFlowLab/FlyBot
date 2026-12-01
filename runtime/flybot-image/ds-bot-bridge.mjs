@@ -7,7 +7,7 @@ import { createServer, request as httpRequest } from 'node:http'
 import { readFileSync, writeFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { splitRef } from '../ds-bot-upstream/ds-bot/src/host/text.js'
-import { addPrivateChat, livePrivateChat, PrivateSteer } from '../flybot-workspace-web/lib/native-chat.js'
+import { addPrivateChat, livePrivateChat, PrivateSteer, borrowForeground, releaseBorrowedForegrounds, dropBorrowedForeground } from '../flybot-workspace-web/lib/native-chat.js'
 import { request as httpsRequest } from 'node:https'
 import { STREAM_LIMIT, streamHttpTask, validateModelEndpoint } from './model-http-policy.mjs'
 import { loadModelApi, redact } from './model-api.js'
@@ -295,11 +295,13 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
       try { void Promise.resolve(onPhase(next)).catch(() => {}) } catch {}
     }
     let settled = false
+    let releaseForeground
     const parts = []
     const listeners = []
     const finish = (error, value) => {
       if (settled) return
       settled = true
+      try { releaseForeground?.() } catch {}
       clearTimeout(timer)
       progress?.dispose()
       signal?.removeEventListener('abort', cancelNative)
@@ -589,6 +591,9 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
         }, { global: true }))
       }
       const content = [{type:'text',text}, ...files]
+      // A steer only cuts a turn of the Bot's foreground chat, so this private
+      // chat has to be that chat while the steer is handed to the host.
+      if (useSteer) releaseForeground = borrowForeground(rt, botId, sessionId)
       const timeout = useSteer ? AbortSignal.timeout(30_000) : undefined
       const submit = useSteer
         ? ctx.sessionController.prompt({sessionId,content,requestId,mode:'steer'},
@@ -757,12 +762,19 @@ export function startBridge(rt, ctx, options = {}) {
   server.listen(bridge.port, '127.0.0.1', () => {
     void Promise.resolve().then(async () => {
       await rt.load()
+      // A steer borrow that a crash left behind would keep the Bot's foreground on
+      // a private chat; only a chat this bridge mapped is ever cleared.
+      if (dropBorrowedForeground(rt)) await rt.save()
       // A restarted runtime can receive native Bot messages before either Web
       // client opens. Fresh runtimes still bootstrap on their ordinary entry.
       if (bridge.state.startupModel() && rt.readOnly?.() === undefined && rt.state.mainBotIds.some(id => rt.botOf(id))) await bridge.setup()
     }).catch(() => log('ds-bot-bridge: native provider setup will retry on the next request'))
   })
-  const dispose = () => server.close()
+  const dispose = () => {
+    releaseBorrowedForegrounds()
+    if (dropBorrowedForeground(rt)) void Promise.resolve(rt.save()).catch(() => {})
+    server.close()
+  }
   ctx.on?.('dispose', dispose)
   return { bridge, server, dispose }
 }

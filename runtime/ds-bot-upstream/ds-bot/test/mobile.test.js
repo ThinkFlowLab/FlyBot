@@ -1,12 +1,13 @@
 import { fileChunks } from '../src/shared/file-chunks.js'
 import assert from 'node:assert/strict'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
+import { MAX_AVATAR_IMAGE } from '../src/host/constants.js'
 import { API_VERSION, CAPABILITIES, roomItems } from '../src/host/mobile.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 import jpeg from 'jpeg-js'
@@ -187,6 +188,43 @@ test('roomItems turns a group Session into speaker-attributed items, oldest firs
   assert.deepEqual(open, [{ callId: 'r2', at: 7 }])
 })
 
+test('roomItems carries the current turn across pages and changes it at the next turn start', () => {
+  const user = seq => ({ seq, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Hello' }] } })
+  const { items } = roomItems([
+    user(1),
+    { seq: 2, type: 'turn/start', data: { turn: 8 } },
+    user(3),
+    relayResult(4, 'round', [{ botId: 'm1', text: 'Reply', time: 11 }]),
+  ], undefined, 7)
+  assert.deepEqual(items.map(item => [item.kind, item.turn]), [['user', 7], ['user', 8], ['bot', 8]])
+})
+
+test('roomItems reads group_relay results prefixed with a §N§ handle', () => {
+  const seenRanges = []
+  const events = [
+    user(1, 'First round'),
+    relayCall(2, 'r1'),
+    relayResult(3, 'r1', '§38§ {"from":80,"anchor":"a1"}'),
+    user(4, 'Legacy round'),
+    relayCall(5, 'r2'),
+    relayResult(6, 'r2', '§7§ {"replies":[{"botId":"m1","name":"Chief","text":"legacy reply","time":30}],"passed":[]}'),
+    // Non-handle text that happens to contain JSON must not be parsed as a relay range.
+    relayResult(7, 'other', 'Error: {"from":99,"anchor":"nope"}'),
+  ]
+  const { items, open } = roomItems(events, (range) => {
+    seenRanges.push(range)
+    return [{ botId: 'b2', name: 'Writer', text: 'ledger reply', time: 20 }]
+  })
+  assert.deepEqual(seenRanges, [{ from: 80, anchor: 'a1' }])
+  assert.deepEqual(open, [])
+  assert.deepEqual(items, [
+    { id: '1', kind: 'user', text: 'First round', time: 1 },
+    { id: 'r1:0', kind: 'bot', botId: 'b2', name: 'Writer', text: 'ledger reply', time: 20 },
+    { id: '4', kind: 'user', text: 'Legacy round', time: 4 },
+    { id: 'r2:0', kind: 'bot', botId: 'm1', name: 'Chief', text: 'legacy reply', time: 30 },
+  ])
+})
+
 test('a group round logs notices a returning client reads back, and the feed says the group changed', async (t) => {
   const { call, emit, relay, answer, sent, history, routes, ctx, rt, stop } = start()
   t.after(stop)
@@ -228,6 +266,10 @@ test('a group round logs notices a returning client reads back, and the feed say
   assert.equal(caught.reset, false)
   const groupNotices = caught.notices.filter(notice => notice.kind === 'group')
   assert.deepEqual(groupNotices.map(notice => [notice.botId, notice.roomId, notice.title, notice.text]), [[chief, room.id, 'Launch', 'Chief here.'], [writer.id, room.id, 'Launch', 'Writer here.']])
+  assert.match(groupNotices[0].messageId, /^line:\d+$/)
+  assert.notEqual(groupNotices[0].messageId, groupNotices[1].messageId)
+  assert.deepEqual(done.items.filter(item => item.kind === 'bot').map(item => item.messageId), groupNotices.map(notice => notice.messageId))
+  assert.equal(live.items[1].messageId, groupNotices[0].messageId)
   const latest = caught.seq
   assert.deepEqual((await call('notices', { boot, since: latest })).value.notices, [])
   // A client from before a restart starts over.
@@ -260,10 +302,13 @@ test('a Bot\'s own chat message and its question card are notices; a hidden Bot-
   assert.equal(notices[1].text, 'Ship it?')
 })
 
+const photo = pixel => `data:image/png;base64,${PNG.sync.write({ width: 1, height: 1, data: Buffer.from(pixel) }).toString('base64')}`
+const legacySvg = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString('base64')}`
+
 test('state can send photos by reference, and avatar sends each one', async (t) => {
   const { call, stop } = start()
   t.after(stop)
-  const image = `data:image/png;base64,${Buffer.from('a tiny photo').toString('base64')}`
+  const image = photo([0, 0, 255, 255])
   const bot = (await call('create-bot', { name: 'Painter', avatar: { image } })).value
   const whole = (await call('state', {})).value.bots.find(entry => entry.id === bot.id)
   assert.equal(whole.avatar.image, image)
@@ -274,6 +319,144 @@ test('state can send photos by reference, and avatar sends each one', async (t) 
   const chief = (await call('state', {})).value.mainBotId
   assert.deepEqual((await call('avatar', { botId: chief })).value, { botId: chief, ref: null, image: null })
   assert.equal((await call('avatar', { botId: 'nobody' })).error.code, 'bot/not-found')
+})
+
+test('group avatars can be set at creation, replaced, kept on other edits, and cleared', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { room, chief, writer } = await team(call)
+  const savedAvatar = id => JSON.parse(readFileSync(rt.statePath, 'utf8')).rooms[id].avatar
+  const stateAvatar = async (id, options = {}) => (await call('state', options)).value.rooms.find(entry => entry.id === id).avatar
+  const image = photo([0, 0, 255, 255])
+  assert.equal(await stateAvatar(room.id), undefined)
+  const created = (await call('create-room', { name: 'Photo room', members: [chief, writer.id], avatar: { image } })).value
+  assert.deepEqual(created.avatar, { image })
+  assert.deepEqual(savedAvatar(created.id), { image })
+  assert.deepEqual(await stateAvatar(created.id), { image })
+  const { imageRef } = await stateAvatar(created.id, { avatars: 'ref' })
+  assert.match(imageRef, /^[0-9a-f]{16}$/)
+  assert.deepEqual(await stateAvatar(created.id, { avatars: 'ref' }), { imageRef })
+  assert.deepEqual((await call('avatar', { roomId: created.id })).value, { roomId: created.id, ref: imageRef, image })
+  assert.equal((await call('avatar', { roomId: 'missing' })).error.code, 'bot/not-found')
+
+  const replacement = { image: photo([255, 0, 0, 255]) }
+  const updated = (await call('update-room', { id: created.id, avatar: replacement })).value
+  assert.deepEqual(updated.room.avatar, replacement)
+  assert.deepEqual(savedAvatar(created.id), replacement)
+  assert.deepEqual((await call('update-room', { id: created.id, notice: 'New notice' })).value.room.avatar, replacement)
+  assert.notEqual((await stateAvatar(created.id, { avatars: 'ref' })).imageRef, imageRef)
+  assert.equal((await call('update-room', { id: created.id, avatar: null })).value.room.avatar, undefined)
+  assert.equal(savedAvatar(created.id), undefined)
+  assert.deepEqual((await call('avatar', { roomId: created.id })).value, { roomId: created.id, ref: null, image: null })
+})
+
+test('invalid group avatars leave the group and its other settings unchanged', async (t) => {
+  const { call, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const avatar = { image: photo([0, 0, 255, 255]) }
+  assert.equal((await call('update-room', { id: room.id, avatar })).ok, true)
+  for (const bad of [
+    {},
+    { image: 'https://example.test/photo.png' },
+    { image: 'data:image/png;base64,bm90IGFuIGltYWdl' },
+    { image: legacySvg },
+    { image: `data:image/png;base64,${'A'.repeat(MAX_AVATAR_IMAGE)}` },
+  ]) {
+    assert.equal((await call('create-room', { name: 'Rejected', members: [chief, writer.id], avatar: bad })).ok, false)
+    assert.equal((await call('update-room', { id: room.id, name: 'Rejected', avatar: bad })).ok, false)
+  }
+  const [unchanged, ...unexpected] = (await call('state', {})).value.rooms
+  assert.equal(unexpected.length, 0)
+  assert.equal(unchanged.name, room.name)
+  assert.deepEqual(unchanged.avatar, avatar)
+})
+
+test('the user can rename and set the primary Main Bot photo without changing its identity', async (t) => {
+  const { ctx, call, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer } = await team(call)
+  const group = (await call('create-room', { members: [chief, writer.id] })).value
+  const before = (await call('state', {})).value.bots.find(bot => bot.id === chief)
+  const titles = new Map()
+  ctx.sessionTitle.rename = async (session, title) => { titles.set(session.id, title) }
+  const avatar = { ...before.avatar, image: photo([0, 0, 255, 255]) }
+
+  assert.equal((await call('update-bot', { id: chief, name: 'Rejected', avatar: { image: 'not a data URL' } })).ok, false)
+  assert.equal(rt.botOf(chief).name, before.name)
+  assert.equal((await call('update-bot', { id: chief, name: 'Captain', avatar })).ok, true)
+  const state = (await call('state', {})).value
+  const after = state.bots.find(bot => bot.id === chief)
+  assert.equal(state.mainBotId, chief)
+  assert.deepEqual(state.mainBotIds, [chief])
+  assert.equal(after.sessionId, before.sessionId)
+  assert.equal(after.role, before.role)
+  assert.equal(after.name, 'Captain')
+  assert.deepEqual(after.avatar, avatar)
+  assert.equal(titles.get(before.sessionId), 'Captain')
+  const renamedGroup = state.rooms.find(entry => entry.id === group.id)
+  assert.match(renamedGroup.name, /Captain/)
+  assert.equal(renamedGroup.admin, chief)
+  assert.deepEqual(renamedGroup.members, group.members)
+})
+
+test('Bot photo writes validate the data URL and store the actual raster type', async (t) => {
+  const { call, stop } = start()
+  t.after(stop)
+  const image = photo([255, 0, 0, 255])
+  const { value: bot } = await call('create-bot', { name: 'Painter', avatar: { image } })
+  assert.deepEqual(bot.avatar, { image })
+  const [header, payload] = image.split(',')
+  const oversize = Buffer.concat([Buffer.from(payload, 'base64'), Buffer.alloc(MAX_AVATAR_IMAGE)]).toString('base64')
+  for (const invalid of [
+    legacySvg,
+    legacySvg.replace('svg+xml', 'png'),
+    'data:image/png;base64,!invalid',
+    `${header},${oversize}`,
+    'https://example.test/photo.png',
+    '/photos/photo.png',
+  ]) {
+    assert.equal((await call('create-bot', { name: 'Rejected', avatar: { image: invalid } })).ok, false)
+    assert.equal((await call('update-bot', { id: bot.id, name: 'Rejected', avatar: { image: invalid } })).ok, false)
+  }
+  const { value: state } = await call('state', {})
+  assert.equal(state.bots.some(entry => entry.name === 'Rejected'), false)
+  assert.deepEqual(state.bots.find(entry => entry.id === bot.id).avatar, { image })
+
+  const replacement = photo([0, 0, 255, 255])
+  const mislabeled = replacement.replace('image/png', 'image/jpeg')
+  assert.equal((await call('update-bot', { id: bot.id, avatar: { image: mislabeled } })).ok, true)
+  assert.equal((await call('avatar', { botId: bot.id })).value.image, replacement)
+  assert.deepEqual((await call('duplicate-bot', { id: bot.id })).value.avatar, { image: replacement })
+})
+
+test('an existing Bot photo stays readable and survives other edits without allowing a new SVG', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const id = 'chief'
+  const avatar = { shape: 'whale', image: legacySvg }
+  writeFileSync(rt.statePath, JSON.stringify({ version: 1, mainBotIds: [id], bots: { [id]: { id, name: 'Chief', avatar } } }))
+  const savedAvatar = () => JSON.parse(readFileSync(rt.statePath, 'utf8')).bots[id].avatar
+  const stateBot = async options => (await call('state', options)).value.bots.find(bot => bot.id === id)
+
+  assert.deepEqual((await stateBot({})).avatar, avatar)
+  assert.deepEqual(savedAvatar(), avatar)
+  const { imageRef } = (await stateBot({ avatars: 'ref' })).avatar
+  assert.match(imageRef, /^[0-9a-f]{16}$/)
+  assert.deepEqual((await call('avatar', { botId: id })).value, { botId: id, ref: imageRef, image: legacySvg })
+
+  assert.equal((await call('update-bot', { id, role: 'Lead' })).ok, true)
+  assert.deepEqual(savedAvatar(), avatar)
+  assert.equal((await call('update-bot', { id, avatar: { ...avatar, shape: 'fox' } })).ok, true)
+  assert.deepEqual(savedAvatar(), { shape: 'fox', image: legacySvg })
+  const copy = (await call('duplicate-bot', { id })).value
+  assert.deepEqual(copy.avatar, { shape: 'fox' })
+  assert.equal((await call('update-bot', { id: copy.id, avatar })).ok, false)
+  assert.deepEqual(savedAvatar(), { shape: 'fox', image: legacySvg })
+
+  assert.equal((await call('update-bot', { id, avatar: null })).ok, true)
+  assert.equal(savedAvatar(), undefined)
+  assert.equal((await call('update-bot', { id, avatar })).ok, false)
 })
 
 test('the user adds and edits memory entries directly, with the same checks as the tools', async (t) => {
@@ -378,6 +561,91 @@ test('a phone stages photos one by one, then send puts them in one message with 
   await stop()
 })
 
+test('stage-file validates inputs, uploads via fileUploads after handoffForeground rollover, and retains staged files on prompt failure', async () => {
+  const { ctx, rt, call, sent, stop } = start()
+  const { chief } = await team(call)
+  const payload = Buffer.from('hello world\n', 'utf8').toString('base64')
+
+  // Without fileUploads service, stage-file fails closed with bot/refused.
+  assert.equal((await call('stage-file', { name: 'notes.txt', data: payload })).error.code, 'bot/refused')
+
+  const uploads = []
+  const prevGet = ctx.get
+  ctx.get = name => (name === 'fileUploads'
+    ? {
+      uploadStream: async ({ sessionId, name: fileName, data }) => {
+        const chunks = []
+        for await (const chunk of data) chunks.push(Buffer.from(chunk))
+        const receiptId = `rcpt-${uploads.length + 1}`
+        uploads.push({ sessionId, name: fileName, bytes: Buffer.concat(chunks).toString('utf8'), receiptId })
+        return { receiptId }
+      },
+    }
+    : prevGet(name))
+
+  // Invalid names and oversized payloads are refused.
+  assert.equal((await call('stage-file', { name: '..', data: payload })).error.code, 'bot/invalid')
+  assert.equal((await call('stage-file', { name: 'bad.txt', data: 'not-base64!' })).error.code, 'bot/invalid')
+  const staged = await call('stage-file', { name: '../dir/report.txt', data: payload })
+  assert.equal(staged.ok, true)
+  const fileId = staged.value.id
+
+  // Prompt failure keeps the staged file so a retry succeeds.
+  const origPrompt = ctx.sessionController.prompt
+  let failOnce = true
+  ctx.sessionController.prompt = async (request) => {
+    if (failOnce) { failOnce = false; throw new Error('temporary failure') }
+    return origPrompt(request)
+  }
+  const failed = await call('send', { sessionId: chief, text: '', files: [fileId] })
+  assert.equal(failed.ok, false)
+
+  // Simulate foreground rollover: uploadStream MUST receive the new segment sessionId.
+  rt.mustIsolateHiddenWork = () => true
+  rt.handoffForeground = async () => 's-rolled-over'
+  const before = sent.length
+  const sentOk = await call('send', { sessionId: chief, text: 'check this', files: [fileId] })
+  assert.equal(sentOk.ok, true)
+  assert.equal(uploads.at(-1).sessionId, 's-rolled-over')
+  assert.equal(uploads.at(-1).name, 'report.txt')
+  assert.equal(uploads.at(-1).bytes, 'hello world\n')
+  const prompt = sent.slice(before).find(entry => entry.prompt !== undefined).prompt
+  assert.equal(prompt.sessionId, 's-rolled-over')
+  assert.deepEqual(prompt.content, [
+    { type: 'text', text: 'check this' },
+    { type: 'file', receiptId: uploads.at(-1).receiptId },
+  ])
+
+  // Once sent, the file id is consumed and cannot be replayed.
+  assert.equal((await call('send', { sessionId: chief, text: '', files: [fileId] })).error.code, 'bot/stale')
+  await stop()
+})
+
+test('image endpoint passes throughSeq from resolveAgent to sessionController.page for strict DSH compatibility', async () => {
+  const { ctx, call, history, stop } = start()
+  const { chief } = await team(call)
+  const sessionId = (await call('state', {})).value.bots.find(bot => bot.id === chief).sessionId
+  const ref = await ctx.get('attachments').saveImage({
+    mediaType: 'image/png',
+    data: Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f80f00000101000518d84e0000000049454e44ae426082', 'hex'),
+  })
+  history[sessionId] = [
+    { seq: 1, time: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'image', attachment: ref }] } },
+  ]
+  const pageRequests = []
+  const origPage = ctx.sessionController.page
+  ctx.sessionController.page = async (req, signal) => {
+    pageRequests.push(req)
+    assert.equal(Number.isSafeInteger(req.throughSeq) && req.throughSeq >= -1, true, 'image must pass valid throughSeq')
+    return origPage(req, signal)
+  }
+  const got = await call('image', { sessionId, attachmentId: ref.attachmentId, preview: true })
+  assert.equal(got.ok, true)
+  assert.equal(got.value.mime, 'image/png')
+  assert.equal(pageRequests.length, 1)
+  await stop()
+})
+
 test('chat with steps folds the turn tool calls into a steps row after its last text', async () => {
   const { call, history, stop } = start()
   const { chief } = await team(call)
@@ -459,12 +727,16 @@ test('a preview puts transparent pixels over white', () => {
   assert.ok(preview.data[0] > 240 && preview.data[1] > 240 && preview.data[2] > 240)
 })
 
-test('state rows carry lastAt and preview from the Bot own chat', async () => {
+test('state rows carry lastAt, lastBotAt, latestTurn and preview from the Bot own chat', async () => {
   const { call, emit, history, stop } = start()
   const { chief } = await team(call)
   const sessionId = (await call('state', {})).value.bots.find(bot => bot.id === chief).sessionId
-  history[sessionId] = [user(1, 'Ship the list first', 1000)]
+  history[sessionId] = [
+    { type: 'turn/start', seq: 1, time: 990, data: { turn: 1 } },
+    user(2, 'Ship the list first', 1000),
+  ]
   await emit(sessionId, history[sessionId][0])
+  await emit(sessionId, history[sessionId][1])
   let row
   for (let at = 0; at < 200 && row === undefined; at += 1) {
     const bot = (await call('state', {})).value.bots.find(candidate => candidate.id === chief)
@@ -473,7 +745,93 @@ test('state rows carry lastAt and preview from the Bot own chat', async () => {
   }
   assert(row !== undefined)
   assert.equal(row.lastAt, 1000)
+  assert.equal(row.lastBotAt, undefined)
+  assert.equal(row.latestTurn, 1)
   assert.equal(row.preview, 'Ship the list first')
+
+  // A real Bot reply advances both lastAt and lastBotAt — AND rides on unchanged-revision live polls.
+  const revBeforeReply = (await call('state', {})).value
+  const botReply = { type: 'assistant/message', seq: 3, time: 1100, data: { turn: 1, message: { content: [{ type: 'text', text: 'Done.' }] } } }
+  history[sessionId].push(botReply)
+  await emit(sessionId, botReply)
+  const sameRevAfterReply = (await call('state', { since: revBeforeReply.revision, live: revBeforeReply.liveKey })).value
+  assert.equal(sameRevAfterReply.unchanged, true)
+  assert.notEqual(sameRevAfterReply.liveKey, revBeforeReply.liveKey)
+  assert.equal(sameRevAfterReply.botTails?.[chief]?.lastAt, 1100)
+  assert.equal(sameRevAfterReply.botTails?.[chief]?.lastBotAt, 1100)
+  assert.equal(sameRevAfterReply.botTails?.[chief]?.preview, 'Done.')
+  const afterReply = (await call('state', {})).value.bots.find(candidate => candidate.id === chief)
+  assert.equal(afterReply.lastAt, 1100)
+  assert.equal(afterReply.lastBotAt, 1100)
+
+  // A subsequent user message + stopped retry advances lastAt and latestTurn without advancing lastBotAt,
+  // and reaches the phone on an unchanged-revision poll via botTails.
+  const retryStart = { type: 'turn/start', seq: 4, time: 1200, data: { turn: 2 } }
+  const nextUser = user(5, 'Try again', 1205)
+  const retryStop = { type: 'turn/end', seq: 6, time: 1210, data: { turn: 2, reason: { kind: 'stopped' } } }
+  history[sessionId].push(retryStart, nextUser, retryStop)
+  await emit(sessionId, retryStart)
+  await emit(sessionId, nextUser)
+  await emit(sessionId, retryStop)
+  const sameRevAfterStop = (await call('state', { since: sameRevAfterReply.revision, live: sameRevAfterReply.liveKey })).value
+  assert.equal(sameRevAfterStop.unchanged, true)
+  assert.equal(sameRevAfterStop.botTails?.[chief]?.lastAt, 1205)
+  assert.equal(sameRevAfterStop.botTails?.[chief]?.lastBotAt, 1100)
+  assert.equal(sameRevAfterStop.botTails?.[chief]?.latestTurn, 2)
+  const afterStop = (await call('state', {})).value.bots.find(candidate => candidate.id === chief)
+  assert.equal(afterStop.lastAt, 1205)
+  assert.equal(afterStop.lastBotAt, 1100)
+  assert.equal(afterStop.latestTurn, 2)
+  await stop()
+})
+
+test('cold chatTail recovers latestTurn across a 60-event page split after restart', async () => {
+  const { call, history, rt, stop } = start()
+  const created = (await call('create-bot', { name: 'RetryBot' })).value
+  const sessionId = rt.chatOf(created.id)
+  // Simulate a stopped retry whose turn/start sits on page 2 while 65 subsequent events
+  // (including a user message on page 1) fill the newest 60-event page without turn/start.
+  history[sessionId] = [
+    { type: 'turn/start', seq: 1, time: 1000, data: { turn: 2 } },
+    ...Array.from({ length: 65 }, (_, index) => ({
+      type: 'tool/call',
+      seq: index + 2,
+      time: 1001 + index,
+      data: { name: 'read_file', callId: `c${index}`, arguments: '{}' },
+    })),
+    user(67, 'Retry prompt on newest page', 2000),
+  ]
+  // Trigger a cold fillTail without emitting any live turn/start in this process.
+  let row
+  for (let at = 0; at < 200 && row === undefined; at += 1) {
+    const bot = (await call('state', {})).value.bots.find(candidate => candidate.id === created.id)
+    if (bot?.preview === 'Retry prompt on newest page') row = bot
+    else await settle()
+  }
+  assert(row !== undefined)
+  assert.equal(row.lastAt, 2000)
+  assert.equal(row.lastBotAt, undefined)
+  assert.equal(row.latestTurn, 2)
+  await stop()
+})
+
+test('cold chatTail reads latestTurn from sessionController.projections when available', async () => {
+  const { call, ctx, history, rt, stop } = start()
+  const created = (await call('create-bot', { name: 'ProjBot' })).value
+  const sessionId = rt.chatOf(created.id)
+  history[sessionId] = [user(500, 'Deep turn prompt', 3000)]
+  ctx.sessionController.projections = async ({ sessionId: sid }) => (
+    sid === sessionId ? { asOfSeq: 500, values: { turnOutline: [{ turn: 7, seq: 1, prompt: 'hi', response: '' }] } } : null
+  )
+  let row
+  for (let at = 0; at < 200 && row === undefined; at += 1) {
+    const bot = (await call('state', {})).value.bots.find(candidate => candidate.id === created.id)
+    if (bot?.preview === 'Deep turn prompt') row = bot
+    else await settle()
+  }
+  assert(row !== undefined)
+  assert.equal(row.lastAt, 3000)
+  assert.equal(row.latestTurn, 7)
   await stop()
 })
 
@@ -806,6 +1164,243 @@ test('markdown-image resolves archived part workspaces, returns rev, allows grou
   assert.equal(Buffer.from(readOnlyImg.value.bytes, 'base64').equals(updatedBytes), true)
 })
 
+test('markdown-image opens images from the chat and group author’s configured extra folders (#2405)', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-extras-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const [botDir, roomDir, otherDir, groupWorkDir] = ['bot', 'room', 'other', 'workspace'].map(name => join(root, name))
+  for (const dir of [botDir, roomDir, otherDir, groupWorkDir]) mkdirSync(dir)
+  const [botImage, roomImage, otherImage] = [botDir, roomDir, otherDir].map(dir => join(dir, 'plot.png'))
+  const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  for (const path of [botImage, roomImage, otherImage]) writeFileSync(path, bytes)
+  rt.state.bots[chief].extraDirs = [botDir]
+  rt.state.bots[writer.id].extraDirs = [otherDir]
+  rt.state.rooms[room.id].extraDirs = [roomDir]
+  const chatId = rt.chatOf(chief)
+  const groupId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  history[groupId] = [relayCall(1, 'round'), relayResult(2, 'round', [{ botId: chief, text: `![Plot](<${botImage}>)` }])]
+
+  const read = (sessionId, path, botId) => call('markdown-image', { sessionId, path, botId })
+  const results = await Promise.all([
+    read(chatId, botImage),
+    read(groupId, roomImage),
+    read(groupId, botImage, chief),
+  ])
+  assert.deepEqual(results.map(result => result.value?.bytes ?? result.error?.message), Array(3).fill(bytes.toString('base64')))
+  assert.equal((await read(chatId, otherImage, writer.id)).error?.code, 'bot/forbidden')
+  assert.equal((await read(groupId, otherImage, chief)).error?.code, 'bot/forbidden')
+  rt.state.rooms[room.id].workDir = groupWorkDir
+  assert.equal((await read(groupId, botImage, chief)).error?.code, 'bot/forbidden')
+  assert.equal((await read(groupId, roomImage, chief)).value?.bytes, bytes.toString('base64'))
+})
+
+test('markdown-image still opens workspace images from a nonmember Main Bot in a group', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const root = mkdtempSync(join(tmpdir(), 'ds-bot-md-main-workspace-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const plot = join(root, 'plot.png')
+  writeFileSync(plot, 'main workspace')
+  rt.state.bots[chief].workDir = root
+  rt.state.rooms[room.id].members = [writer.id]
+  const sessionId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  for (const path of [plot, './plot.png']) {
+    const image = await call('markdown-image', { sessionId, botId: chief, path })
+    assert.equal(image.value?.bytes, Buffer.from('main workspace').toString('base64'))
+  }
+})
+
+test('markdown-image keeps configured extra-folder roots anchored after symlink replacement (#2405)', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-extra-root-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const parent = join(root, 'approved-parent')
+  const extra = join(parent, 'extra')
+  const outside = join(root, 'outside')
+  mkdirSync(extra, { recursive: true })
+  mkdirSync(join(outside, 'extra'), { recursive: true })
+  writeFileSync(join(extra, 'plot.png'), 'approved')
+  writeFileSync(join(outside, 'plot.png'), 'outside')
+  writeFileSync(join(outside, 'extra', 'plot.png'), 'outside')
+  rt.state.bots[chief].extraDirs = [extra]
+  const read = path => call('markdown-image', { sessionId: rt.chatOf(chief), path })
+  assert.equal((await read(join(extra, 'plot.png'))).ok, true)
+
+  symlinkSync(join(outside, 'plot.png'), join(extra, 'escape.png'))
+  const childLink = await read(join(extra, 'escape.png'))
+  rmSync(extra, { recursive: true })
+  symlinkSync(outside, extra, 'junction')
+  const rootLink = await read(join(extra, 'plot.png'))
+  rmSync(parent, { recursive: true })
+  symlinkSync(outside, parent, 'junction')
+  const parentLink = await read(join(extra, 'plot.png'))
+  assert.deepEqual([childLink, rootLink, parentLink].map(result => result.error?.code), Array(3).fill('bot/forbidden'))
+})
+
+test('markdown-image only grants group author extra folders for attributed replies (#2405)', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const outsider = (await call('create-bot', { name: 'Outsider' })).value
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-authors-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const [outside, member] = ['outside', 'member'].map(name => join(root, name))
+  for (const dir of [outside, member]) {
+    mkdirSync(dir)
+    for (const name of ['plot.png', 'unlinked.png']) writeFileSync(join(dir, name), name)
+  }
+  rt.state.bots[outsider.id].extraDirs = [outside]
+  rt.state.bots[writer.id].extraDirs = [member]
+  const sessionId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  const read = (botId, path) => call('markdown-image', { sessionId, path, botId })
+  const plot = join(member, 'plot.png')
+  const unlinked = `![Unlinked](<${join(member, 'unlinked.png')}>)`
+  history[sessionId] = [
+    relayCall(1, 'round'),
+    relayResult(2, 'round', [{ botId: writer.id, text: `![Plot](<${plot}>)` }, { botId: chief, text: unlinked }]),
+    { ...relayCall(3, 'other'), data: { callId: 'other', name: 'shell' } },
+    relayResult(4, 'other', [{ botId: writer.id, text: unlinked }]),
+  ]
+  assert.deepEqual((await Promise.all([
+    read(outsider.id, join(outside, 'plot.png')),
+    read(writer.id, join(member, 'unlinked.png')),
+    read(writer.id, plot),
+  ])).map(result => result.error?.code ?? result.ok), ['bot/forbidden', 'bot/forbidden', true])
+
+  rt.state.rooms[room.id].members = [chief]
+  const archivedSession = 'archived-image-room'
+  rt.state.rooms[room.id].parts = [{ sessionId: archivedSession, endedAt: 2 }]
+  rt.pastOwners.set(archivedSession, { roomId: room.id })
+  history[archivedSession] = history[sessionId]
+  delete history[sessionId]
+  assert.equal((await call('markdown-image', { sessionId: archivedSession, path: plot, botId: writer.id })).ok, true)
+  assert.equal((await read(writer.id, plot)).error?.code, 'bot/forbidden')
+})
+
+test('markdown-image verifies group replies returned by the PTC relay wrapper', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { writer, room } = await team(call)
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-ptc-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  rt.state.bots[writer.id].extraDirs = [root]
+  const sessionId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  const [legacy, current, spoofed] = ['legacy.png', 'current.png', 'spoofed.png'].map(name => join(root, name))
+  for (const path of [legacy, current, spoofed]) writeFileSync(path, path)
+  const ptc = (seq, callId, code) => ({
+    seq, type: 'tool/call', data: { callId, name: 'run_code', arguments: JSON.stringify({ code }) },
+  })
+  const reply = path => ({ botId: writer.id, text: `![Plot](<${path}>)` })
+  rt.ledger.append(`group-${room.id}`, { event: 'anchor', id: 'anchor', from: 1, time: 1 })
+  rt.logRoom(rt.roomOf(room.id), { who: 'Writer', ...reply(current) })
+  history[sessionId] = [
+    ptc(1, 'legacy', 'return await tools.group_relay({})'),
+    relayResult(2, 'legacy', [reply(legacy)]),
+    ptc(3, 'current', 'return await tools.group_relay({ roundId: "1-abcdef" })'),
+    relayResult(4, 'current', JSON.stringify({ from: 1, anchor: 'anchor' })),
+    ptc(5, 'spoofed', 'return []; // group_relay'),
+    relayResult(6, 'spoofed', [reply(spoofed)]),
+  ]
+  const read = path => call('markdown-image', { sessionId, path, botId: writer.id })
+  assert.equal((await read(legacy)).ok, true)
+  assert.equal((await read(current)).ok, true)
+  assert.equal((await read(spoofed)).error?.code, 'bot/forbidden')
+})
+
+test('markdown-image requires a saved reply to use a group member Session’s Bot extra folders (#2405)', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { writer, room } = await team(call)
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-member-session-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const botExtra = join(root, 'bot')
+  const roomExtra = join(root, 'room')
+  mkdirSync(botExtra)
+  mkdirSync(roomExtra)
+  const replyImage = join(botExtra, 'linked.png')
+  const unlinkedImage = join(botExtra, 'unlinked.png')
+  const sharedImage = join(roomExtra, 'shared.png')
+  for (const path of [replyImage, unlinkedImage, sharedImage]) writeFileSync(path, 'image')
+  rt.state.bots[writer.id].extraDirs = [botExtra]
+  const entry = rt.state.rooms[room.id]
+  entry.extraDirs = [roomExtra]
+  const current = 'member-image-current'
+  const archived = 'member-image-archived'
+  entry.sessions = { [writer.id]: current }
+  entry.segments = { [writer.id]: [{ sessionId: archived, endedAt: 2 }] }
+  rt.groupOwners.set(current, { botId: writer.id, roomId: room.id })
+  rt.pastOwners.set(archived, { botId: writer.id, roomId: room.id })
+  const text = path => [{ type: 'text', text: `![Plot](<${path}>)` }]
+  for (const sessionId of [current, archived]) {
+    history[sessionId] = [
+      { seq: 1, type: 'assistant/message', data: { message: { content: text(replyImage) } } },
+      { seq: 2, type: 'user/message', data: { source: { kind: 'user' }, content: text(unlinkedImage) } },
+    ]
+  }
+  assert.ok((await call('state', {})).value.rooms.find(item => item.id === room.id).parts.includes(archived))
+  const read = (sessionId, path) => call('markdown-image', { sessionId, path, botId: writer.id, trustedAuthorId: writer.id })
+  assert.deepEqual((await Promise.all([current, archived].map(sessionId => read(sessionId, unlinkedImage))))
+    .map(result => result.error?.code), ['bot/forbidden', 'bot/forbidden'])
+  for (const sessionId of [current, archived]) {
+    assert.equal((await read(sessionId, replyImage)).ok, true)
+    assert.equal((await read(sessionId, sharedImage)).ok, true)
+  }
+  assert.equal((await read(rt.chatOf(writer.id), unlinkedImage)).ok, true)
+  const trusted = await rt.mobileEndpoint('markdown-image', { sessionId: current, path: unlinkedImage }, { trustedAuthorId: writer.id })
+  assert.equal(trusted.bytes, Buffer.from('image').toString('base64'))
+})
+
+test('markdown-image expands home links but limits default artifacts to the Antigravity author (#2405)', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-md-home-'))
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const previousHome = process.env[homeKey]
+  process.env[homeKey] = home
+  t.after(() => {
+    if (previousHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = previousHome
+    rmSync(home, { recursive: true, force: true })
+  })
+  const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const cli = '.gemini/antigravity-cli/brain/turn/plot.png'
+  const desktop = '.gemini/antigravity/brain/turn/plot.png'
+  for (const path of [cli, desktop]) {
+    mkdirSync(join(home, path, '..'), { recursive: true })
+    writeFileSync(join(home, path), bytes)
+  }
+  writeFileSync(join(home, 'unrelated.png'), bytes)
+  symlinkSync(join(home, 'unrelated.png'), join(home, cli, '..', 'escape.png'))
+  rt.state.bots[chief].model = 'local-antigravity/default'
+  const chatId = rt.chatOf(chief)
+  const groupId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  const read = (sessionId, path, botId) => rt.mobileEndpoint('markdown-image', { sessionId, path, botId }, { allowAgentArtifacts: true })
+  const results = await Promise.all([
+    read(chatId, `~/${cli}`),
+    read(chatId, `~\\${desktop}`),
+    read(groupId, join(home, cli), chief),
+  ])
+  assert.deepEqual(results.map(result => result.bytes), Array(3).fill(bytes.toString('base64')))
+  await assert.rejects(read(groupId, join(home, cli), writer.id), { code: 'bot/forbidden' })
+  await assert.rejects(read(rt.chatOf(writer.id), join(home, cli), chief), { code: 'bot/forbidden' })
+  await assert.rejects(read(chatId, '~/unrelated.png'), { code: 'bot/forbidden' })
+  await assert.rejects(read(chatId, '~/.gemini/antigravity-cli/brain/turn/escape.png'), { code: 'bot/forbidden' })
+
+  const extra = join(home, 'extra')
+  mkdirSync(extra)
+  writeFileSync(join(extra, 'plot.png'), bytes)
+  rt.state.bots[writer.id].extraDirs = [await rt.real(extra)]
+  for (const path of ['~/extra/plot.png', '~\\extra/plot.png']) {
+    assert.equal((await call('markdown-image', { sessionId: rt.chatOf(writer.id), path })).value?.bytes, bytes.toString('base64'))
+  }
+})
+
 test('files larger than the secure message limit download through bounded chunks without a total-size cap', async t => {
   const { call, history, stop } = start()
   t.after(stop)
@@ -995,4 +1590,462 @@ test('browser handoff open and settle emit live feed events and clear browserHol
   assert.equal(nextState.unchanged, true)
   assert.notEqual(nextState.liveKey, openState.liveKey)
   assert.deepEqual(nextState.browserHolds, {})
+})
+
+test('stage-file and stage-image enforce canonical base64, size caps, 64MB eviction, and atomic concurrent claim', async (t) => {
+  const { call, ctx, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const prevGet = ctx.get
+  ctx.get = name => (name === 'fileUploads'
+    ? {
+      uploadStream: async ({ data }) => {
+        let total = 0
+        for await (const chunk of data) total += chunk.length
+        return { receiptId: `rcpt-${total}-${randomUUID()}` }
+      },
+    }
+    : prevGet(name))
+
+  // Non-canonical base64 rejected on both stage-file and stage-image.
+  assert.equal((await call('stage-file', { name: 'bad.txt', data: 'A' })).error.code, 'bot/invalid')
+  assert.equal((await call('stage-file', { name: 'bad2.txt', data: 'AB==' })).error.code, 'bot/invalid')
+  assert.equal((await call('stage-image', { mediaType: 'image/png', data: 'A' })).error.code, 'bot/invalid')
+  assert.equal((await call('stage-image', { mediaType: 'image/png', data: '' })).error.code, 'bot/invalid')
+
+  // 0-byte file accepted on stage-file.
+  const emptyFile = await call('stage-file', { name: 'empty.txt', data: '' })
+  assert.equal(emptyFile.ok, true)
+  assert.equal(typeof emptyFile.value.id, 'string')
+
+  // Oversized payload (>16MB) pre-rejected cleanly with bot/refused even when host imageLimits is 50 MB (real DSH default).
+  const attachmentsSvc = ctx.get('attachments')
+  attachmentsSvc.imageLimits = { maxImageBytes: 50 * 1024 * 1024 }
+  const over = 'A'.repeat(Math.ceil((16 * 1024 * 1024 + 1) / 3) * 4)
+  assert.equal((await call('stage-file', { name: 'huge.bin', data: over })).error.code, 'bot/refused')
+  assert.equal((await call('stage-image', { mediaType: 'image/png', data: over })).error.code, 'bot/refused')
+
+  // Duplicate attachment IDs in one send are rejected cleanly.
+  const dup = (await call('stage-file', { name: 'dup.txt', data: Buffer.from('ok').toString('base64') })).value
+  assert.equal((await call('send', { sessionId: chief, text: '', files: [dup.id, dup.id] })).error.code, 'bot/invalid')
+
+  // Shared 64MB budget evicts oldest staged entry when exceeded.
+  const chunk15 = Buffer.alloc(15 * 1024 * 1024, 1).toString('base64')
+  const f1 = (await call('stage-file', { name: 'f1.bin', data: chunk15 })).value
+  const f2 = (await call('stage-file', { name: 'f2.bin', data: chunk15 })).value
+  const f3 = (await call('stage-file', { name: 'f3.bin', data: chunk15 })).value
+  const f4 = (await call('stage-file', { name: 'f4.bin', data: chunk15 })).value
+  const f5 = (await call('stage-file', { name: 'f5.bin', data: chunk15 })).value
+  assert.ok(f1.id && f2.id && f3.id && f4.id && f5.id)
+  // f1 must have been evicted to stay within 64MB; sending f1 now fails with bot/stale.
+  assert.equal((await call('send', { sessionId: chief, text: '', files: [f1.id] })).error.code, 'bot/stale')
+
+  // Atomic claim: two concurrent sends with the same staged file ID — only one succeeds!
+  const small = (await call('stage-file', { name: 'once.txt', data: Buffer.from('hi').toString('base64') })).value
+  let releaseSend
+  const origSendUser = rt.sendUser.bind(rt)
+  rt.sendUser = async (...args) => {
+    await new Promise(resolve => { releaseSend = resolve })
+    return origSendUser(...args)
+  }
+  const first = call('send', { sessionId: chief, text: 'a', files: [small.id] })
+  await waitFor(() => typeof releaseSend === 'function')
+  const second = await call('send', { sessionId: chief, text: 'b', files: [small.id] })
+  assert.equal(second.ok, false)
+  assert.equal(second.error.code, 'bot/stale')
+  releaseSend()
+  assert.equal((await first).ok, true)
+})
+
+test('image and file-download pass throughSeq, skip empty seq=0 parts, and roomItems preserves user fileRefs + sessionId', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, room } = await team(call)
+  const currentSession = (await call('state', {})).value.bots.find(bot => bot.id === chief).sessionId
+  const olderSession = 'older-part-1'
+  rt.state.bots[chief].segments = [{ sessionId: olderSession, endedAt: 10 }]
+  rt.pastOwners.set(olderSession, { botId: chief })
+
+  const ref = await ctx.get('attachments').saveFile({ data: Buffer.from('hello'), name: 'doc.txt' })
+  // Current session is empty (`seq: 0`), older session has the file at `seq: 1`.
+  history[currentSession] = []
+  history[olderSession] = [{ seq: 1, time: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'file', attachment: ref }] } }]
+  ctx.sessions.get = (id) => (id === currentSession ? { seq: 0 } : { seq: 2 })
+  const seenCalls = []
+  const origPage = ctx.sessionController.page
+  ctx.sessionController.page = async (args) => {
+    seenCalls.push(args)
+    if (args.throughSeq !== undefined && args.throughSeq < 0) throw new Error('throughSeq must be >= 0')
+    return origPage(args)
+  }
+  const dl = await call('file-download', { sessionId: currentSession, attachmentId: ref.attachmentId, offset: 0 })
+  assert.equal(dl.ok, true)
+  assert.equal(Buffer.from(dl.value.bytes, 'base64').toString('utf8'), 'hello')
+  assert.equal(seenCalls.some(c => c.address.sessionId === currentSession), false, 'empty seq=0 segment must be skipped')
+  assert.equal(seenCalls[0].throughSeq, 1, 'older segment receives throughSeq = seq - 1')
+
+  // roomItems preserves fileRefs on user messages (never numeric `files`, which mobile maps as an array),
+  // and room-chat attaches sessionId to user items.
+  const roomFileRef = { attachmentId: 'att-room-file', name: 'deck.pdf', bytes: 1024 }
+  history[room.id] = [
+    { seq: 1, time: 100, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'file', attachment: roomFileRef }, { type: 'text', text: 'check deck' }] } },
+  ]
+  const parsed = roomItems(history[room.id])
+  assert.equal(parsed.items[0].files, undefined, 'roomItems must not emit numeric files (mobile calls .map on files)')
+  assert.deepEqual(parsed.items[0].fileRefs, [roomFileRef])
+  const chat = (await call('room-chat', { roomId: room.id })).value
+  assert.equal(chat.items[0].sessionId, room.id)
+  assert.deepEqual(chat.items[0].fileRefs, [roomFileRef])
+})
+
+test('room-chat emits FileRef-compliant files with name and locator for group presented files and downloads bytes', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, room } = await team(call)
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-mob-presented-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const reportPath = join(dir, 'summary.md')
+  writeFileSync(reportPath, '# Summary\nAll good.')
+  const memberSession = 'member-room-s1'
+  ;(rt.state.rooms[room.id].sessions ??= {})[chief] = memberSession
+  rt.groupOwners.set(memberSession, { botId: chief, roomId: room.id })
+  history[memberSession] = [
+    { seq: 7, time: 200, type: 'deliverables/presented', data: { turn: 1, files: [{ path: reportPath, description: 'Final summary' }] } },
+  ]
+  ctx.sessions.get = id => (id === memberSession ? { seq: 8 } : { seq: 5 })
+  history[room.id] = [
+    {
+      seq: 1, time: 210, type: 'user/message',
+      data: {
+        source: {
+          kind: 'bot', role: 'post', senderSessionId: chief, senderName: 'Chief', late: true,
+          presented: [{ path: reportPath, description: 'Final summary', sessionId: memberSession, seq: 7, index: 0 }],
+        },
+        content: [{ type: 'text', text: '[Group post from Chief]\nReport attached.' }],
+      },
+    },
+  ]
+  const chat = (await call('room-chat', { roomId: room.id })).value
+  assert.equal(chat.items.length, 1)
+  assert.deepEqual(chat.items[0].files, [{
+    name: 'summary.md',
+    path: reportPath,
+    description: 'Final summary',
+    sessionId: memberSession,
+    seq: 7,
+    index: 0,
+  }])
+  const dl = await call('file-download', { sessionId: memberSession, seq: 7, index: 0, offset: 0 })
+  assert.equal(dl.ok, true)
+  assert.equal(dl.value.name, 'summary.md')
+  assert.equal(Buffer.from(dl.value.bytes, 'base64').toString('utf8'), '# Summary\nAll good.')
+})
+
+test('file-download rejects presented files in private Bot folders, protected data roots, and unowned sessions', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const privateDir = mkdtempSync(join(tmpdir(), 'ds-bot-mob-priv-'))
+  t.after(() => rmSync(privateDir, { recursive: true, force: true }))
+  const privateFile = join(privateDir, 'diary.txt')
+  writeFileSync(privateFile, 'top secret')
+  rt.state.bots[writer.id].private = true
+  rt.state.bots[writer.id].workDir = privateDir
+
+  const dataFile = join(rt.home, 'state.json')
+  writeFileSync(dataFile, '{"secret":true}')
+
+  const memberSession = 'member-room-sec-1'
+  ;(rt.state.rooms[room.id].sessions ??= {})[chief] = memberSession
+  rt.groupOwners.set(memberSession, { botId: chief, roomId: room.id })
+  history[memberSession] = [
+    {
+      seq: 3, time: 300, type: 'deliverables/presented',
+      data: { turn: 1, files: [{ path: privateFile }, { path: dataFile }] },
+    },
+  ]
+  ctx.sessions.get = id => (id === memberSession ? { seq: 4 } : { seq: 2 })
+
+  const privDl = await call('file-download', { sessionId: memberSession, seq: 3, index: 0, offset: 0 })
+  assert.equal(privDl.ok, false)
+  assert.equal(privDl.error.code, 'bot/not-found')
+  assert.match(privDl.error.message, /no longer available/)
+
+  const dataDl = await call('file-download', { sessionId: memberSession, seq: 3, index: 1, offset: 0 })
+  assert.equal(dataDl.ok, false)
+  assert.equal(dataDl.error.code, 'bot/not-found')
+  assert.match(dataDl.error.message, /no longer available/)
+
+  const unownedDl = await call('file-download', { sessionId: 'foreign-session', seq: 3, index: 0, offset: 0 })
+  assert.equal(unownedDl.ok, false)
+  assert.equal(unownedDl.error.code, 'bot/not-found')
+  assert.match(unownedDl.error.message, /Unknown session/)
+
+  // A session owned by a group member that is no longer in owned parts of that room is refused.
+  rt.pastOwners.set('orphan-part', { botId: chief, roomId: room.id })
+  history['orphan-part'] = [
+    { seq: 1, time: 100, type: 'deliverables/presented', data: { turn: 1, files: [{ path: dataFile }] } },
+  ]
+  const orphanDl = await call('file-download', { sessionId: 'orphan-part', seq: 1, index: 0, offset: 0 })
+  assert.equal(orphanDl.ok, false)
+  assert.equal(orphanDl.error.code, 'bot/not-found')
+  assert.match(orphanDl.error.message, /no longer available/)
+})
+
+test('room-chat serves incremental deltas via `after` without re-reading the whole page and falls back on part rollover', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, room } = await team(call)
+  history[room.id] = [
+    { seq: 1, time: 100, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] } },
+    { seq: 2, time: 110, type: 'tool/call', data: { callId: 'call-1', name: 'group_relay' } },
+  ]
+  ctx.sessions.get = () => ({ seq: 3 })
+  rt.roomProgress.set('call-1', {
+    roomId: room.id,
+    replies: [{ botId: chief, name: 'Chief', text: 'first live reply', time: 115 }],
+  })
+
+  let pageCalls = 0
+  const origPage = ctx.sessionController.page
+  ctx.sessionController.page = async (...args) => {
+    pageCalls += 1
+    return origPage(...args)
+  }
+
+  // Initial load returns items + tip (without dead `tailCallId`) and stamps `sessionId` on every item.
+  const first = (await call('room-chat', { roomId: room.id })).value
+  assert.equal(first.items.length, 2)
+  assert.ok(first.tip, 'initial room-chat returns tip metadata')
+  assert.equal('tailCallId' in first.tip, false, 'tip omits unreachable tailCallId field')
+  assert.ok(first.items.every(i => i.sessionId === room.id), 'every room-chat item carries its part sessionId')
+  assert.equal(pageCalls, 1)
+
+  // Quiescent poll (same session.seq, same room.seq, unchanged openCounts) skips sessionController.page completely.
+  const quiescent = (await call('room-chat', { roomId: room.id, after: first.tip })).value
+  assert.equal(quiescent.incremental, true)
+  assert.deepEqual(quiescent.items, [])
+  assert.equal(pageCalls, 1, 'quiescent poll skips sessionController.page completely')
+
+  // Live round appends a second reply and bumps room.seq -> fail-closed fallback to full page.
+  rt.roomProgress.get('call-1').replies.push({ botId: chief, name: 'Chief', text: 'second live reply', time: 120 })
+  rt.state.rooms[room.id].seq = (rt.state.rooms[room.id].seq ?? 0) + 1
+  const liveAfterAppend = (await call('room-chat', { roomId: room.id, after: quiescent.tip })).value
+  assert.equal(liveAfterAppend.incremental, undefined, 'live round append falls back to full page instead of relying on unreachable tailCallId')
+  assert.ok(liveAfterAppend.items.some(i => i.id === 'call-1:1' && i.text === 'second live reply'))
+
+  // While call-1 is still active, a new session event falls back to full page so live splice order stays exact.
+  history[room.id].push({
+    seq: 3, time: 130, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'interleaved' }] },
+  })
+  ctx.sessions.get = () => ({ seq: 4 })
+  const interleaved = (await call('room-chat', { roomId: room.id, after: liveAfterAppend.tip })).value
+  assert.equal(interleaved.incremental, undefined, 'new session event while an earlier live round is open falls back to full page')
+
+  // Once the live round finishes (no open rounds), a new committed user message takes the delta-page incremental path.
+  rt.roomProgress.delete('call-1')
+  const settled = (await call('room-chat', { roomId: room.id, after: interleaved.tip })).value
+  assert.equal(settled.incremental, undefined, 'vanished/finished live round falls back to full page')
+
+  // Invariant check: any visible row written through `say()` bumps `room.seq` even if `agent.session.seq`
+  // is unchanged (e.g. zero-wake post / notice / rt.logRoom). `room-chat` MUST fail closed to a full page
+  // rather than returning `{ incremental: true, items: [] }`.
+  rt.state.rooms[room.id].seq = (rt.state.rooms[room.id].seq ?? 0) + 1
+  const afterRoomSeqBump = (await call('room-chat', { roomId: room.id, after: settled.tip })).value
+  assert.equal(afterRoomSeqBump.incremental, undefined, 'room.seq bump from say() invalidates zero-I/O incremental path')
+  assert.equal(afterRoomSeqBump.tip.roomSeq, rt.state.rooms[room.id].seq)
+
+  history[room.id].push({
+    seq: 4, time: 140, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'follow-up' }] },
+  })
+  ctx.sessions.get = () => ({ seq: 5 })
+  const seqDelta = (await call('room-chat', { roomId: room.id, after: afterRoomSeqBump.tip })).value
+  assert.equal(seqDelta.incremental, true)
+  assert.deepEqual(seqDelta.items.map(i => [i.sessionId, i.id, i.text]), [[room.id, '4', 'follow-up']])
+
+  // Part rollover -> `after.part` no longer matches current part -> falls back to full page (`incremental` absent).
+  const nextPart = 'room-part-2'
+  rt.state.rooms[room.id].ownParts = [room.id]
+  rt.state.rooms[room.id].sessionId = nextPart
+  history[nextPart] = [
+    { seq: 1, time: 200, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'fresh part' }] } },
+    { seq: 2, time: 205, type: 'tool/result', data: { callId: 'c-ev', name: 'group_relay', result: { replies: [{ kind: 'done', botId: chief, name: 'Chief', text: '', time: 205 }] } } },
+  ]
+  ctx.sessions.get = () => ({ seq: 3 })
+  const rollover = (await call('room-chat', { roomId: room.id, after: seqDelta.tip })).value
+  assert.equal(rollover.incremental, undefined)
+  assert.equal(rollover.sessionId, undefined, 'full room-chat keeps part sessionId inside tip so clients merge across part rollovers')
+  assert.equal(rollover.tip?.sessionId, nextPart)
+  assert.ok(rollover.items.every(i => i.sessionId === nextPart), 'rollover stamps part sessionId on all items including event rows')
+  assert.deepEqual(rollover.items.filter(i => i.kind === 'user').map(i => i.text), ['fresh part'])
+})
+
+test('room-chat differential: incremental deltas match full pages across concurrent rounds, cancellations, unresolved agent, restart, rollover, and truncation', async (t) => {
+  const { call, ctx, history, rt, stop } = start()
+  t.after(stop)
+  const { chief, other, room } = await team(call)
+
+  // Client-side incremental merge helper matching app/ui/src/chat-transcript.js composite-key semantics.
+  const itemKey = (item) => (item?.id !== undefined && item?.id !== null ? `${item.sessionId ?? ''}:${item.id}` : null)
+  const applyDelta = (current, delta) => {
+    const out = current.slice()
+    const byId = new Map()
+    for (let i = 0; i < out.length; i += 1) {
+      const k = itemKey(out[i])
+      if (k !== null) byId.set(k, i)
+    }
+    for (const item of delta) {
+      const k = itemKey(item)
+      const idx = k !== null ? byId.get(k) : undefined
+      if (idx !== undefined) out[idx] = item
+      else {
+        if (k !== null) byId.set(k, out.length)
+        out.push(item)
+      }
+    }
+    return out
+  }
+
+  // Reference full-refresh merge matching `mergeLatestPage` in app/ui/src/chat-transcript.js.
+  const sameItem = (a, b) => (a.id !== undefined && b.id !== undefined
+    ? a.id === b.id && (a.sessionId ?? null) === (b.sessionId ?? null) && a.kind === b.kind && (a.time ?? null) === (b.time ?? null)
+    : a.kind === b.kind && (a.sessionId ?? null) === (b.sessionId ?? null) && a.time === b.time && a.text === b.text)
+  const applyFull = (current, nextItems, nextCursor) => {
+    if (current.length === 0) return nextItems
+    if (nextItems.length === 0) return []
+    let cut = -1
+    for (const next of nextItems) {
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        if (sameItem(current[i], next)) { cut = i; break }
+      }
+      if (cut !== -1) break
+    }
+    if (cut > 0) return [...current.slice(0, cut), ...nextItems]
+    if (cut === 0) return nextItems
+    if (nextCursor && nextCursor.beforeSeq === undefined && Number.isInteger(nextCursor.part)) {
+      return [...current, ...nextItems]
+    }
+    return nextItems
+  }
+
+  let curPart = room.id
+  let seq = 0
+  let callCounter = 0
+  let agentResolved = true
+  history[curPart] = []
+  ctx.sessions.get = (sid) => (agentResolved ? { seq: (history[sid]?.at(-1)?.seq ?? 0) + 1 } : undefined)
+  const origResolve = ctx.sessionController.resolveAgent
+  ctx.sessionController.resolveAgent = async (sid) => {
+    if (!agentResolved) return { agent: undefined }
+    return origResolve(sid)
+  }
+
+  let incClientItems = []
+  let fullClientItems = []
+  let clientTip = null
+
+  const verifyStep = async (label, { forceRestartBoot = false } = {}) => {
+    const afterArg = clientTip
+      ? (forceRestartBoot ? { ...clientTip, boot: 'stale-boot-before-restart' } : clientTip)
+      : undefined
+    const incResp = (await call('room-chat', { roomId: room.id, ...(afterArg ? { after: afterArg } : {}) })).value
+    const fullResp = (await call('room-chat', { roomId: room.id })).value
+    incClientItems = incResp.incremental === true
+      ? applyDelta(incClientItems, incResp.items)
+      : applyFull(incClientItems, incResp.items, incResp.cursor)
+    fullClientItems = applyFull(fullClientItems, fullResp.items, fullResp.cursor)
+    clientTip = incResp.tip ?? null
+    assert.deepEqual(incClientItems, fullClientItems, `differential client mismatch at step: ${label}`)
+    assert.deepEqual(
+      incClientItems.slice(-fullResp.items.length),
+      fullResp.items,
+      `differential tail-window mismatch at step: ${label}`,
+    )
+    return { incResp, fullResp }
+  }
+
+  // Deterministic PRNG driving randomized group-chat event sequences + targeted adversarial steps.
+  let seed = 0x2483c0de
+  const rand = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed / 0x100000000
+  }
+
+  // 1. Targeted Blocking 1B: unresolved agent (`currentSeq === -1`) must NOT return stuck empty delta.
+  agentResolved = false
+  history[curPart].push({ seq: ++seq, time: 10, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'disk-1' }] } })
+  await verifyStep('unresolved-initial')
+  history[curPart].push({ seq: ++seq, time: 11, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'disk-2' }] } })
+  const unresolvedStep = await verifyStep('unresolved-second')
+  assert.notEqual(unresolvedStep.incResp.incremental, true, 'unresolved agent must fall back to full page')
+  agentResolved = true
+  await verifyStep('resolved-again')
+
+  // 2. Targeted Blocking 1A: live round opened before `after.seq`, then BOTH a new user message AND
+  //    a new live reply arrive -> must preserve full-page splice order `[user, call-1:0, call-1:1, user2]`.
+  const c1 = `call-${++callCounter}`
+  history[curPart].push({ seq: ++seq, time: 20, type: 'tool/call', data: { callId: c1, name: 'group_relay' } })
+  rt.roomProgress.set(c1, { roomId: room.id, replies: [{ botId: chief, name: 'Chief', text: 'r1-0', time: 21 }] })
+  await verifyStep('open-c1')
+  history[curPart].push({ seq: ++seq, time: 22, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'interleaved-user' }] } })
+  rt.roomProgress.get(c1).replies.push({ botId: other, name: 'Other', text: 'r1-1', time: 23 })
+  await verifyStep('interleaved-user-plus-live-reply')
+
+  // 3. Targeted Blocking 1A (zero-seq case): `seq` unchanged while `c1` (non-tail slot!) emits another live reply.
+  rt.roomProgress.get(c1).replies.push({ botId: chief, name: 'Chief', text: 'r1-2', time: 24 })
+  await verifyStep('non-tail-live-reply-same-seq')
+
+  // 4. Targeted Blocking 1C: round cancelled/vanished, reply count shrinks, roomSeq rewinds, and host restart boot changes.
+  rt.roomProgress.delete(c1)
+  await verifyStep('cancelled-round-vanished')
+
+  const c2 = `call-${++callCounter}`
+  history[curPart].push({ seq: ++seq, time: 30, type: 'tool/call', data: { callId: c2, name: 'group_relay' } })
+  rt.roomProgress.set(c2, { roomId: room.id, replies: [{ botId: chief, name: 'Chief', text: 'a', time: 31 }, { botId: other, name: 'Other', text: 'b', time: 32 }] })
+  await verifyStep('open-c2-two-replies')
+  rt.roomProgress.get(c2).replies.pop()
+  await verifyStep('shrunk-open-count')
+  rt.state.rooms[room.id].seq = Math.max(0, (rt.state.rooms[room.id].seq ?? 1) - 1)
+  await verifyStep('roomSeq-rewind')
+  await verifyStep('host-restart-boot-mismatch', { forceRestartBoot: true })
+  rt.roomProgress.delete(c2)
+  await verifyStep('clear-c2')
+
+  // 5. Randomized fuzz sequence (40 steps): user msgs, concurrent live rounds, live replies,
+  //    cancellations, roomSeq increments, part rollover, and large >60 event burst (truncation).
+  for (let step = 0; step < 40; step += 1) {
+    const roll = rand()
+    const activeCalls = [...rt.roomProgress.keys()]
+    if (roll < 0.25) {
+      history[curPart].push({ seq: ++seq, time: 100 + step, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `u-${step}` }] } })
+    } else if (roll < 0.45) {
+      const cid = `call-${++callCounter}`
+      history[curPart].push({ seq: ++seq, time: 100 + step, type: 'tool/call', data: { callId: cid, name: 'group_relay' } })
+      rt.roomProgress.set(cid, { roomId: room.id, replies: [{ botId: chief, name: 'Chief', text: `live-${cid}-0`, time: 100 + step }] })
+    } else if (roll < 0.70 && activeCalls.length > 0) {
+      const cid = activeCalls[Math.floor(rand() * activeCalls.length)]
+      const round = rt.roomProgress.get(cid)
+      round.replies.push({ botId: step % 2 === 0 ? chief : other, name: step % 2 === 0 ? 'Chief' : 'Other', text: `live-${cid}-${round.replies.length}`, time: 100 + step })
+      rt.state.rooms[room.id].seq = (rt.state.rooms[room.id].seq ?? 0) + 1
+    } else if (roll < 0.85 && activeCalls.length > 0) {
+      const cid = activeCalls[Math.floor(rand() * activeCalls.length)]
+      rt.roomProgress.delete(cid)
+    } else if (roll < 0.92) {
+      // Part rollover
+      rt.roomProgress.clear()
+      const nextPart = `room-fuzz-part-${step}`
+      rt.state.rooms[room.id].ownParts = [...(rt.state.rooms[room.id].ownParts ?? []), curPart]
+      rt.state.rooms[room.id].sessionId = nextPart
+      curPart = nextPart
+      seq = 0
+      history[curPart] = [{ seq: ++seq, time: 500 + step, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `rollover-${step}` }] } }]
+    } else {
+      // Truncation burst (> ROOM_PAGE = 60 events)
+      rt.roomProgress.clear()
+      for (let k = 0; k < 65; k += 1) {
+        history[curPart].push({ seq: ++seq, time: 900 + step * 100 + k, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: `burst-${step}-${k}` }] } })
+      }
+    }
+    await verifyStep(`fuzz-${step}`)
+  }
 })
