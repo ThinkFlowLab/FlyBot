@@ -106,9 +106,17 @@ export function releaseBorrowedForegrounds() {
   }
 }
 
-// A borrow left behind by a crash is undone on start: only a chat this bridge
-// mapped, only while it is still the Bot's foreground, and only with the value
-// the record says was there, so a value the host wrote for itself stays.
+// The chats the Bot's own record claims: its past segments and its open parts.
+// This is the ownership test that still answers on start, before any chat is
+// opened and before rt.chatOwners has been filled by addPrivateChat.
+function recordedPrivateChat(bot, sessionId) {
+  if (segmentsOf(bot).some(part => part.sessionId === sessionId)) return true
+  return Array.isArray(bot.openParts) && bot.openParts.some(part => part?.sessionId === sessionId)
+}
+
+// A borrow left behind by a crash is undone on start: only a chat this Bot owns,
+// only while it is still the Bot's foreground, and only with the value the
+// record says was there, so a value the host wrote for itself stays.
 export function dropBorrowedForeground(rt) {
   let dropped = false
   for (const id of Object.keys(rt.state?.bots ?? {})) {
@@ -116,16 +124,20 @@ export function dropBorrowedForeground(rt) {
     const marker = bot?.flybotWorkspace?.steerForeground
     if (marker === undefined || marker === null || typeof marker !== 'object') continue
     const sessionId = bot.sessionId
-    if (typeof sessionId !== 'string' || !sessionId) continue
-    // The marker names the chat it borrowed. A foreground that is something
-    // else is the host's own: only the marker goes, never the value.
-    if (marker.session !== sessionId) {
+    // No foreground left means the borrow cannot still be in force.
+    if (typeof sessionId !== 'string' || !sessionId) {
       delete bot.flybotWorkspace.steerForeground
       dropped = true
       continue
     }
-    if (!ownsPrivateChatPart(rt, id, sessionId)) continue
-    if (rt.chatOf(id) !== sessionId) continue
+    // The marker names the chat it borrowed. A foreground that is something
+    // else is the host's own: only the marker goes, never the value.
+    if (marker.session !== sessionId || rt.chatOf(id) !== sessionId) {
+      delete bot.flybotWorkspace.steerForeground
+      dropped = true
+      continue
+    }
+    if (!ownsPrivateChatPart(rt, id, sessionId) && !recordedPrivateChat(bot, sessionId)) continue
     if (marker.hadOwn) bot.sessionId = marker.previous
     else delete bot.sessionId
     delete bot.flybotWorkspace.steerForeground
