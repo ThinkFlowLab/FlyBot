@@ -116,7 +116,7 @@ export async function importHistory({ db, rt, ctx, bot, conversationId, sessionI
       agent.session.append('step/start',{turn,step:1,source})
       agent.session.append('system/message',{turn,step:1,message:native.createSystemMessage('')},{surfaceOp:'append'})
       agent.session.append('step/end',{turn,step:1,source})
-      agent.session.append('turn/end',{turn,source})
+      agent.session.append('turn/end',{turn,source,reason:{kind:'completed'}})
       await ctx.sessions.flush(agent.session)
     }
     for (const row of imports) {
@@ -142,7 +142,7 @@ export async function importHistory({ db, rt, ctx, bot, conversationId, sessionI
         agent.session.append('step/start',{turn,step:1,source:history,imported:true})
         event=agent.session.append('assistant/message',{turn,step:1,source,stream:[],message:{id:row.id,role:'assistant',source:{...history,kind:'model',provider:'flybot-workspace-history',model:'historical-unknown'},content:[{type:'text',text:row.text}]}},{surfaceOp:'append'})
         agent.session.append('step/end',{turn,step:1,source:history,imported:true})
-        agent.session.append('turn/end',{turn,source:history,imported:true})
+        agent.session.append('turn/end',{turn,source:history,imported:true,reason:{kind:'completed'}})
       }
       // Flush BEFORE mapping: a crash between these is recovered by event source id.
       await ctx.sessions.flush(agent.session)
