@@ -438,6 +438,7 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
           }}
           // The next send will use DS-Bot's next-step input while this turn
           // is still running. Release only FlyBot's reply observer and lock.
+          console.error(`DIAG11 steer handoff session=${session.id} turn=${turn} chatOf=${rt.chatOf?.(botId)} chatOfMatches=${rt.chatOf?.(botId) === session.id} liveTurn=${rt.live?.get?.(session.id)?.turn}`)
           finish(replacement)
           return
         }
@@ -594,6 +595,30 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
         ? ctx.sessionController.prompt({sessionId,content,requestId,mode:'steer'},
           signal ? AbortSignal.any([signal,timeout]) : timeout)
         : rt.sendUser({sessionId,content,requestId})
+      if (useSteer) {
+        // DIAG11: why does a user steer not cut the running model call? One line
+        // per sample, never throws, only on the steer path.
+        const diag11 = (stage) => {
+          try {
+            void Promise.resolve(rt.resolveAgent?.(sessionId)).then(agent => {
+              const live = rt.live?.get?.(sessionId)
+              const chatOf = typeof rt.chatOf === 'function' ? rt.chatOf(botId) : undefined
+              console.error(`DIAG11 steer ${JSON.stringify({ stage, session: sessionId, botId,
+                chatOf, chatOfMatches: chatOf === sessionId,
+                chatOwner: rt.chatOwners?.get?.(sessionId), groupOwner: rt.groupOwners?.has?.(sessionId) === true,
+                taskOwner: rt.taskOwners?.has?.(sessionId) === true,
+                localCli: rt.isLocalCliSession?.(sessionId) === true,
+                readOnly: typeof rt.readOnly === 'function' && rt.readOnly() !== undefined,
+                liveTurn: live?.turn, liveCalls: live?.calls?.size, agentStatus: agent?.status,
+                nextStep: agent?.inbox?.nextStep?.length, nextTurn: agent?.inbox?.nextTurn?.length,
+                at: Date.now() })}`)
+            }).catch(() => {})
+          } catch {}
+        }
+        diag11('submit')
+        setTimeout(() => diag11('t+1500'), 1500)
+        setTimeout(() => diag11('t+8000'), 8000)
+      }
       Promise.resolve(submit)
         .then(() => {
           // Acknowledgment alone does not prove that the input started.
