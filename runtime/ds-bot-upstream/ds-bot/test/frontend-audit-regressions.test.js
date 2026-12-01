@@ -989,7 +989,9 @@ test('BotPanel and PanelStrip unify workspace tabs with Details/Side chat, keep 
     const { BotPanel, PanelStrip, BROWSER_CSS } = mod.exports
 
     assert.match(BROWSER_CSS, /\.bt-panel-view\[hidden\]\{display:none\}/, 'hidden panel views must collapse display:flex')
-    assert.match(BROWSER_CSS, /\.bt-ptabs-in\{[^}]*flex:0 1 auto;[^}]*padding:4px 2px 4px 0/, 'panel strip must size to tabs with browser-style flex and omit left padding')
+    assert.match(BROWSER_CSS, /\.bt-ptabs\{[^}]*height:52px;box-sizing:border-box/, 'panel strip aligns to the 52px unified top bar')
+    assert.match(BROWSER_CSS, /\.bt-ptabs-in\{[^}]*flex:0 1 auto;[^}]*box-sizing:border-box;[^}]*padding:10px 2px 10px 0/, 'panel strip must size to tabs with border-box padding and omit left padding')
+    assert.match(BROWSER_CSS, /\.bt-ptab-ind\{position:absolute;top:50%;height:var\(--bt-ptab-h,32px\);transform:translateY\(-50%\)/, 'active tab indicator stays vertically centered and never touches the bottom border')
     assert.match(BROWSER_CSS, /\.bt-ptabs-in\[data-overflow-right\]\{mask-image:linear-gradient/, 'right-edge fade mask must apply only when strip overflows right')
     assert.match(BROWSER_CSS, /\.bt-ptabs-in>\.bt-ptab-bot\{[^}]*box-shadow:[^}]*var\(--bt-main\)/, 'sticky Bot tab must mask scrolled-under tabs behind its edges and rounded corners')
     assert.match(BROWSER_CSS, /\.bt-ptabs-in>\.bt-ptab-bot\[aria-selected=true\]\{background:color-mix\(in srgb,var\(--bt-ink\) 6%,var\(--bt-main\)\);box-shadow:[^}]*var\(--bt-main\)/, 'selected sticky Bot tab must keep opaque surface and mask shadow so scrolling never bleeds behind it')

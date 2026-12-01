@@ -2,6 +2,7 @@
 // explicit `data-bt-*` contract so shared client modules never query DSH internals.
 // Never imported by the desktop app (`app/ui/src/main.js`).
 import { registerHostNodeSync } from './chat-room.js'
+import { acquireInert, releaseInert } from './overlay-hooks.js'
 
 const MIRROR_ATTRS = [
   ['data-chat-flow-key', 'data-bt-flow-key'],
@@ -105,13 +106,44 @@ const DIRECT_FLAG_ATTRS = new Map([
 const COMPOSER_INPUT_SELS = FLAG_RULES.find(([attr]) => attr === 'data-bt-composer-input')[1]
 const TO_BOTTOM_SELS = FLAG_RULES.find(([attr]) => attr === 'data-bt-to-bottom')[1]
 
-export function installDshAdapter(doc = document) {
+export function installDshAdapter(doc = document, subscribeCovered) {
   if (!doc) return () => {}
   const root = doc.body ?? doc.documentElement
   if (!root) return () => {}
   syncDshNode(root)
   const unregisterSync = registerHostNodeSync(syncDshAncestors)
-  if (typeof MutationObserver !== 'function') return unregisterSync
+  let covered = false
+  const held = new Map()
+  const release = (column, ariaHidden) => {
+    releaseInert(column)
+    if (ariaHidden === null) removeAttrIfPresent(column, 'aria-hidden')
+    else setAttrIfChanged(column, 'aria-hidden', ariaHidden)
+    held.delete(column)
+  }
+  const syncCover = () => {
+    if (!covered && held.size === 0) return
+    const columns = new Set(covered ? root.querySelectorAll('[data-bt-center]') : [])
+    for (const [column, ariaHidden] of held) {
+      if (!columns.has(column)) release(column, ariaHidden)
+    }
+    for (const column of columns) {
+      if (held.has(column)) continue
+      held.set(column, column.getAttribute('aria-hidden'))
+      acquireInert(column)
+      setAttrIfChanged(column, 'aria-hidden', 'true')
+    }
+  }
+  const unsubscribeCovered = subscribeCovered?.(value => {
+    if (covered === value) return
+    covered = value
+    syncCover()
+  })
+  const dispose = () => {
+    unsubscribeCovered?.()
+    unregisterSync()
+    for (const [column, ariaHidden] of held) release(column, ariaHidden)
+  }
+  if (typeof MutationObserver !== 'function') return dispose
 
   const observer = new MutationObserver((records) => {
     const dirtyScrollers = new Set()
@@ -188,6 +220,7 @@ export function installDshAdapter(doc = document) {
       }
     }
     for (const scroller of dirtyScrollers) syncTailState(scroller)
+    syncCover()
   })
 
   observer.observe(root, {
@@ -212,7 +245,7 @@ export function installDshAdapter(doc = document) {
     ],
   })
   return () => {
-    unregisterSync()
     observer.disconnect()
+    dispose()
   }
 }

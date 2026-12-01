@@ -138,7 +138,7 @@ const bundleCode = await loadBundle(`
   export { GroupMessage } from './src/client/cells.js'
   export { CommandPalette } from './src/client/palette.js'
   export { OverlayBoundary } from './src/client/overlay-boundary.js'
-  export { Overlays } from './src/client/overlays.js'
+  export { coversConversation, Overlays } from './src/client/overlays.js'
   export { SettingsShell } from './src/client/settings-shell.js'
   export { teamActions } from './src/client/team-actions.js'
   export { createSource, EMPTY_ROSTER } from './src/client/sources.js'
@@ -386,7 +386,7 @@ test('Overlays wraps every overlay and watcher child in an OverlayBoundary', () 
     memory: 'bot-1',
     leftDrawer: false, panelYield: false,
   }
-  const tree = Overlays({
+  const renderOverlays = () => Overlays({
     useRoster: select => select(roster),
     useUi: select => select(ui),
     useSessions: select => select({ byId: {} }),
@@ -405,7 +405,7 @@ test('Overlays wraps every overlay and watcher child in an OverlayBoundary', () 
     actions: {},
   })
 
-  const children = tree.props.children.filter(Boolean)
+  const children = renderOverlays().props.children.filter(Boolean)
   assert.equal(children.length, 11, 'all 11 overlay slots are mounted in the test fixture')
   for (const child of children) {
     assert.equal(child.type, OverlayBoundary, `expected OverlayBoundary wrapper, got ${child.type?.name ?? String(child.type)}`)
@@ -417,6 +417,26 @@ test('Overlays wraps every overlay and watcher child in an OverlayBoundary', () 
   ])
   const openingBoundary = children.find(child => child.props.name === 'opening')
   assert.equal(openingBoundary.props.children.props.onNewSession, undefined)
+  const panelBoundary = children.find(child => child.props.name === 'panel')
+  assert.equal(panelBoundary.props.children.props.covered, true)
+
+  const inboxModal = () => renderOverlays().props.children
+    .find(child => child?.props.name === 'inbox').props.children.props.modal
+  ui.newChat = null
+  ui.inbox = true
+  assert.equal(inboxModal(), false, 'Settings retains keyboard ownership above Inbox')
+  ui.settings = null
+  assert.equal(inboxModal(), true, 'Inbox is modal when it is not behind Settings')
+})
+
+test('only full-column overlay state covers the conversation', () => {
+  const { react } = createRuntime()
+  const { coversConversation } = loadModule(react)
+  for (const newChat of ['new', 'create', 'group', 'search']) {
+    assert.equal(coversConversation({ newChat, inbox: false }), true)
+  }
+  assert.equal(coversConversation({ newChat: null, inbox: true }), true)
+  assert.equal(coversConversation({ newChat: null, inbox: false, details: 'bot-1', palette: {} }), false)
 })
 
 test('Overlays passes actions.recoverOpening as onNewSession through the opening OverlayBoundary', () => {

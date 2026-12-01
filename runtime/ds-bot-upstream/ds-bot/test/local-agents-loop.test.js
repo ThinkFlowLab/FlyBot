@@ -113,6 +113,41 @@ test('a real loop turn streams the CLI answer and ends completed', async (t) => 
   assert.equal(agent.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason.kind, 'completed')
 })
 
+test('a real OpenCode turn validates the saved level in its own workspace', async (t) => {
+  const first = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const second = mkdtempSync(join(tmpdir(), 'dsb-opencode-workspace-'))
+  const ctx = new Context()
+  await mountAgentLoopTestDependencies(ctx)
+  const adapter = makeAdapter(ctx, {}, {
+    args: ['--opencode-thoughts', `--opencode-workspace=${second}`],
+    cwdFor: async id => id === 'first' ? first : second,
+  })
+  t.after(async () => {
+    await adapter.dispose()
+    await ctx.fiber.dispose()
+    rmSync(first, { recursive: true, force: true })
+    rmSync(second, { recursive: true, force: true })
+  })
+  const provider = 'local-opencode'
+  const model = 'fake-large'
+  ctx.llm.registerAdapter([provider], adapter)
+  await mountAgentLoopTestHarness(ctx)
+  const a = await ctx.agentLoop.create(SessionId('first'), { provider, model: 'default' }, { cwd: first })
+  const b = await ctx.agentLoop.create(SessionId('second'), { provider, model: 'default' }, { cwd: second })
+  send(a, 'Open the first workspace')
+  await waitForIdle(ctx, a)
+  const cached = await adapter.resolveModel(provider, model)
+  assert.deepEqual(cached.reasoning?.efforts.map(effort => effort.id), ['low', 'high', 'max'])
+  const saved = await adapter.modelsInWorkspace(provider, model, second)
+  assert.ok(saved.find(entry => entry.id === model).reasoning.efforts.some(effort => effort.id === 'medium'))
+  b.model.select({ provider, model, reasoningEffort: 'medium' })
+  send(b, 'Use the saved level')
+  await waitForIdle(ctx, b)
+  const reason = b.session.snapshotEvents().findLast(event => event.type === 'turn/end')?.data.reason
+  assert.equal(reason?.kind, 'completed', JSON.stringify(reason))
+  assert.match(texts(b), /ok:/)
+})
+
 test('a bridged team tool round-trips through real DSH dispatch', async (t) => {
   const { ctx, agent, adapter } = await boot()
   t.after(async () => { await adapter.dispose(); await ctx.fiber.dispose() })

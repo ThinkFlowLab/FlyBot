@@ -9,7 +9,7 @@
 import { estimateTokens } from './text.js'
 
 // For a model that declares no window.
-export const DEFAULT_WINDOW = 500_000
+export const DEFAULT_WINDOW = 128_000
 export const DEFAULT_CHECK_RATIO = 0.8
 // Context sizes between requests are estimates, so the hard line stays a little
 // below what the model can actually take.

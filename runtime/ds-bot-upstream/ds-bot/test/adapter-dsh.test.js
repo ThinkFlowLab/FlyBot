@@ -170,6 +170,43 @@ test('synchronous bridge stamps newly mounted DSH ancestors in useLayoutEffect b
   }
 })
 
+test('adapter isolates covered DSH columns, including a replacement column, and restores host state', async () => {
+  const env = loadAdapterEnv('<main class="host_centerCol" aria-hidden="false"><button>Composer</button></main><aside>Sidebar</aside>')
+  const { document } = env.dom.window
+  const original = document.querySelector('main')
+  const next = document.createElement('main')
+  let setCovered
+  const stop = env.exports.installDshAdapter(document, sync => {
+    setCovered = sync
+    return () => { setCovered = undefined }
+  })
+  try {
+    setCovered(true)
+    assert.equal(original.inert, true)
+    assert.equal(original.getAttribute('aria-hidden'), 'true')
+    assert.notEqual(document.querySelector('aside').inert, true)
+
+    next.className = 'host_centerCol'
+    original.replaceWith(next)
+    await flushMicrotasks()
+    assert.equal(original.inert, false)
+    assert.equal(original.getAttribute('aria-hidden'), 'false')
+    assert.equal(next.inert, true)
+    assert.equal(next.getAttribute('aria-hidden'), 'true')
+
+    setCovered(false)
+    assert.equal(next.inert, false)
+    assert.equal(next.hasAttribute('aria-hidden'), false)
+    setCovered(true)
+  } finally {
+    stop()
+    env.dom.window.close()
+  }
+  assert.equal(next.inert, false)
+  assert.equal(next.hasAttribute('aria-hidden'), false)
+  assert.equal(setCovered, undefined)
+})
+
 test('adapter-dsh removes data-bt-* flags when DSH removes source attributes and updates tail state on _toBottomSlot class change', async () => {
   const env = loadAdapterEnv(`<!doctype html><body>
     <div class="x_centerCol" id="center">

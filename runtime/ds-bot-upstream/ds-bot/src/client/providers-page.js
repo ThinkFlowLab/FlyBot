@@ -9,7 +9,7 @@ import { KeyIcon, MaskedInput } from './secret-card.js'
 import { SPRING_SHAPE, SPRING_TAP } from './motion.js'
 import { reducedMotion } from './effects.js'
 import { isLocalRoute } from './agent-routes.js'
-import { ProviderLogo, matchProviderId } from './provider-logos.js'
+import { PROVIDER_LOGO_CSS, ProviderLogo, matchProviderId } from './provider-logos.js'
 import { SelectMenu } from './select-menu.js'
 import { hostText, t } from './i18n.js'
 import { ChatGPTSettings } from './chatgpt-settings.js'
@@ -154,7 +154,7 @@ export function KeyEditor({ provider, apply, actions, compact = false }) {
 
 function Logo({ id, name, model, size = 32 }) {
   const logoId = matchProviderId({ provider: id, providerName: name, model: model?.ref, name: model?.name })
-  const mark = logoId ? h(ProviderLogo, { provider: id, providerName: name, model: model?.ref, name: model?.name, size: Math.round(size * 0.56) }) : null
+  const mark = logoId ? h(ProviderLogo, { provider: id, providerName: name, model: model?.ref, name: model?.name, size: Math.round(size * 0.62) }) : null
   const monogram = (String(name || id).match(/[\p{L}\p{N}]/u)?.[0] ?? '?').toUpperCase()
   return h('span', { className: 'bt-pv-logo', 'data-size': size, 'data-provider': logoId ?? undefined, 'aria-hidden': true }, mark ?? monogram)
 }
@@ -622,7 +622,7 @@ function SaveBar({ shown, creating, saving, ready, notice, error, missing, impac
         saving ? t('Saving…') : creating ? t('Add provider') : warnings.length > 0 ? t('Save anyway') : t('Save'))))
 }
 
-export const PROVIDERS_CSS = `
+export const PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-chatgpt{padding:12px;border:1px solid var(--bt-line);border-radius:12px;min-width:0}
 .bt-chatgpt-account{display:flex;flex-direction:column;gap:2px;overflow-wrap:anywhere}
 .bt-chatgpt .bt-set-hint{margin:0}

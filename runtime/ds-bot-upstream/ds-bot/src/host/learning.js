@@ -739,6 +739,10 @@ export function install(rt) {
     started.delete(id)
     noted.delete(id)
   })
+  rt.onSessionReleased?.((id) => {
+    started.delete(id)
+    noted.delete(id)
+  })
 
   // The user's answer to a card. Serialized per proposal id so double-clicks or
   // concurrent windows cannot run applySkill / applyAgents twice for the same proposal.

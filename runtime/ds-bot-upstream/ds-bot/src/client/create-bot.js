@@ -39,6 +39,8 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const fileRef = useRef(null)
+  const dialogRef = useRef(null)
+  const portalRef = inline ? undefined : dialogRef
   const localAgents = useLocalAgents(mode === 'local')
   const [reading, readModels] = useAgentModels(actions)
   const local = mode === 'local'
@@ -113,7 +115,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
       h(CliList, { ...localAgents, selected: routeOf(chosen), onPick: pickAgent, actions })) : null,
     !local || chosen !== '' ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Model'), local && reading ? h(ReadingModels) : null),
-      h(ModelMenu, { bot: { id: 'new-bot', name: finalName, model: chosen || undefined, effort: chosenEffort }, roster, actions, wide: true, onPick: (ref) => { if (local) { if (ref !== agentModel) { setAgentModel(ref); setAgentEffort(undefined) } return } if (ref !== model) { setModel(ref); setEffort(undefined) } }, onPickEffort: picked => (local ? setAgentEffort(picked ?? null) : setEffort(picked ?? null)) }),
+      h(ModelMenu, { bot: { id: 'new-bot', name: finalName, model: chosen || undefined, effort: chosenEffort }, roster, actions, wide: true, portalRef, onPick: (ref) => { if (local) { if (ref !== agentModel) { setAgentModel(ref); setAgentEffort(undefined) } return } if (ref !== model) { setModel(ref); setEffort(undefined) } }, onPickEffort: picked => (local ? setAgentEffort(picked ?? null) : setEffort(picked ?? null)) }),
       h('span', { className: 'bt-note' }, chosen
         ? t('The Bot runs on this model. You can change it later in its details.')
         : modelsFor(roster.models).length > 0
@@ -121,7 +123,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
           : t('Add a provider and a model in DeepSeek Harness first, or pick one in the Bot\'s chat later.'))) : null,
     !local ? h('div', { className: 'bt-field' },
       h('span', { className: 'bt-field-label' }, t('Agent preset')),
-      h(AgentPresetMenu, { value: agentPreset, presets, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true }),
+      h(AgentPresetMenu, { value: agentPreset, presets, error: presetError, onPick: setAgentPreset, onRefresh: refreshPresets, wide: true, portalRef }),
       h('span', { className: presetError ? 'bt-note bt-danger' : 'bt-note' }, presetError
         ? t('The preset list could not be loaded.')
         : agentPreset
@@ -132,7 +134,7 @@ export function CreateBot({ roster, actions, start, brief = '', onBack, canGoBac
       h('button', { type: 'button', className: 'bt-soft', onClick: onBack }, canGoBack ? t('Back') : t('Cancel')),
       h('button', { type: 'button', className: 'bt-send bt-create-go', disabled: blocked, onClick: () => void create() }, busy ? t('Creating…') : t('Create'))))
   if (inline) return h('div', { className: 'bt-create-inline', role: 'group', 'aria-label': t('Create Bot') }, card)
-  return h('div', { className: 'bt-create', role: 'dialog', 'aria-label': t('Create Bot') },
+  return h('div', { ref: dialogRef, className: 'bt-create', role: 'dialog', 'aria-modal': true, 'aria-label': t('Create Bot') },
     h('div', { className: 'bt-create-head' },
       canGoBack ? h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Back to new chat'), onClick: onBack }, h(ChevronLeftIcon)) : h('span', { className: 'bt-create-gap' }),
       h('span', { className: 'bt-create-title' }, t('Create Bot')),

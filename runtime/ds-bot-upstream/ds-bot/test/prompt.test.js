@@ -91,6 +91,14 @@ test('only Main Bot gets the ds-bot-maintenance and ds-bot-plugin-dev rules whil
   assert.equal(prompt('group-worker'), worker)
 })
 
+test('Main Bot is told to give a new Bot a short role label, not a two-to-four character one', (t) => {
+  const { ctx, prompt } = start()
+  t.after(() => ctx.dispose())
+  const main = prompt('main')
+  assert.match(main, /Give it a short name, a short role label, and concrete instructions\./)
+  assert.doesNotMatch(main, /two-to-four/i)
+})
+
 test('ordinary Bot prompts never direct calls to team-admin tools', (t) => {
   const { ctx, prompt } = start()
   t.after(() => ctx.dispose())

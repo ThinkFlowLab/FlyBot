@@ -117,7 +117,7 @@ export function install(rt) {
 
   ctx.effect(() => ctx.systemPrompt.section({
     name: 'bot-extra-folders',
-    order: 642,
+    order: 10315,
     interpolate: false,
     text: context => sectionFor(context?.agent?.id),
   }), 'ds-bot: extra folders section')

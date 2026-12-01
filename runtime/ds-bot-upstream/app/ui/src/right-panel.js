@@ -1552,6 +1552,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
             data: silent ? (current[entry.id]?.data ?? null) : null,
             loading: false,
             error: hostText(failure?.message ?? String(failure)),
+            outsideWorkspace: failure?.code === 'bot/refused' && failure.message === hostText('Path is outside the active workspace'),
             updated: false,
           },
         }))
@@ -1775,6 +1776,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         hidden: !visible || activeTab !== entry.id,
       },
       h(FilePreview, {
+        sessionId: entry.sessionId ?? sessionId,
         file: state.data,
         line: entry.line ?? null,
         lineNonce: entry.lineNonce ?? 0,
@@ -1784,7 +1786,7 @@ export function WorkspacePaneBody({ sessionId, panel, team, registry = defaultSl
         onReload: () => loadPreviewEntry(entry, { silent: true, retry: true }),
         autoRefresh,
         onToggleAutoRefresh: toggleAutoRefresh,
-        onRetry: () => loadPreviewEntry(entry, { silent: false, retry: true }),
+        onRetry: state.outsideWorkspace ? null : () => loadPreviewEntry(entry, { silent: false, retry: true }),
       }))
     }),
     hasChanges

@@ -153,8 +153,8 @@ export const PERMISSION_CSS = `
 .bt-perm-trigger{gap:8px}
 .bt-perm-lead{flex:none;display:inline-flex;align-items:center;justify-content:center;color:var(--bt-ink-2);transition:color .12s ease}
 .bt-perm-trigger:hover .bt-perm-lead,.bt-perm-trigger[aria-expanded=true] .bt-perm-lead{color:var(--bt-ink)}
-.bt-perm-trigger[data-danger]{color:var(--bt-danger);border-color:color-mix(in srgb,var(--bt-danger) 30%,var(--bt-line-2));background:color-mix(in srgb,var(--bt-danger) 7%,var(--bt-hover))}
-.bt-perm-trigger[data-danger]:hover,.bt-perm-trigger[data-danger][aria-expanded=true]{background:color-mix(in srgb,var(--bt-danger) 12%,var(--bt-active))}
+.bt-perm-trigger[data-danger]{color:var(--bt-danger);border-color:color-mix(in srgb,var(--bt-danger) 22%,var(--bt-line-2));background:color-mix(in srgb,var(--bt-danger) 5%,transparent)}
+.bt-perm-trigger[data-danger]:hover,.bt-perm-trigger[data-danger][aria-expanded=true]{background:color-mix(in srgb,var(--bt-danger) 9%,transparent)}
 .bt-perm-trigger[data-danger] .bt-perm-lead,.bt-perm-trigger[data-danger]:hover .bt-perm-lead,.bt-perm-trigger[data-danger][aria-expanded=true] .bt-perm-lead{color:var(--bt-danger)}
 .bt-perm-list{padding:6px;gap:2px}
 .bt-menu .bt-perm-item{align-items:flex-start;min-height:40px;padding:7px 8px;gap:8px}

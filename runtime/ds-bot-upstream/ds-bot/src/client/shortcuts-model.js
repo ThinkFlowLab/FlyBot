@@ -1,6 +1,8 @@
 import { isImeComposing } from './enter-key.js'
+import { orderedTeamEntries } from './sidebar-order.js'
 import { sectionCollapsed } from './sources.js'
 import { currentPart } from './text.js'
+import { activityTime } from '../shared/conversation-order.js'
 
 const STORAGE_KEY = 'ds-bot.shortcuts.v1'
 
@@ -734,18 +736,6 @@ export function matchShortcutEvent(event, {
  */
 export function visibleSidebarTargets(roster, sessionsById = {}, activeId = null, sectionFolds) {
   if (!roster) return []
-  const stamps = {}
-  for (const [id, entry] of Object.entries(sessionsById ?? {})) {
-    if (Number.isFinite(entry?.updatedAt)) stamps[id] = entry.updatedAt
-  }
-  const stampOf = (item, kind) => {
-    if (kind === 'agent') {
-      const list = Array.isArray(item.sessions) ? item.sessions : []
-      return Math.max(0, ...list.map(id => stamps[id] ?? 0)) || item.createdAt || 0
-    }
-    const part = currentPart(item)
-    return stamps[part] ?? item.createdAt ?? 0
-  }
   const isVisible = (item, kind) => {
     if (kind === 'agent') return true
     if (!item.hidden) return true
@@ -753,13 +743,8 @@ export function visibleSidebarTargets(roster, sessionsById = {}, activeId = null
     return activeId === item.id || activeId === currentPart(item)
   }
 
-  const ordered = [
-    ...(roster.bots ?? []).filter(bot => bot.id !== roster.mainBotId).map(bot => ({ kind: 'bot', id: bot.id, item: bot, at: stampOf(bot, 'bot') })),
-    ...(roster.rooms ?? []).map(room => ({ kind: 'room', id: room.id, item: room, at: stampOf(room, 'room') })),
-    ...(roster.agents ?? []).map(agent => ({ kind: 'agent', id: agent.id, item: agent, at: stampOf(agent, 'agent') })),
-  ]
+  const ordered = orderedTeamEntries(roster, id => sessionsById?.[id]?.updatedAt)
     .filter(entry => isVisible(entry.item, entry.kind))
-    .sort((a, b) => Number(Boolean(b.item.pinned)) - Number(Boolean(a.item.pinned)) || b.at - a.at)
 
   const sections = roster.sections ?? []
   const sectionSet = new Set(sections.map(sec => sec.id))
@@ -771,14 +756,14 @@ export function visibleSidebarTargets(roster, sessionsById = {}, activeId = null
   }
   for (const entry of ordered) {
     if (!entry.item.sectionId || !sectionSet.has(entry.item.sectionId)) {
-      targets.push({ kind: entry.kind, id: entry.id, name: entry.item.name ?? 'DSH Agent' })
+      targets.push({ kind: entry.kind, id: entry.item.id, name: entry.item.name ?? 'DSH Agent' })
     }
   }
   for (const section of sections) {
     if (sectionCollapsed(section, sectionFolds)) continue
     for (const entry of ordered) {
       if (entry.item.sectionId === section.id) {
-        targets.push({ kind: entry.kind, id: entry.id, name: entry.item.name ?? 'DSH Agent' })
+        targets.push({ kind: entry.kind, id: entry.item.id, name: entry.item.name ?? 'DSH Agent' })
       }
     }
   }
@@ -797,7 +782,7 @@ export function visibleClassicSessions(roster, sessionsById = {}) {
       id: sid,
       agentId: agent.id,
       order,
-      updatedAt: sessionsById?.[sid]?.updatedAt ?? 0,
+      updatedAt: activityTime(sessionsById?.[sid]?.updatedAt),
     }))
     .sort((a, b) => (b.updatedAt - a.updatedAt) || (b.order - a.order))
 }

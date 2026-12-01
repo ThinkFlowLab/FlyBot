@@ -114,13 +114,11 @@ function openItem(item, actions) {
   if (item.roomId !== undefined) {
     actions.openSession(item.roomId)
     actions.closeInbox?.()
-    if (item.taskId !== undefined) actions.openTaskDeck?.(item.roomId, item.taskId)
-    else if (item.kind === 'approval' || item.kind === 'computer') actions.openApproval?.(item.roomId)
+    if (item.kind === 'approval' || item.kind === 'computer') actions.openApproval?.(item.roomId)
     else if (item.kind === 'goal') actions.openGoal?.(item.roomId)
   } else if (item.botId !== undefined) {
     actions.openSession(item.botId)
     actions.closeInbox?.()
-    if (item.taskId !== undefined) actions.openTaskDeck?.(item.botId, item.taskId)
   } else {
     actions.closeInbox?.()
   }
@@ -320,7 +318,7 @@ function Empty({ text }) {
  * triage list where every item is directly actionable with one click and zero nested
  * boxes. New replies: unread conversations; clicking opens the chat.
  */
-export function InboxPane({ paneLeft, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }) {
+export function InboxPane({ paneLeft, modal, roster, actions, useSessions, useWork, useComputer, useSessionStatus, useBotCompletions, useBrowserHolds, useBrowserTabs, useBrowserPages }) {
   const [tab, setTab] = useState('wait')
   const [who, setWho] = useState('all')
   const paneRef = useRef(null)
@@ -419,7 +417,7 @@ export function InboxPane({ paneLeft, roster, actions, useSessions, useWork, use
 
   return h('div', { className: 'bt-pane bt-ib-pane', style: { left: paneLeft } },
     h(OptionKeyGuard),
-    h('div', { ref: paneRef, tabIndex: -1, className: 'bt-ib-page', role: 'region', 'aria-label': t('Inbox'), onKeyDown: onKey },
+    h('div', { ref: paneRef, tabIndex: -1, className: 'bt-ib-page', role: 'dialog', 'aria-modal': modal || undefined, 'aria-label': t('Inbox'), onKeyDown: onKey },
       h('header', { className: 'bt-ib-top', 'data-window-drag': true },
         h('div', { className: 'bt-ib-top-in' },
           h('div', { className: 'bt-ib-head-row' },

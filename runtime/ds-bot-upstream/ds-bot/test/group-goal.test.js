@@ -1211,3 +1211,131 @@ test('group_goal pass clears room progress stagnation so calling the same member
   assert.equal(fresh.paused, false)
   assert.equal(fresh.count, 1)
 })
+
+test('a goal that parks itself tells the Main Bot instead of going quiet', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const first = host.round('c1', host.say('@Chief go'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', 'on it')
+  await settle(() => first() !== undefined)
+  // No progress on either check: the goal parks. Nobody else in the room is told that
+  // the stage is now waiting on an admin who may not have seen it.
+  const one = host.round('c2', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 2)
+  host.begin('ga')
+  host.finish('ga', 'waiting')
+  await settle(() => one() !== undefined)
+  const two = host.round('c3', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 3)
+  host.begin('ga')
+  host.finish('ga', 'still waiting')
+  await settle(() => two() !== undefined)
+  assert.equal(goal(host).idle, true, 'the goal parked')
+  // The Main Bot owns the user-facing outcome; a parked goal is exactly the state that
+  // needs a second pair of eyes, so it must be told.
+  await settle(() => host.agentOf('a').calls.some(call => String(call.content?.[0]?.text ?? '').includes('parked') || String(call.content?.[0]?.text ?? '').includes('waiting on')))
+  const told = host.agentOf('a').calls.filter(call => String(call.content?.[0]?.text ?? '').includes('Ship it'))
+  assert.ok(told.length > 0, 'the Main Bot hears that the goal parked')
+})
+
+test('a parked goal is reported to the Main Bot exactly once', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const first = host.round('c1', host.say('@Chief go'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', 'on it')
+  await settle(() => first() !== undefined)
+  const one = host.round('c2', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 2)
+  host.begin('ga')
+  host.finish('ga', 'waiting')
+  await settle(() => one() !== undefined)
+  const two = host.round('c3', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 3)
+  host.begin('ga')
+  host.finish('ga', 'still waiting')
+  await settle(() => two() !== undefined)
+  assert.equal(goal(host).idle, true)
+  const reported = () => host.agentOf('a').calls.filter(call => String(call.content?.[0]?.text ?? '').includes('is parked, not finished')).length
+  await settle(() => reported() === 1)
+  assert.equal(reported(), 1, 'the park is reported once')
+  // The idle guard is what makes this idempotent: a second drive on a parked goal returns
+  // before it reaches the budget branch again.
+  await host.rt.goalSettled(host.rt.roomOf('r1'))
+  await host.rt.goalSettled(host.rt.roomOf('r1'))
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(reported(), 1, 'driving a parked goal again does not report it twice')
+})
+
+test('a goal parked after every stage passed tells the Main Bot to complete it, not to pass', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  // Both stages pass, so goal.current is now stages.length and there is no stage to name.
+  // Parking here means the admin never finished the final acceptance.
+  await host.tool('group_goal', { action: 'pass', evidence: 'stage 1 ok' }, 'ga')
+  await host.tool('group_goal', { action: 'pass', evidence: 'stage 2 ok' }, 'ga')
+  assert.equal(goal(host).current, 2)
+  const first = host.round('c1', host.say('@Chief go'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', 'on it')
+  await settle(() => first() !== undefined)
+  const one = host.round('c2', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 2)
+  host.begin('ga')
+  host.finish('ga', 'waiting')
+  await settle(() => one() !== undefined)
+  const two = host.round('c3', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 3)
+  host.begin('ga')
+  host.finish('ga', 'still waiting')
+  await settle(() => two() !== undefined)
+  assert.equal(goal(host).idle, true, 'the goal parked')
+  const parked = () => host.agentOf('a').calls
+    .map(call => String(call.content?.[0]?.text ?? ''))
+    .filter(text => text.includes('is parked, not finished'))
+  await settle(() => parked().length > 0)
+  const text = parked()[0] ?? ''
+  assert.ok(text.length > 0, 'the Main Bot hears about the park')
+  // No stage is current, so naming "stage 3" with an empty title would point the Main Bot
+  // at a stage that does not exist, and 'pass' would be refused by passGoal.
+  assert.doesNotMatch(text, /stage 3/, 'no out-of-range stage number')
+  assert.doesNotMatch(text, /pass it with the evidence/, 'does not tell the Main Bot to pass')
+  assert.match(text, /every stage passed/i, 'says that every stage has passed')
+  assert.match(text, /complete/, 'points at the complete action')
+})
+
+
+
+
+test('a park resumed while its save is in flight is not reported as parked', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const room = host.rt.roomOf('r1')
+  // Drive the goal to the budget without going through rounds: park it once, then call
+  // goalDrive directly with the budget already spent.
+  room.goal.nudges = 2
+  let released
+  const held = new Promise(resolve => { released = resolve })
+  const realSave = host.rt.save
+  let heldOnce = false
+  host.rt.save = async (...args) => {
+    if (!heldOnce) { heldOnce = true; await held }
+    return realSave.apply(host.rt, args)
+  }
+  const drive = host.rt.goalDrive(room, { stoppedOnly: false, slots: [{ id: '', worked: false }] })
+  // While the park's save is held, the user speaks: goalUserMessage is what clears idle in
+  // the real host. The report must not go out describing a park that no longer holds.
+  host.rt.goalUserMessage('r1')
+  released()
+  await drive
+  host.rt.save = realSave
+  await new Promise(resolve => setTimeout(resolve, 150))
+  const parks = host.agentOf('a').calls
+    .map(call => String(call.content?.[0]?.text ?? ''))
+    .filter(text => text.includes('is parked, not finished'))
+  assert.equal(parks.length, 0, 'a resumed goal must not be reported as parked')
+})

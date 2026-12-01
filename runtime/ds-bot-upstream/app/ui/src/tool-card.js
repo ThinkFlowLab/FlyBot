@@ -8,6 +8,7 @@ import { CheckIcon, ChevronRightIcon, CopyIcon } from '../../../ds-bot/src/clien
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { elapsedLabel } from '../../../ds-bot/src/client/text.js'
 import { clipAnsiSpans, hasAnsiSequence, parseAnsiSpans, renderAnsiSpans } from './ansi.js'
+import { CardErrorBoundary } from './error-boundary.js'
 import { SlotOutlet, TOOL_VIEW_SLOT, slots as defaultSlots } from './slots.js'
 
 const SUMMARY_KEYS = ['description', 'file_path', 'path', 'command', 'cmd', 'query', 'pattern', 'url', 'to', 'bot', 'group', 'name', 'title']
@@ -29,7 +30,7 @@ export function argSummary(args) {
   if (!args) return ''
   for (const key of SUMMARY_KEYS) {
     const value = args.textPrefix?.(key, SUMMARY_MAX + 1) ?? args.text?.(key)
-    if (value && value.trim() !== '') return compactLine(value)
+    if (typeof value === 'string' && value.trim() !== '') return compactLine(value)
   }
   const keys = typeof args.keys === 'function' ? args.keys() : []
   for (const key of keys) {
@@ -181,6 +182,10 @@ function phaseOf(block, fallback) {
   return fallback ?? 'start'
 }
 
+function ToolCardFallbackView({ render }) {
+  return render()
+}
+
 function ToolCallBranch({
   block, cwd, openFile, loadImage, registry, fallback,
   sessionId, botId, roster, actions, feed, readOnly, hooks, subagentCatalog, onOpenSubagent,
@@ -209,9 +214,14 @@ function ToolCallBranch({
   }
   const subCalls = Array.isArray(block?.subCalls) ? block.subCalls : []
   const renderFallback = () => (typeof fallback === 'function' ? fallback(ownerProps) : h(GenericToolCard, ownerProps))
-  // Orphan tool/result with no toolName bypasses slot lookup so it never matches an unkeyed slot.
+  // Orphan tool/result with no toolName bypasses slot lookup so it never matches an unkeyed slot,
+  // while still isolating render errors to this card alone.
   const card = toolName === ''
-    ? renderFallback()
+    ? h(CardErrorBoundary, {
+      name: 'tool-card',
+      resetKey: `${callId}:${phase}`,
+      actions,
+    }, h(ToolCardFallbackView, { render: renderFallback }))
     : h(SlotOutlet, {
       registry,
       name: TOOL_VIEW_SLOT,

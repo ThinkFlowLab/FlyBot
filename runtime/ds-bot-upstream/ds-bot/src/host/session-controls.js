@@ -652,7 +652,8 @@ export function install(rt) {
       ?? (projSel?.provider && projSel?.model ? { ...projSel, source: 'session' } : undefined)
       ?? (defaultSel?.provider && defaultSel?.model ? { ...defaultSel, source: 'default' } : undefined)
     const ref = picked ? `${picked.provider}/${picked.model}` : null
-    const reasoning = ref ? await rt.reasoningOf?.(ref).catch(() => undefined) : undefined
+    const modelScope = ref ? await rt.sessionModelScope?.(sessionId, {}, ref) : undefined
+    const reasoning = ref ? await rt.reasoningOf?.(ref, modelScope).catch(() => undefined) : undefined
     const effort = typeof picked?.reasoningEffort === 'string' && picked.reasoningEffort !== ''
       ? picked.reasoningEffort
       : null
@@ -732,7 +733,8 @@ export function install(rt) {
     const currentControls = await readControls(sessionId, signal)
     const rawRef = body?.ref === undefined || body?.ref === null ? currentControls.model?.ref : String(body.ref).trim()
     if (!rawRef) throw invalid('Choose a model first')
-    const ref = await rt.resolveModel(rawRef)
+    const modelScope = await rt.sessionModelScope?.(sessionId, {}, rawRef)
+    const ref = await rt.resolveModel(rawRef, modelScope)
     const { provider, model } = splitRef(ref)
     if (!provider || !model) throw invalid('Invalid model reference')
 
@@ -741,19 +743,20 @@ export function install(rt) {
       if (body.effort === null || body.effort === '') {
         reasoningEffort = undefined
       } else {
-        reasoningEffort = await rt.resolveEffort(ref, String(body.effort))
+        reasoningEffort = await rt.resolveEffort(ref, String(body.effort), modelScope)
       }
     } else if (ref === currentControls.model?.ref && currentControls.model?.effort) {
-      reasoningEffort = await rt.resolveEffort(ref, currentControls.model.effort).catch(() => undefined)
+      reasoningEffort = await rt.resolveEffort(ref, currentControls.model.effort, modelScope).catch(() => undefined)
     }
 
     try {
-      await controller.selectModel({
+      const select = () => controller.selectModel({
         sessionId,
         provider,
         model,
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       })
+      await (rt.withSessionModelScope === undefined ? select() : rt.withSessionModelScope(provider, model, modelScope, select))
     } catch (error) {
       throw windowError(error)
     }

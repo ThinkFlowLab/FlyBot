@@ -105,15 +105,30 @@ const isPlainObject = value => value !== null && typeof value === 'object' && !A
 // because its top-level schema uses `oneOf` without `properties`. Unwrap a string
 // `params` that parses to a plain JSON object so schema validation and computerGate
 // receive the object; malformed or non-object strings stay untouched for validation.
+const parsePlainJsonObject = (text) => {
+  try {
+    const parsed = JSON.parse(text)
+    return isPlainObject(parsed) ? parsed : undefined
+  } catch { return undefined }
+}
+
 export function normalizeCuaArguments(raw) {
   if (typeof raw !== 'string') return raw
-  let parsed
-  try { parsed = JSON.parse(raw) } catch { return raw }
-  if (!isPlainObject(parsed) || typeof parsed.params !== 'string') return raw
-  let params
-  try { params = JSON.parse(parsed.params) } catch { return raw }
-  if (!isPlainObject(params)) return raw
+  const parsed = parsePlainJsonObject(raw)
+  if (parsed === undefined || !Object.hasOwn(parsed, 'params') || typeof parsed.params !== 'string') return raw
+  const params = parsePlainJsonObject(parsed.params)
+  if (params === undefined) return raw
   return JSON.stringify({ ...parsed, params })
+}
+
+// The batch executor parses only the outer arguments JSON. Pre-execute is the last
+// point before `tool.execute` runs the provider's Zod `requestSchema.parse(args)`,
+// so repair the nested params object there too; malformed and non-object strings
+// stay untouched and fail validation.
+const normalizeCuaExecutionArguments = (exec) => {
+  if (exec?.name !== 'cua' || !isPlainObject(exec.arguments) || !Object.hasOwn(exec.arguments, 'params') || typeof exec.arguments.params !== 'string') return
+  const params = parsePlainJsonObject(exec.arguments.params)
+  if (params !== undefined) exec.arguments = { ...exec.arguments, params }
 }
 
 export function install(rt) {
@@ -336,9 +351,26 @@ export function install(rt) {
       } catch {}
     }
   }
-  function applyComputer(agent) {
+  const releasedAgents = new WeakSet()
+  const isArchivedInRegistry = (id, archivedSet) => {
+    if (archivedSet !== undefined) return archivedSet.has(id)
+    const archived = service('workspaceRegistry')?.archivedSessionIds
+    if (archived === undefined || archived === null) return false
+    return typeof archived.has === 'function' ? archived.has(id) : Array.isArray(archived) && archived.includes(id)
+  }
+  const isReleasedArchived = (agent, id, { archivedSet, ignoreArchiveFlag = false } = {}) => {
+    const archived = releasedAgents.has(agent) || (!ignoreArchiveFlag && isArchivedInRegistry(id, archivedSet))
+    if (!archived) return false
+    // A Session re-adopted back into active team ownership resumes normally.
+    if (rt.isBotSession?.(id) || rt.roomOf?.(id) !== undefined || rt.agentOf?.(id) !== undefined) {
+      releasedAgents.delete(agent)
+      return false
+    }
+    return true
+  }
+  function applyComputer(agent, options) {
     const id = agent?.session?.id ?? agent?.id
-    if (stopped || disposedAgents.has(agent) || typeof id !== 'string' || agent?.ctx === undefined) return
+    if (stopped || disposedAgents.has(agent) || typeof id !== 'string' || isReleasedArchived(agent, id, options) || agent?.ctx === undefined) return
     // DS Bot governs Bots, and any Session on the provider it mounted itself. A plain DSH
     // Session on DSH's own Computer Use plugin is not DS Bot's to touch (#1101).
     const want = maskable(agent) ? 'allow' : isBotAt(id) || mountedByUs ? 'deny' : 'leave'
@@ -381,8 +413,8 @@ export function install(rt) {
       } catch {}
     }
   }
-  const applyLiveComputer = (agent) => {
-    try { applyComputer(agent) } catch (error) { rt.warn('ds-bot: computer-use masking on %s failed: %s', agent?.session?.id, error) }
+  const applyLiveComputer = (agent, options) => {
+    try { applyComputer(agent, options) } catch (error) { rt.warn('ds-bot: computer-use masking on %s failed: %s', agent?.session?.id, error) }
   }
   let refreshing = false
   let refreshQueued = false
@@ -395,20 +427,28 @@ export function install(rt) {
     try {
       do {
         refreshQueued = false
+        const archived = service('workspaceRegistry')?.archivedSessionIds
+        const archivedSet = archived === undefined || archived === null
+          ? undefined
+          : (typeof archived.has === 'function' ? archived : new Set(archived))
         const byId = new Map()
         const extra = []
         for (const agent of service('agents')?.list?.() ?? []) {
           if (disposedAgents.has(agent)) continue
           const id = agent?.session?.id ?? agent?.id
-          if (typeof id === 'string') byId.set(id, agent)
-          else extra.push(agent)
+          if (typeof id === 'string') {
+            if (isReleasedArchived(agent, id, { archivedSet })) continue
+            byId.set(id, agent)
+          } else {
+            extra.push(agent)
+          }
         }
         for (const [id, held] of applied) {
           if (held?.agent !== undefined && !disposedAgents.has(held.agent) && !byId.has(id)) {
             byId.set(id, held.agent)
           }
         }
-        for (const agent of [...byId.values(), ...extra]) applyLiveComputer(agent)
+        for (const agent of [...byId.values(), ...extra]) applyLiveComputer(agent, { archivedSet })
       } while (refreshQueued && !stopped)
     } finally {
       refreshing = false
@@ -436,10 +476,8 @@ export function install(rt) {
       rt.warn('ds-bot: computer-use masking on agent/created failed: %s', error)
     }
   })
-  ctx.on('agent/disposed', ({ agent }) => {
-    runningAgents.delete(agent)
-    if (agent !== undefined && agent !== null) disposedAgents.add(agent)
-    const id = agent?.session?.id ?? agent?.id
+  const forgetSessionComputer = (id, agent) => {
+    if (agent !== undefined && agent !== null) runningAgents.delete(agent)
     sessionApps.delete(id)
     windowTokens.delete(id)
     winGeo.delete(id)
@@ -454,9 +492,31 @@ export function install(rt) {
       }
     }
     const held = applied.get(id)
-    if (held?.agent === agent) {
+    if (held !== undefined && (agent === undefined || held.agent === agent)) {
       applied.delete(id)
       liftHeld(held)
+    }
+  }
+  ctx.on('agent/disposed', ({ agent }) => {
+    if (agent !== undefined && agent !== null) {
+      disposedAgents.add(agent)
+      releasedAgents.delete(agent)
+    }
+    const id = agent?.session?.id ?? agent?.id
+    forgetSessionComputer(id, agent)
+  })
+  const offReleased = rt.onSessionReleased?.((id, { agent } = {}) => {
+    const targetAgent = agent ?? applied.get(id)?.agent ?? service('agents')?.get?.(id)
+    if (targetAgent !== undefined && targetAgent !== null) releasedAgents.add(targetAgent)
+    forgetSessionComputer(id, targetAgent)
+  })
+  const offUnarchiving = rt.onSessionUnarchiving?.((id, { agent } = {}) => {
+    const targetAgent = agent ?? service('agents')?.get?.(id)
+    if (targetAgent !== undefined && targetAgent !== null) {
+      releasedAgents.delete(targetAgent)
+      if (!stopped && !disposedAgents.has(targetAgent)) {
+        applyLiveComputer(targetAgent, { ignoreArchiveFlag: true })
+      }
     }
   })
   ctx.on('tools/change', () => {
@@ -666,7 +726,11 @@ export function install(rt) {
     }
     // The handle record stays, so a retry on it names why it was refused —
     // protected or denied — instead of looking like a revoke.
-    const refuse = (reason) => ({ app: app.name, reason, envelope: { isError: true, content: [{ type: 'text', text: `Error: ${reason}` }] } })
+    const refuse = (reason) => ({
+      app: app.name,
+      reason,
+      envelope: { isError: true, content: [{ type: 'text', text: `Error: ${reason}` }], error: { message: reason } },
+    })
     if (isProtectedApp({ name: app.name, id: app.id, path: app.path })) return refuse(`${bot.name} cannot use ${app.name}: that application is protected.`)
     if (identity.name === undefined && stableKey === undefined) return refuse(`${bot.name} cannot use an application without an identity.`)
     const decisions = decisionsOf(bot.id, sessionId)
@@ -1028,8 +1092,7 @@ export function install(rt) {
 
   // ---- The guard ----
   ctx.on('tools/pre-execute', async function computerGate(exec, next) {
-    const call = classify(exec.name, exec.arguments)
-    if (call === undefined) return next()
+    if (!isComputerTool(exec.name)) return next()
     await rt.load()
     const sessionId = exec.agent?.id
     if (!isBotAt(sessionId) && !mountedByUs) return next()
@@ -1040,6 +1103,8 @@ export function install(rt) {
     }
     if (providerStatus.state === 'occupied') return { kind: 'deny', reason: 'Another Computer Use plugin is in use, so Bots cannot use the computer. The user can see this in Settings → Computer use.' }
     const level = levelOf(bot)
+    normalizeCuaExecutionArguments(exec)
+    const call = classify(exec.name, exec.arguments)
     if (!levelAllows(level, call.kind)) {
       return { kind: 'deny', reason: `${bot.name} is set to "${LEVEL_LABEL[level]}" for computer use, so it cannot run ${call.method} (${call.kind}). The user can change this in the Bot's Control card or in Settings → Computer use.` }
     }
@@ -1722,6 +1787,8 @@ export function install(rt) {
     clearTimeout(refreshTimer)
     refreshTimer = undefined
     runningAgents.clear()
+    offReleased?.()
+    offUnarchiving?.()
     offSaved?.()
     offBotDelete?.()
     leases.dispose()

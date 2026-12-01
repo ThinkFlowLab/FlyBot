@@ -68,8 +68,9 @@ test('team-core pull serializes out-of-order replies, short-circuits unchanged l
     if (callCount === 1) return p1.promise
     if (callCount === 2) return p2.promise
     if (callCount === 3) {
-      return { revision: 2, unchanged: true, liveKey: 'lk-2', connectors: [{ id: 'c1' }] }
+      return { revision: 2, unchanged: true, liveKey: 'lk-2b', botTails: { 'bot-a': { lastAt: 100, preview: 'Saved reply' } } }
     }
+    if (callCount === 4) return { revision: 2, unchanged: true, liveKey: 'lk-2b' }
     return {
       revision: 3,
       modelsKey: 'm1',
@@ -110,6 +111,10 @@ test('team-core pull serializes out-of-order replies, short-circuits unchanged l
   p1.resolve({ revision: 1, modelsKey: 'm1', liveKey: 'lk-1', bots: [], rooms: [] })
   assert.equal(await first, false)
   assert.equal(store.roster.getSnapshot().revision, 2)
+
+  // A cold tail can arrive after the roster without a state revision change.
+  assert.equal(await pull(), true)
+  assert.deepEqual(store.roster.getSnapshot().botTails, { 'bot-a': { lastAt: 100, preview: 'Saved reply' } })
 
   // Same liveKey + unchanged revision returns false without touching roster.
   const beforeSnap = store.roster.getSnapshot()
@@ -187,6 +192,35 @@ test('team-core session store and feed controller deduplicate replays and manage
     assert.equal(sessionStore.connection.getSnapshot().status, 'reconnecting')
     feedCb('hello', { revision: 1, resumed: true })
     assert.equal(sessionStore.connection.getSnapshot().status, 'connected')
+  } finally {
+    stop()
+  }
+})
+
+test('feed messages and group notices advance activity only with valid event times', () => {
+  const store = createTeamStore({ storage: makeStorage() })
+  const sessionStore = createSessionStore({ store })
+  let onFeed
+  const feed = createFeedController({ store, sessionStore, openFeed: cb => { onFeed = cb; return () => {} } })
+  const stop = feed.start()
+  try {
+    const emit = {
+      bot: time => onFeed('message', { sessionId: 'bot', item: { kind: 'bot', text: 'Reply', time } }),
+      room: time => onFeed('notice', { roomId: 'room', kind: 'group', text: 'Reply', time }),
+    }
+    for (const [id, send] of Object.entries(emit)) {
+      const updatedAt = () => sessionStore.sessions.getSnapshot().byId[id]?.updatedAt
+      for (const time of [undefined, 0, -1, Number.NaN, Infinity]) {
+        send(time)
+        assert.equal(updatedAt(), undefined)
+      }
+      sessionStore.editRow(id, row => ({ ...row, updatedAt: Number.NaN }))
+      send(300)
+      assert.equal(updatedAt(), 300)
+      send(Number.NaN)
+      send(100)
+      assert.equal(updatedAt(), 300)
+    }
   } finally {
     stop()
   }

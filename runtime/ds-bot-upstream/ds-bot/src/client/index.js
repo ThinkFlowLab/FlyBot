@@ -48,7 +48,7 @@ import { AssistantCell, TriggerCell, TurnProcessCell, Nothing, CellEmpty, TurnTa
 import { SaveFileAction } from './file-save.js'
 import { fileMentionSource } from './mention-source.js'
 import { FailureCell, TURN_ERROR_CSS } from './turn-error.js'
-import { Overlays } from './overlays.js'
+import { coversConversation, Overlays } from './overlays.js'
 import { BROWSER_CSS } from './browser-pane.js'
 import { SECRET_CSS, SecretDock } from './secret-card.js'
 import { ConnectorDock, MailDock, CONNECTOR_CSS } from './connectors.js'
@@ -85,7 +85,6 @@ import { MEMBER_CSS, MemberDock } from './member-status.js'
 import { TASK_CSS } from './task-board.js'
 import { IM_CSS } from './im-page.js'
 import { GOAL_CSS } from './goal.js'
-import { TASKS_CSS } from './bot-tasks.js'
 import { BotMention, USER_MESSAGE_CSS, UserMessageCell, canDrawUserMessages, installUserBubble } from './user-message.js'
 import { BOT_MENTION_ID, installBotMentionRule } from './user-text-rule.js'
 import { QueueDock, QUEUE_CSS } from './queue-dock.js'
@@ -805,7 +804,15 @@ export function apply(ctx) {
     work,
     roster,
     shownSession: shownSessionId,
-    openSession: id => actions.openSession(id),
+    chatCovered: () => {
+      const { settings, inbox, newChat } = ui.getSnapshot()
+      return Boolean(settings || inbox || newChat || ctx.layout.panelInfo?.getSnapshot().activePanelId)
+    },
+    openSession: (id) => {
+      actions.closeSettings()
+      if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null)
+      actions.openSession(id)
+    },
   }), 'ds-bot: approval notifications')
   const assistantFace = (sessionId) => {
     const binding = ctx.sessions.binding(sessionId)
@@ -1058,7 +1065,6 @@ export function apply(ctx) {
     [OPENING_CSS, 'opening'],
     [IM_CSS, 'im'],
     [GOAL_CSS, 'goal'],
-    [TASKS_CSS, 'tasks'],
     [USER_MESSAGE_CSS, 'user-messages'],
     [WIDGET_CSS, 'widgets'],
     [CHANGES_CSS, 'changes'],
@@ -1095,7 +1101,11 @@ export function apply(ctx) {
   const installShell = () => [
     () => { shellSheets += 1; return () => { shellSheets -= 1 } },
     ...SHELL_SHEETS.map(([text, tag]) => () => installCompiledStyles(text, tag)),
-    () => installDshAdapter(document),
+    () => installDshAdapter(document, sync => {
+      const updateCover = () => sync(coversConversation(ui.getSnapshot()))
+      updateCover()
+      return ui.subscribe(updateCover)
+    }),
     () => installFrameWatch(frame),
     () => installFrameSync(),
     () => installTheme(),

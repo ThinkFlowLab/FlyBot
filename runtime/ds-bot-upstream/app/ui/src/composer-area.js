@@ -41,6 +41,7 @@ import {
   trackInFlightUrls,
 } from './failed-send-bar.js'
 import { DesktopQueueDock } from './queue-dock.js'
+import { CardErrorBoundary } from './error-boundary.js'
 import { SubagentReadOnlyBar } from './subagent-viewer.js'
 
 const STAGED_IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif'])
@@ -1699,24 +1700,31 @@ export const ComposerArea = memo(function ComposerArea({
     ? t('Pick a model and {name} can start.', { name })
     : name ? t('Message {name}', { name }) : t('Message')
 
+  const dock = (dockName, element) => h(CardErrorBoundary, {
+    name: `dock:${dockName}`,
+    resetKey: activeSessionId,
+    raised: true,
+    actions,
+  }, element)
+
   return h('div', { ref: composerRootRef, className: 'dsb-composer-root' },
-    !viewingSubagent ? h(MemoMemberDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, useComputer, actions }) : null,
-    !viewingSubagent ? h(MemoModelChoiceDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions }) : null,
-    !viewingSubagent ? h(MemoQuestionDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoWidgetDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoSecretDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoConnectorDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoMailDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoWorkPauseDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoHandoffDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoComputerHandoffDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useComputer, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoAppAccessDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useComputer, actions }) : null,
-    !isRoom && !viewingSubagent ? h(MemoApprovalDock, { botId, sessionId: activeSessionId, useWork, actions, readOnly }) : null,
-    !isRoom && !viewingSubagent ? h(MemoClassicPlanReviewDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, actions, readOnly }) : null,
-    !isRoom && !viewingSubagent ? h(MemoClassicQuestionDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, useConnection: hooks.useConnection, actions, readOnly }) : null,
-    !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? h(MemoBtwDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions }) : null,
-    !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? h(MemoLearningDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions }) : null,
-    !viewingSubagent ? h(MemoDesktopQueueDock, {
+    !viewingSubagent ? dock('member', h(MemoMemberDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, useComputer, actions })) : null,
+    !viewingSubagent ? dock('model-choice', h(MemoModelChoiceDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })) : null,
+    !viewingSubagent ? dock('question', h(MemoQuestionDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('widget', h(MemoWidgetDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('secret', h(MemoSecretDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('connector', h(MemoConnectorDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('mail', h(MemoMailDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('work-pause', h(MemoWorkPauseDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useWork, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('handoff', h(MemoHandoffDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useBrowserHolds, useBrowserTabs, useBrowserPages, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('computer-handoff', h(MemoComputerHandoffDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useComputer, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('app-access', h(MemoAppAccessDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, useCards, useHeldCards, useComputer, actions })) : null,
+    !isRoom && !viewingSubagent ? dock('approval', h(MemoApprovalDock, { botId, sessionId: activeSessionId, useWork, actions, readOnly })) : null,
+    !isRoom && !viewingSubagent ? dock('classic-plan', h(MemoClassicPlanReviewDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, actions, readOnly })) : null,
+    !isRoom && !viewingSubagent ? dock('classic-question', h(MemoClassicQuestionDock, { sessionId: activeSessionId, useUserQuestions, useRoster: hooks.useRoster, useConnection: hooks.useConnection, actions, readOnly })) : null,
+    !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? dock('btw', h(MemoBtwDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })) : null,
+    !isRoom && !viewingSubagent && typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function' ? dock('learning', h(MemoLearningDock, { sessionId: activeSessionId, useRoster: hooks.useRoster, actions })) : null,
+    !viewingSubagent ? dock('queue', h(MemoDesktopQueueDock, {
       sessionId: activeSessionId,
       running,
       readOnly,
@@ -1725,7 +1733,7 @@ export const ComposerArea = memo(function ComposerArea({
       actions,
       classic: isClassic,
       onWithdraw,
-    }) : null,
+    })) : null,
     viewingSubagent
       ? h(MemoSubagentReadOnlyBar, { onBack: popSubagent })
       : h(Composer, {

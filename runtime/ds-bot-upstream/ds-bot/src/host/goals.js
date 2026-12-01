@@ -575,20 +575,37 @@ export function install(rt) {
   // When a group goal finishes or stops without a pending post_to_group report already
   // delivering to the primary Main Bot, send a short outcome report to that Main Bot's
   // own chat so it can inform the user (#1894).
-  function notifyMainGoalOutcome(room, goal, { by, fromOwnChat = false, skip = false } = {}) {
-    if (skip || (goal.status !== 'complete' && goal.status !== 'stopped')) return
+  // `parked` is the third outcome worth telling the Main Bot about: a goal that gave up
+  // waiting is not finished, but it now needs a second pair of eyes — the admin it was
+  // nudging may simply not have seen the check. Without this, a parked goal goes silent
+  // in a room where nobody else was told anything.
+  function notifyMainGoalOutcome(room, goal, { by, fromOwnChat = false, skip = false, parked = false } = {}) {
+    if (skip) return
+    if (!parked && goal.status !== 'complete' && goal.status !== 'stopped') return
+    // A parked report waits on an await before it is sent, so the state it describes can move
+    // out from under it: the user speaks, the goal is resumed, cleared or deleted. Only report
+    // a park that is still a park.
+    if (parked && !(goal.status === 'active' && goal.idle === true && rt.roomOf?.(room.id) === room && room.goal === goal)) return
     const mainBotId = rt.state?.mainBotIds?.[0]
     if (mainBotId === undefined || rt.botOf(mainBotId) === undefined) return
     if (fromOwnChat && by === mainBotId) return
     if (rt.hasRoomReportFor?.(room.id, mainBotId) === true) return
-    const text = goal.status === 'complete'
-      ? `Goal "${goal.title}" in "${room.name}" is complete.\nSummary: ${goal.summary}\nEvidence: ${goal.evidence}\nTell the user the outcome if it matters to them.`
-      : `Goal "${goal.title}" in "${room.name}" was stopped${goal.reason ? `: ${goal.reason}` : ''}.\nTell the user if it matters to them.`
+    const stage = goal.stages?.[goal.current]
+    // Every stage passed but the goal is still active: current is past the last stage, so
+    // there is no stage to name and `pass` would be refused. Point at `complete` instead.
+    const parkedText = stage === undefined
+      ? `Goal "${goal.title}" in "${room.name}" is parked, not finished: every stage passed, but the final acceptance was never completed.\nAcceptance: ${goal.acceptance || '(none written)'}\nRead the evidence, then call group_goal with action "complete" and a summary, or say what is still missing.`
+      : `Goal "${goal.title}" in "${room.name}" is parked, not finished: stage ${goal.current + 1} "${stage.title}" stopped moving after its checks went unanswered, so the room will not nudge again on its own.\nOpen tasks: ${(stage.tasks ?? []).filter(task => task.status !== 'done').map(task => task.task).join('; ') || 'none'}\nLook at the stage and either pass it with the evidence or say what is missing.`
+    const text = parked
+      ? parkedText
+      : goal.status === 'complete'
+        ? `Goal "${goal.title}" in "${room.name}" is complete.\nSummary: ${goal.summary}\nEvidence: ${goal.evidence}\nTell the user the outcome if it matters to them.`
+        : `Goal "${goal.title}" in "${room.name}" was stopped${goal.reason ? `: ${goal.reason}` : ''}.\nTell the user if it matters to them.`
     void rt.deliver({
       toId: mainBotId,
       role: 'report',
       roomId: room.id,
-      note: goal.status === 'complete' ? 'goal complete' : 'goal stopped',
+      note: parked ? 'goal parked' : goal.status === 'complete' ? 'goal complete' : 'goal stopped',
       text,
     }).catch(error => rt.warn('ds-bot: goal outcome report for %s failed: %s', room.name, error))
   }
@@ -692,6 +709,10 @@ export function install(rt) {
       goal.revision += 1
       goal.updatedAt = Date.now()
       await rt.save()
+      // The checks went unanswered. Parking the goal keeps the room quiet, which is the
+      // point — but going quiet is not the same as being done, and nobody else in the
+      // room was ever told. Hand it to the Main Bot so the user-facing side knows.
+      notifyMainGoalOutcome(room, goal, { by: 'system', parked: true })
       return
     }
     goal.nudges += 1

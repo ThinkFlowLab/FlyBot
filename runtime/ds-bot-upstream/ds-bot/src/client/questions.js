@@ -8,6 +8,7 @@ import { useDockHold } from './card-hold.js'
 import { blockingQuestionId } from './question-draft.js'
 import { SPRING_SHAPE, reducedEffects, reducedMotion, useMorph } from './motion.js'
 import { heldCardKey } from './sources.js'
+import { wrapCellBoundary } from './error-boundary.js'
 
 // -------------------------------------------------------------------------
 // Question cards. `ask_user` cards sit in the transcript and never block the Bot;
@@ -360,10 +361,11 @@ export function PendingQuestion({ sessionId, question, actions, inline, enterToS
     void Promise.resolve().then(make).then(() => {
       if (outcome) actions?.finishQuestionSettle?.('ask_user', question.id, true)
       if (settle) setAnswered(question.id)
-    }, () => {
+    }, (failure) => {
       if (outcome) actions?.finishQuestionSettle?.('ask_user', question.id, false)
       onFail?.()
       setAnswered(null)
+      actions?.reportError?.(failure, 'question')
     }).finally(() => {
       busyRef.current = false
       setBusy(false)
@@ -437,12 +439,19 @@ export function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, act
   }, [sessionId, question?.id, visible])
   if (!visible) {
     if (question === undefined && exiting) {
-      return h('div', { className: 'bt-q-dock', 'data-leaving': '' },
-        h(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, raised: true, enterToSend }))
+      return wrapCellBoundary(
+        h('div', { className: 'bt-q-dock', 'data-leaving': '' },
+          h(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, raised: true, enterToSend })),
+        { name: 'ask_user', resetKey: `${sessionId}:${exiting.id}:leaving`, raised: true, actions },
+      )
     }
     return null
   }
-  return h(PendingQuestion, { key: JSON.stringify([sessionId, question.id]), sessionId, question, actions, inline: false, enterToSend })
+  const key = JSON.stringify([sessionId, question.id])
+  return wrapCellBoundary(
+    h(PendingQuestion, { key, sessionId, question, actions, inline: false, enterToSend }),
+    { name: 'ask_user', resetKey: key, raised: true, actions },
+  )
 }
 
 // An answered card in the transcript: the question stays where it was asked, with the

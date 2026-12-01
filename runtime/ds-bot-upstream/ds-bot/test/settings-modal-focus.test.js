@@ -16,7 +16,7 @@ const { outputFiles } = await build({
   stdin: {
     contents: `
       export { SettingsDialog, settingsOwnsKeyboard } from './src/client/settings.js'
-      export { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from './src/client/overlay-hooks.js'
+      export { acquireInert, ESCAPE_PRIORITY, releaseInert, useEscape, useInert, useModalFocusTrap } from './src/client/overlay-hooks.js'
       export { TOUR_SEEN_KEY } from './src/client/settings-tour.js'
       export { ShortcutsDialog } from '../app/ui/src/shortcuts.js'
     `,
@@ -54,6 +54,41 @@ const baseRoster = {
   prefs: { enterToSend: true },
   browser: true,
 }
+
+test('covered surfaces release only their own inert lock on close', async () => {
+  const dom = new JSDOM('<div id="root"></div>')
+  const { window, document, IS_REACT_ACT_ENVIRONMENT } = globalThis
+  globalThis.window = dom.window
+  globalThis.document = dom.window.document
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true
+  const { createRoot } = await import('react-dom/client')
+  const { acquireInert, releaseInert, useInert } = loadSettingsModule()
+  const root = createRoot(dom.window.document.getElementById('root'))
+  function Conversation({ covered }) {
+    const ref = React.useRef(null)
+    useInert(ref, covered)
+    return React.createElement('main', { ref })
+  }
+  const render = covered => act(() => root.render(React.createElement(Conversation, { covered })))
+  try {
+    render(true)
+    const main = dom.window.document.querySelector('main')
+    assert.equal(main.inert, true)
+    render(false)
+    assert.equal(main.inert, false)
+
+    render(true)
+    acquireInert(main)
+    render(false)
+    assert.equal(main.inert, true)
+    releaseInert(main)
+    assert.equal(main.inert, false)
+  } finally {
+    act(() => root.unmount())
+    Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT })
+    dom.window.close()
+  }
+})
 
 test('SettingsDialog ⌘K ignores repeat holds and never steals focus from a foreground modal dialog', async () => {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>', { url: 'http://localhost/' })

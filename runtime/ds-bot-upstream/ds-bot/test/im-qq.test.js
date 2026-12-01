@@ -109,6 +109,53 @@ test('QQ uploads local images and sends them as passive replies in direct and gr
   }
 })
 
+test('QQ uploads non-image files with file_type 4 and sends them as passive rich-media replies (#2488)', async (t) => {
+  const fake = await fakeQq()
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'C2C_MESSAGE_CREATE', s: 2, d: { id: 'dm', content: 'pdf please', author: { user_openid: 'u1' } } })
+  await until(() => messages.length === 1)
+  fake.replies['/v2/users/u1/files'] = { result: { file_info: 'pdf-file-info' } }
+  fake.replies['/v2/users/u1/messages'] = { result: { id: 'pdf-message' } }
+  const pdf = Buffer.from('%PDF-1.4 hello')
+  assert.deepEqual(await handle.sendFile({ key: 'u1', kind: 'direct' }, { name: 'report.pdf', data: pdf }), { messageId: 'pdf-message' })
+  const calls = fake.calls.filter(call => call.path.startsWith('/v2/users/u1/'))
+  assert.deepEqual(calls.map(call => call.path), ['/v2/users/u1/files', '/v2/users/u1/messages'])
+  assert.deepEqual(calls[0].params, { file_type: 4, file_name: 'report.pdf', file_data: pdf.toString('base64'), srv_send_msg: false })
+  assert.deepEqual(calls[1].params, { msg_type: 7, media: { file_info: 'pdf-file-info' }, msg_id: 'dm', msg_seq: 1 })
+  await assert.rejects(() => handle.sendFile({ key: 'u1', kind: 'direct' }, { name: 'empty.pdf', data: Buffer.alloc(0) }), error => error.permanent === true)
+})
+
+
+test('QQ uploads group files to /v2/groups/{key}/files and rejects oversized files before upload (#2488)', async (t) => {
+  const fake = await fakeQq()
+  const messages = []
+  const handle = qq.connect(FIELDS, env(fake), { onMessage: msg => { messages.push(msg) }, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  await until(() => fake.packets.some(packet => packet.op === 2))
+  fake.push(ws, { op: 0, t: 'GROUP_AT_MESSAGE_CREATE', s: 2, d: { id: 'group-file', content: 'pdf please', group_openid: 'g1', author: { member_openid: 'u2' } } })
+  await until(() => messages.length === 1)
+  fake.replies['/v2/groups/g1/files'] = { result: { file_info: 'group-pdf-file-info' } }
+  fake.replies['/v2/groups/g1/messages'] = { result: { id: 'group-pdf-message' } }
+  const pdf = Buffer.from('%PDF-1.4 group')
+  assert.deepEqual(await handle.sendFile({ key: 'g1', kind: 'group' }, { name: 'report.pdf', data: pdf }), { messageId: 'group-pdf-message' })
+  const calls = fake.calls.filter(call => call.path.startsWith('/v2/groups/g1/'))
+  assert.deepEqual(calls.map(call => call.path), ['/v2/groups/g1/files', '/v2/groups/g1/messages'])
+  assert.deepEqual(calls[0].params, { file_type: 4, file_name: 'report.pdf', file_data: pdf.toString('base64'), srv_send_msg: false })
+  assert.deepEqual(calls[1].params, { msg_type: 7, media: { file_info: 'group-pdf-file-info' }, msg_id: 'group-file', msg_seq: 1 })
+
+  const before = fake.calls.length
+  await assert.rejects(
+    () => handle.sendFile({ key: 'g1', kind: 'group' }, { name: 'big.pdf', data: Buffer.alloc(5 * 1024 * 1024 + 1) }),
+    error => error.permanent === true && /at most 5 MiB/.test(error.message),
+  )
+  assert.equal(fake.calls.length, before, 'oversized file is rejected before any upload or message call')
+})
+
 test('QQ rejects invalid image sizes and does not send without an upload token', async (t) => {
   const fake = await fakeQq()
   const handle = qq.connect(FIELDS, env(fake), { onStatus() {} })

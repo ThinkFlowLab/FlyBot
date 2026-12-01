@@ -5,8 +5,9 @@
 // write to SQLite and never kick the scheduler.
 import { existsSync, readFileSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
-import { isWorkTool, STEER_CUT } from './constants.js'
+import { HISTORY_SCAN_PAGES, HISTORY_TIMEOUT_MS, isWorkTool, SOURCE_KIND, STEER_CUT } from './constants.js'
 import { textOf } from './text.js'
+import { isActiveTask } from './threads.js'
 
 export const RESUME_DELAY_MS = 3000
 
@@ -15,6 +16,15 @@ export const resumeText = record => [
   record?.approval ? `You were waiting for the user's approval to run ${record.approval.tool || 'a tool'}${record.approval.reason ? ` (${record.approval.reason})` : ''}; that request is gone, so ask again if you still need it.` : '',
   'Check what is already done (files, commands, messages) before you repeat anything, then finish the task and give your reply.',
 ].filter(Boolean).join(' ')
+
+const isHostInterrupted = status => status.status === 'aborted'
+  && (status.turnEndKind === 'interrupted' || status.cancelCause === 'interrupted' || status.cancelCause === 'disposed')
+
+const continuation = { role: 'resume', text: resumeText(), source: { resumed: true } }
+const isResumeContinuation = source => source?.kind === SOURCE_KIND && source.role === 'resume' && source.resumed === true
+const isForegroundInput = source => source?.kind === 'user' || isResumeContinuation(source)
+const shutdownReason = reason => reason?.kind === 'interrupted'
+  || (reason?.kind === 'aborted' && reason.reason?.kind === 'disposed')
 
 // Pure session-event helpers retained for diagnostics and unit tests.
 export function turnsOf(events) {
@@ -126,6 +136,390 @@ export function install(rt) {
   let disposed = false
   rt.ctx?.effect?.(() => () => { disposed = true }, 'ds-bot: resume lifecycle')
 
+  // An "empty work shell" is a work row that carries nothing: no goal, no inbox content
+  // (real delegations always land their initial request in the child's inbox inside the
+  // same transaction that creates the work), no open child calls, and no active background
+  // task. Legacy Bot-to-Bot exchanges (pre-SQLite) left such shells behind keyed by
+  // exchangeId, and migration can import them. Restart recovery must never treat one as
+  // unfinished work: requeueing it would dispatch a contentless ghost "(continue work)"
+  // turn, and settling it loudly would spam the caller with a meaningless restart notice.
+  // Whatever was truly delivered to the target Session still returns through the normal
+  // late-answer path, so dropping the shell silently loses nothing.
+  // Shell classification has two layers:
+  //
+  // `baseShellEvidence` carries every unconditional guard: user-visible state (title,
+  // work reference, pause detail, recovered content), proof bytes once moved (delivery
+  // keys, turns, consumed or delivered rows, started timestamp, any delivery attempt),
+  // inbox content, legacy undelivered replies, live bot-task references, and every kind
+  // of wait that is not caller-side bookkeeping (a question or approval it asked, a
+  // secret it waits for, an ask directed at it). A work failing any of these is REAL.
+  //
+  // Chain guards are the second layer, and they are relational: a child of a
+  // non-foreground parent is a delegation stage and never bare bookkeeping — UNLESS the
+  // parent is itself nothing but a shell. That recursion cannot be resolved one work at
+  // a time (an outer shell's wait on its inner shell protects the inner one while the
+  // inner one's open call protects the outer one: a cyclic deadlock of evidence), so the
+  // sweep classifies the whole active work set as a fixed point instead: candidates
+  // start as every base-empty work, and any candidate chained to REAL work is promoted
+  // out until nothing moves.
+  const baseShellEvidence = (coordDb, work) => {
+    if (work === undefined || work === null) return false
+    if (work.kind === 'foreground') return false
+    if (work.roomId !== undefined && work.roomId !== null) return false
+    if (work.originKind === 'group' || work.originKind === 'request_dedup' || work.originKind === 'api') return false
+    if (work.apiRunId !== undefined && work.apiRunId !== null) return false
+    // Paused and verification-needed works are user-visible recovery state: they carry
+    // their meaning in `pauseDetail`, never in inbox rows, so they are never shells.
+    if (work.status === 'paused' || work.status === 'needs_verification') return false
+    // A work whose target Bot or room is gone can never be recovered or redelivered:
+    // it is abandoned visibly through `reconcileLostWorks` like any real delegation,
+    // so only shells whose target still exists are ever dropped silently.
+    if (typeof work.botId === 'string' && work.botId !== '' && rt.botOf?.(work.botId) === undefined) return false
+    if (typeof work.title === 'string' && work.title.trim() !== '') return false
+    // Recovered legacy results are content, so a work carrying them is never empty.
+    if (Array.isArray(work.meta?.legacyResults) && work.meta.legacyResults.length > 0) return false
+    // A v1 work recorded mid-delegation (it had handed part of itself on) is never bare
+    // bookkeeping: its meaning lives in the chain below it, which v1 stored structurally.
+    if (Array.isArray(work.meta?.legacyOpenChildren) && work.meta.legacyOpenChildren.length > 0) return false
+    // A work a user-started task directly waits on is a durable, user-visible commitment:
+    // dropping it silently would leave the task hanging or misreport what it asked for.
+    if (typeof work.parentWorkId === 'string' && work.parentWorkId.startsWith('task:')) return false
+    // A user-facing work reference or any attempted delivery is durable bookkeeping the
+    // caller may quote back; contentless rows never carry either.
+    if (typeof work.workRef === 'string' && work.workRef !== '') return false
+    if ((work.deliveryAttempt ?? 0) > 0) return false
+    // Any evidence a delivery was started or content was consumed means real bytes once
+    // moved: inbox rows may have been compacted away since, so such a work is never a shell.
+    if (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '') return false
+    if (Number.isInteger(work.activeTurn)) return false
+    if ((work.lastDeliveredSeq ?? 0) > 0 || (work.lastConsumedSeq ?? 0) > 0) return false
+    if (work.startedAt !== undefined && work.startedAt !== null) return false
+    try {
+      if (coordDb.listInbox(work.workId, { limit: 1 }).length > 0) return false
+      // An open ask directed AT this work is live engagement from its caller: the asker
+      // awaits an answer only this work can give, so it is never empty.
+      if (coordDb.listWaits({ targetWorkId: work.workId, kind: 'ask', status: 'open', limit: 1 }).length > 0) return false
+      // Every non-call wait of its own (an ask it asked, a question, an approval, a secret)
+      // is genuine engagement; call waits are caller-side bookkeeping decided relationally.
+      // The scan is unbounded: a truncated window can leave an open question or approval
+      // beyond the cutoff invisible, dropping live engagement as if it were a bare shell.
+      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: null }).some(wait => wait.kind !== 'call')) return false
+    } catch {
+      return false
+    }
+    // A migrated legacy exchange whose reply was written but never delivered is real work
+    // in flight: its bytes exist in the pair ledger and still go out through the late-answer
+    // path, so its bookkeeping row is never bare.
+    const legacyId = work.meta?.migratedFrom === 'state.works' ? work.meta?.legacyWorkId : undefined
+    if (typeof legacyId === 'string' && legacyId !== '') {
+      try {
+        const caller = coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: 1 })[0]?.callerBotId
+        if (typeof caller === 'string' && caller !== '' && rt.undeliveredReplyOf?.(work.botId, caller, legacyId) !== undefined) return false
+      } catch {
+        return false
+      }
+    }
+    for (const bot of Object.values(rt.state?.bots ?? {})) {
+      for (const task of bot?.tasks ?? []) {
+        if (!isActiveTask(task)) continue
+        if (task.workId === work.workId) return false
+        if (task.exchangeId !== undefined && task.exchangeId === work.workId) return false
+        if (typeof task.id === 'string' && task.id !== ''
+          && (work.workId === `task:${task.id}` || work.logicalAddress === `task:${task.id}`)) return false
+      }
+    }
+    return true
+  }
+
+  // Single-work conservative check for the interrupted-work loop: chain protection is
+  // unconditional here (any non-foreground caller or open child involvement protects),
+  // because the sweep has already collapsed nested bookkeeping chains as a fixed point.
+  const emptyWorkShell = (coordDb, work) => {
+    if (!baseShellEvidence(coordDb, work)) return false
+    try {
+      if (coordDb.listCalls({ parentWorkId: work.workId, status: 'open', limit: 1 }).length > 0) return false
+      if (coordDb.listWaits({ workId: work.workId, status: 'open', limit: 1 }).length > 0) return false
+      if (typeof work.parentWorkId === 'string' && work.parentWorkId !== '' && !work.parentWorkId.startsWith('fg:')) return false
+      for (const call of coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: 2 })) {
+        const parent = coordDb.getWork(call.parentWorkId)
+        if (parent !== undefined && parent.kind !== 'foreground') return false
+      }
+    } catch {
+      return false
+    }
+    return true
+  }
+
+  // Fixed-point classification of every empty shell in the active work set. Candidates
+  // are the base-empty works; a candidate is promoted back to REAL while any of these
+  // holds: its non-foreground parent is real (a delegation stage), a non-foreground
+  // caller waiting on it is real, its own call wait targets a real child, or one of its
+  // open child calls reaches a real child. Shells chained only to other shells stay
+  // candidates and collapse together bottom-up.
+  const collectEmptyShells = (coordDb) => {
+    // Chain classification is a global fixed point, so it must see EVERY live work: a
+    // truncated window treats a real child beyond the cutoff as nonexistent and drops
+    // the live delegation stage above it. `limit: null` loads all non-terminal rows.
+    const works = coordDb.listWorks({ activeOnly: true, limit: null })
+    const byId = new Map(works.map(work => [work.workId, work]))
+    const candidates = new Set()
+    for (const work of works) {
+      try {
+        if (baseShellEvidence(coordDb, work)) candidates.add(work.workId)
+      } catch { /* a work the check cannot read is never a shell */ }
+    }
+    const real = workId => {
+      if (workId === undefined || workId === null || workId === '') return false
+      // A terminal or unknown work protects nothing: the chain over it is already closed.
+      // Everything else live that is not itself a bare candidate counts as real — including
+      // the migration's v1 delegation rows, whose `waiting` state IS their content: the
+      // chain tie always breaks toward keeping a live delegation, never toward collapsing
+      // one into silence.
+      return byId.has(workId) && !candidates.has(workId)
+    }
+    let moved = true
+    while (moved) {
+      moved = false
+      for (const workId of [...candidates]) {
+        const work = byId.get(workId)
+        if (work === undefined) { candidates.delete(workId); continue }
+        let protective = false
+        try {
+          // A work interrupted in any way is evidence of life down-chain: a candidate
+          // waiting on it is watching real bytes move, so it is never bare bookkeeping.
+          const liveChild = targetId => {
+            if (targetId === undefined || targetId === null) return false
+            const target = byId.get(targetId)
+            if (target === undefined) return false
+            if (!candidates.has(targetId)) return true
+            // A candidate child counts as life only while it is genuinely in flight:
+            // `running` means bytes are moving right now. An evidence-less `queued`
+            // candidate is NOT in flight — a real queued delegation carries its initial
+            // request in the inbox, so a queued candidate is by construction a contentless
+            // shell whose turn would be a ghost, and counting it as life would keep the
+            // whole chain of empty shells alive and let the scheduler claim it.
+            return target.status === 'running'
+          }
+          // A non-foreground delegation parent that is itself real.
+          if (typeof work.parentWorkId === 'string' && work.parentWorkId !== '' && !work.parentWorkId.startsWith('fg:') && real(work.parentWorkId)) {
+            protective = true
+          }
+          if (!protective) {
+            // Every edge is loaded unbounded: a real caller or child hiding beyond an
+            // arbitrary row cutoff must never make a live delegation look bare.
+            for (const call of coordDb.listCalls({ childWorkId: workId, status: 'open', limit: null })) {
+              const caller = byId.get(call.parentWorkId) ?? coordDb.getWork(call.parentWorkId)
+              if (caller !== undefined && caller.kind !== 'foreground' && real(caller.workId)) { protective = true; break }
+            }
+          }
+          // Own call waits or child calls reaching live works are genuine delegations.
+          if (!protective) {
+            for (const wait of coordDb.listWaits({ workId, kind: 'call', status: 'open', limit: null })) {
+              if (liveChild(wait.targetWorkId)) { protective = true; break }
+            }
+          }
+          if (!protective) {
+            for (const call of coordDb.listCalls({ parentWorkId: workId, status: 'open', limit: null })) {
+              if (liveChild(call.childWorkId)) { protective = true; break }
+            }
+          }
+        } catch {
+          protective = true
+        }
+        if (protective) {
+          candidates.delete(workId)
+          moved = true
+        }
+      }
+    }
+    return candidates
+  }
+
+  // Repair one caller a dropped shell hung under: the silent settle closes the caller's
+  // call wait without waking anyone, so a caller left in `waiting` with nothing left to
+  // wait for is un-starved here — requeued when real content (e.g. a sibling child that
+  // finished) already landed unread in its inbox, requeued so it can finish and report
+  // upstream when it is itself a delegation, or yielded back to `idle` when a foreground
+  // work truly has nothing pending. A foreground work must never ghost-dispatch over a
+  // shell that carried nothing, and nothing may sit in `waiting` with zero open waits.
+  // The repair must NEVER swallow its own failure: `dropEmptyShell` runs the settle and
+  // this repair in ONE SQLite transaction, so a repair error must propagate and roll the
+  // whole drop back atomically. Swallowing it once committed the child as `stopped` while
+  // its caller stayed `waiting` with zero open waits — a silent permanent deadlock.
+  const unstarveCaller = (coordDb, workId) => {
+    coordDb.unstarveWaitingWork(workId, { reason: 'empty_shell_dropped' })
+  }
+
+  // Silently retire one empty shell: the call closes without waking or notifying anyone,
+  // exactly as if the never-received exchange had never been tracked. The settle, the
+  // caller reads and the un-starving of every affected caller commit in ONE SQLite
+  // transaction: a crash between two separate commits once left a caller in `waiting`
+  // with zero open required waits and nothing ever requeued it. Whatever still slipped
+  // past a crash before this fix existed is healed by the startup invariant sweep.
+  const dropEmptyShell = (coordDb, work) => {
+    try {
+      return coordDb.transaction(() => {
+        // The callers are read BEFORE the settle closes the calls and their waits.
+        const callerIds = new Set(coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: null }).map(call => call.parentWorkId).filter(Boolean))
+        const res = coordDb.settleWork({
+          workId: work.workId,
+          outcome: 'stopped',
+          force: true,
+          notifyParents: false,
+          summary: '',
+          error: { code: 'coordination/empty_shell', message: 'Empty work shell dropped silently on restart' },
+        })
+        const droppedNow = res?.settled === true
+        if (droppedNow) {
+          for (const callerId of callerIds) unstarveCaller(coordDb, callerId)
+        }
+        return droppedNow
+      })
+    } catch (error) {
+      rt.warn?.('ds-bot: dropping empty work shell %s failed: %s', work.workId, error?.message ?? error)
+      return false
+    }
+  }
+
+  // Replay one undelivered legacy reply the ledger holds for a migrated delegation: the
+  // v1 writer crashed after writing the reply bytes but before delivering them, so on
+  // restart the child work is still `waiting` on nothing, its call is open and the
+  // caller's inbox is empty — and no new turn-end will ever fire the late-answer path.
+  // Settling the child as done with the reply text is the coordDb-native delivery: the
+  // call closes atomically, the reply lands in the caller's inbox as its result and the
+  // caller is requeued to consume it. The ledger then gets its `delivered` mark so the
+  // replay never repeats and the pair view agrees with what the caller actually saw.
+  const replayUndeliveredLegacyReplies = async (coordDb) => {
+    let replayed = 0
+    if (typeof rt.undeliveredReplyOf !== 'function') return 0
+    // The scan covers every migrated work, including terminal ones: a host that settled
+    // the delegation in SQLite and THEN crashed before `markReplyDelivered` wrote its
+    // ledger confirmation leaves the reply unconfirmed forever, since the active-only
+    // scan never looks at already-done works again. Such entries are reconciled here —
+    // the delegation can never produce or re-send anything anymore, so the ledger gets
+    // its missing delivered mark instead of disagreeing with reality on every boot.
+    for (const work of coordDb.listWorks({ limit: null })) {
+      if (work.meta?.migratedFrom !== 'state.works') continue
+      const legacyId = work.meta?.legacyWorkId
+      if (typeof legacyId !== 'string' || legacyId === '') continue
+      const isTerminal = id => ['done', 'failed', 'stopped'].includes(coordDb.getWork(id)?.status)
+      if (isTerminal(work.workId)) {
+        // Only a `done` work can have delivered a legacy reply; cancelled (`stopped`) or
+        // `failed` delegations must never falsely mark an unsent reply as delivered.
+        if (work.status !== 'done') continue
+        let record
+        try {
+          record = rt.undeliveredReplyOf(work.botId, undefined, legacyId)
+        } catch (error) {
+          rt.warn?.('ds-bot: reading unconfirmed reply for %s failed: %s', work.workId, error?.message ?? error)
+          continue
+        }
+        if (record === undefined) continue
+        const expectedText = typeof record.text === 'string' ? record.text : ''
+        // Require positive evidence that THIS exact reply actually landed in the caller's
+        // inbox (`kind === 'result'`, `outcome === 'done'`, matching call & text) before
+        // reconciling the missing ledger `delivered` mark.
+        const matchingCalls = coordDb.listCalls({ childWorkId: work.workId, limit: null })
+          .filter(call => call.status === 'done' && (record.to === undefined || call.callerBotId === record.to))
+        const deliveredInInbox = matchingCalls.some((call) => {
+          const rows = coordDb.listInbox(call.parentWorkId, { limit: null })
+          return rows.some(msg => msg.kind === 'result'
+            && msg.callId === call.callId
+            && msg.payload?.outcome === 'done'
+            && (msg.bodyPreview ?? '') === expectedText)
+        })
+        if (!deliveredInInbox) continue
+        try {
+          await rt.markReplyDelivered?.(record.from, record.to, legacyId)
+        } catch (error) {
+          rt.warn?.('ds-bot: reconciling delivered mark of %s failed: %s', work.workId, error?.message ?? error)
+        }
+        continue
+      }
+      let replyRecord
+      try {
+        const caller = coordDb.listCalls({ childWorkId: work.workId, status: 'open', limit: null })[0]?.callerBotId
+        replyRecord = rt.undeliveredReplyOf(work.botId, typeof caller === 'string' && caller !== '' ? caller : undefined, legacyId)
+      } catch (error) {
+        rt.warn?.('ds-bot: reading undelivered reply for %s failed: %s', work.workId, error?.message ?? error)
+        continue
+      }
+      if (replyRecord === undefined) continue
+      const text = typeof replyRecord.text === 'string' ? replyRecord.text : ''
+      // A legacy long reply carries its full text as an attachment: the ledger `text` is
+      // only a preview telling the caller to read the file, so dropping `files` here would
+      // deliver a truncated preview as if it were the whole answer. The attachment refs
+      // ride the result's payload into the caller's dispatch exactly as they do on the
+      // live delivery path.
+      const files = Array.isArray(replyRecord.files) ? replyRecord.files : []
+      const resultMeta = files.length > 0
+        ? { files, ...(typeof replyRecord.length === 'number' ? { length: replyRecord.length } : {}) }
+        : undefined
+      let settled = false
+      try {
+        // `closeWork` resolves the legacy id to the migrated coordDb work, keeps a long
+        // reply whole in its result file and settles as done with parents notified — the
+        // caller wakes through the normal required-wait path instead of hanging forever.
+        // Whether it fired is read from the work itself, never from its return value (a
+        // parentless work settles just the same while returning undefined).
+        rt.closeWork?.(legacyId, rt.botOf?.(work.botId)?.name ?? 'The other Bot', text,
+          resultMeta === undefined ? {} : { resultMeta })
+        settled = isTerminal(work.workId)
+        if (!settled) {
+          const res = coordDb.settleWork({
+            workId: work.workId,
+            outcome: 'done',
+            force: true,
+            summary: text,
+            ...(resultMeta === undefined ? {} : { resultMeta }),
+          })
+          settled = res?.settled === true
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: replaying undelivered reply of %s failed: %s', work.workId, error?.message ?? error)
+        continue
+      }
+      if (!settled) continue
+      try {
+        await rt.markReplyDelivered?.(replyRecord.from, replyRecord.to, legacyId)
+      } catch (error) {
+        rt.warn?.('ds-bot: marking replayed reply of %s delivered failed: %s', work.workId, error?.message ?? error)
+      }
+      replayed += 1
+    }
+    return replayed
+  }
+
+  // Drops every shell the fixed point found, bottom-up (deepest nesting first) so each
+  // caller is un-starved exactly once and no parent is requeued for a child that is
+  // itself about to be dropped. One pass suffices: the fixed point already accounted for
+  // every layer, and the un-starving step never creates new shells — it either idles a
+  // foreground work or requeues a real one so its result can finish upstream.
+  const sweepEmptyWorkShells = (coordDb) => {
+    const shells = collectEmptyShells(coordDb)
+    if (shells.size === 0) return 0
+    const depthOf = (workId) => {
+      let depth = 0
+      let current = coordDb.getWork(workId)
+      const seen = new Set()
+      while (current?.parentWorkId && shells.has(current.parentWorkId) && !seen.has(current.workId)) {
+        seen.add(current.workId)
+        depth += 1
+        current = coordDb.getWork(current.parentWorkId)
+      }
+      return depth
+    }
+    const ordered = [...shells]
+      .map(workId => coordDb.getWork(workId))
+      .filter(work => work !== undefined)
+      .sort((a, b) => depthOf(b.workId) - depthOf(a.workId))
+    let dropped = 0
+    for (const work of ordered) {
+      if (dropEmptyShell(coordDb, work)) dropped += 1
+    }
+    return dropped
+  }
+
   function migrateLegacyToCoordDb() {
     if (migratedLegacy || disposed) return false
     if (rt.readOnly?.() !== undefined) return false
@@ -161,6 +555,81 @@ export function install(rt) {
     }
     migratedLegacy = true
     return true
+  }
+
+  // The composer sends through DSH directly, so it has no delivery key in SQLite.
+  // Keep only a Session/turn pointer, and verify the original input in DSH after a crash.
+  const pendingForegroundInputs = new Set()
+  rt.ctx?.on?.('session/event', (session, event) => {
+    if (disposed || typeof rt.ctx.sessionController?.page !== 'function' || rt.readOnly?.() !== undefined) return
+    const sessionId = session?.id
+    const starting = event.type === 'turn/start' && pendingForegroundInputs.delete(sessionId)
+    const opened = event.type === 'user/message' && isForegroundInput(event.data?.source)
+    const ended = event.type === 'turn/end' && !shutdownReason(event.data?.reason)
+    if (!starting && !opened && !ended) return
+    const botId = rt.chatOwners?.get(sessionId)
+    if (botId === undefined || rt.chatOf?.(botId) !== sessionId) return
+    const turn = event.data?.turn ?? (ended ? rt.latestTurnOf?.(sessionId) : rt.live?.get(sessionId)?.turn)
+    if (!Number.isInteger(turn)) {
+      if (opened) pendingForegroundInputs.add(sessionId)
+      return
+    }
+    try {
+      const db = ended ? rt.existingCoordDb?.() : rt.coordDb
+      if (!db || db.readonly || db.isClosed()) return
+      if (!ended && !db.getForegroundWork(botId)) {
+        const bot = rt.state?.bots?.[botId]
+        db.ensureForegroundWork({ botId, sessionId, workspaceDir: bot?.workDir, privacyScoped: bot?.private === true || bot?.privacy === true })
+      }
+      db.noteForegroundTurn(botId, sessionId, turn, { ended })
+    } catch (error) {
+      rt.warn?.('ds-bot: recording foreground turn for %s failed: %s', sessionId, error?.message ?? error)
+    }
+  })
+
+  async function foregroundRecoveries(coordDb) {
+    const recoveries = []
+    if (typeof rt.ctx?.sessionController?.page !== 'function' || typeof rt.eventsBackwards !== 'function') return recoveries
+    for (const bot of Object.values(rt.state?.bots ?? {})) {
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) break
+      const tracked = coordDb.getForegroundWork(bot.id)?.meta?.directTurn
+      if (!tracked || rt.chatOf?.(bot.id) !== tracked.sessionId || rt.live?.get(tracked.sessionId)?.turn !== undefined) continue
+      const { sessionId, turn } = tracked
+      try {
+        let userInput = false
+        let resumeInput = false
+        let endedTurn
+        let foundStart = false
+        const signal = AbortSignal.timeout(HISTORY_TIMEOUT_MS)
+        for await (const event of rt.eventsBackwards(sessionId, signal, HISTORY_SCAN_PAGES)) {
+          if (event.type === 'session/end-seed' && event.data?.inherited === true) break
+          if (event.type === 'turn/end') {
+            if (foundStart || !shutdownReason(event.data?.reason)) break
+            endedTurn = event.data?.turn
+          } else if (event.type === 'user/message') {
+            if (event.data?.source?.kind === 'user') userInput = true
+            else if (isResumeContinuation(event.data?.source)) resumeInput = true
+          } else if (event.type === 'turn/start') {
+            if (foundStart || event.data?.turn !== turn || (endedTurn !== undefined && endedTurn !== turn)) break
+            foundStart = true
+          }
+          if (foundStart && (userInput || resumeInput)) {
+            const status = await rt.queryDeliveryStatus(sessionId, { turn }, { signal })
+            if (status.consumed === true && isHostInterrupted(status) && status.interruptedTools?.length === 0) {
+              recoveries.push({ botId: bot.id, sessionId, turn, repeatedRestart: !userInput })
+            }
+            break
+          }
+        }
+      } catch (error) {
+        if (rt.isCorruptSessionError?.(error)) {
+          await rt.noteCorruptSession?.(sessionId, error)
+        } else {
+          rt.warn?.('ds-bot: checking interrupted foreground turn for %s failed: %s', sessionId, error?.message ?? error)
+        }
+      }
+    }
+    return recoveries
   }
 
   // Single startup/reload reconciler:
@@ -202,7 +671,22 @@ export function install(rt) {
       if (disposed || !coordDb || coordDb.readonly || coordDb.isClosed()) return
 
       migrateLegacyToCoordDb()
-      rt.reconcileLostWorks?.()
+      // Drop empty exchange shells before anything else interprets them as unfinished work:
+      // `reconcileLostWorks` would otherwise abandon them loudly, and the scheduler would
+      // otherwise ghost-dispatch them as contentless "(continue work)" turns.
+      sweepEmptyWorkShells(coordDb)
+      // Replay undelivered legacy ledger replies before reconciliation: their works are real
+      // delegations in flight whose result bytes already exist, so they complete now instead
+      // of hanging `waiting` forever behind an open call nobody will ever close.
+      try {
+        await replayUndeliveredLegacyReplies(coordDb)
+      } catch (error) {
+        rt.warn?.('ds-bot: replaying undelivered legacy replies failed: %s', error?.message ?? error)
+      }
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Defer scheduler kick until post-recovery sweep completes below (`kickScheduler()`),
+      // so abandoning lost works never dispatches unrelated queued tasks mid-recovery.
+      rt.reconcileLostWorks?.({ kick: false })
 
       // Cancel orphan open `approval` waits whose in-memory approval no longer exists after
       // a host restart; otherwise their `required=1` wait would permanently deadlock the work.
@@ -228,7 +712,10 @@ export function install(rt) {
                 resolution: { reason: 'host_restarted' },
                 wake: false,
               })
-              const openReq = coordDb.listWaits({ workId: wait.workId, status: 'open', limit: 20 })
+              // The cancelled wait leaves nothing to wait for: requeue the work when real
+              // content is already unread in its inbox, or un-starve it from `waiting` so it
+              // never deadlocks with zero open required waits.
+              const openReq = coordDb.listWaits({ workId: wait.workId, status: 'open', limit: null })
                 .filter(item => item.required)
               if (openReq.length === 0) {
                 const work = coordDb.getWork(wait.workId)
@@ -236,6 +723,8 @@ export function install(rt) {
                   const unreadWaking = coordDb.listInbox(wait.workId, { unreadOnly: true, includeNotes: false, limit: 1 })
                   if (unreadWaking.length > 0) {
                     coordDb.requeueInterruptedWork(wait.workId, { reason: 'orphan_approval_cleared' })
+                  } else if (work.status === 'waiting') {
+                    coordDb.unstarveWaitingWork(wait.workId, { reason: 'orphan_approval_cleared' })
                   }
                 }
               }
@@ -276,9 +765,20 @@ export function install(rt) {
         // Group-relay-managed room_call / room_caller works are reconciled via `groups.js` (`settleRoomBatches`),
         // never requeued into raw `dsh-adapter` dispatch bypassing `group_relay`.
         if (work.kind === 'room_work' && work.originKind === 'group') continue
+        // Works already owned by an active in-process `dsh-adapter` claim are live dispatches
+        // from this process, not interrupted leftovers from a previous process.
+        if (rt.hasActiveWorkClaim?.(work.workId, work.claimToken) === true) {
+          const liveSid = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
+          if (liveSid) liveTaskSessions.add(liveSid)
+          continue
+        }
         const sessionId = rt.resolveLogicalSession?.(work.logicalAddress) ?? work.sessionId
         if (!sessionId) {
           if (work.kind !== 'foreground') {
+            if (emptyWorkShell(coordDb, work)) {
+              dropEmptyShell(coordDb, work)
+              continue
+            }
             const settled = coordDb.settleWork({
               workId: work.workId,
               outcome: 'failed',
@@ -299,6 +799,13 @@ export function install(rt) {
           // (e.g. legacy `state.json` left-over tasks) cannot be replayed via `kickScheduler`; let
           // `reconcileTasksAfterRestart` inspect and settle them as `interrupted`.
           if (work.kind === 'task' && coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length === 0) {
+            if (emptyWorkShell(coordDb, work)) dropEmptyShell(coordDb, work)
+            continue
+          }
+          if (emptyWorkShell(coordDb, work)) {
+            // A contentless shell has nothing a re-delivery could redo: it never wakes
+            // the target with a ghost turn and never announces a restart failure upstream.
+            dropEmptyShell(coordDb, work)
             continue
           }
           coordDb.requeueInterruptedWork(work.workId, { reason: 'restart_no_delivery_key' })
@@ -310,12 +817,18 @@ export function install(rt) {
           deliveryStatus = await rt.queryDeliveryStatus(sessionId, query)
         } catch (error) {
           if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-          rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
+          const corrupt = rt.isCorruptSessionError?.(error)
+            ? await rt.noteCorruptSession?.(sessionId, error)
+            : undefined
+          if (corrupt === undefined) {
+            rt.warn?.('ds-bot: delivery status check for %s failed: %s', work.workId, error?.message ?? error)
+          }
           coordDb.pauseWork(work.workId, {
             status: 'needs_verification',
-            reason: 'delivery_status_unreadable',
+            reason: corrupt !== undefined ? 'session_log_corrupt' : 'delivery_status_unreadable',
             detail: {
               sessionId,
+              ...(corrupt === undefined ? {} : { logPath: corrupt.logPath, recoveryCommand: corrupt.recoveryCommand, violations: corrupt.violationSummary }),
               query,
               code: error?.code ?? null,
               message: String(error?.message ?? error),
@@ -324,31 +837,135 @@ export function install(rt) {
           continue
         }
         if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
-        const reconciled = coordDb.reconcileDeliveryStatus({
-          workId: work.workId,
-          deliveryStatus,
-          autoSettle: true,
+        const reconciled = coordDb.transaction(() => {
+          const result = coordDb.reconcileDeliveryStatus({ workId: work.workId, deliveryStatus, autoSettle: true })
+          // A direct task turn can have consumed its entire inbox before shutdown.
+          // Commit its continuation with the requeue so startup sees a runnable task —
+          // unless that interrupted turn was already a restart continuation, in which
+          // case pause visibly as `needs_verification` to stop an endless restart loop.
+          if (work.kind === 'task' && work.originKind !== 'api' && result.action === 'requeue' && deliveryStatus.consumed === true
+            && isHostInterrupted(deliveryStatus)
+            && coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length === 0) {
+            const latestConsumed = coordDb.listInbox(work.workId, { unreadOnly: false, includeNotes: false, limit: Infinity }).at(-1)
+            const alreadyResumed = latestConsumed?.payload?.role === 'resume' && latestConsumed?.payload?.source?.resumed === true
+            if (alreadyResumed) {
+              const paused = coordDb.pauseWork(work.workId, {
+                status: 'needs_verification',
+                reason: 'repeated_restart_interruption',
+                detail: {
+                  sessionId,
+                  turn: deliveryStatus.turn ?? null,
+                },
+              })
+              return { action: 'needs_verification', work: paused.work }
+            }
+            coordDb.receiveMessage({
+              workId: work.workId,
+              kind: 'request',
+              payload: continuation,
+            })
+          }
+          return result
         })
+        // `reconcileDeliveryStatus` requeues works whose delivery never started (or whose
+        // turn aborted before consuming anything) — and clears `active_delivery_key` /
+        // `active_turn` while doing so. Emptiness must therefore be judged on the work as
+        // it was BEFORE reconciliation cleared its delivery evidence: a work that once
+        // carried a delivery key or turn, or whose delivery consumed anything, is never a
+        // shell, whatever the reconciled row now looks like. For a genuinely bare shell the
+        // requeue would be a contentless ghost turn, so it is dropped silently instead; a
+        // genuinely completed shell still settles through `autoSettle` above with its
+        // recovered D2 reply text.
+        const hadDeliveryEvidence = deliveryStatus?.consumed === true
+          || (typeof work.activeDeliveryKey === 'string' && work.activeDeliveryKey !== '')
+          || Number.isInteger(work.activeTurn)
+        if (reconciled.action === 'requeue' && !hadDeliveryEvidence && emptyWorkShell(coordDb, reconciled.work ?? work)) {
+          dropEmptyShell(coordDb, reconciled.work ?? work)
+          continue
+        }
         if (reconciled.action === 'adopt_live') {
           liveTaskSessions.add(sessionId)
           await rt.adoptActiveDelivery?.(reconciled.work ?? work, sessionId, deliveryStatus)
         } else if (reconciled.action === 'settled' || reconciled.action === 'failed' || reconciled.action === 'stopped') {
+          if (deliveryStatus?.consumed === true || deliveryStatus?.status === 'completed') {
+            rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
+          }
           if (reconciled.settled) {
             rt.emitWorkSettled?.({
               outcome: reconciled.action === 'settled' ? 'done' : reconciled.action,
               ...reconciled,
             })
           }
+        } else if (reconciled.action === 'yielded' || deliveryStatus?.consumed === true) {
+          rt.markWorkDeliveredPairs?.(work, work.lastDeliveredSeq ?? work.claimedInboxSeq ?? 0, sessionId)
         }
       }
 
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      const foreground = await foregroundRecoveries(coordDb)
+      if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      for (const { botId, sessionId, turn, repeatedRestart } of foreground) {
+        if (rt.chatOf(botId) !== sessionId || rt.live?.get(sessionId)?.turn !== undefined
+          || (rt.latestTurnOf?.(sessionId) ?? 0) > turn || rt.isSwitchingPart?.(sessionId)) continue
+        const work = coordDb.getForegroundWork(botId)
+        if (!work || !['idle', 'queued'].includes(work.status)
+          || coordDb.listInbox(work.workId, { unreadOnly: true, includeNotes: false, limit: 1 }).length > 0) continue
+        if (repeatedRestart) {
+          coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
+          const botName = rt.botOf?.(botId)?.name ?? botId
+          rt.warn?.('ds-bot: stopped auto-resuming %s (%s) after repeated restart interruption on turn %d', botName, sessionId, turn)
+          rt.noteFailure?.({
+            level: 'warn',
+            source: 'resume',
+            code: 'RESTART_INTERRUPTED_AGAIN',
+            text: 'work was cut off by a restart again, so automatic resume stopped; ask the Bot to continue when ready',
+            bot: botName,
+            where: 'own chat',
+            sessionId,
+          })
+          continue
+        }
+        coordDb.transaction(() => {
+          coordDb.receiveMessage({
+            workId: work.workId,
+            kind: 'request',
+            dedupKey: `restart:${sessionId}:${turn}`,
+            payload: continuation,
+          })
+          coordDb.noteForegroundTurn(botId, sessionId, turn, { ended: true })
+        })
+      }
       await rt.reconcileTasksAfterRestart?.(liveTaskSessions)
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.settleRoomBatches?.()
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
       await rt.reconcileApiRuns?.()
       if (disposed || coordDb.isClosed() || rt.readOnly?.() !== undefined) return
+      // Recover any delegation interrupted mid-`spawnBotHandoffTask` before session binding finished:
+      // the previous process is gone so its foreground turn is no longer active; bind to the callee's
+      // current chat session atomically so the generic sweep does not fail it as unresolvable.
+      try {
+        const pendingBinds = coordDb.listWorks({ limit: null }).filter(w =>
+          w && !['done', 'failed', 'stopped'].includes(w.status) && w.meta?.pendingSessionBind === true && !w.sessionId
+        )
+        for (const w of pendingBinds) {
+          const fallbackSid = rt.resolveLogicalSession?.(w.logicalAddress) ?? rt.chatOf?.(w.botId)
+          if (typeof fallbackSid === 'string' && fallbackSid !== '') {
+            coordDb.rebindSession(w.workId, fallbackSid, { enqueue: true, reason: 'restart_pending_bind_recovered' })
+          }
+        }
+      } catch (error) {
+        rt.warn?.('ds-bot: recovering unbound delegations on startup failed: %s', error?.message ?? error)
+      }
+      // Invariant sweep, always last before the scheduler wakes: no live work may sit in
+      // `waiting` with zero open required waits. Every wait-closing path repairs its waiter
+      // atomically now, but a database recovered from a crash before those repairs existed
+      // (or killed between them) self-heals here instead of deadlocking silently forever.
+      try {
+        coordDb.sweepStarvedWaitingWorks?.()
+      } catch (error) {
+        rt.warn?.('ds-bot: starved-waiter invariant sweep failed: %s', error?.message ?? error)
+      }
       await rt.kickScheduler?.()
     })().finally(() => {
       if (adopting === run) adopting = null
@@ -445,6 +1062,7 @@ export function install(rt) {
 
   Object.assign(rt, {
     adoptLiveWork,
+    isAdoptingLiveWork: () => adopting !== null,
     migrateLegacyToCoordDb,
     hasPendingRecovery,
     hasPendingTaskReport,

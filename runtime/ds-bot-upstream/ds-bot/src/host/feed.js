@@ -234,6 +234,9 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     clearWritingFor(agent?.id)
   })
+  rt.onSessionReleased?.((id) => {
+    clearWritingFor(id)
+  })
 
   ctx.on('session/event', (session, event) => {
     if (!listening()) {

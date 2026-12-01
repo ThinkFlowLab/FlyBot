@@ -108,6 +108,7 @@ export function install(rt) {
     }
     agent.sessions = agent.sessions.filter(id => id !== sessionId)
     await rt.save()
+    rt.releaseSession?.(sessionId, { reason: 'agent-archived' })
   }
 
   // A permanent delete by another plugin leaves a reference whose Session can never
@@ -172,13 +173,16 @@ export function install(rt) {
     }
     // What could not be archived stays with the Agent, so it keeps its tool
     // restriction and the removal can be retried from the same place.
+    const archivedIds = sessions.filter(id => !kept.includes(id))
     if (kept.length > 0) {
       agent.sessions = kept
       await rt.save()
+      for (const sessionId of archivedIds) rt.releaseSession?.(sessionId, { reason: 'agent-archived' })
       throw failure
     }
     delete state.agents[agentId]
     await rt.save()
+    for (const sessionId of archivedIds) rt.releaseSession?.(sessionId, { reason: 'agent-removed' })
   }
 
   Object.assign(rt, { agentOf, agentById, addAgent, createAgentSession, adoptAgentSession, archiveAgentSession, renameAgentSession, removeAgent })

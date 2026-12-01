@@ -63,6 +63,15 @@ export class ClaudeEngine {
     return session.running === true
   }
 
+  // Same contract as AcpEngine.toolRunning: a tool call of the running prompt
+  // has started and has no tool_result yet, or the CLI is retrying the API.
+  toolRunning(session) {
+    return session?.running === true
+      && !session.dead
+      && !session.retired
+      && (session.pendingToolUses.size > 0 || session.awaitingToolResult || session.retryingApi === true)
+  }
+
   steer(session, input) {
     return session.steer(input)
   }
@@ -108,6 +117,7 @@ class ClaudeSession {
     this.pendingPermissions = new Set()
     this.pendingHooks = new Set()
     this.awaitingToolResult = false
+    this.retryingApi = false
     this.compacting = false
     this.inMessage = false
     this.lastMessageId = null
@@ -342,10 +352,15 @@ class ClaudeSession {
           if (event.hook_id !== undefined || event.uuid !== undefined) this.pendingHooks.delete(event.hook_id ?? event.uuid)
           else this.pendingHooks.clear()
           this.maybeScheduleResultFallback()
+        } else if (event.subtype === 'api_retry') {
+          this.retryingApi = true
         }
         break
       case 'stream_event': {
         if (event.parent_tool_use_id != null) break
+        const wasRetrying = this.retryingApi
+        this.retryingApi = false
+        if (wasRetrying && !this.engine.toolRunning(this)) this.emit({ type: 'idle' })
         this.turnSawStreamEvent = true
         const inner = event.event
         switch (inner?.type) {
@@ -388,7 +403,9 @@ class ClaudeSession {
         // Each response carries its usage, and what it read plus what it wrote is
         // what the context holds now. A subagent's (parent_tool_use_id) is its own.
         const usage = event.message?.usage
+        const wasRetrying = topLevel && this.retryingApi
         if (topLevel) {
+          this.retryingApi = false
           this.cancelResultTimer()
           const msgId = typeof event.message?.id === 'string' && event.message.id !== '' ? event.message.id : null
           if (msgId !== null && msgId !== this.lastMessageId) {
@@ -419,21 +436,32 @@ class ClaudeSession {
             this.emit({ type: meta ? 'status' : 'activity', text: meta ? 'Working…' : `▸ ${claudeActivity(block)}`, ...(team ? { team: true } : {}) })
           }
         }
-        if (topLevel) this.noteAssistantBlocks(event.message?.content)
+        if (topLevel) {
+          this.noteAssistantBlocks(event.message?.content)
+          if (wasRetrying && !this.engine.toolRunning(this)) this.emit({ type: 'idle' })
+        }
         break
       }
       case 'user': {
         if (event.parent_tool_use_id != null) break
         const content = event.message?.content
         if (!Array.isArray(content)) break
+        const hadOpenTool = this.pendingToolUses.size > 0 || this.awaitingToolResult
+        let sawToolResult = false
         for (const block of content) {
           if (block?.type === 'tool_result') {
+            sawToolResult = true
             this.cancelResultTimer()
             if (typeof block.tool_use_id === 'string') this.pendingToolUses.delete(block.tool_use_id)
             this.awaitingToolResult = false
             this.messageHasToolUse = false
             this.messageStopReason = null
           }
+        }
+        // Once the last open tool completes, restore the normal idle window and
+        // clear any stale tool indicator (same as AcpEngine on terminal tool_call_update).
+        if (sawToolResult && hadOpenTool && !this.engine.toolRunning(this)) {
+          this.emit({ type: 'idle' })
         }
         break
       }
@@ -492,9 +520,14 @@ class ClaudeSession {
           this.pendingPermissions.clear()
         }
         const calls = positiveInt(event.num_turns) ?? (observedCalls > 0 ? observedCalls : undefined)
-        this.emit(event.subtype === 'success' || event.is_error !== true
-          ? { type: 'done', reason: 'stop', usage: usageOf(event.usage, calls) }
-          : { type: 'error', error: new Error(event.result ?? 'the agent failed') })
+        const errorText = typeof event.result === 'string' && event.result.trim() !== ''
+          ? event.result
+          : Array.isArray(event.errors) && event.errors.length > 0
+            ? event.errors.join('; ')
+            : 'the agent failed'
+        this.emit(event.is_error === true
+          ? { type: 'error', error: new Error(errorText) }
+          : { type: 'done', reason: 'stop', usage: usageOf(event.usage, calls) })
         break
       default: break
     }
@@ -519,6 +552,7 @@ class ClaudeSession {
     this.pendingToolUses.clear()
     this.pendingHooks.clear()
     this.awaitingToolResult = false
+    this.retryingApi = false
     this.inMessage = false
     this.lastMessageId = null
     this.messageHasToolUse = false
@@ -553,7 +587,7 @@ class ClaudeSession {
     if ((this.inMessage && !TERMINAL_STOP_REASONS.has(this.messageStopReason)) || this.messageHasToolUse) return false
     if (this.messageStopReason !== null && !TERMINAL_STOP_REASONS.has(this.messageStopReason)) return false
     if (this.pendingToolUses.size > 0 || this.awaitingToolResult) return false
-    if (this.pendingPermissions.size > 0 || this.pendingHooks.size > 0 || this.compacting) return false
+    if (this.pendingPermissions.size > 0 || this.pendingHooks.size > 0 || this.compacting || this.retryingApi) return false
     return true
   }
 
@@ -669,9 +703,15 @@ class ClaudeSession {
   }
 }
 
-function claudeActivity(block) {
+export function claudeActivity(block) {
   const name = block.name ?? 'tool'
   const input = block.input !== null && typeof block.input === 'object' ? block.input : {}
+  if (/^(?:Agent|Task)$/i.test(name)) {
+    const kind = [input.subagent_type, input.subagentType].find(value => typeof value === 'string' && value.trim() !== '')?.trim().slice(0, 48)
+    const detail = [input.description, input.prompt].find(value => typeof value === 'string' && value.trim() !== '')?.replace(/\s+/g, ' ').trim().slice(0, 120)
+    const head = kind ? `Subagent (${kind})` : 'Subagent'
+    return detail ? `${head}: ${detail}` : head
+  }
   const command = input.command ?? input.cmd
   const detail = typeof command === 'string' && command.trim() !== ''
     ? `\`${command.trim().slice(0, 160)}\``

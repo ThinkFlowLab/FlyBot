@@ -145,7 +145,7 @@ export function NewChat({ mode, sectionId = null, paneLeft, roster, actions }) {
     else if (admin !== null) setAdmin(null)
   }
   return h('div', { className: 'bt-pane', style: { left: paneLeft } },
-    h('div', { className: 'bt-newchat', role: 'dialog', 'aria-label': mode === 'search' ? t('Search') : t('New chat') },
+    h('div', { className: 'bt-newchat', role: 'dialog', 'aria-modal': true, 'aria-label': mode === 'search' ? t('Search') : t('New chat') },
       h('div', { className: 'bt-to-wrap' },
         h('div', { className: 'bt-to' },
           h('span', { className: 'bt-to-label' }, t('To:')),

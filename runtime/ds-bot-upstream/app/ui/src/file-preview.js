@@ -1140,6 +1140,7 @@ export function HtmlPreviewFrame({ html, title }) {
  * Multi-format workspace file preview component.
  */
 export function FilePreview({
+  sessionId = null,
   file,
   line = null,
   lineNonce = 0,
@@ -1204,6 +1205,12 @@ export function FilePreview({
         : file.kind === 'table' ? (file.delimiter === '\t' ? 'TSV' : 'CSV')
           : file.kind.toUpperCase()
 
+  const markdownBaseDir = (() => {
+    const rawPath = typeof file?.path === 'string' ? file.path.replace(/\\/g, '/') : ''
+    const slash = rawPath.lastIndexOf('/')
+    return slash === 0 ? '/' : (slash > 0 ? rawPath.slice(0, slash) : '')
+  })()
+
   return h('div', { className: 'dsb-pv' },
     h('div', { className: 'dsb-pv-bar' },
       h('span', { className: 'dsb-pv-path', title: file.path }, file.path || file.name),
@@ -1261,6 +1268,8 @@ export function FilePreview({
         ? (mode === 'source' ? h(CodeLines, { text: file.text, language: 'markdown', targetLine: line, lineNonce, wordWrap, fileKey: file.path || file.name }) : h('div', { className: 'dsb-pv-md' }, h(MarkdownText, {
           text: file.text,
           labels: { code: { copyLabel: t('Copy'), copiedLabel: t('Copied') } },
+          ...(sessionId ? { sessionId } : {}),
+          ...(markdownBaseDir ? { imageBaseDir: markdownBaseDir } : {}),
         })))
         : file.kind === 'table'
           ? (mode === 'source' ? h(CodeLines, { text: file.text, targetLine: line, lineNonce, wordWrap, fileKey: file.path || file.name }) : h(TablePreview, { text: file.text, delimiter: file.delimiter }))

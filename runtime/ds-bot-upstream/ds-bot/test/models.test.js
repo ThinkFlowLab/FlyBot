@@ -198,6 +198,98 @@ test('a thinking-level change reaches active background tasks too', async () => 
   assert.equal(selected.length, 4)
 })
 
+test('task sync keeps thinking levels scoped to each task workspace', async () => {
+  const { rt, selected } = bench({ services: { agents: { get: id => ({ session: { header: {
+    cwd: id === 'task' ? '/task' : '/bot',
+  } } }) } } })
+  const provider = 'local-opencode'
+  const model = 'fake-large'
+  const ref = `${provider}/${model}`
+  const bot = {
+    id: 'b1', sessionId: 'b1', model: ref, effort: 'medium', workDir: '/bot',
+    appliedModel: ref, appliedEffort: 'medium',
+    tasks: [{ id: 't1', sessionId: 'task', status: 'running', segments: [] }],
+  }
+  rt.isLocalAgentRef = value => value === ref
+  rt.localAgentWorkspaceModels = (_provider, id, cwd) => Promise.resolve([{
+    id, reasoning: { efforts: cwd === '/bot' ? [{ id: 'medium' }] : [{ id: 'low' }] },
+  }])
+  rt.withLocalAgentWorkspaceModels = (_provider, _models, select) => select()
+
+  await rt.selectSessionModel('task', { provider, model })
+  await rt.applyModel(bot)
+  assert.deepEqual(selected, [`task:${ref}`])
+
+  await rt.reapplyModel(bot, 'task')
+  assert.deepEqual(selected, [`task:${ref}`, `task:${ref}`])
+  assert.equal(bot.appliedEffort, 'medium')
+})
+
+test('a folder move still selects the new model for tasks that keep their folder', async () => {
+  const { rt, selected } = bench({ services: { agents: { get: id => ({ session: { header: {
+    cwd: id === 'fixed' ? '/fixed' : '/old',
+  } } }) } } })
+  const ref = 'local-opencode/project/model'
+  const bot = {
+    id: 'b1', sessionId: 'b1', model: ref, effort: 'high', workDir: '/new',
+    tasks: [
+      { id: 't1', sessionId: 'fixed', status: 'running', workDir: '/fixed', segments: [] },
+      { id: 't2', sessionId: 'inherited', status: 'running', segments: [] },
+    ],
+  }
+  rt.isLocalAgentRef = value => value === ref
+  rt.localAgentWorkspaceModels = (_provider, id, cwd) => Promise.resolve(
+    cwd === '/new' ? [{ id, reasoning: { efforts: [{ id: 'high' }] } }] : [],
+  )
+  rt.withLocalAgentWorkspaceModels = async (_provider, models, select) => {
+    assert.ok((await models).some(entry => entry.id === 'project/model'))
+    return select()
+  }
+
+  await rt.applyModel(bot, { force: true, movingFolder: true })
+  assert.deepEqual(selected, [`fixed:${ref}`])
+})
+
+test('task sync repairs a saved level that the cold Session workspace does not support', async () => {
+  const { rt, selected } = bench({ services: { sessionQuery: {
+    listSessions: async () => [{ header: { id: 'task', cwd: '/actual' } }],
+  } } })
+  const ref = 'local-opencode/fake-large'
+  const bot = {
+    id: 'b1', sessionId: 'b1', model: ref, effort: 'medium', workDir: '/bot',
+    appliedModel: ref, appliedEffort: 'medium',
+    tasks: [{ id: 't1', sessionId: 'task', status: 'running', workDir: '/configured', segments: [] }],
+  }
+  rt.state.sessionModelSelections = { task: { provider: 'local-opencode', model: 'fake-large', reasoningEffort: 'medium' } }
+  rt.isLocalAgentRef = value => value === ref
+  rt.localAgentWorkspaceModels = (_provider, id, cwd) => Promise.resolve([{
+    id, reasoning: { efforts: [{ id: cwd === '/actual' ? 'low' : 'medium' }] },
+  }])
+  rt.withLocalAgentWorkspaceModels = (_provider, _models, select) => select()
+
+  await rt.applyModel(bot)
+  assert.deepEqual(selected, [`task:${ref}`])
+  await rt.applyModel(bot)
+  assert.deepEqual(selected, [`task:${ref}`])
+})
+
+test('a group member uses the group workspace thinking levels, not the Bot workspace levels', async () => {
+  const { rt, selected } = bench()
+  const model = 'local-opencode/fake-large'
+  const bot = { id: 'b1', sessionId: 'b1', model, effort: 'medium', workDir: '/bot' }
+  rt.isLocalAgentRef = ref => ref === model
+  rt.groupSessionsOf = () => ['member']
+  rt.groupOwners = new Map([['member', { roomId: 'room', botId: bot.id }]])
+  rt.workDirOf = ({ roomId }) => roomId === 'room' ? '/group' : bot.workDir
+  rt.localAgentWorkspaceModels = (_provider, id, cwd) => Promise.resolve([{
+    id, reasoning: { efforts: cwd === '/bot' ? [{ id: 'medium' }] : [{ id: 'low' }] },
+  }])
+  rt.withLocalAgentWorkspaceModels = (_provider, _models, select) => select()
+  await rt.applyModel(bot)
+  assert.equal(bot.appliedEffort, 'medium')
+  assert.deepEqual(selected, [`b1:${model}:medium`, `member:${model}`])
+})
+
 test('group selections sync per Session even when the Bot-level fields already match', async () => {
   const { rt, selected } = bench({ reasoning: { 'deepseek/v4-flash': { reasoning: { efforts: [{ id: 'low' }, { id: 'high' }], defaultEffort: 'high' } } } })
   const bot = { id: 'b1', model: 'deepseek/v4-flash', effort: 'low', appliedModel: 'deepseek/v4-flash', appliedEffort: 'low' }

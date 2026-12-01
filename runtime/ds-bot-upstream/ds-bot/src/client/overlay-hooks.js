@@ -33,6 +33,15 @@ export function releaseInert(element) {
   }
 }
 
+export function useInert(ref, active) {
+  useSafeLayoutEffect(() => {
+    const element = ref.current
+    if (!active || !element) return undefined
+    acquireInert(element)
+    return () => releaseInert(element)
+  }, [ref, active])
+}
+
 const FOCUSABLE_SELECTOR = 'button,input,select,textarea,a[href],[tabindex],[contenteditable],summary,audio[controls],video[controls]'
 
 function isElementFocusable(element, doc, requireRects) {

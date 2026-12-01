@@ -291,12 +291,130 @@ export function SettingsShell(props) {
     }, { only: step.id }) : null)
 }
 
-// Where one of DSH's section ids opens in DS Bot's Settings.
+// Where one of DSH's section ids opens in DS Bot's Settings. Sections whose content
+// DS Bot's own pages carry open those pages; Web search drops the legacy dsh deep link
+// for its canonical route; engine diagnostics lives one level into Plugins.
 export function settingsPlace(id) {
   if (id === 'general') return ['general']
   if (id === 'models') return ['models']
   if (id === 'account') return ['account']
+  if (id === 'web-search') return ['web-search']
+  if (id === 'engine-diagnostics') return ['plugins', 'diagnostics']
   return ['dsh', id]
+}
+
+// Section ids whose content DS Bot's own pages carry (MERGED_SECTIONS in settings.js).
+const MERGED_SETTINGS_SECTIONS = new Set(['general', 'models', 'plugins', 'web-search', 'engine-diagnostics', 'account'])
+// One level into engine diagnostics (DIAGNOSTIC_TARGETS in settings.js).
+const DIAGNOSTIC_SUBTARGETS = new Set(['shell', 'agent-loop', 'subagent', 'inventory'])
+
+// The settings.section id an open dialog route shows, mirroring how SettingsDialog
+// resolves its route (settings.js): legacy deep links first (only when their target
+// section is registered), then the merged pages that stand in for a section, then a
+// registered dsh page's own section. Every other page is a place of DS Bot's own
+// settings (or a fallback to Overview), so it reads as no section at all.
+export function sectionOfRoute(page, id, registered) {
+  const has = name => registered === undefined || registered === null || registered.has(name)
+  if (page !== 'dsh' && page !== 'plugins') {
+    if (page === 'general' || page === 'models') return page
+    if (page === 'account' || page === 'web-search') return has(page) ? page : undefined
+    return undefined
+  }
+  const [sectionId, subTarget] = typeof id === 'string' ? id.split(':', 2) : [undefined, undefined]
+  if (sectionId === undefined || sectionId === '') return undefined
+  if (has('account') && page === 'dsh' && sectionId === 'account') return 'account'
+  if (has('web-search') && (
+    (page === 'dsh' && (sectionId === 'web-search' || (sectionId === 'plugins' && subTarget === 'web-search')))
+    || (page === 'plugins' && sectionId === 'dsh' && subTarget === 'web-search')
+  )) return 'web-search'
+  if (has('engine-diagnostics') && (
+    (page === 'plugins' && sectionId === 'diagnostics')
+    || (page === 'plugins' && sectionId === 'dsh' && DIAGNOSTIC_SUBTARGETS.has(subTarget))
+    || (page === 'dsh' && sectionId === 'plugins' && DIAGNOSTIC_SUBTARGETS.has(subTarget))
+  )) return 'engine-diagnostics'
+  if (has('plugins') && ((page === 'dsh' && sectionId === 'plugins') || (page === 'plugins' && sectionId === 'dsh'))) return 'plugins'
+  if (page === 'dsh' && !MERGED_SETTINGS_SECTIONS.has(sectionId) && has(sectionId)) return sectionId
+  return undefined
+}
+
+// The live store the seat publishes, mirroring the shell store DSH's own shell publishes
+// (createSettingsShellStore in dsh-client-ui-settings-general): a singleton instance whose
+// actions a plugin outside the seat uses to open Settings on its own section. Where that
+// store is the dialog's state, this one mirrors it instead — DS Bot's Settings opens from
+// many places, so `open` and `activeId` follow the `ui` and `sections` sources and the
+// actions write through `actions`. `activeId` is the registered settings.section id of
+// what the dialog shows, or undefined on a page of DS Bot's own; a `select` while the
+// dialog is closed stages the id for the next `open` without drawing anything.
+export function settingsShellMirror({ actions, ui, sections }) {
+  const listeners = new Set()
+  let live = true
+  let staged
+  let mirror
+  const readSettings = () => ui.getSnapshot()?.settings ?? null
+  const readRegistered = () => {
+    if (typeof sections?.getSnapshot !== 'function') return null
+    return new Set(sections.getSnapshot().map(row => row.id).filter(Boolean))
+  }
+  const derive = () => {
+    const settings = readSettings()
+    if (settings === null || settings === undefined) {
+      return { open: false, activeId: staged }
+    }
+    return { open: true, activeId: sectionOfRoute(settings.page, settings.id, readRegistered()) }
+  }
+  const recompute = () => {
+    if (!live) return
+    const settings = readSettings()
+    // Closing the dialog clears the selection everywhere, the staged one included.
+    if (mirror?.open === true && (settings === null || settings === undefined)) staged = undefined
+    const next = derive()
+    if (mirror !== undefined && next.open === mirror.open && next.activeId === mirror.activeId) return
+    mirror = next
+    for (const listener of Array.from(listeners)) {
+      try { listener() } catch { /* isolate third-party subscriber errors from the shell ui source */ }
+    }
+  }
+  // The first snapshot mirrors reality; listeners join before any change.
+  mirror = derive()
+  const offUi = typeof ui.subscribe === 'function' ? ui.subscribe(recompute) : () => {}
+  const offSections = typeof sections?.subscribe === 'function' ? sections.subscribe(recompute) : () => {}
+  const valid = id => typeof id === 'string' && id !== ''
+  const openPlace = (id) => { actions.openSettings(...settingsPlace(id)) }
+  const mirrorActions = {
+    // Already open stays put: DSH's open() only raises the dialog, it never reselects.
+    open: () => {
+      if (!live) return
+      if (mirror.open) return
+      if (valid(staged)) openPlace(staged)
+      else actions.openSettings('overview')
+    },
+    close: () => {
+      if (!live) return
+      staged = undefined
+      actions.closeSettings()
+      recompute()
+    },
+    select: (id) => {
+      if (!live || !valid(id)) return
+      if (mirror.open) {
+        if (mirror.activeId !== id) openPlace(id)
+        return
+      }
+      staged = id
+      recompute()
+    },
+    openSection: (id) => {
+      if (!live || !valid(id)) return
+      if (mirror.open && mirror.activeId === id) return
+      openPlace(id)
+    },
+  }
+  return {
+    getSnapshot: () => mirror,
+    subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    actions: mirrorActions,
+    dispose: () => { live = false; offUi(); offSections(); listeners.clear() },
+  }
 }
 
 // The Host now runs another release than this page: reload, or keep the page.
@@ -462,15 +580,30 @@ export function installSettingsShell(ctx, { face, actions, ui, held }) {
     // declared already, and DS Bot's dialog stays on its own pages.
     // SettingsShell holds the seat itself while it is mounted (`holdSeat`).
     slots.inject('sidebar.settings', () => {
+      // DSH's own shell publishes its live shell store on the seat so a plugin outside it
+      // can deep-link into its settings section (`entries('sidebar.settings')[0].store`).
+      // Holding the seat in its place means publishing the same handle (#2637).
+      const mirror = settingsShellMirror({ actions, ui, sections })
       let off
       try {
-        off = slots.register({ name: 'sidebar.settings', inject: shellFace, children: SETTINGS_CHILDREN }, SettingsShell)
+        off = slots.register({
+          name: 'sidebar.settings', inject: shellFace, children: SETTINGS_CHILDREN,
+          store: { create: () => mirror },
+        }, SettingsShell)
       } catch (error) {
+        mirror.dispose()
         console.warn('[ds-bot] DSH settings shell is on; DS Bot settings show its own pages only', error)
         return () => {}
       }
-      const trigger = slots.inject('settings.trigger', () => slots.register({ name: 'settings.trigger' }, TriggerContent))
-      return () => { trigger(); off() }
+      let trigger
+      try {
+        trigger = slots.inject('settings.trigger', () => slots.register({ name: 'settings.trigger' }, TriggerContent))
+      } catch (error) {
+        off()
+        mirror.dispose()
+        throw error
+      }
+      return () => { trigger(); off(); mirror.dispose() }
     }),
   ]
   if (carrier?.protocolVersion === 1) {

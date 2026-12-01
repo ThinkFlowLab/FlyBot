@@ -118,6 +118,32 @@ test('real working actions map onto the same phrases as DSH tools', () => {
   assert.equal(localActivityNote(undefined), null)
 })
 
+test('local subagent actions map onto subagent running and waiting phrases instead of shell commands', () => {
+  const runningRole = localActivityNote('Subagent (Probe Reader · research): Read hello.txt')
+  assert.equal(runningRole.label, 'Running subagent · Probe Reader')
+  assert.equal(runningRole.state, 'working')
+
+  // Raw ACP titles like "Run invoke_subagent" must not match the "run" shell verb.
+  const rawInvoke = localActivityNote('Run invoke_subagent')
+  assert.equal(rawInvoke.label, 'Running subagent')
+  assert.equal(rawInvoke.state, 'working')
+
+  const waitingOne = localActivityNote('Waiting on subagent · Probe Reader')
+  assert.equal(waitingOne.label, 'Waiting on subagent · Probe Reader')
+  assert.equal(waitingOne.state, 'waiting')
+  assert.equal(waitingOne.waiting, true)
+
+  const waitingBare = localActivityNote('Waiting on subagent')
+  assert.equal(waitingBare.label, 'Waiting on subagent')
+  assert.equal(waitingBare.state, 'waiting')
+  assert.equal(waitingBare.waiting, true)
+
+  const waitingMany = localActivityNote('Waiting on 2 subagents')
+  assert.equal(waitingMany.label, 'Waiting on 2 subagents')
+  assert.equal(waitingMany.state, 'waiting')
+  assert.equal(waitingMany.waiting, true)
+})
+
 test('the sidebar work phrase masks a meta-tool note instead of leaking it', () => {
   // The raw downgraded status text must not become the team-facing phrase.
   const hidden = workPhrase({ tool: 'cli', note: 'search_tool(query: schedule)' })

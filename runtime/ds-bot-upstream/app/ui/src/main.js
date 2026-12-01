@@ -42,6 +42,7 @@ import { App } from './app.js'
 import { registerBuiltinToolViews } from './builtin-tool-views.js'
 import { registerClassicPlanView } from './classic-plan-view.js'
 import { registerEngineSettingsPlugin } from './engine-settings-bridge.js'
+import { ChatErrorBoundary } from './error-boundary.js'
 import { registerMathStyleLoader } from './math-render.js'
 import { paintMode } from './mode.js'
 import { pluginRuntime } from './plugin-runtime.js'
@@ -130,5 +131,5 @@ void initialSystemLanguage.then(() => {
   ]).finally(() => { if (localeTimer !== null) clearTimeout(localeTimer) })
 }).finally(() => {
   document.documentElement.lang = appLocale.getLocale().active
-  root.render(h(App))
+  root.render(h(ChatErrorBoundary, { name: 'app', variant: 'pane' }, h(App)))
 })

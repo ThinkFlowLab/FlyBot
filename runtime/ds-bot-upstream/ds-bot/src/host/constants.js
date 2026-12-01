@@ -19,6 +19,7 @@ export const OCR_TIMEOUT_MS = 120_000
 export const OCR_RETRY_MS = 120_000
 export const OCR_CACHE_MAX = 500
 export const MAX_AVATAR_IMAGE = 160_000
+export const MAX_USAGE_MODEL_COLORS = 500
 export const ROUTE = '/api/bot'
 export const MAX_EXCHANGES = 600
 // state.json is written whole on every save, so a long message between Bots or a long
@@ -62,6 +63,7 @@ export const ROOM_MAX_MEMBERS = 12
 export const ROOM_TODO_TEXT_MAX = 200
 export const ROOM_TODO_MAX = 100
 export const SECTION_NAME_MAX = 32
+export const ROLE_MAX = 24
 export const SECTION_COLORS = ['blue', 'orange', 'green', 'violet', 'rose']
 
 // A team's one DSH Agent: a plain dsh entry in the sidebar, not a Bot. Its Sessions
@@ -78,8 +80,7 @@ export const TEAM_TOOLS = [
   'request_secret', 'list_secrets', 'group_relay', 'read_own_chat',
   'read_group_chat', 'bot_remember', 'bot_forget', 'bot_recall', 'read_browser', 'read_document',
   'list_capabilities', 'save_capability', 'delete_capability',
-  'attach_capability', 'detach_capability', 'use_pack', 'drop_pack', 'group_goal', 'group_task', 'list_connectors', 'request_connector',
-  'task_start', 'task_send', 'task_stop', 'task_list', 'task_read',
+  'attach_capability', 'detach_capability', 'use_pack', 'drop_pack', 'group_goal', 'group_task', 'list_connectors', 'request_connector', 'retry_connector',
 ]
 // Team-meta, memory, and status-inspection tools do not count as external work progress
 // when checking Bot-to-Bot or group ping-pong loops.
@@ -87,21 +88,21 @@ export const NON_WORK_TOOLS = new Set([
   'delegate_work', 'ask_back', 'answer_work', 'cancel_work', 'note_bot', 'message_bot', 'stop_bot',
   'list_bots', 'list_bot_models', 'post_to_group', 'group_relay',
   'bot_remember', 'bot_forget', 'bot_recall', 'remember', 'forget', 'recall',
-  'read_own_chat', 'read_group_chat', 'task_list', 'task_read',
+  'read_own_chat', 'read_group_chat',
   'list_secrets', 'list_capabilities', 'list_connectors',
 ])
 export const isWorkTool = name => typeof name === 'string' && name !== '' && !NON_WORK_TOOLS.has(name)
 
 // Team-meta mutations that count as substantive work (clearing idle streaks and
 // waking batch callers) but finish instantaneously so they skip the 15s grace timer.
-// Slow team work tools such as read_browser, read_document, and task_start stay out
+// Slow team work tools such as read_browser and read_document stay out
 // of this set so they still yield to the 15s grace timer like any other work tool.
 export const INSTANT_WORK_TOOLS = new Set([
   'create_bot', 'update_bot', 'create_group', 'update_group', 'delete_group',
   'group_todo', 'group_goal', 'group_task', 'ask_user', 'show_view',
   'prepare_ds_bot_issue', 'request_secret', 'request_connector',
   'save_capability', 'delete_capability', 'attach_capability', 'detach_capability',
-  'use_pack', 'drop_pack', 'task_send', 'task_stop',
+  'use_pack', 'drop_pack',
 ])
 
 // Pure silent/pass/stage-direction text produced on a Bot-triggered own-chat turn when
@@ -161,10 +162,9 @@ export const GROUP_ONLY_TOOLS = [
 // packs currently loaded in the session.
 export const CATALOG_PACK_TOOLS = ['use_pack', 'drop_pack']
 
-// Team tools unconditionally refused inside background task sessions.
+// Team tools unconditionally refused inside legacy background task sessions.
 export const TASK_HIDDEN_TEAM_TOOLS = [
   'browser_handoff',
-  'task_start', 'task_send', 'task_stop', 'task_list', 'task_read',
   'ask_user', 'show_view', 'request_secret', 'prepare_ds_bot_issue',
 ]
 // A member still at work this long after its first tool call lets the round go on; it

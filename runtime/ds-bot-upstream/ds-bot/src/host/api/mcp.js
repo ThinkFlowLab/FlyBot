@@ -1,7 +1,7 @@
 // Standard MCP Streamable HTTP endpoint (/mcp) sharing the exact same Bearer auth,
 // scopes, target whitelist, privacy filters, and Run coordinator as /v1/*.
 import { readFileSync } from 'node:fs'
-import { httpError, readJsonBody, sendJson } from './routes.js'
+import { assertPrincipalCurrent, createRequestAbortSignal, httpError, readJsonBody, sendJson } from './routes.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
 const MCP_PROTOCOL_VERSION = '2025-03-26'
@@ -22,14 +22,13 @@ const TOOL_SPECS = [
   {
     name: 'dsbot_send_to_bot',
     scope: 'message',
-    description: 'Send a message or start a background task for an authorized Bot. Supports waitSeconds to wait synchronously for completion or waiting_human.',
+    description: 'Send a message to an authorized Bot. Supports waitSeconds to wait synchronously for completion or waiting_human.',
     inputSchema: {
       type: 'object',
       properties: {
         bot: { type: 'string', description: 'Bot ID or exact name' },
-        text: { type: 'string', description: 'Message or task instructions' },
-        mode: { type: 'string', enum: ['chat', 'task'], description: 'chat (default) or task (forked background task)' },
-        title: { type: 'string', description: 'Optional short title when mode is task' },
+        text: { type: 'string', description: 'Message instructions' },
+        mode: { type: 'string', enum: ['chat'], description: 'chat (default)' },
         waitSeconds: { type: 'number', description: 'Seconds to wait before returning (default 0, max 300)' },
         idempotencyKey: { type: 'string', description: 'Optional idempotency key to prevent duplicate execution on retries' },
       },
@@ -194,7 +193,7 @@ function toolErr(error) {
   }
 }
 
-export function createMcpHandler({ service }) {
+export function createMcpHandler({ auth, service }) {
   const legacySends = new Map()
   let legacyAfter = 0
   function allowedTools(principal) {
@@ -254,10 +253,10 @@ export function createMcpHandler({ service }) {
     throw httpError(404, 'mcp/resource-not-found', `Unknown resource URI: ${raw}`)
   }
 
-  async function callTool(principal, name, args = {}, audit) {
+  async function callTool(principal, name, args = {}, audit, { signal } = {}) {
     if (name === 'send_to_bot' || name === 'send_to_group') {
       const mapped = name === 'send_to_bot' ? 'dsbot_send_to_bot' : 'dsbot_send_to_group'
-      const result = await callTool(principal, mapped, args, audit)
+      const result = await callTool(principal, mapped, args, audit, { signal })
       const run = result.structuredContent
       const after = legacyAfter = Math.max(Date.now(), legacyAfter + 1)
       const key = JSON.stringify([principal.keyId, after])
@@ -274,10 +273,29 @@ export function createMcpHandler({ service }) {
       const deadline = Date.now() + timeout
       let run
       do {
-        if (principal.isCurrent?.() === false) throw httpError(403, 'api/token-changed', 'Token authorization changed')
+        if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+        await auth?.reloadTokensAsync?.()
+        assertPrincipalCurrent(principal)
         run = service.getRun(principal, runId)
         if (['completed', 'failed', 'stopped', 'waiting_human'].includes(run.status) || Date.now() >= deadline) break
-        await new Promise(resolve => setTimeout(resolve, Math.min(100, deadline - Date.now())))
+        await new Promise((resolve) => {
+          let settled = false
+          const wake = () => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            offChange?.()
+            signal?.removeEventListener?.('abort', wake)
+            resolve()
+          }
+          const offChange = auth?.onTokenChange?.(() => {
+            if (principal.isCurrent?.() === false) wake()
+          })
+          signal?.addEventListener?.('abort', wake, { once: true })
+          const timer = setTimeout(wake, Math.min(100, Math.max(0, deadline - Date.now())))
+          timer.unref?.()
+          if (principal.isCurrent?.() === false) wake()
+        })
       } while (true)
       audit.runId = runId
       return toolOk({
@@ -306,7 +324,7 @@ export function createMcpHandler({ service }) {
           mode: args.mode,
           title: args.title,
           wait: args.waitSeconds ?? 0,
-        }, { idempotencyKey: args.idempotencyKey })
+        }, { idempotencyKey: args.idempotencyKey, signal })
         audit.targetKind = 'bot'
         audit.targetId = run.target.id
         audit.targetName = run.target.name
@@ -318,7 +336,7 @@ export function createMcpHandler({ service }) {
           text: args.text,
           mentions: args.mentions,
           wait: args.waitSeconds ?? 0,
-        }, { idempotencyKey: args.idempotencyKey })
+        }, { idempotencyKey: args.idempotencyKey, signal })
         audit.targetKind = 'group'
         audit.targetId = run.target.id
         audit.targetName = run.target.name
@@ -381,7 +399,7 @@ export function createMcpHandler({ service }) {
     }
   }
 
-  async function processMessage(msg, principal, audit) {
+  async function processMessage(msg, principal, audit, { signal } = {}) {
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
       return rpcError(msg?.id, -32600, 'Invalid JSON-RPC request')
     }
@@ -410,7 +428,7 @@ export function createMcpHandler({ service }) {
     }
     if (method === 'tools/call') {
       try {
-        const result = await callTool(principal, String(params.name ?? ''), params.arguments ?? {}, audit)
+        const result = await callTool(principal, String(params.name ?? ''), params.arguments ?? {}, audit, { signal })
         return isNotification ? null : rpcResult(msg.id, result)
       } catch (error) {
         return isNotification ? null : rpcResult(msg.id, toolErr(error))
@@ -441,7 +459,13 @@ export function createMcpHandler({ service }) {
       throw httpError(405, 'api/method-not-allowed', 'Use POST for MCP Streamable HTTP')
     }
     const raw = await readJsonBody(req)
-    const response = await processMessage(raw, principal, audit)
+    const abort = createRequestAbortSignal(req, res)
+    let response
+    try {
+      response = await processMessage(raw, principal, audit, { signal: abort.signal })
+    } finally {
+      abort.cleanup()
+    }
     if (response === null) {
       res.writeHead(202)
       res.end()

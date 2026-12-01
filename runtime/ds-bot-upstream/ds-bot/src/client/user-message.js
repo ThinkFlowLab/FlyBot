@@ -4,7 +4,8 @@ import * as ui from './dsh-primitives.js'
 import { fileChunks } from '../shared/file-chunks.js'
 import { presentedFileName } from '../shared/group-replies.js'
 import { imPlatform } from '../shared/im-platforms.js'
-import { mentionSpans } from '../shared/mentions.js'
+import { resolvedMentionSpans, sliceMentionRefs } from '../shared/mentions.js'
+import { useSessionMentions } from './session-mentions.js'
 import { detectSecrets, maskSecrets, projectSecretsToSlice } from '../shared/secret-mask.js'
 import { call } from './api.js'
 import { BotMark } from './mark.js'
@@ -76,7 +77,7 @@ export function contentParts(content) {
 
 // The contents as DSH's own user row prepares them for its content factory: its text
 // joins the blocks with nothing between them, and the facts feed its text rules.
-export function hostContent(content, { referenceLabels, skillNames } = {}) {
+export function hostContent(content, { referenceLabels, skillNames, time, mentionRefs } = {}) {
   const texts = []
   const attachments = []
   const extraBlocks = []
@@ -90,7 +91,12 @@ export function hostContent(content, { referenceLabels, skillNames } = {}) {
     text: texts.join(''),
     attachments,
     extraBlocks,
-    facts: { ...(referenceLabels === undefined ? {} : { sessionLabels: referenceLabels }), ...(skillNames === undefined ? {} : { skillNames }) },
+    facts: {
+      ...(referenceLabels === undefined ? {} : { sessionLabels: referenceLabels }),
+      ...(skillNames === undefined ? {} : { skillNames }),
+      ...(Number.isFinite(time) ? { botMentionTime: time } : {}),
+      ...(mentionRefs === undefined ? {} : { botMentionRefs: mentionRefs }),
+    },
   }
 }
 
@@ -102,39 +108,39 @@ export function mentionableBots(roster, sessionId) {
 }
 
 // Runs of plain text and Bot mentions, in order.
-export function userTextParts(text, bots, referenceLabels = []) {
+export function userTextParts(text, bots, referenceLabels = [], time, mentionRefs) {
   const parts = []
   let cursor = 0
-  for (const span of mentionSpans(text, bots, { references: referenceLabels })) {
+  for (const span of resolvedMentionSpans(text, bots, time, { references: referenceLabels, refs: mentionRefs })) {
     if (!span.bot) continue
     if (span.start > cursor) parts.push({ text: text.slice(cursor, span.start) })
-    parts.push({ bot: span.bot, label: text.slice(span.start + 1, span.end) })
+    parts.push({ bot: span.bot, label: span.renamed ? span.bot.name : text.slice(span.start + 1, span.end) })
     cursor = span.end
   }
   if (cursor < text.length) parts.push({ text: text.slice(cursor) })
   return parts
 }
 
-function renderProjectedSegment(text, keyPrefix, bots, referenceLabels, skillNames, references, actions) {
-  return userTextParts(text, bots, referenceLabels).map((part, index) => (part.bot
+function renderProjectedSegment(text, keyPrefix, bots, referenceLabels, skillNames, references, actions, time, mentionRefs) {
+  return userTextParts(text, bots, referenceLabels, time, mentionRefs).map((part, index) => (part.bot
     ? h('button', { key: `${keyPrefix}:${index}`, type: 'button', className: 'bt-umention', title: `@${part.bot.name}`, onClick: () => actions.openSession(part.bot.id) },
       h(BotMark, { bot: part.bot, size: 16 }), part.label)
     : h(Fragment, { key: `${keyPrefix}:${index}` }, ui.projectUserText(part.text, referenceLabels, skillNames, 'skill', references))))
 }
 
-function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret, bots, referenceLabels, skillNames, references, actions }) {
+function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret, bots, referenceLabels, skillNames, references, actions, time, mentionRefs }) {
   const secretSpans = fullSecrets && fullSecrets.length > 0
     ? projectSecretsToSlice(fullText ?? text, text, fullSecrets)
     : []
   if (secretSpans.length === 0) {
-    return renderProjectedSegment(text, 'p', bots, referenceLabels, skillNames, references, actions)
+    return renderProjectedSegment(text, 'p', bots, referenceLabels, skillNames, references, actions, time, mentionRefs)
   }
   const nodes = []
   let cursor = 0
   for (let i = 0; i < secretSpans.length; i += 1) {
     const span = secretSpans[i]
     if (span.start > cursor) {
-      nodes.push(...renderProjectedSegment(text.slice(cursor, span.start), `t${i}`, bots, referenceLabels, skillNames, references, actions))
+      nodes.push(...renderProjectedSegment(text.slice(cursor, span.start), `t${i}`, bots, referenceLabels, skillNames, references, actions, time, sliceMentionRefs(mentionRefs, cursor, span.start)))
     }
     const isOpen = Boolean(revealedSecrets?.has(span.key))
     const label = isOpen ? t('Hide secret') : t('Reveal secret')
@@ -155,7 +161,7 @@ function UserText({ text, fullText, fullSecrets, revealedSecrets, onToggleSecret
     cursor = span.end
   }
   if (cursor < text.length) {
-    nodes.push(...renderProjectedSegment(text.slice(cursor), 'end', bots, referenceLabels, skillNames, references, actions))
+    nodes.push(...renderProjectedSegment(text.slice(cursor), 'end', bots, referenceLabels, skillNames, references, actions, time, sliceMentionRefs(mentionRefs, cursor, text.length)))
   }
   return nodes
 }
@@ -388,12 +394,14 @@ export const ViaTag = ({ via }) => {
 }
 
 // Before DSH 0.2.1-alpha.3: DS Bot draws the attachments, the text and the other blocks.
-function ProjectedContent({ data, text, shown, folded, control, fullSecrets, revealedSecrets, onToggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, onClick }) {
+function ProjectedContent({ data, text, shown, folded, control, fullSecrets, revealedSecrets, onToggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, onClick, mentionRefs }) {
   const { attachments, rest } = contentParts(data.content)
   const referenceLabels = data.referenceLabels ?? []
   const references = openFile && openSkill ? { openFile, openSkill } : undefined
   const body = h(UserText, {
     text: shown,
+    time: data.time,
+    mentionRefs,
     fullText: text,
     fullSecrets,
     revealedSecrets,
@@ -418,12 +426,12 @@ function ProjectedContent({ data, text, shown, folded, control, fullSecrets, rev
 // mentions) and the other blocks, in its own bubble. The fold control sits under it.
 // The reference line is DS Bot's, so the fold's fade lands on the text, the last thing
 // the factory draws.
-function HostContent({ data, prepared, shown, folded, control, loadImage, renderFactorySlot, onClick }) {
+function HostContent({ data, prepared, shown, folded, control, loadImage, renderFactorySlot, onClick, mentionRefs }) {
   const referenceLabels = data.referenceLabels ?? []
   const content = renderFactorySlot('conversation.chat.user.content', {
     content: { text: shown, attachments: prepared.attachments, extraBlocks: prepared.extraBlocks },
     loadImage,
-    facts: prepared.facts,
+    facts: mentionRefs === undefined ? prepared.facts : { ...prepared.facts, botMentionRefs: mentionRefs },
     interactive: true,
   })
   return h(Fragment, null,
@@ -453,12 +461,13 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
   const apiName = projects ? roster.apiVia?.[sessionId]?.[data.seq] : undefined
   const prepared = projects ? undefined : hostContent(data.content, data)
   const text = prepared?.text ?? contentParts(data.content).text
+  const mentionRefs = useSessionMentions(sessionId, text.includes('@') ? data.seq : undefined)
   const steering = node.kind === 'steering'
   const sentAt = Number.isFinite(data.time) ? messageClock(data.time) : undefined
   const via = projects
     ? ((apiName ? `api:${apiName}` : undefined) ?? viaOf(data.source, roster) ?? roster.imVia?.[sessionId]?.[data.seq])
     : picked
-  const { shown, folded, control } = useFold(text, { markdown: false })
+  const { shown, folded, control, shownMentionRefs } = useFold(text, { markdown: false, mentionRefs: projects ? mentionRefs?.lines : mentionRefs?.joined })
   const fullSecrets = useMemo(() => detectSecrets(text), [text])
   const [revealedSecrets, setRevealedSecrets] = useState(EMPTY_REVEALED_SECRETS)
   useEffect(() => {
@@ -494,8 +503,8 @@ export function UserMessageCell({ node, sessionId, useRoster, actions, renderMes
   return h('div', { ref: row, className: 'bt-umsg', 'data-steering': steering || undefined, ...messageAnchor(sessionId, node.location?.turn?.turn ?? data.turn, 'prompt') },
     h('div', { className: 'bt-ustack' },
       prepared === undefined
-        ? h(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill })
-        : h(HostContent, { ...fold, prepared, loadImage, renderFactorySlot }),
+        ? h(ProjectedContent, { ...fold, fullSecrets, revealedSecrets, onToggleSecret: toggleSecret, roster, sessionId, actions, renderMessageImages, openFile, openSkill, mentionRefs: shownMentionRefs })
+        : h(HostContent, { ...fold, prepared, loadImage, renderFactorySlot, mentionRefs: shownMentionRefs }),
       (sentAt || via) ? h('div', { className: 'bt-utime', title: clockLabel(data.time) }, ...(via ? [h(ViaTag, { key: 'via', via })] : []), sentAt) : null),
     text === '' ? null : h('div', { className: 'bt-utools', 'data-open': toolsOpen || undefined }, h(CopyButton, { text: copyText })))
 }

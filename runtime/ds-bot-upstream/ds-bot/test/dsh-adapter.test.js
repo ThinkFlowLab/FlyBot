@@ -698,6 +698,65 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     ctx.dispose()
   })
 
+  it('startup queues continuations for interrupted chats and tasks without replaying stopped turns or uncertain tools', async () => {
+    const disposed = { kind: 'aborted', reason: { kind: 'disposed' } }
+    const userTurn = (reason, steps = []) => [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'user/message', data: { source: { kind: 'user' } } },
+      ...steps,
+      ...(reason === undefined ? [] : [{ type: 'turn/end', data: { turn: 1, reason } }]),
+    ]
+    const history = new Map([
+      ['chat', userTurn(undefined)],
+      ['stopped', userTurn({ kind: 'aborted', reason: { kind: 'user' } })],
+      ['uncertain', userTurn(disposed, [{ type: 'tool/call', data: { callId: 'write', name: 'write_file' } }])],
+      ['task', [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'user/message', data: { source: { kind: SOURCE_KIND, idempotencyKey: 'task-open' } } },
+        { type: 'turn/end', data: { turn: 1, reason: disposed } },
+      ]],
+    ])
+    const ctx = makeFakeCtx({ sessionEvents: history })
+    ctx.sessionController.page = async () => ({ records: [], hasMore: false })
+    const bots = Object.fromEntries(['chat', 'stopped', 'uncertain'].map(id => [id, { id, sessionId: id }]))
+    const rt = {
+      ctx,
+      home: makeHome(),
+      state: { bots, rooms: {} },
+      load: async () => {},
+      readOnly: () => undefined,
+      chatOf: id => bots[id]?.sessionId,
+      async *eventsBackwards(id) { yield* [...history.get(id)].reverse() },
+    }
+    installCoordDb(rt)
+    installAdapter(rt)
+    installResume(rt)
+    rt.kickScheduler = async () => {}
+    const db = rt.coordDb
+    for (const botId of Object.keys(bots)) {
+      db.ensureForegroundWork({ botId, sessionId: botId })
+      db.noteForegroundTurn(botId, botId, 1)
+    }
+    const { work: task } = db.createWork({ kind: 'task', botId: 'chat', sessionId: 'task' })
+    db.recordDirectDeliveryAttempt({ workId: task.workId, sessionId: 'task', idempotencyKey: 'task-open' })
+
+    await rt.adoptLiveWork()
+    await rt.adoptLiveWork()
+
+    for (const work of [db.getForegroundWork('chat'), db.getWork(task.workId)]) {
+      assert.equal(work.status, 'queued')
+      const inbox = db.listInbox(work.workId, { unreadOnly: true })
+      assert.equal(inbox.length, 1)
+      assert.equal(inbox[0].payload.role, 'resume')
+      assert.match(inbox[0].payload.text, /last turn stopped before it finished/)
+    }
+    for (const id of ['stopped', 'uncertain']) {
+      assert.equal(db.getForegroundWork(id).status, 'idle')
+    }
+    assert.equal(db.getForegroundWork('chat').meta?.directTurn, undefined)
+    ctx.dispose()
+  })
+
   it('B2a adoptLiveWork wakes parked queued delivery without duplicating and settles on turn/ended (native & fallback)', async () => {
     // 1. Native D2 mode (`agent.send` with `idempotencyKey`)
     {
@@ -749,6 +808,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       assert.equal(parkedAgent.followups.length, 0)
 
       // Claim was re-registered so turn/ended settles child and wakes parent!
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b2a-native', turn: 1, source: sentNative[0].msg.source })
       rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b2a-native', turn: 1, reasonKind: 'completed', text: 'B2a native done' })
       await new Promise(resolve => setImmediate(resolve))
       await rt.kickScheduler()
@@ -804,6 +864,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
       assert.equal(parkedAgent.followups.length, 1)
       assert.equal(parkedAgent.followups[0].msg.source.idempotencyKey, 'dlv-b2a-fb')
 
+      rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-b2a-fb', turn: 1, source: parkedAgent.followups[0].msg.source })
       rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-b2a-fb', turn: 1, reasonKind: 'completed', text: 'B2a fallback done' })
       await new Promise(resolve => setImmediate(resolve))
       await rt.kickScheduler()
@@ -865,10 +926,11 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.equal(sharedAgent.followups[0].msg.source.coordWorkId, w1.workId)
     assert.equal(rt.coordDb.getWork(w2.workId).status, 'queued')
 
-    // Stop w2 so steps 3 & 4 isolate w1's slow-job yield and parent wakeup cleanly.
-    rt.coordDb.stopWork(w2.workId, { reason: 'test_cleanup' })
+    // Stop w2 silently so steps 3 & 4 isolate w1's slow-job yield and parent wakeup cleanly.
+    rt.coordDb.stopWork(w2.workId, { reason: 'test_cleanup', notifyParents: false })
 
     // 3. `turn/ended` while `runningJobs(sessionId)` is non-empty -> yields to `waiting`, does NOT prematurely settle `done`!
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-shared', turn: 1, source: sharedAgent.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-shared', turn: 1, reasonKind: 'completed', text: 'Waiting on slow job' })
     assert.equal(rt.coordDb.getWork(w1.workId).status, 'waiting')
 
@@ -876,6 +938,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     activeJobs = []
     rt.coordDb.receiveMessage({ workId: w1.workId, kind: 'answer', bodyPreview: 'Job done', wake: true })
     await rt.kickScheduler({ workId: w1.workId })
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-shared', turn: 2, source: sharedAgent.followups[1].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-shared', turn: 2, reasonKind: 'completed', text: 'Final verified answer' })
     await new Promise(resolve => setImmediate(resolve))
     await rt.kickScheduler()
@@ -891,6 +954,7 @@ describe('W2-A dsh-adapter + delivery + resume', () => {
     assert.match(delivered.content[0].text, /Final verified answer/)
 
     // Finish parent's turn so fgP returns to idle before testing wait resolution guards.
+    rt.notifyTurnLifecycle({ type: 'turn/user-message', sessionId: 'sess-parent', turn: 1, source: parentAgent.followups[0].msg.source })
     rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: 'sess-parent', turn: 1, reasonKind: 'completed', text: 'Ack' })
     assert.equal(rt.coordDb.getWork(fgP.workId).status, 'idle')
 

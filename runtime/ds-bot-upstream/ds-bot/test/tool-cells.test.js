@@ -106,6 +106,19 @@ const team = (over = {}) => ({
   bots: [writer, chief], byId: { writer, chief }, rooms: [room], roomsById: { room }, exchangeTurns: {},
   questions: {}, secretRequests: {}, secrets: [], ...over,
 })
+
+test('a folded reply links each Bot at its visible offset after blank lines', () => {
+  const tester = { id: 'tester', name: 'Tester' }
+  markdownTexts.length = 0
+  expand(Bubbles({
+    texts: ['\n'.repeat(8) + '@Writer @Tester review this\n' + 'x'.repeat(2000)],
+    roster: team({ bots: [writer, chief, tester] }),
+    selfId: chief.id,
+    mentionRefsByText: [[{ start: 8, end: 15, botId: writer.id }, { start: 16, end: 23, botId: tester.id }]],
+    useUi: select => select({ reactions: {} }),
+  }))
+  assert.equal(markdownTexts[0], '[Writer](https://bots.local/writer) [Tester](https://bots.local/tester) review this')
+})
 const question = (callId, over = {}) => ({ id: 'question', callId, question: 'Which draft?', options: [{ label: 'Short' }], allowCustom: true, ...over })
 const request = (callId, over = {}) => ({ id: 'request', callId, sessionId: chief.id, name: 'DEMO_TOKEN', purpose: 'Test card', status: 'pending', kind: 'fill', ...over })
 
@@ -138,6 +151,24 @@ test('a stacked block shows a path its member presented twice as one card, with 
   assert.deepEqual(JSON.parse(JSON.stringify(block.files)), [
     { path: '/work/b.md' },
     { path: '/work/a.md', description: 'Final', sessionId: 's1', seq: 4, index: 0 },
+  ])
+})
+
+test('stacked legacy replies use their own times when a Bot name is reused', () => {
+  const editor = { ...writer, name: 'Editor', mentionNames: [{ name: 'Writer', until: 15 }] }
+  const replacement = { id: 'replacement', name: 'Writer', createdAt: 15 }
+  const [block] = stackReplies([
+    { botId: chief.id, text: '@Writer first', time: 10 },
+    { botId: chief.id, text: '@Writer second', time: 20 },
+  ])
+  markdownTexts.length = 0
+  expand(Bubbles({
+    texts: block.texts, roster: team({ bots: [chief, editor, replacement] }), selfId: chief.id,
+    mentionTime: block.time, mentionTimesByText: block.mentionTimesByText,
+  }))
+  assert.deepEqual(markdownTexts, [
+    '[Editor](https://bots.local/writer) first',
+    '[Writer](https://bots.local/replacement) second',
   ])
 })
 
@@ -251,7 +282,7 @@ const BRANCHES = [
   ['message_bot', { args: { to: 'Writer' } }, /Messaged.*Writer/],
   ['stop_bot', { args: { bot: 'Writer' } }, /Stopped.*Writer/],
   ['create_bot', { args: { name: 'Writer' } }, /Created.*Writer/],
-  ['update_bot', { args: { name: 'Writer' } }, /Updated.*Writer/],
+  ['update_bot', { args: { name: 'Writer' }, content: 'Updated Writer.' }, /Updated.*Writer/],
   ['group_relay', { content: { replies: [{ botId: 'writer', text: 'Relay reply.' }] } }, /Writer.*Relay reply\./],
   ['create_group', { content: 'Created group "Ops" with Writer.' }, /Created group.*Ops/],
   ['update_group', { content: 'Updated "Ops".' }, /Updated group.*Ops/],
@@ -277,6 +308,17 @@ test('every call ToolCell draws shows the same nested in a PTC program as on its
     assert.equal(nested, native, `${name} under run_code`)
     const deep = shown(program([call('run_code', 'program:ptc:1', { subCalls: [call(name, 'program:ptc:1:ptc:1', options)] })]), { roster: rosterFor('program:ptc:1:ptc:1') })
     assert.equal(deep, native, `${name} two programs deep`)
+  }
+})
+
+test('a rejected model and effort update shows the refusal instead of an Updated event', () => {
+  const content = 'Could not update the Bot: Model local-opencode/opencode-go/deepseek-v4.1-flash has no thinking levels'
+  const options = { args: { bot: 'Writer', model: 'local-opencode/opencode-go/deepseek-v4.1-flash', effort: 'high' }, content }
+  for (const node of [call('update_bot', 'direct', options), program([call('update_bot', 'program:ptc:1', options)])]) {
+    const rendered = expand(ToolCell(props(node)))
+    assert.doesNotMatch(text(rendered), /Updated/)
+    const refusal = find(rendered, entry => entry.props?.title === content)
+    assert.equal(text(refusal), "Couldn't update the Bot")
   }
 })
 
@@ -1372,6 +1414,25 @@ test('a group reply shows presented file cards, preserves avatar on files-only m
   find(out3, node => node.type === 'button' && String(node.props?.className).includes('bt-pfile')).props.onClick()
   await new Promise(resolve => setTimeout(resolve, 10))
   assert.equal(notices.length, 1)
+})
+
+test('expanding a long group post preserves the attachment’s literal DSML example', async () => {
+  const file = { attachmentId: 'attachment' }
+  const whole = { whole: true, text: '```xml\n</DSML invoke>\n</DSML calls>\n```\n' + 'x'.repeat(2000) }
+  const actions = { fileText: async () => whole }
+  const preview = '[A long message: 2040 characters.]\n```xml\n</DSML invoke>\n…'
+  const node = {
+    key: 'trigger', kind: 'turn-trigger', location: { turn: { turn: 1 } },
+    data: {
+      seq: 8, content: [...text$('[Group post from Writer]\n' + preview), { type: 'file', attachment: file }],
+      source: { kind: 'bot', role: 'post', senderSessionId: 'writer', length: whole.text.length },
+    },
+  }
+  const trigger = TriggerCell({
+    node, sessionId: 'room', actions, useRoster: select => select(team()), useSessions: select => select({ byId: {} }),
+    useTurnClock: select => select({}), useUi: select => select({ visits: {}, reactions: {} }),
+  })
+  assert.equal((await trigger.props.whole.load()).text, whole.text)
 })
 
 test('a group post trigger and ChatRows earlier part pass openFile through to presented file cards', async () => {

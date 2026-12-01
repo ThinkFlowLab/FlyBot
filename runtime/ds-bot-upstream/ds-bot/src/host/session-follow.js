@@ -1,6 +1,6 @@
 // A Session's log for a window that draws the conversation itself (the desktop app's own
 // interface): DSH's `follow` and `page`, passed on through ds-bot's own channel so the
-// window never calls DSH's services. The frames are DSH's as they are: an opening
+// window never calls DSH's services. Alongside DS Bot's mention refs, the frames carry an opening
 // snapshot with its cursor, then every committed event in order, and the reply being
 // written (`assistant-stream`). A window that reconnects names the last committed seq it
 // holds as `after`; when the opening no longer reaches back to it, the missing durable
@@ -64,6 +64,19 @@ export function install(rt) {
   const controller = () => ctx.sessionController
   /** @type {Set<() => void>} */
   const open = new Set()
+  const withMentions = (address, event) => {
+    if (event?.type !== 'user/message' && event?.type !== 'assistant/message') return event
+    const sessionId = address.kind === 'session' ? address.sessionId : address.childSessionId
+    const botMentions = rt.sessionMentionData?.(sessionId, event.seq)
+    return botMentions === undefined ? event : { ...event, botMentions }
+  }
+  const withMentionRecords = (address, page) => ({
+    ...page,
+    records: page.records.map(record => {
+      const event = withMentions(address, record.event)
+      return event === record.event ? record : { ...record, event }
+    }),
+  })
 
   const stale = message => Object.assign(new Error(message), { code: 'bot/stale' })
 
@@ -133,7 +146,8 @@ export function install(rt) {
       ...(whole(body.maxMessages, 'maxMessages', 1) === undefined ? {} : { maxMessages: whole(body.maxMessages, 'maxMessages', 1) }),
     }
     // `events` is DSH's name for the page read (`page` stays for its own web client).
-    return controller().events(request, signal ?? AbortSignal.timeout(30_000)).catch((error) => { throw windowError(error) })
+    const page = await controller().events(request, signal ?? AbortSignal.timeout(30_000)).catch((error) => { throw windowError(error) })
+    return withMentionRecords(request.address, page)
   }
 
   ctx.effect(() => ctx.connection.fetch.register({
@@ -196,7 +210,10 @@ export function install(rt) {
               for await (const frame of resumedFollow(follow.request, follow.after, stop.signal)) {
                 if (stop.signal.aborted) break
                 if (!live) await waitForDemand()
-                if (stop.signal.aborted || !write('frame', frame, { live })) break
+                const { address } = follow.request
+                const value = frame?.type === 'snapshot' ? withMentionRecords(address, frame)
+                  : frame?.type === 'event' ? { ...frame, event: withMentions(address, frame.event) } : frame
+                if (stop.signal.aborted || !write('frame', value, { live })) break
                 if (frame?.type === 'snapshot') live = true
               }
               if (!stop.signal.aborted) write('end', {})

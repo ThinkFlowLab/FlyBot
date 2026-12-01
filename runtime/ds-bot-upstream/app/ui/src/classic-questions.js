@@ -62,13 +62,19 @@ export function clearClassicQuestionProgress(key) {
   else classicQuestionProgress.delete(typeof key === 'object' && key !== null ? questionProgressKey(key) : key)
 }
 
+function normalizeOptions(question) {
+  return (Array.isArray(question?.options) ? question.options : [])
+    .map(opt => (typeof opt === 'string' ? { label: opt } : opt))
+    .filter(opt => opt !== null && typeof opt === 'object' && typeof opt.label === 'string')
+}
+
 function emptyDraftFor(question) {
-  const options = Array.isArray(question?.options) ? question.options : []
+  const options = normalizeOptions(question)
   const recommended = question?.multiSelect === true
     ? null
-    : options.find(opt => parseRecommendedLabel(opt?.label).recommended)
+    : options.find(opt => parseRecommendedLabel(opt.label).recommended)
   return {
-    id: question.id,
+    id: question?.id,
     selected: recommended ? [recommended.label] : [],
     custom: '',
     skipped: false,
@@ -130,7 +136,8 @@ function formatCountdown(ms) {
 }
 
 function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
-  const questions = entry.questions ?? []
+  const questions = (Array.isArray(entry?.questions) ? entry.questions : [])
+    .filter(item => item !== null && typeof item === 'object')
   const total = questions.length
   const stableKey = questionProgressKey(entry)
   const initialProgress = useMemo(() => readStoredProgress(stableKey, questions), [stableKey])
@@ -229,7 +236,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     }
   }
 
-  const options = question?.options ?? []
+  const options = normalizeOptions(question)
   const multi = question?.multiSelect === true
 
   const chooseOption = (rawLabel) => {
@@ -475,12 +482,13 @@ export function ClassicQuestionDock({ sessionId, useUserQuestions, useRoster, us
 }
 
 function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
-  const question = entry.questions?.[0]
-  const planMarkdown = question?.detail ?? ''
+  const question = Array.isArray(entry?.questions) ? entry.questions[0] : undefined
+  const planMarkdown = typeof question?.detail === 'string' ? question.detail : ''
   const title = extractPlanHeading(planMarkdown) || t('Plan review')
   const bodyMarkdown = stripPlanHeading(planMarkdown, title)
-  const approveLabel = question?.intent?.approve ?? question?.options?.[0]?.label ?? 'Approve'
-  const keepLabel = question?.options?.find(opt => opt.label !== approveLabel)?.label ?? 'Keep planning'
+  const planOptions = normalizeOptions(question)
+  const approveLabel = question?.intent?.approve ?? planOptions[0]?.label ?? 'Approve'
+  const keepLabel = planOptions.find(opt => opt.label !== approveLabel)?.label ?? 'Keep planning'
   const stableKey = questionProgressKey(entry)
 
   const [expanded, setExpanded] = useState(false)

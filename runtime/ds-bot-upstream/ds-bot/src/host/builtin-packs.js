@@ -1,3 +1,5 @@
+import { carryPrefixReusableCompaction } from './cache-prefix.js'
+
 export const BUILTIN_PACKS = {
   'team-admin': {
     tools: ['create_bot', 'stop_bot', 'create_group', 'delete_group'],
@@ -49,7 +51,7 @@ export function install(rt) {
     if (rt.isCacheAffinityRewritten?.(options) || options.sessionId === undefined || !Array.isArray(options.tools) || options.tools.length === 0) return next()
     const hidden = rt.hiddenSessionTools?.(options.sessionId) ?? rt.hiddenBuiltinTools(options.sessionId)
     if (!options.tools.some(tool => hidden.has(tool?.name))) return next()
-    return rt.ctx.llm.stream({ ...options, tools: options.tools.filter(tool => !hidden.has(tool?.name)) })
+    return rt.ctx.llm.stream(carryPrefixReusableCompaction(options, { ...options, tools: options.tools.filter(tool => !hidden.has(tool?.name)) }))
   })
   rt.ctx.effect(() => () => scopeBySession.clear(), 'ds-bot: built-in pack roles')
 }

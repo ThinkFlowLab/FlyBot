@@ -33,8 +33,8 @@ export function install(rt) {
   const auth = createApiAuth(rt)
   const runs = createRunCoordinator(rt, auth)
   const routes = createApiRoutes(rt, { auth, runs, sseClients })
-  const mcp = createMcpHandler({ service: routes.service })
-  const openai = createOpenAiHandler({ auth, service: routes.service, runs, sseClients })
+  const mcp = createMcpHandler({ auth, service: routes.service })
+  const openai = createOpenAiHandler({ auth, service: routes.service, runs, sseClients, onStateChange: rt.onSaved })
 
   let server = null
   let boundHost = null
@@ -157,6 +157,17 @@ export function install(rt) {
       nextServer.once('listening', onListening)
       nextServer.listen(port, host)
     })
+    if (rt.readOnly?.() !== undefined) {
+      await new Promise((resolve) => {
+        try {
+          nextServer.closeAllConnections?.()
+          nextServer.close(() => resolve())
+        } catch {
+          resolve()
+        }
+      })
+      return
+    }
     const addr = nextServer.address()
     const actualPort = typeof addr === 'object' && addr !== null ? addr.port : port
     server = nextServer
@@ -241,7 +252,7 @@ export function install(rt) {
         return auth.readAudit({ limit: body.limit, offset: body.offset })
       }
       case 'api-audit-clear': {
-        auth.clearAudit()
+        await auth.clearAudit()
         return { entries: [], total: 0 }
       }
       default:
@@ -261,11 +272,15 @@ export function install(rt) {
 
   ctx.effect(() => {
     void rt.load().then(() => reconcile(), () => {})
-    return () => {
+    return async () => {
       process.removeListener('exit', onProcessExit)
       runs.dispose()
-      routes.dispose()
-      return stopServer()
+      // Stop accepting/serving first so closing SSE streams emit their final
+      // audit entries, then drain upload temp-file cleanup and pending
+      // audit/usage writes before the host tears down.
+      await stopServer()
+      await routes.dispose()
+      await auth.dispose()
     }
   }, 'ds-bot: external API gateway')
 }

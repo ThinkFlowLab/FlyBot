@@ -198,9 +198,10 @@ test('a group post carries claims both live and in earlier chat rows', () => {
     useTurnClock: pick => pick({}), useUi: pick => pick({}), actions: {},
   })
   assert.deepEqual(live.props.claims, claims)
-  const [earlier] = ChatRows({
+  const [earlierRow] = ChatRows({
     items: [{ kind: 'post', botId: 'b', text: 'Report', claims }], sessionId: 'g', roster: team, actions: {},
   })
+  const earlier = typeof earlierRow?.type === 'function' ? earlierRow.type(earlierRow.props) : earlierRow
   assert.deepEqual(earlier.props.claims, claims)
 })
 

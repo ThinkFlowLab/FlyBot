@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { serviceOf } from './services.js'
+import { stableCacheKey } from './cache-key.js'
+import { isPrefixReusableCompaction } from './cache-prefix.js'
 
 export const CHATGPT_PROVIDER = 'openai-chatgpt'
 const KEY_REF = 'OPENAI_CHATGPT_API_KEY'
@@ -92,16 +94,40 @@ export function install(rt, { env = process.env, request = appChatGPTRequest, ip
   const affinityOriginal = new WeakMap()
   const isCacheAffinityRewritten = options => options !== null && typeof options === 'object' && affinityOriginal.has(options)
   const originalSessionId = options => (options !== null && typeof options === 'object' ? affinityOriginal.get(options) : undefined)
+  // Cordis waterfall listeners cannot pass a replacement request to `next()`, while
+  // dsh-agent-loop freezes the request it built. A frozen request therefore re-enters
+  // `llm/stream` through DSH's official public re-entry pattern, exactly like the tool
+  // scoping, image, built-in pack, and secrets hooks: the rewritten copy is already
+  // registered in `affinityOriginal`, so this listener passes it straight through while
+  // every earlier DS Bot hook skips on `isCacheAffinityRewritten`, and `usage` (the
+  // last listener) still journals the real child session via `originalSessionId`.
   rt.ctx.on?.('llm/stream', function cacheAffinitySession(options, next) {
     if (affinityOriginal.has(options)) return next()
     if (typeof options.sessionId !== 'string' || options.sessionId === '') return next()
-    if (options.purpose !== undefined || rt.ownRequest?.(options)) return next()
+    if (rt.ownRequest?.(options) && options.purpose !== 'aside' && options.purpose !== 'compaction') return next()
     if (rt.isLocalAgentRoute?.(options.provider) === true) return next()
-    const affinity = rt.cacheAffinityOf?.(options.sessionId)
-    if (affinity === undefined || affinity === options.sessionId) return next()
-    const nextOptions = { ...options, sessionId: affinity }
-    affinityOriginal.set(nextOptions, options.sessionId)
-    return rt.ctx.llm.stream(nextOptions)
+    const affinity = rt.cacheAffinityOf?.(options.sessionId) ?? options.sessionId
+    let cacheSessionId
+    if (options.purpose === 'session-title') {
+      cacheSessionId = stableCacheKey('title', options.sessionId)
+    } else if (options.purpose === 'aside' || (options.purpose === 'compaction' && isPrefixReusableCompaction(options))) {
+      cacheSessionId = stableCacheKey('session', affinity)
+    } else if (options.purpose === 'compaction') {
+      cacheSessionId = stableCacheKey('compact', options.sessionId)
+    } else if (options.purpose !== undefined) {
+      return next()
+    } else {
+      cacheSessionId = stableCacheKey('session', affinity)
+    }
+    if (cacheSessionId === undefined || cacheSessionId === options.sessionId) return next()
+    if (!Object.isFrozen(options)) {
+      affinityOriginal.set(options, options.sessionId)
+      options.sessionId = cacheSessionId
+      return next()
+    }
+    const rewritten = Object.freeze({ ...options, sessionId: cacheSessionId })
+    affinityOriginal.set(rewritten, options.sessionId)
+    return rt.ctx.llm.stream(rewritten)
   })
   Object.assign(rt, { chatgpt, chatgptSignIn, chatgptModels, isCacheAffinityRewritten, originalSessionId,
     chatgptCancel: () => call('chatgpt:cancel'),

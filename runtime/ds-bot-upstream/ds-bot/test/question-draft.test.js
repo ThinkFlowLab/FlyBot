@@ -49,7 +49,7 @@ const bundle = await build({
   platform: 'browser',
   write: false,
   logLevel: 'silent',
-  external: ['react', 'react-dom'],
+  external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
 
 function loadHarness(localStorage = memoryStorage()) {
@@ -94,7 +94,7 @@ function loadHarness(localStorage = memoryStorage()) {
     HTMLTextAreaElement: class {},
     HTMLSelectElement: class {},
     HTMLElement: class {},
-    require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
+    require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : { MarkdownText: ({ text }) => react.createElement('span', { className: 'md' }, text) }),
   })
   const mount = (Component, props) => {
     const instance = {

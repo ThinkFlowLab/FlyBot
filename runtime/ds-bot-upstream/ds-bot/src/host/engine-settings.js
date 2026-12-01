@@ -247,11 +247,38 @@ export function install(rt) {
     if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
   }
 
-  async function passiveSessionMap(signal) {
+  const PASSIVE_LIST_TTL_MS = 3_000
+  let passiveCache
+  let passiveInFlight
+  let passiveEpoch = 0
+  const dropPassiveCache = () => {
+    passiveEpoch += 1
+    passiveCache = undefined
+    passiveInFlight = undefined
+  }
+  const offSaved = rt.onSaved?.(dropPassiveCache)
+  const offReleased = rt.onSessionReleased?.(dropPassiveCache)
+  const offUnarchiving = rt.onSessionUnarchiving?.(dropPassiveCache)
+  const safeEffect = (fn, label) => {
+    try {
+      if (typeof ctx.effect === 'function') ctx.effect(fn, label)
+    } catch { /* test stubs may expose a strict Proxy without `effect` */ }
+  }
+  safeEffect(() => () => {
+    offSaved?.()
+    offReleased?.()
+    offUnarchiving?.()
+    passiveEpoch += 1
+    passiveCache = undefined
+    passiveInFlight = undefined
+  }, 'ds-bot: engine-settings passive session cache')
+
+  async function fetchPassiveSessionMap() {
     const byId = new Map()
+    const timeout = AbortSignal.timeout(15_000)
     if (typeof ctx.sessionController?.list === 'function') {
       try {
-        const listed = await ctx.sessionController.list({}, signal ?? AbortSignal.timeout(15_000))
+        const listed = await ctx.sessionController.list({}, timeout)
         const items = Array.isArray(listed?.items) ? listed.items : (Array.isArray(listed) ? listed : [])
         for (const item of items) {
           const id = item?.sessionId ?? item?.id
@@ -271,7 +298,7 @@ export function install(rt) {
     const persistence = ctx.get?.('sessionPersistence')
     if (typeof persistence?.list === 'function') {
       try {
-        const snaps = await persistence.list({ signal: signal ?? AbortSignal.timeout(15_000) })
+        const snaps = await persistence.list({ signal: AbortSignal.timeout(15_000) })
         for (const snap of snaps ?? []) {
           const id = snap?.header?.id
           if (typeof id !== 'string' || id === '') continue
@@ -287,6 +314,35 @@ export function install(rt) {
       } catch { /* best-effort metadata */ }
     }
     return byId
+  }
+
+  async function passiveSessionMap(signal) {
+    if (signal?.aborted) throw signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' })
+    if (passiveCache !== undefined && Date.now() - passiveCache.at < PASSIVE_LIST_TTL_MS) {
+      return passiveCache.byId
+    }
+    if (passiveInFlight === undefined) {
+      const epoch = passiveEpoch
+      const run = fetchPassiveSessionMap().then((byId) => {
+        if (passiveInFlight === run) passiveInFlight = undefined
+        if (passiveEpoch === epoch) passiveCache = { at: Date.now(), byId }
+        return byId
+      }, (error) => {
+        if (passiveInFlight === run) passiveInFlight = undefined
+        throw error
+      })
+      passiveInFlight = run
+    }
+    const pending = passiveInFlight
+    if (!signal) return pending
+    return await new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+      signal.addEventListener('abort', onAbort, { once: true })
+      pending.then(
+        (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+        (error) => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
   }
 
   function workspaceIdBySession() {
@@ -1088,6 +1144,7 @@ export function install(rt) {
             || rt.pastOwners?.has?.(sessionId) === true
         if (ownedByTeam) throw refused('Bot and group conversation segments cannot be restored into Classic mode')
         await ctx.workspaceRegistry.unarchiveSession(sessionId)
+        dropPassiveCache()
         let adoptedAgentId = null
         const ownedByAgent = rt.agentOf?.(sessionId) !== undefined
         if (!ownedByAgent && body.adopt !== false) {

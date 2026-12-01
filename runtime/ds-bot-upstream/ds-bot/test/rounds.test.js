@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { afterRound } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { lineText } from '../src/host/groups.js'
+import { bookFile } from '../src/host/ledger.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
 // A fake team of two Bots in one group; member answers are played back through the
@@ -1943,4 +1944,82 @@ test('in-round pass-with-files reports admin goal tasks and late [PASS] with @me
   assert.equal(posts[0].message.source.route?.kind, 'result', 'late pass-with-files routes back to askedBy, not as a request')
   assert.deepEqual(posts[0].message.source.route?.to, [adminId])
   assert.deepEqual(posts[0].message.source.presented, [{ path: '/work/final.pdf', sessionId: second.sessionId, seq: 51, index: 0 }])
+})
+
+test('a visible line the book cannot keep is not drawn in the rows', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const { call, sent, rt, stop } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  const chief = rt.state.mainBotIds[0]
+  const book = `group-${room.id}`
+  rt.ledger.append(book, { event: 'anchor', id: 'a1', from: 1, time: Date.now() })
+  const ledgerDir = join(rt.home, 'ledger')
+  mkdirSync(ledgerDir, { recursive: true })
+  chmodSync(ledgerDir, 0o555)
+  try {
+    await rt.postToRoom(rt.roomOf(room.id), rt.botOf(chief), 'a line the book cannot keep', { route: { kind: 'visible' } })
+  } finally {
+    try { chmodSync(ledgerDir, 0o755) } catch {}
+  }
+  await new Promise(resolve => setTimeout(resolve, 60))
+  // dev8 keeps the line in room.log even after the book refused it; a client only
+  // cannot see it yet because there is no tail merge. Assert the log itself.
+  const live = rt.roomOf(room.id)
+  const refused = live.log.filter(line => line.kind === undefined && line.text === 'a line the book cannot keep')
+  assert.equal(refused.length, 0, 'a line the book refused must not stay in the room log')
+  const notices = live.log.filter(line => line.kind === 'notice' && line.reason === 'unsaved')
+  assert.equal(notices.length, 1, 'the room is told once that the line was not saved')
+  // After the tail merge lands, the refused line must stay invisible to clients too.
+  const rows = rt.groupRows(room.id, 0)
+  assert.equal(rows.filter(row => row.text === 'a line the book cannot keep').length, 0, 'a refused line must not be drawn')
+})
+
+// #2066 review (Devin at 63f83141): the active-round Bot post is drawn as a normal
+// message before its own write lands, and rowsView's tail merge then shows a post the
+// book refused in the rows clients fetch. A refused post is drawn nowhere, the warning
+// keeps its own line, and a retry that lands draws the post exactly once.
+test('a Bot post the book refused in a running round is not drawn in the rows', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const { call, emit, userMessage, relay, stop, sent, rt, home } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  await emit(room.id, userMessage('Kick off'))
+  const running = relay(room.id, 'relay-refused-post-rows').catch(() => undefined)
+  const first = await turnFor(sent)
+  assert.ok(first)
+  const live = await waitFor(() => {
+    const round = [...rt.roomProgress.values()].find(entry => entry.roomId === room.id && entry.nudge !== undefined)
+    return round === undefined ? undefined : rt.roomOf(room.id)
+  })
+  assert.ok(live)
+  const sender = rt.botOf(room.members[0])
+  const wrote = 'a Bot post the book refuses'
+  const ledgerDir = join(home, 'ledger')
+  const book = join(ledgerDir, bookFile(`group-${room.id}`))
+  mkdirSync(ledgerDir, { recursive: true })
+  if (!existsSync(book)) writeFileSync(book, '')
+  // The rows from here on: the refused post and its warning are the first lines after
+  // this seq, so the assertions do not depend on where the relay anchor sits.
+  const from = rt.roomOf(room.id).seq + 1
+  let refusal
+  chmodSync(book, 0o444)
+  try {
+    // The caller holds the promise: the round harness swallows a rejection from a post
+    // it drove, so only a directly awaited call can assert it.
+    await rt.postToRoom(live, sender, wrote, { progress: true }).catch((error) => { refusal = error })
+    assert.ok(refusal instanceof Error, 'the caller of a refused post hears the refusal')
+    const refused = rt.groupRows(room.id, from)
+    assert.equal(refused.filter(row => row.text === wrote).length, 0,
+      'a post the book refused is not drawn as a normal message')
+    assert.equal(refused.filter(row => row.text?.includes('may not have been saved')).length, 1,
+      'the warning still shows on its own line')
+  } finally {
+    chmodSync(book, 0o644)
+  }
+  // A retry that lands must not add a second copy of a post that was never drawn.
+  await rt.postToRoom(live, sender, wrote, { progress: true })
+  const retried = rt.groupRows(room.id, from).filter(row => row.text === wrote)
+  assert.equal(retried.length, 1, 'the retry that lands is drawn exactly once')
+  rt.stopRoomRound?.(room.id)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  await running
 })

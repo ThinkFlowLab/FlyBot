@@ -305,7 +305,8 @@ test('a busy worker admits each unread assignment separately and in order', asyn
   assert.equal(rt.coordDb.peekReady({ botId: 'b' }).length, 11)
   const [waiting] = writer.inbox.nextTurn
   assert.equal(waiting.source.exchangeId, writer.calls[0][1].source.exchangeId)
-  assert.equal((await exchanges()).length, 12)
+  // Only the 1 dispatched assignment is marked delivered so far; the 11 queued ones are not (#2694).
+  assert.equal((await exchanges()).length, 1)
 
   // Draining turns dispatches all 12 assignments separately and in exact FIFO order.
   const dispatchedGoals = []
@@ -1055,6 +1056,23 @@ test('an earlier part keeps the request its Bot answered', async () => {
   const { items } = await rt.earlierPage('b2')
   assert.deepEqual(items.map(item => [item.kind, item.role ?? item.text]), [['event', 'request'], ['bot', 'Understood, I stopped.']])
   assert.equal(items[0].botId, 'a')
+})
+
+test('earlierPage can return standalone deliverables with their original file indexes', async () => {
+  const rt = earlierParts([
+    { type: 'deliverables/presented', seq: 1, time: 10, data: {
+      turn: 1, files: [{ path: '' }, { path: '/repo/screen.png', description: 'Screenshot' }],
+    } },
+    { type: 'deliverables/presented', seq: 2, time: 11, data: {
+      turn: 2, files: [{ path: '/repo/internal.png' }],
+    } },
+  ])
+  rt.state.exchangeTurns.b1 = [2]
+  assert.deepEqual((await rt.earlierPage('b2', undefined, true)).items, [{
+    kind: 'deliverables', sessionId: 'b1', seq: 1, time: 10,
+    files: [{ path: '/repo/screen.png', description: 'Screenshot', index: 1 }],
+  }])
+  assert.deepEqual((await rt.earlierPage('b2')).items, [])
 })
 
 test('earlierPage skips an empty intermediate part so two divider lines never stack', async () => {

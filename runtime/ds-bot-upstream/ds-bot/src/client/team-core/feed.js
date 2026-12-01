@@ -1,5 +1,6 @@
 // Live SSE feed event merger and connection lifecycle controller for standalone
 // frontends (desktop app and future own-UI hosts).
+import { mergeActivityTime } from '../../shared/conversation-order.js'
 import { currentPart } from '../text.js'
 import { appendTurnOutline } from './sessions.js'
 
@@ -71,7 +72,7 @@ export function createFeedController({
         }
         let effectiveTurn = null
         editRow(sessionId, (row) => {
-          const updatedAt = Math.max(row.updatedAt ?? 0, item.time ?? 0)
+          const updatedAt = mergeActivityTime(row.updatedAt, item.time)
           const replyPatch = countReply
             ? { replyCount: (row.replyCount ?? 0) + 1 }
             : (typeof row.replyCount === 'number' ? {} : { replyCount: 0 })
@@ -119,7 +120,7 @@ export function createFeedController({
           if (typeof data.messageId === 'string') next.outline.find(entry => entry.turn === next.turn).messageId = data.messageId
           return {
             ...row,
-            updatedAt: Math.max(row.updatedAt ?? 0, data.time ?? 0),
+            updatedAt: mergeActivityTime(row.updatedAt, data.time),
             replyCount: (row.replyCount ?? 0) + 1,
             projectionValues: { ...row.projectionValues, turnOutline: next.outline },
           }

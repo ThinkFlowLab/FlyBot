@@ -502,7 +502,7 @@ test('a Bot row shows between turns a failed turn, background tasks and an unrea
   const tree = renderSidebar({ bots: [failed, stale, tasks, done], statusMap: new Map([['d', { running: false, completionUnread: true }]]) })
   assert.equal(stateOf(tree, 'f'), 'failed')
   assert.equal(stateOf(tree, 's'), 'idle', 'a failure in an earlier part of the chat no longer shows')
-  assert.equal(stateOf(tree, 't'), 'background')
+  assert.equal(stateOf(tree, 't'), 'idle', 'retired legacy DM tasks no longer drive background mark')
   assert.equal(stateOf(tree, 'd'), 'replied')
   for (const id of ['f', 't', 'd']) assert.equal(badges(tree, id), 0, `${id}: the motion says it, no badge`)
   // Running wins; an open chat has no unread reply.

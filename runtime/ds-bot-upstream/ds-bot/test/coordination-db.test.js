@@ -385,6 +385,108 @@ test('multi-child fan-out settlement wakes parent exactly once when all required
   assert.equal(db.listInbox(parent.workId, { unreadOnly: true }).length, 2)
 })
 
+test('settling the same child resolves both required calls from a parent and wakes it once', (t) => {
+  const { db } = makeDb(t)
+  const parent = db.ensureForegroundWork({ botId: 'botA' }).work
+  db.receiveMessage({ workId: parent.workId, kind: 'request' })
+  const parentClaim = db.claimReady({ workId: parent.workId })
+  const child = db.createWork({ botId: 'botB', kind: 'task' }).work
+  const callIds = ['first-call', 'second-call']
+  for (const callId of callIds) {
+    db.createCall({
+      callId,
+      parentWorkId: parent.workId,
+      childWorkId: child.workId,
+      callerBotId: 'botA',
+      calleeBotId: 'botB',
+      initialMessage: { bodyPreview: callId },
+    })
+  }
+  const yielded = db.yieldWork({
+    workId: parent.workId,
+    claimToken: parentClaim.claimToken,
+    expectedRevision: parentClaim.claimedRevision,
+    expectedInboxSeq: parentClaim.claimedInboxSeq,
+    ackThroughSeq: parentClaim.claimedInboxSeq,
+  })
+  assert.equal(yielded.work.status, 'waiting')
+
+  const settled = db.settleWork({ workId: child.workId, outcome: 'done', force: true })
+  assert.deepEqual(
+    db.listWaits({ workId: parent.workId }).map(({ targetId, status }) => [targetId, status]),
+    callIds.map(callId => [callId, 'resolved']),
+  )
+  assert.deepEqual(settled.wokenParents, [parent.workId])
+  assert.deepEqual(settled.satisfiedParents, [parent.workId])
+  const resultClaim = db.claimReady({ workId: parent.workId })
+  assert.deepEqual(resultClaim.unreadMessages.map(({ callId }) => callId), callIds)
+  assert.equal(db.claimReady({ workId: parent.workId }), undefined)
+})
+
+for (const source of ['direct result', 'child settlement', 'startup recovery']) {
+  test(`a dead child's required wait does not block ${source}`, (t) => {
+    const { db, path } = makeDb(t)
+    const parent = db.ensureForegroundWork({ botId: 'botA' }).work
+    db.receiveMessage({ workId: parent.workId, kind: 'request' })
+    const claim = db.claimReady({ workId: parent.workId })
+    const deadChild = db.createWork({ botId: 'botB', kind: 'task' }).work
+    const stale = db.addWait({
+      workId: parent.workId,
+      kind: 'call',
+      targetId: 'old-call',
+      targetWorkId: deadChild.workId,
+    }).wait
+    db.yieldWork({
+      workId: parent.workId,
+      claimToken: claim.claimToken,
+      expectedRevision: claim.claimedRevision,
+      expectedInboxSeq: claim.claimedInboxSeq,
+      ackThroughSeq: claim.claimedInboxSeq,
+    })
+    assert.equal(db.getWork(parent.workId).status, 'waiting')
+
+    if (source === 'direct result') {
+      const raw = new DatabaseSync(path, { enableForeignKeyConstraints: false })
+      try {
+        raw.prepare('DELETE FROM works WHERE work_id = ?').run(deadChild.workId)
+      } finally {
+        raw.close()
+      }
+      db.receiveMessage({ workId: parent.workId, kind: 'result', bodyPreview: 'new result', wake: true })
+    } else {
+      db.settleWork({ workId: deadChild.workId, outcome: 'failed', force: true })
+      if (source === 'child settlement') {
+        const nextChild = db.createWork({ botId: 'botB', kind: 'task' }).work
+        db.createCall({
+          parentWorkId: parent.workId,
+          childWorkId: nextChild.workId,
+          callerBotId: 'botA',
+          calleeBotId: 'botB',
+          initialMessage: { bodyPreview: 'new request' },
+        })
+        const nextClaim = db.claimReady({ workId: nextChild.workId })
+        db.settleWork({
+          workId: nextChild.workId,
+          outcome: 'done',
+          claimToken: nextClaim.claimToken,
+          expectedRevision: nextClaim.claimedRevision,
+          expectedInboxSeq: nextClaim.claimedInboxSeq,
+          summary: 'new result',
+        })
+      } else {
+        db.receiveMessage({ workId: parent.workId, kind: 'result', bodyPreview: 'new result', wake: false })
+        assert.equal(db.getWork(parent.workId).status, 'waiting')
+        db.sweepStarvedWaitingWorks()
+      }
+    }
+
+    const resultClaim = db.claimReady({ workId: parent.workId })
+    assert.deepEqual(resultClaim?.unreadMessages.map(({ bodyPreview }) => bodyPreview), ['new result'])
+    assert.equal(db.listWaits({ workId: parent.workId, status: 'open' }).length, 0)
+    assert.equal(db.listWaits({ workId: parent.workId, status: 'cancelled' })[0]?.waitId, stale.waitId)
+  })
+}
+
 test('wait graph cycle detection (2-node and 3-node call cycles), ask_back while parent waits, and ask cycle escalation', (t) => {
   const { db } = makeDb(t)
   const wA = db.createWork({ botId: 'botA', kind: 'task', title: 'A' }).work
@@ -1564,8 +1666,7 @@ test('createRuntime survives corrupt_backup_failed without crashing startup or p
     assert.deepEqual(rt.activityView(), {}, 'passive activityView succeeds without throwing')
     assert.equal(rt.statusOf?.('a'), 'idle', 'passive statusOf succeeds without throwing')
     const taskView = rt.taskViewOf(rt.state.bots.a)
-    assert.equal(Array.isArray(taskView) && taskView.length, 1, 'passive taskViewOf with an active task succeeds without throwing')
-    assert.equal(taskView[0].id, 'k_active1')
+    assert.deepEqual(taskView, [], 'passive taskViewOf returns empty array cleanly without throwing')
     await rt.reconcileTasksAfterRestart()
     assert.equal(rt.state.bots.a.tasks[0].status, 'running', 'reconcileTasksAfterRestart preserves task state instead of crashing or clobbering when ledger backup failed')
     assert.equal(rt.existingCoordDb(), null, 'passive existingCoordDb returns null without creating an empty ledger')

@@ -154,11 +154,15 @@ export function install(rt) {
     shields.delete(sessionId)
     for (const lift of shield.lifts) { try { lift() } catch { /* already lifted */ } }
     shield.lifts = []
-    try { shield.fiber?.dispose?.() } catch { /* already gone */ }
+    try {
+      const done = shield.fiber?.dispose?.()
+      return done !== null && done !== undefined && typeof done.then === 'function' ? Promise.resolve(done).catch(() => {}) : undefined
+    } catch { /* already gone */ }
   }
 
   ctx.on('agent/created', ({ agent }) => mountReady(agent))
   ctx.on('agent/disposed', ({ agent }) => { unmount(agent?.session?.id) })
+  rt.onSessionReleased?.((sessionId) => unmount(sessionId))
   ctx.on('commands/change', resync)
   const offSaved = rt.onSaved?.(() => resyncSaved())
   ctx.effect(() => () => {

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { createDecipheriv } from 'node:crypto'
 import { createServer } from 'node:http'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, win32 } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { extractLocalMarkdownImages, prepareOutboundReply } from '../src/host/im/outbound-images.js'
+import { extractLocalMarkdownFiles, extractLocalMarkdownImages, prepareOutboundReply } from '../src/host/im/outbound-images.js'
 import { adapters } from '../src/host/im/platforms/index.js'
 import feishu from '../src/host/im/platforms/feishu.js'
 import weixin from '../src/host/im/platforms/weixin.js'
@@ -70,6 +70,93 @@ test('extractLocalMarkdownImages handles CRLF fences, indented code, quoted fenc
     ['AfterCrlfFence', './after-crlf.png'],
     ['FileUrl', 'file:///tmp/demo.jpg'],
   ])
+})
+
+test('extractLocalMarkdownFiles finds deliverable local documents but skips images, remote links, code, and line anchors (#2488)', () => {
+  const md = [
+    '[Report](<./out/report final.pdf>)',
+    '[Sheet](./data.xlsx)',
+    '[Readme](./README.md)',
+    '[Package](./package.json)',
+    '![Image](./plot.png)',
+    '[Remote](https://example.com/report.pdf)',
+    '[CodeRef](./src/index.js#L12)',
+    '`[Inline](./inline.pdf)`',
+    '',
+    '```md',
+    '[Fenced](./fenced.pdf)',
+    '```',
+  ].join('\n')
+  assert.deepEqual(extractLocalMarkdownFiles(md).map(link => [link.alt, link.path]), [
+    ['Report', './out/report final.pdf'],
+    ['Sheet', './data.xlsx'],
+    ['Readme', './README.md'],
+  ])
+})
+
+test('extractLocalMarkdownImages and files treat mixed and percent-encoded UNC targets as remote', () => {
+  const imageMd = [
+    String.raw`![MixA](\\/attacker\\share\\a.png)`,
+    String.raw`![MixB](/\attacker\share\a.png)`,
+    String.raw`![Encoded](%5C%5Cattacker%5Cshare%5Ca.png)`,
+    String.raw`![FileEncodedQuery](file://%5C%5Cevil/share/a.png?bad=%ZZ)`,
+    String.raw`![PlainQuery](//evil/share/a.png?bad=%ZZ)`,
+    String.raw`![MixedHash](\\%5Cevil\share\a.png#bad=%ZZ)`,
+  ].join('\n')
+  assert.deepEqual(extractLocalMarkdownImages(imageMd), [])
+  const fileMd = [
+    String.raw`[MixA](\\/attacker\\share\\a.pdf)`,
+    String.raw`[MixB](/\attacker\share\a.pdf)`,
+    String.raw`[Encoded](%5C%5Cattacker%5Cshare%5Ca.pdf)`,
+    String.raw`[FileEncodedQuery](file://%5C%5Cevil/share/a.pdf?bad=%ZZ)`,
+    String.raw`[PlainQuery](//evil/share/a.pdf?bad=%ZZ)`,
+    String.raw`[MixedHash](\\%5Cevil\share\a.pdf#bad=%ZZ)`,
+  ].join('\n')
+  assert.deepEqual(extractLocalMarkdownFiles(fileMd), [])
+})
+
+test('prepareOutboundReply extracts local files and keeps failures visible (#2488)', async () => {
+  const pdf = Buffer.from('%PDF-1.4 test')
+  const prepared = await prepareOutboundReply('Done [Report](./report.pdf) and [Missing](./missing.pdf)', {
+    resolveFile: async path => (path === './report.pdf'
+      ? { name: 'report.pdf', mime: 'application/pdf', bytes: pdf.toString('base64') }
+      : Promise.reject(new Error('File outside workspace'))),
+  })
+  assert.equal(prepared.text, 'Done Report and [File unavailable: Missing]')
+  assert.equal(prepared.files.length, 1)
+  assert.equal(prepared.files[0].name, 'report.pdf')
+  assert.deepEqual(prepared.files[0].data, pdf)
+  assert.deepEqual(prepared.failed.map(item => [item.kind, item.path, item.reason]), [['file', './missing.pdf', 'File outside workspace']])
+})
+
+test('prepareOutboundReply caps the file count and their aggregate bytes in one reply', async () => {
+  const many = await prepareOutboundReply(
+    Array.from({ length: 11 }, (_, index) => `[F${index}](./f${index}.pdf)`).join(' '),
+    { resolveFile: async path => ({ name: path.slice(2), mime: 'application/pdf', bytes: Buffer.from('x') }) },
+  )
+  assert.equal(many.files.length, 10)
+  assert.equal(many.failed.length, 1)
+  assert.match(many.failed[0].reason, /Too many files/)
+
+  const big = Buffer.alloc(11 * 1024 * 1024, 1)
+  const wide = await prepareOutboundReply('[A](./a.pdf) [B](./b.pdf)', {
+    resolveFile: async path => ({ name: path.slice(2), mime: 'application/pdf', bytes: big }),
+  })
+  assert.equal(wide.files.length, 1)
+  assert.equal(wide.failed.length, 1)
+  assert.match(wide.failed[0].reason, /total limit/)
+})
+
+test('prepareOutboundReply drops the nested thumbnail span in an image-linked file without corrupting following text', async () => {
+  const pdf = Buffer.from('%PDF-1.4 nested')
+  const prepared = await prepareOutboundReply('[![Preview](./thumb.png)](./report.pdf) Please review this carefully.', {
+    resolveImage: async () => ({ mime: 'image/png', bytes: PNG.toString('base64') }),
+    resolveFile: async () => ({ name: 'report.pdf', mime: 'application/pdf', bytes: pdf }),
+  })
+  assert.equal(prepared.images.length, 0)
+  assert.equal(prepared.files.length, 1)
+  assert.equal(prepared.files[0].name, 'report.pdf')
+  assert.ok(prepared.text.endsWith('Please review this carefully.'), prepared.text)
 })
 
 test('extractLocalMarkdownImages preserves Windows home-relative destinations (#2405)', () => {
@@ -380,6 +467,10 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
           if (next !== undefined) throw next
           return { messageId: `i-${events.length}` }
         },
+        sendFile: async (chat, file) => {
+          events.push({ kind: 'file', chat: chat.key, name: file.name, mediaType: file.mediaType, bytes: file.data })
+          return { messageId: `f-${events.length}` }
+        },
         stop: () => {},
       }
     },
@@ -519,7 +610,57 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
   ])
   assert.deepEqual(events[1].bytes, PNG)
 
-  // 4. Unpairing mid-staging blocks delivery of both text and images.
+  // 4. Approved extra folders deliver generated documents; private-Bot folders and
+  // sensitive data directories stay closed even when linked from Markdown.
+  events.length = 0
+  const extraDir = join(root, 'approved-extra')
+  const privateDir = join(workspace, 'private-bot')
+  const sensitiveDir = join(root, '.ds-bot')
+  mkdirSync(extraDir, { recursive: true })
+  mkdirSync(privateDir, { recursive: true })
+  mkdirSync(sensitiveDir, { recursive: true })
+  writeFileSync(join(extraDir, 'report.pdf'), Buffer.from('%PDF-1.4 approved'))
+  writeFileSync(join(extraDir, 'extra.png'), PNG)
+  writeFileSync(join(privateDir, 'secret.pdf'), Buffer.from('%PDF-1.4 private'))
+  writeFileSync(join(sensitiveDir, 'secret.pdf'), Buffer.from('%PDF-1.4 data'))
+  rt.state.bots.a.extraDirs = [realpathSync(extraDir)]
+  rt.state.bots.privatebot = { id: 'privatebot', name: 'Closed', role: 'Secret', sessionId: 'privatebot', workDir: privateDir, private: true, createdAt: 3 }
+  const warnings = []
+  const originalWarn = rt.warn
+  rt.warn = (...args) => warnings.push(args)
+  t.after(() => { rt.warn = originalWarn })
+
+  await fake.handlers.onMessage({ chat: { key: 'c-dm', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'send pdf', images: [], files: [], mentioned: false, messageId: 'm5' })
+  const pdfRpc = prompts.at(-1).requestId
+  emitEvent('a', 'turn/start', { turn: 4 })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'send pdf' }], source: { rpcId: pdfRpc } })
+  emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: `Done [Report](<${join(extraDir, 'report.pdf')}>) ![Extra](<${join(extraDir, 'extra.png')}>)` }] } })
+  emitEvent('a', 'turn/end', { turn: 4 })
+  await until(() => events.filter(e => e.chat === 'c-dm').length === 3)
+  assert.deepEqual(events.map(e => [e.kind, e.kind === 'text' ? e.text : e.name]), [
+    ['text', 'Done Report'],
+    ['image', 'extra.png'],
+    ['file', 'report.pdf'],
+  ])
+  assert.deepEqual(events[1].bytes, PNG)
+  assert.equal(String(events[2].bytes), '%PDF-1.4 approved')
+
+  events.length = 0
+  await fake.handlers.onMessage({ chat: { key: 'c-dm', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'send secrets', images: [], files: [], mentioned: false, messageId: 'm6' })
+  const secretRpc = prompts.at(-1).requestId
+  emitEvent('a', 'turn/start', { turn: 5 })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'send secrets' }], source: { rpcId: secretRpc } })
+  emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: `No [Private](<${join(privateDir, 'secret.pdf')}>) or [Data](<${join(sensitiveDir, 'secret.pdf')}>)` }] } })
+  emitEvent('a', 'turn/end', { turn: 5 })
+  await until(() => events.filter(e => e.chat === 'c-dm').length === 1)
+  assert.deepEqual(events.map(e => [e.kind, e.text]), [[
+    'text',
+    'No [File unavailable: Private] or [File unavailable: Data]',
+  ]])
+  assert.equal(events.some(e => e.kind === 'file'), false)
+  assert.ok(warnings.filter(args => args[1] === 'file').length >= 2)
+
+  // 5. Unpairing mid-staging blocks delivery of both text and images.
   events.length = 0
   let releaseRead
   const origMobile = rt.mobileEndpoint
@@ -538,6 +679,165 @@ test('IM outbound delivers private and group workspace images, blocks traversal/
   await new Promise(resolve => setTimeout(resolve, 60))
   assert.equal(events.length, 0, 'unpaired sender receives neither text nor images after staging completes')
   rt.mobileEndpoint = origMobile
+})
+
+test('QQ coalescing never lets an unclosed code fence swallow a following image or file link (#2488)', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'dsb-im-qqfence-'))
+  const home = join(root, 'data')
+  const workspace = join(root, 'workspace')
+  mkdirSync(home, { recursive: true })
+  mkdirSync(join(workspace, 'output'), { recursive: true })
+  writeFileSync(join(workspace, 'output', 'plot.png'), PNG)
+  writeFileSync(join(workspace, 'report.pdf'), Buffer.from('%PDF-1.4 fenced'))
+
+  const seed = {
+    version: 1,
+    mainBotIds: ['a'],
+    bots: {
+      a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', workDir: workspace, createdAt: 1 },
+    },
+    rooms: {},
+    agents: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    prefs: { workspace },
+    revision: 0,
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
+
+  const events = []
+  const fake = {
+    id: 'qq',
+    handlers: null,
+    async check() { return { account: { id: 'q1', name: 'QQBot' } } },
+    connect(_fields, _env, handlers) {
+      fake.handlers = handlers
+      handlers.onStatus({ state: 'ready', account: { id: 'q1', name: 'QQBot' } })
+      return {
+        send: async (chat, body) => {
+          events.push({ kind: 'text', chat: chat.key, text: body.text })
+          return { messageId: `t-${events.length}` }
+        },
+        sendImage: async (chat, image) => {
+          events.push({ kind: 'image', chat: chat.key, name: image.name, bytes: image.data })
+          return { messageId: `i-${events.length}` }
+        },
+        sendFile: async (chat, file) => {
+          events.push({ kind: 'file', chat: chat.key, name: file.name, bytes: file.data })
+          return { messageId: `f-${events.length}` }
+        },
+        stop: () => {},
+      }
+    },
+  }
+
+  const realQq = adapters.qq
+  adapters.qq = fake
+  const ctx = fakeContext()
+  const prompts = []
+  Object.assign(ctx, {
+    llm: { listProviders: () => [] },
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
+    sessionController: {
+      prompt: async (request) => { prompts.push(request); return { ok: true } },
+      resolveAgent: async sessionId => ({ agent: {
+        id: sessionId,
+        session: { id: sessionId, workspace: { path: workspace }, requestHeader: () => undefined },
+        followup() {},
+        cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      } }),
+      selectModel: async () => {},
+    },
+    sessions: { flush: async () => {} },
+  })
+  const rt = createRuntime(ctx, { home })
+  t.after(async () => {
+    adapters.qq = realQq
+    await ctx.dispose()
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  await rt.load()
+  const conn = await rt.imEndpoint('im-add', { platform: 'qq', botId: 'a', fields: { appId: '1020', appSecret: 'sec-1' } })
+  await fake.handlers.onMessage({ chat: { key: 'dm-u1', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'hi', images: [], files: [], mentioned: false, messageId: 'm0' })
+  await rt.imEndpoint('im-pair', { id: conn.id, senderId: 'u1', allow: true })
+  events.length = 0
+
+  const emitEvent = (sessionId, type, data) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
+    }
+  }
+
+  await fake.handlers.onMessage({ chat: { key: 'dm-u1', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'chart it', images: [], files: [], mentioned: false, messageId: 'm1' })
+  const rpcId = prompts.at(-1).requestId
+  emitEvent('a', 'turn/start', { turn: 1 })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'chart it' }], source: { rpcId } })
+  // Two consecutive text blocks in one assistant event: the first ends inside an
+  // unclosed ``` fence (streaming cut-off), the second carries the deliverable
+  // links. Coalescing must close the fence at the join so the image and file
+  // links stay live Markdown instead of becoming code-fence content.
+  emitEvent('a', 'assistant/message', {
+    message: {
+      content: [
+        { type: 'text', text: 'Here is the script:\n```python\nprint(1)' },
+        { type: 'text', text: 'And the result ![Plot](./output/plot.png) with [Report](./report.pdf)' },
+      ],
+    },
+  })
+  emitEvent('a', 'turn/end', { turn: 1 })
+  await until(() => events.filter(e => e.chat === 'dm-u1').length === 3)
+  assert.deepEqual(events.map(e => [e.kind, e.kind === 'text' ? e.text : e.name]), [
+    ['text', 'Here is the script:\n```python\nprint(1)\n```\n\nAnd the result  with Report'],
+    ['image', 'plot.png'],
+    ['file', 'report.pdf'],
+  ])
+  assert.deepEqual(events[1].bytes, PNG)
+
+  // A reply whose fence is already closed keeps verbatim coalescing, with no injected fence.
+  events.length = 0
+  await fake.handlers.onMessage({ chat: { key: 'dm-u1', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'again', images: [], files: [], mentioned: false, messageId: 'm2' })
+  const rpcId2 = prompts.at(-1).requestId
+  emitEvent('a', 'turn/start', { turn: 2 })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'again' }], source: { rpcId: rpcId2 } })
+  emitEvent('a', 'assistant/message', {
+    message: {
+      content: [
+        { type: 'text', text: 'Script:\n```python\nprint(1)\n```' },
+        { type: 'text', text: 'Done ![Plot](./output/plot.png)' },
+      ],
+    },
+  })
+  emitEvent('a', 'turn/end', { turn: 2 })
+  await until(() => events.filter(e => e.chat === 'dm-u1').length === 2)
+  assert.deepEqual(events.map(e => [e.kind, e.kind === 'text' ? e.text : e.name]), [
+    ['text', 'Script:\n```python\nprint(1)\n```\n\nDone'],
+    ['image', 'plot.png'],
+  ])
+
+  // A tilde fence left open is closed with the matching tilde run, not backticks.
+  events.length = 0
+  await fake.handlers.onMessage({ chat: { key: 'dm-u1', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'third', images: [], files: [], mentioned: false, messageId: 'm3' })
+  const rpcId3 = prompts.at(-1).requestId
+  emitEvent('a', 'turn/start', { turn: 3 })
+  emitEvent('a', 'user/message', { content: [{ type: 'text', text: 'third' }], source: { rpcId: rpcId3 } })
+  emitEvent('a', 'assistant/message', {
+    message: {
+      content: [
+        { type: 'text', text: 'Notes:\n~~~sh\necho hi' },
+        { type: 'text', text: 'Result ![Plot](./output/plot.png)' },
+      ],
+    },
+  })
+  emitEvent('a', 'turn/end', { turn: 3 })
+  await until(() => events.filter(e => e.chat === 'dm-u1').length === 2)
+  assert.deepEqual(events.map(e => [e.kind, e.kind === 'text' ? e.text : e.name]), [
+    ['text', 'Notes:\n~~~sh\necho hi\n~~~\n\nResult'],
+    ['image', 'plot.png'],
+  ])
 })
 
 test('Feishu sendImage uploads multipart to /open-apis/im/v1/images and delivers msg_type=image (#1761)', async (t) => {
@@ -876,4 +1176,13 @@ test('an image-only reply over the QQ upload cap leaves an unavailable notice in
     ['text', '[Image unavailable: plot]'],
     ['image', 'small.png'],
   ])
+
+  events.length = 0
+  emitEvent('turn/end', { turn: 1 })
+  await fake.handlers.onMessage({ chat: { key: 'u-dm', kind: 'direct', title: 'Fei' }, sender: { id: 'u1', name: 'Fei' }, text: 'answer exactly', images: [], files: [], mentioned: false, messageId: 'm2' })
+  emitEvent('turn/start', { turn: 2 })
+  emitEvent('user/message', { content: [{ type: 'text', text: 'answer exactly' }], source: { rpcId: prompts.at(-1).requestId } })
+  emitEvent('assistant/message', { message: { content: [{ type: 'text', text: 'Pass' }, { type: 'text', text: '(done)' }] } })
+  await until(() => events.length === 1)
+  assert.deepEqual(events, [['text', 'Pass\n\n(done)']])
 })

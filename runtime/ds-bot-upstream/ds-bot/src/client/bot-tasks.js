@@ -602,9 +602,16 @@ export function TaskReaderView({ bot, task, actions }) {
                     h('span', { className: 'bt-tread-step-name' }, tool.label || tool.name || 'tool'))))
               }
               if (entry.kind === 'bot') {
+                const taskSessionId = entry.sessionId ?? page?.sessionId ?? task.sessionId ?? bot.sessionId
                 return entry.text
                   ? h('div', { key, className: 'bt-tread-row is-bot' },
-                      h('div', { className: 'bt-tread-bot' }, h(MarkdownText, { text: entry.text, labels: mdLabels(), variant: 'compact' })))
+                      h('div', { className: 'bt-tread-bot' }, h(MarkdownText, {
+                        text: entry.text,
+                        labels: mdLabels(),
+                        variant: 'compact',
+                        ...(taskSessionId ? { sessionId: taskSessionId } : {}),
+                        ...(bot.id ? { botId: bot.id } : {}),
+                      })))
                   : null
               }
               if (entry.text) {

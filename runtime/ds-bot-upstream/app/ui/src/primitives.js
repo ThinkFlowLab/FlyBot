@@ -10,7 +10,7 @@ import { ArchiveIcon, DownloadIcon, GearIcon, PersonIcon, SlidersIcon, SpinnerIc
 import { renderHighlightedBlock, useHighlightedCode } from './code-highlight.js'
 import { FileRefChip, isInlineCodeFilePath, matchFileMention, parseLocalFileHref, remarkFileReferences } from './file-references.js'
 import { fileSizeText } from './image-cache.js'
-import { MarkdownImage, MarkdownImageSession, isLocalMarkdownImage } from './markdown-image.js'
+import { MarkdownImage, MarkdownImageSession, isLocalMarkdownImage, normalizeMarkdownImageContext } from './markdown-image.js'
 import { MathExpression, escapeCurrencyDollars, normalizeMathDelimiters, remarkCjkFriendlyStrong, remarkGuardCurrencyMath, serializeMathCopySelection } from './math-render.js'
 
 // Official DeepSeek Harness FishLogo geometry (@deepseek-ai/dsh-client-ui-primitives).
@@ -337,10 +337,14 @@ function InlineCode({ className, children, onOpenFile, onRevealFolder, fileMenti
   return h('code', { className, ...rest }, children)
 }
 
+function MarkdownImg(props) {
+  return h(MarkdownImage, { ...props, inLink: useContext(InLinkContext) })
+}
+
 // Links open outside the window; mention links stay for the chat's own click handler;
 // local file/folder links open in the workspace right panel.
 const elements = ({ labels, onOpenFile, onRevealFolder, fileMentions }) => ({
-  img: function MarkdownImg(props) { return h(MarkdownImage, { ...props, inLink: useContext(InLinkContext) }) },
+  img: MarkdownImg,
   a: ({ node: _node, children, ...props }) => {
     if (props.href?.startsWith(MENTION_ORIGIN)) {
       return h(InLinkContext.Provider, { value: true }, h('a', props, children))
@@ -424,9 +428,17 @@ const STREAM_SPLIT_MIN = 512
 const DESKTOP_SPLIT_OPTIONS = { allowDuplicateHeadings: true }
 
 // The class keeps the `_markdown` stem that the Bot views' styles give DSH's Markdown.
-export function MarkdownText({ text, labels, variant, streaming = false, onOpenFile, onRevealFolder, fileMentions }) {
+export function MarkdownText({ text, labels, variant, streaming = false, onOpenFile, onRevealFolder, fileMentions, sessionId, botId, imageBaseDir }) {
   const linkFiles = typeof onOpenFile === 'function' || typeof onRevealFolder === 'function'
-  const workspaceImages = Boolean(useContext(MarkdownImageSession))
+  const outerImageCtx = normalizeMarkdownImageContext(useContext(MarkdownImageSession))
+  const resolvedSessionId = outerImageCtx?.sessionId ?? (typeof sessionId === 'string' && sessionId.trim() !== '' ? sessionId.trim() : null)
+  const resolvedBotId = outerImageCtx?.botId ?? (typeof botId === 'string' && botId.trim() !== '' ? botId.trim() : undefined)
+  const resolvedBaseDir = outerImageCtx?.baseDir ?? (typeof imageBaseDir === 'string' && imageBaseDir.trim() !== '' ? imageBaseDir.trim() : undefined)
+  const imageCtx = useMemo(
+    () => (resolvedSessionId ? { sessionId: resolvedSessionId, botId: resolvedBotId, baseDir: resolvedBaseDir } : null),
+    [resolvedSessionId, resolvedBotId, resolvedBaseDir],
+  )
+  const workspaceImages = imageCtx !== null
   const remarkPlugins = linkFiles ? LINKED_PLUGINS : BASE_PLUGINS
   const urlTransform = workspaceImages
     ? (linkFiles ? linkedWorkspaceImageUrlTransform : workspaceImageUrlTransform)
@@ -522,13 +534,22 @@ export function MarkdownText({ text, labels, variant, streaming = false, onOpenF
       ? h(StaticMarkdownBlock, { key: tailKey, text: tailRaw, components, remarkPlugins, urlTransform })
       : h(Markdown, { remarkPlugins, components, urlTransform }, tailState.source))
 
-  return h('div', { className: variant === 'compact' ? 'md_markdown bt-md md-compact' : 'md_markdown bt-md', onCopy },
+  const content = h('div', { className: variant === 'compact' ? 'md_markdown bt-md md-compact' : 'md_markdown bt-md', onCopy },
     split
       ? [
         ...blocks.slice(0, -1).map((block, index) => h(StaticMarkdownBlock, { key: index, text: block, components, remarkPlugins, urlTransform })),
         tailNode,
       ]
       : tailNode)
+
+  const needsProvider = imageCtx !== null && (
+    outerImageCtx?.sessionId !== imageCtx.sessionId
+    || outerImageCtx?.botId !== imageCtx.botId
+    || outerImageCtx?.baseDir !== imageCtx.baseDir
+  )
+  return needsProvider
+    ? h(MarkdownImageSession.Provider, { value: imageCtx }, content)
+    : content
 }
 
 // Settings icons, drawn by DS Bot (ds-bot/src/client/icons.js). DSH's take a `size`.

@@ -1424,7 +1424,13 @@ export function createRunCoordinator(rt, auth) {
 
   async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey }) {
     if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
-    const cleanMode = mode === 'task' ? 'task' : 'chat'
+    if (mode === 'task') {
+      throw Object.assign(
+        new Error('External API mode="task" was retired because per-Bot background task sessions were removed (#2808). Use mode="chat" instead.'),
+        { status: 410, code: 'bot/unsupported' },
+      )
+    }
+    const cleanMode = 'chat'
     const cleanText = String(text ?? '').trim()
     if (cleanText === '' && attachments.length === 0) {
       throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })
@@ -1743,26 +1749,118 @@ export function createRunCoordinator(rt, auth) {
     return list.slice(0, cap).map(toPublicView)
   }
 
-  async function waitForRun(runId, waitSeconds) {
+  function assertWaitAuthorized(record, principal) {
+    if (!principal) return
+    const tokenErr = principal.currentError?.()
+    if (tokenErr) {
+      throw Object.assign(new Error(tokenErr.message), { status: tokenErr.status, code: tokenErr.code })
+    }
+    if (principal.isCurrent?.() === false) {
+      throw Object.assign(new Error('Token authorization changed'), { status: 403, code: 'api/token-changed' })
+    }
+    if (record.target.kind === 'bot') {
+      const access = principal.assertBotAccess?.(record.target.id)
+      if (access && !access.ok) {
+        throw Object.assign(new Error(access.message), { status: access.status, code: access.code })
+      }
+    } else if (record.target.kind === 'group') {
+      const access = principal.assertRoomAccess?.(record.target.id)
+      if (access && !access.ok) {
+        throw Object.assign(new Error(access.message), { status: access.status, code: access.code })
+      }
+    }
+  }
+
+  async function waitForRun(runId, waitSeconds, { principal, signal } = {}) {
     const record = loadRunRecord(runId)
     if (record === undefined) return null
+    if (principal) await auth?.reloadTokensAsync?.()
+    assertWaitAuthorized(record, principal)
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' })
+    }
     if (isTerminal(record.status) || record.status === 'waiting_human') return toPublicView(record)
     const tracker = active.get(runId)
     if (tracker === undefined) return toPublicView(record)
     const ms = Math.max(0, Math.min(300_000, Math.round(Number(waitSeconds) * 1_000)))
     if (ms === 0) return toPublicView(record)
-    return await new Promise((resolve) => {
+    const snapshot = await new Promise((resolve, reject) => {
+      let settled = false
       let timer
-      const done = (snapshot) => {
-        if (timer !== undefined) clearTimeout(timer)
+      let expiryTimer
+      let offTokenChange
+      let offSavedWait
+      const cleanup = () => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+        if (expiryTimer !== undefined) { clearTimeout(expiryTimer); expiryTimer = undefined }
+        offTokenChange?.()
+        offTokenChange = undefined
+        offSavedWait?.()
+        offSavedWait = undefined
+        signal?.removeEventListener?.('abort', onAbort)
         const idx = tracker.waiters.indexOf(done)
         if (idx >= 0) tracker.waiters.splice(idx, 1)
-        resolve(snapshot)
       }
+      const fail = (error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      }
+      const done = (snap) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        try {
+          assertWaitAuthorized(record, principal)
+        } catch (error) {
+          reject(error)
+          return
+        }
+        resolve(snap)
+      }
+      const onAbort = () => {
+        fail(Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' }))
+      }
+      const checkAuth = () => {
+        try {
+          assertWaitAuthorized(record, principal)
+        } catch (error) {
+          fail(error)
+        }
+      }
+      tracker.waiters.push(done)
       timer = setTimeout(() => done(toPublicView(record)), ms)
       timer.unref?.()
-      tracker.waiters.push(done)
+      if (principal) {
+        offTokenChange = auth?.onTokenChange?.(checkAuth)
+        offSavedWait = rt.onSaved?.(checkAuth)
+        if (typeof principal.expiresAt === 'number' && Number.isFinite(principal.expiresAt)) {
+          const remaining = principal.expiresAt - Date.now()
+          if (remaining <= 0) {
+            checkAuth()
+            return
+          }
+          if (remaining < ms) {
+            expiryTimer = setTimeout(checkAuth, remaining)
+            expiryTimer.unref?.()
+          }
+        }
+      }
+      if (signal) {
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener?.('abort', onAbort, { once: true })
+      }
+      if (principal) checkAuth()
     })
+    if (principal) {
+      await auth?.reloadTokensAsync?.()
+      assertWaitAuthorized(record, principal)
+    }
+    return snapshot
   }
 
   function subscribeRun(runId, listener, { lastEventId } = {}) {

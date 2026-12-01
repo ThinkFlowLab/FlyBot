@@ -13,6 +13,7 @@
 // instruction cannot be laundered through an idle review into a permanent entry.
 // What remains is quoted behind a fence sized so no quoted content can close it.
 import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { GONE, REVIEW_MEMORY_MAX, ROUTED, TEAM_SHARED, bodySize, cleanDay, cleanEntry, cleanTopic, entryId, isPinned, parseReview, reviewEntries } from './memory-entries.js'
 import { REVIEW_CHANGES_MAX, reviewRequest, reviewSystem, writtenIn } from './memory-copy.js'
@@ -37,11 +38,13 @@ const GROUP_WAIT_POLL_MAX_MS = 2_000
 
 export function installReview(rt, memory) {
   const { ctx, config } = rt
-  const { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, botShot, languageNow, taskOwnerOf } = memory
+  const { root, reviewOn, mainLimit, TEAM, ownScope, groupScope, keeperOf, writesTeam, labelOf, fileName, today, writeText, settled, loadScope, loadScopeAsync, addEntry, replaceEntry, removeEntry, entryProblem, secretEntry, botShot, languageNow, taskOwnerOf } = memory
+  const readScope = loadScopeAsync ?? (async scope => loadScope(scope))
 
   const cursorsPath = join(root, 'reviewed.json')
   /** @type {Record<string, number> | undefined} */
   let cursors
+  let cursorsLoading
   const cursorsNow = () => {
     if (cursors === undefined) {
       try {
@@ -52,6 +55,19 @@ export function installReview(rt, memory) {
       }
     }
     return cursors
+  }
+  const cursorsAsync = async () => {
+    if (cursors !== undefined) return cursors
+    cursorsLoading ??= (async () => {
+      try {
+        const value = JSON.parse(await readFile(cursorsPath, 'utf8'))
+        if (cursors === undefined) cursors = value !== null && typeof value === 'object' ? value : {}
+      } catch {
+        if (cursors === undefined) cursors = {}
+      }
+      return cursors
+    })().finally(() => { cursorsLoading = undefined })
+    return cursorsLoading
   }
   const clip = (text, max) => (text.length > max ? `${text.slice(0, max)} …(cut)` : text)
   // A long message often ends with what the user wants of it, so both ends stay.
@@ -471,7 +487,7 @@ export function installReview(rt, memory) {
   async function reviewChat(seen) {
     const bot = rt.botOf(reviewOf(seen.sessionId)?.botId ?? seen.botId)
     if (bot === undefined) return
-    const since = cursorsNow()[seen.key]
+    const since = (await cursorsAsync())[seen.key]
     await reviewBatch({
       key: seen.key, since, batch: await chatBatch(seen.sessionId, bot, since, { taskId: seen.taskId }),
       keeper: bot, name: bot.name, home: ownScope(bot.id), teamWrites: () => writesTeam(bot.id),
@@ -491,7 +507,7 @@ export function installReview(rt, memory) {
     const live = rt.roomOf(seen.roomId)
     const keeper = live === undefined ? undefined : keeperOf(live)
     if (keeper === undefined) return
-    const since = cursorsNow()[seen.key]
+    const since = (await cursorsAsync())[seen.key]
     if (since !== undefined) {
       await rt.backfillGroupLog?.(live.id, since).catch((error) => {
         rt.warn('ds-bot: the log of group "%s" could not be recovered: %s', live.name, error?.message ?? error)
@@ -535,14 +551,18 @@ export function installReview(rt, memory) {
     let baseSince = since
     if (baseSince === undefined && read.length > 0) {
       baseSince = read[0].seq - 1
-      cursorsNow()[key] = baseSince
-      await writeText(cursorsPath, JSON.stringify(cursors))
+      const map = await cursorsAsync()
+      map[key] = baseSince
+      await writeText(cursorsPath, JSON.stringify(map))
     }
     // Only the user's words are kept, so lines without any need no model call.
     if (read.some(line => line.who === 'user')) {
       let reply
       try {
-        const { homeFiles, teamFiles } = await settled(() => ({ homeFiles: loadScope(home), teamFiles: loadScope(TEAM) }))
+        const { homeFiles, teamFiles } = await settled(async () => {
+          const [homeFiles, teamFiles] = await Promise.all([readScope(home), readScope(TEAM)])
+          return { homeFiles, teamFiles }
+        })
         const said = read.filter(line => line.who === 'user').map(line => line.text).join('\n')
         const tagged = group ? 'group' : 'own'
         const { numbered, left } = reviewEntries(homeFiles, teamFiles, REVIEW_MEMORY_MAX, said, tagged)
@@ -594,10 +614,11 @@ export function installReview(rt, memory) {
     } else {
       clearFailure(key)
     }
-    const now = cursorsNow()[key]
+    const map = await cursorsAsync()
+    const now = map[key]
     if (through !== undefined && (now === undefined || through > now)) {
-      cursorsNow()[key] = through
-      await writeText(cursorsPath, JSON.stringify(cursors))
+      map[key] = through
+      await writeText(cursorsPath, JSON.stringify(map))
     }
     if (again) next()
   }
@@ -759,13 +780,17 @@ export function installReview(rt, memory) {
       activeSessions.delete(id)
       turnOwners.delete(id)
     })
+    rt.onSessionReleased?.((id) => {
+      activeSessions.delete(id)
+      turnOwners.delete(id)
+    })
     // Catch up any current chats, recently switched segments with prior cursors, or
     // active groups that hold unreviewed lines after a restart or aborted debounce.
     async function catchUp() {
       if (stopped || rt.readOnly() !== undefined) return
       await rt.load()
       if (stopped || rt.readOnly() !== undefined) return
-      const saved = cursorsNow()
+      const saved = await cursorsAsync()
       for (const room of Object.values(rt.state.rooms)) {
         if (stopped) return
         if (typeof room.seq !== 'number' || room.seq <= 0) continue

@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -303,13 +304,9 @@ process.stdin.on('data', (chunk) => {
         process.exit(0)
       }, 150)
     } else if (text.includes('exit-before-drain-success') || text.includes('exit-before-drain-error')) {
-      // Write the closing result synchronously and exit 0 immediately; the test pauses child.stdout
-      // until after the 'exit' event fires so exit deterministically precedes stdout drain on all OSes.
-      const payload = text.includes('exit-before-drain-error')
+      process.stdin.once('end', () => send(text.includes('exit-before-drain-error')
         ? { type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-late-' + process.pid, result: 'late drain failure' }
-        : { type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } }
-      send(payload)
-      process.exit(0)
+        : { type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } }))
     }
   }
 })
@@ -340,35 +337,27 @@ process.stdin.on('data', (chunk) => {
 
   const drainEvents = async (sessionId, promptText) => {
     const session = await engine.open(sessionId, { cwd: dir, mode: 'default', model: 'claude-sonnet' })
-    let sawExitBeforeDrain = false
-    const exited = new Promise((resolve) => {
-      session.child.once('exit', () => {
-        // Runs right after ClaudeEngine's own 'exit' listener and before Node flushes paused stdio.
-        sawExitBeforeDrain = session.dead === true && session.events.length === 0
-        resolve()
-      })
+    const { child } = session
+    const closed = once(child, 'close', { signal: AbortSignal.timeout(5_000) })
+    const terminalEvents = () => session.events.filter(event => event.type === 'done' || event.type === 'error')
+    let terminalAtExit
+    child.once('exit', () => {
+      terminalAtExit = terminalEvents()
+      child.stdout.resume()
     })
-    const closed = new Promise(resolve => session.child.once('close', resolve))
-    // Hold stdout paused until the child process has exited so exit precedes stdout drain on every platform.
-    session.child.stdout.pause()
-    await engine.prompt(session, [{ type: 'text', text: promptText }])
-    await Promise.race([
-      exited,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('child did not exit in time')), 5_000)),
-    ])
-    assert.equal(sawExitBeforeDrain, true, 'exit must mark session dead before stdout drains any events')
-    session.child.stdout.resume()
-    await Promise.race([
-      closed,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('child did not close in time')), 5_000)),
-    ])
-    await new Promise(resolve => setImmediate(resolve))
-    const terminal = []
-    while (session.events.length > 0) {
-      const event = session.events.shift()
-      if (event.type === 'done' || event.type === 'error') terminal.push(event)
+    const pauseAfterMessage = () => {
+      if (!session.messageStopped) return
+      child.stdout.off('data', pauseAfterMessage)
+      // Hold the result in the direct child's pipe until exit, without passing stdout to a grandchild.
+      child.stdout.pause()
+      child.stdin.end()
     }
-    return terminal
+    child.stdout.on('data', pauseAfterMessage)
+    await engine.prompt(session, [{ type: 'text', text: promptText }])
+    assert.deepEqual(await closed, [0, null])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(terminalAtExit, [], 'the turn must still be pending when the child exits')
+    return terminalEvents()
   }
 
   const okDrain = await drainEvents('d-ok', 'exit-before-drain-success')

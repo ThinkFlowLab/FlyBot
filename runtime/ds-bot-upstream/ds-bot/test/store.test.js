@@ -230,6 +230,23 @@ test('model selection witnesses survive a saved store reload', async (t) => {
   assert.deepEqual(second.state.sessionModelSelections, selections)
 })
 
+test('load drops malformed Bot blocks and preserves valid ones', async (t) => {
+  const valid = { code: 'MISSING_CREDENTIAL', provider: 'deepseek', at: 123 }
+  const blocks = { nullBlock: null, primitive: 'QUOTA', array: [{ code: 'QUOTA' }], missingCode: {}, invalidCode: { code: 123 }, valid }
+  const bots = Object.fromEntries(Object.entries(blocks).map(([id, blocked]) => [id, { id, name: id, capabilities: [], packs: [], blocked }]))
+  const { rt, statePath } = runtime(t, { version: 1, bots, capabilities: { items: {} } })
+
+  await rt.load()
+
+  const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+  for (const id of Object.keys(blocks).filter(id => id !== 'valid')) {
+    assert.equal(Object.hasOwn(rt.state.bots[id], 'blocked'), false, id)
+    assert.equal(Object.hasOwn(saved.bots[id], 'blocked'), false, id)
+  }
+  assert.deepEqual(rt.state.bots.valid.blocked, valid)
+  assert.deepEqual(saved.bots.valid.blocked, valid)
+})
+
 test('a failed migration write warns but load() still resolves', async (t) => {
   const { rt, statePath, warnings } = runtime(t, { version: 1, mainBotId: 'chief', bots: { chief: { id: 'chief', name: 'Chief' } } })
   // The migrated team's first write fails.

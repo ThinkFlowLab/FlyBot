@@ -3,9 +3,12 @@
 // learning durability, and operational hygiene.
 import assert from 'node:assert/strict'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import fsp from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { format } from 'node:util'
 import { createRuntime } from '../index.js'
 import { PENDING_FILE, record as pendingRecord } from '../src/host/memory-pending.js'
@@ -212,7 +215,8 @@ test('P0-3: team empty-topic bypass blocked, change.group restricted to admin/Ma
   await reviewed(call)
   assert.doesNotMatch(read('groups', 'r2', 'MEMORY.md'), /Unauthorized non-admin group write/)
   assert.match(read('groups', 'r1', 'MEMORY.md'), /Authorized admin group write/)
-  assert.ok(warnings.some(line => line.includes('cannot route notes to a group named "Ops"')))
+  // r2 ("Ops") has private Bot b2 as a member, so host diagnostic warnings redact its group name.
+  assert.ok(warnings.some(line => line.includes('cannot route notes to a group named "[private group]"')))
 
   // Defense-in-depth: writeDenied blocks Main Bot writing directly to private Bot b2 even outside privacy.js hook.
   await assert.rejects(
@@ -841,7 +845,7 @@ test('P2-2: memory-history works read-only, orphan snapshots are pruned, and Pri
   mkdirSync(snapDir, { recursive: true })
   writeFileSync(join(snapDir, 'settled-task-99.md'), '# stale')
   writeFileSync(join(snapDir, 'settled-task-99.seen'), new Date().toISOString())
-  const pruned = rPriv.rt.pruneMemorySnapshots()
+  const pruned = await rPriv.rt.pruneMemorySnapshots()
   assert.equal(pruned, 2)
   assert.equal(existsSync(join(snapDir, 'settled-task-99.md')), false)
   assert.equal(existsSync(join(snapDir, 'settled-task-99.seen')), false)
@@ -860,4 +864,51 @@ test('P2-2: memory-history works read-only, orphan snapshots are pruned, and Pri
   const roHist = await rRo.call('memory-history', { botId: 'b2' })
   assert.equal(roHist.ok, true, JSON.stringify(roHist))
   assert.equal(roHist.value.rows[0].text, 'Read-only visible entry')
+})
+
+test('startup snapshot cleanup yields and preserves a session that becomes active', { timeout: 10_000 }, async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-snapshot-startup-'))
+  const snapDir = join(home, 'memory', 'snapshots')
+  mkdirSync(snapDir, { recursive: true })
+  const snapshots = new Map(Array.from({ length: 64 }, (_, i) => [join(snapDir, `stale-${i}.md`), `stale-${i}`]))
+  for (const file of snapshots.keys()) writeFileSync(file, '# saved context')
+  const started = new Set()
+  const completed = new Set()
+  const probe = Promise.withResolvers()
+  const swept = Promise.withResolvers()
+  const unlink = fsp.unlink
+  let host
+  t.after(async () => {
+    fsp.unlink = unlink
+    syncBuiltinESMExports()
+    if (host === undefined) rmSync(home, { recursive: true, force: true })
+    else await host.stop()
+  })
+  fsp.unlink = async (path, ...args) => {
+    const key = String(path)
+    if (snapshots.has(key)) {
+      started.add(key)
+      if (started.size === 1) {
+        setImmediate(() => {
+          const remaining = [...snapshots.keys()].find(file => !started.has(file))
+          if (remaining !== undefined) host.rt.chatOwners.set(snapshots.get(remaining), 'b2')
+          probe.resolve(remaining)
+        })
+      }
+    }
+    await unlink(path, ...args)
+    if (snapshots.has(key)) {
+      completed.add(key)
+      if (completed.size === snapshots.size - 1) swept.resolve()
+    }
+  }
+  syncBuiltinESMExports()
+
+  host = start({ home, config: { memoryReview: false } })
+  const activeSnapshot = await probe.promise
+  assert.ok(activeSnapshot, 'the event loop must run before all snapshots are deleted')
+  await swept.promise
+  await nextTurn()
+  assert.deepEqual(readdirSync(snapDir).map(name => join(snapDir, name)), [activeSnapshot])
+  assert.equal(readFileSync(activeSnapshot, 'utf8'), '# saved context')
 })

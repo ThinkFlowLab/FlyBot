@@ -14,6 +14,7 @@ import { UserMessageText } from './user-text.js'
 
 // The chat follows its end while the user is this close to it.
 const FOLLOW_PX = 80
+const scrollEnd = node => Math.max(0, node.scrollHeight - node.clientHeight)
 const EMPTY_OBJ = {}
 const EMPTY_WORK = { bots: {}, approvals: [] }
 const EMPTY_SESSIONS = { ids: [], byId: {} }
@@ -79,6 +80,7 @@ export function adaptRoomItem(item) {
       name: item.name,
       color: item.color,
       text: item.text,
+      ...(item.mentionRefs === undefined ? {} : { mentionRefs: item.mentionRefs }),
       time: item.time,
       ...(Number.isFinite(item.duration) ? { duration: item.duration } : {}),
       ...(item.changes ? { changes: item.changes } : {}),
@@ -86,7 +88,11 @@ export function adaptRoomItem(item) {
         && (item.claims.inProgress === true || (Array.isArray(item.claims.missingFiles) && item.claims.missingFiles.length > 0))
         ? { claims: item.claims } : {}),
       ...(Array.isArray(item.files) && item.files.length > 0 ? { presented: item.files } : {}),
-      ...(item.whole?.file ? { file: item.whole.file, length: item.whole.length } : {}),
+      ...(item.whole?.file ? {
+        file: item.whole.file,
+        length: item.whole.length,
+        ...(item.whole.mentionRefs === undefined ? {} : { wholePostMentionRefs: item.whole.mentionRefs }),
+      } : {}),
     }
   }
   if (item.kind === 'event') {
@@ -427,12 +433,22 @@ export const Transcript = memo(function Transcript({
   const follow = useRef(true)
   const userBrokeFollowRef = useRef(false)
   const lastScrollTopRef = useRef(0)
+  const lastScrollEndRef = useRef(0)
   const touchStartYRef = useRef(null)
   const smoothScrollRef = useRef(null)
   const [following, setFollowing] = useState(true)
   const keep = useRef(null)
   const jumpProgress = useRef(null)
   const stopJumpCentering = useRef()
+
+  const pinTail = useCallback((node, end = scrollEnd(node)) => {
+    lastScrollEndRef.current = end
+    if (Math.abs(end - node.scrollTop) > 1) {
+      smoothScrollRef.current = null
+      node.scrollTop = end
+    }
+    lastScrollTopRef.current = node.scrollTop
+  }, [])
 
   const isInsideNestedScrollable = (target, root) => {
     let el = target
@@ -512,13 +528,34 @@ export const Transcript = memo(function Transcript({
     onWritingChange?.(dmWriting)
   }, [dmWriting, onWritingChange])
 
-  // While a DM reply streams text through `api/bot/session`, mark it live so the activity row yields.
-  const dmWritingText = !isRoom && writingBlocks(dmChat.log).some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '')
+  // While a DM reply streams text through `api/bot/session`, mark it live with its
+  // cumulative text length so `ActivityIndicator` yields immediately and recovers
+  // cleanly when streaming resumes after a subagent wait pause.
+  const dmWritingBlocks = isRoom ? [] : writingBlocks(dmChat.log)
+  let dmWritingTextLen = 0
+  for (const block of dmWritingBlocks) {
+    if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
+      dmWritingTextLen += block.text.length
+    }
+  }
+  const dmWritingText = dmWritingTextLen > 0
+  const dmLiveReplyRef = useRef({ active: false, sessionId: null, actions: null })
   useEffect(() => {
-    if (isRoom || !activeSessionId || typeof actions.noteLive !== 'function') return undefined
-    actions.noteLive(activeSessionId, 'session-reply', dmWritingText ? { text: true } : null)
-    return () => actions.noteLive(activeSessionId, 'session-reply', null)
-  }, [isRoom, activeSessionId, dmWritingText, actions])
+    const prev = dmLiveReplyRef.current
+    const nextActive = !isRoom && Boolean(activeSessionId) && typeof actions.noteLive === 'function' && dmWritingText
+    if (prev.active && (!nextActive || prev.sessionId !== activeSessionId || prev.actions !== actions)) {
+      prev.actions?.noteLive?.(prev.sessionId, 'session-reply', null)
+    }
+    if (nextActive) {
+      actions.noteLive(activeSessionId, 'session-reply', { text: true, len: dmWritingTextLen })
+    }
+    dmLiveReplyRef.current = { active: nextActive, sessionId: activeSessionId, actions }
+  }, [isRoom, activeSessionId, dmWritingText, dmWritingTextLen, actions])
+  useEffect(() => () => {
+    const prev = dmLiveReplyRef.current
+    if (prev.active) prev.actions?.noteLive?.(prev.sessionId, 'session-reply', null)
+    dmLiveReplyRef.current = { active: false, sessionId: null, actions: null }
+  }, [])
 
   const question = roster.questions?.[activeSessionId] ?? roster.questions?.[sessionId]
   const running = sessionRunning || dmWriting
@@ -526,31 +563,60 @@ export const Transcript = memo(function Transcript({
   const contentRevision = isRoom ? roomChat.view.items : dmChat.log.revision
   useLayoutEffect(() => {
     const node = scrollerRef.current
-    if (!node) return
-    if (messageJump) return
+    if (!node || messageJump || stopJumpCentering.current) return
     if (keep.current !== null) {
       node.scrollTop = node.scrollHeight - keep.current
+      lastScrollEndRef.current = scrollEnd(node)
+      lastScrollTopRef.current = node.scrollTop
       keep.current = null
-    } else if (follow.current) node.scrollTop = node.scrollHeight
+    } else if (follow.current) pinTail(node)
     if (!follow.current && !userBrokeFollowRef.current && node.scrollHeight - node.scrollTop - node.clientHeight < FOLLOW_PX) {
       follow.current = true
       setFollowing(true)
     }
-  }, [contentRevision, pending, running, question, scrollerRef, messageJump])
+  }, [viewedSessionId, contentRevision, pending, running, question, scrollerRef, messageJump, pinTail])
+
+  useLayoutEffect(() => {
+    const node = scrollerRef.current
+    if (!node || messageJump || typeof ResizeObserver !== 'function') return undefined
+    const column = node.querySelector?.(':scope > .dsb-column')
+    if (!column) return undefined
+    const observer = new ResizeObserver(() => {
+      if (keep.current !== null || stopJumpCentering.current) return
+      const end = scrollEnd(node)
+      if (follow.current) {
+        if (end !== lastScrollEndRef.current) pinTail(node, end)
+      } else if (end === 0) {
+        pinTail(node, end)
+        userBrokeFollowRef.current = false
+        follow.current = true
+        setFollowing(true)
+      }
+    })
+    observer.observe(column)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [messageJump, scrollerRef, pinTail])
 
   const onScroll = () => {
     const node = scrollerRef.current
-    if (!node || messageJump) return
+    if (!node || messageJump || stopJumpCentering.current) return
     const top = node.scrollTop ?? 0
     const delta = top - lastScrollTopRef.current
+    const end = scrollEnd(node)
+    const grew = end > lastScrollEndRef.current
     lastScrollTopRef.current = top
-    const dist = node.scrollHeight - top - node.clientHeight
-    // Once the user intentionally scrolled upward, do NOT snap back on small trackpad
-    // ticks near the bottom (e.g. deltaY -4 -> dist 4); only re-engage follow when
-    // scrolling downward back to the bottom (dist <= 1).
-    const atBottom = userBrokeFollowRef.current
+    lastScrollEndRef.current = end
+    const dist = end - top
+    // A queued scroll event can run before ResizeObserver exposes the new tail.
+    if (follow.current && keep.current === null && grew && delta >= 0 && dist > 1) {
+      pinTail(node, end)
+      return
+    }
+    // With a scroll range, a reader who scrolled away must travel back down to rejoin the tail.
+    const atBottom = (end === 0 && keep.current === null) || (userBrokeFollowRef.current
       ? (dist <= 1 && delta > 0)
-      : dist < FOLLOW_PX
+      : dist < FOLLOW_PX)
     if (atBottom) {
       smoothScrollRef.current = null
       userBrokeFollowRef.current = false
@@ -602,12 +668,14 @@ export const Transcript = memo(function Transcript({
     setFollowing(true)
     const node = scrollerRef.current
     if (!node) return
+    const end = scrollEnd(node)
+    lastScrollEndRef.current = end
     if (typeof node.scrollTo === 'function' && !reducedMotion()) {
       smoothScrollRef.current = { lastTop: node.scrollTop, until: Date.now() + 1500 }
-      node.scrollTo({ top: node.scrollHeight, behavior: 'smooth' })
+      node.scrollTo({ top: end, behavior: 'smooth' })
     } else {
       smoothScrollRef.current = null
-      node.scrollTop = node.scrollHeight
+      pinTail(node, end)
     }
   }
 
@@ -737,9 +805,11 @@ export const Transcript = memo(function Transcript({
     () => (Array.isArray(roster?.bots) ? mentionableBots(roster, activeSessionId) : []),
     [roster, activeSessionId],
   )
-  const renderRoomUserText = useCallback(({ text, fullText, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
+  const renderRoomUserText = useCallback(({ text, fullText, time, mentionRefs, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
     text,
     fullText,
+    time,
+    mentionRefs,
     bots: roomMentionBots,
     revealedSecrets,
     onToggleSecret,

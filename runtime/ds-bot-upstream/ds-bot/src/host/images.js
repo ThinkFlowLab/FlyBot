@@ -4,6 +4,7 @@
 // prompt cache still hits.
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { carryPrefixReusableCompaction } from './cache-prefix.js'
 import { OCR_CACHE_MAX, OCR_PROMPT, OCR_RETRY_MS, OCR_TIMEOUT_MS } from './constants.js'
 import { replaceFile } from './files.js'
 import { assembleLlmStream } from './models.js'
@@ -287,10 +288,10 @@ export function install(rt) {
       // file blocks are already followed by their hints and its converted
       // images are text, so this listener lets that request through untouched.
       if (rt.roomOf(options.sessionId) !== undefined || await readsImages(options.provider, options.model) || !hinted.some(liveImages)) {
-        yield* hinted === incoming ? next() : ctx.llm.stream({ ...options, messages: hinted })
+        yield* hinted === incoming ? next() : ctx.llm.stream(carryPrefixReusableCompaction(options, { ...options, messages: hinted }))
         return
       }
-      yield* ctx.llm.stream({ ...options, messages: await withImagesAsText(hinted, options.sessionId) })
+      yield* ctx.llm.stream(carryPrefixReusableCompaction(options, { ...options, messages: await withImagesAsText(hinted, options.sessionId) }))
     })()
   })
 
@@ -303,6 +304,11 @@ export function install(rt) {
     if (agent?.session) checkedSessions.delete(agent.session)
     const id = agent?.session?.id ?? agent?.id
     if (typeof id === 'string') sessionsWithImages.delete(id)
+  })
+  rt.onSessionReleased?.((id, { agent } = {}) => {
+    const session = agent?.session ?? ctx.get?.('sessions')?.get?.(id)
+    if (session) checkedSessions.delete(session)
+    sessionsWithImages.delete(id)
   })
 
   ctx.on('agent/status', ({ agent, status }) => {

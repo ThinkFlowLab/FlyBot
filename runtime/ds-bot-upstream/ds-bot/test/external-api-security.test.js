@@ -104,6 +104,28 @@ test('failed HTTP authentication returns Retry-After after ten attempts', async 
   assert.ok(Number(response.headers['retry-after']) > 0)
 })
 
+test('warm-cache parallel valid HTTP requests from loopback never trigger auth 429', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-api-burst-'))
+  const { ctx, rt } = startHost(home)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await rt.apiEndpoint('api-token-create', {
+    name: 'Burst', scopes: ['read'], targetScope: 'all_public', rateLimitPerMin: 200,
+  })
+  const headers = { Authorization: `Bearer ${token}` }
+  // Cold-cache burst: 16 concurrent valid requests immediately after token creation (no warm-up).
+  const coldResults = await Promise.all(
+    Array.from({ length: 16 }, () => fetch(`${view.baseUrl}/v1/health`, { headers }).then(r => r.status)),
+  )
+  assert.deepEqual(coldResults, Array(16).fill(200), `expected all 200 on cold burst, got ${coldResults.join(',')}`)
+  // Warm-cache burst: 16 more concurrent valid requests from 127.0.0.1 (> AUTH_FAILURE_LIMIT = 10).
+  const results = await Promise.all(
+    Array.from({ length: 16 }, () => fetch(`${view.baseUrl}/v1/health`, { headers }).then(r => r.status)),
+  )
+  assert.deepEqual(results, Array(16).fill(200), `expected all 200 on warm burst, got ${results.join(',')}`)
+})
+
 test('default off, auth rejections, query token rejection, DNS rebinding, and rate limits', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-apisec-'))
   const { ctx, rt } = startHost(home, {
@@ -164,7 +186,10 @@ test('default off, auth rejections, query token rejection, DNS rebinding, and ra
   assert.equal(limited.status, 429)
   assert.ok(Number(limited.headers.get('retry-after')) >= 1)
 
-  // Audit log stores metadata only — never token secret, request body, or reply text
+  // Audit log stores metadata only — never token secret, request body, or reply text.
+  // Audit writes are async; draining the queue through a readAudit round-trip first
+  // guarantees every preceding line is on disk before we read the file.
+  await rt.apiEndpoint('api-audit', {})
   const auditRaw = readFileSync(join(home, 'api-audit.jsonl'), 'utf8')
   assert.ok(auditRaw.includes(meta.keyId))
   assert.equal(auditRaw.includes(token), false)
@@ -180,6 +205,83 @@ test('default off, auth rejections, query token rejection, DNS rebinding, and ra
   assert.equal((await fetch(`${view.baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${token}` } })).status, 403)
   await rt.apiEndpoint('api-token-revoke', { keyId: meta.keyId })
   assert.equal((await fetch(`${view.baseUrl}/v1/health`, { headers: { Authorization: `Bearer ${token}` } })).status, 401)
+})
+
+test('only an explicitly authorized API manager can edit a private Bot', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-apipriv-'))
+  const { ctx, rt } = startHost(home, {
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', createdAt: 1 },
+      bp: { id: 'bp', name: 'Vault', private: true, workDir: join(home, 'vault'), createdAt: 2 },
+    },
+    rooms: {}, exchanges: [], exchangeTurns: {}, revision: 1,
+  })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token: publicToken } = await rt.apiEndpoint('api-token-create', {
+    name: 'Public manager', scopes: ['team:manage'], confirmHighRisk: true, targetScope: 'all_public',
+  })
+  const { token: privateToken } = await rt.apiEndpoint('api-token-create', {
+    name: 'Private manager', scopes: ['team:manage'], confirmHighRisk: true,
+    targetScope: 'selected', privateBotIds: ['bp'], confirmPrivate: true,
+  })
+  const patchRole = (token, role) => fetch(`${view.baseUrl}/v1/bots/bp`, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role }),
+  })
+  assert.equal((await patchRole(publicToken, 'Denied')).status, 404)
+  assert.equal((await patchRole(privateToken, 'Archivist')).status, 200)
+  assert.equal(rt.botOf('bp').role, 'Archivist')
+  assert.equal(rt.botOf('bp').private, true)
+})
+
+test('a public API manager cannot finish editing a Bot that becomes private', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-apipriv-'))
+  const { ctx, rt } = startHost(home, {
+    version: 1,
+    mainBotIds: ['b1'],
+    bots: {
+      b1: { id: 'b1', name: 'Chief', createdAt: 1 },
+      bp: { id: 'bp', name: 'Vault', instructions: 'Original', workDir: join(home, 'vault'), createdAt: 2 },
+    },
+    rooms: {}, exchanges: [], exchangeTurns: {}, revision: 1,
+  })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const view = await rt.apiEndpoint('api-set', { enabled: true, port: 0 })
+  const { token } = await rt.apiEndpoint('api-token-create', {
+    name: 'Public manager', scopes: ['team:manage'], confirmHighRisk: true, targetScope: 'all_public',
+  })
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  ctx.sessionTitle = {
+    async rename(session, title) {
+      if (title !== 'Renamed') return
+      started.resolve(session.id)
+      await resume.promise
+    },
+  }
+  const edit = (patch) => fetch(`${view.baseUrl}/v1/bots/bp`, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  })
+  const updating = edit({ name: 'Renamed', instructions: 'Overwritten' })
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), 'bp')
+    await rt.updateBot('bp', { private: true })
+    assert.equal((await edit({ instructions: 'Denied' })).status, 404)
+  } finally {
+    resume.resolve()
+  }
+  assert.equal((await updating).status, 404)
+  assert.equal(rt.botOf('bp').name, 'Vault')
+  assert.equal(rt.botOf('bp').instructions, 'Original')
+  assert.equal(rt.botOf('bp').private, true)
 })
 
 test('private Bot hard isolation, dynamic privacy flip revocation, and privacy.js protection of api-tokens.json', async (t) => {

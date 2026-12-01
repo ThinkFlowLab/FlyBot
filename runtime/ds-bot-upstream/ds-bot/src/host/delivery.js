@@ -18,7 +18,13 @@ export function install(rt) {
       throw Object.assign(new Error('Plugin context is inactive'), { code: 'plugin/disposed' })
     }
     const resolved = await ctx.sessionController.resolveAgent(sessionId)
-    if ('error' in resolved) throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
+    if ('error' in resolved) {
+      if (rt.isCorruptSessionError?.(resolved.error)) {
+        throw await rt.decorateCorruptSessionError(sessionId, resolved.error)
+      }
+      throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
+    }
+    rt.clearCorruptSession?.(sessionId)
     rt.hideBotUnusedTools?.(resolved.agent)
     return resolved.agent
   }
@@ -205,6 +211,53 @@ export function install(rt) {
 
   const wasReplyDelivered = (fromId, toId, replyTo) => deliveredReplyOf(fromId, toId, replyTo) !== undefined
 
+  // A reply that was WRITTEN but never confirmed delivered. Restart recovery must treat
+  // its delegation as real work in flight: the bytes exist in the ledger and only the
+  // delivery mark is missing, so the reply still goes out through the late-answer path.
+  // `state.exchanges` entries count as delivered the moment they migrate or land there.
+  function undeliveredReplyOf(fromId, toId, replyTo) {
+    if (typeof fromId !== 'string' || fromId === '' || typeof replyTo !== 'string' || replyTo === '') return undefined
+    const undeliveredIn = (a, b) => {
+      const { written, shown } = pairRecords(a, b)
+      for (const record of written.values()) {
+        if (record.from !== a || record.role !== 'reply' || record.replyTo !== replyTo) continue
+        if (shown.has(record.id)) continue
+        return record
+      }
+      return undefined
+    }
+    if (typeof toId === 'string' && toId !== '' && rt.botOf(fromId) !== undefined && rt.botOf(toId) !== undefined) {
+      return undeliveredIn(fromId, toId)
+    }
+    if (rt.botOf(fromId) !== undefined) {
+      for (const otherId of Object.keys(state.bots ?? {})) {
+        if (otherId === fromId) continue
+        const found = undeliveredIn(fromId, otherId)
+        if (found !== undefined) return found
+      }
+    }
+    return undefined
+  }
+
+  // Confirms an already-written ledger reply as delivered WITHOUT re-sending it: restart
+  // recovery replays an undelivered reply by settling the delegation through coordDb
+  // (atomic, wakes the caller's inbox), so the ledger only needs its `delivered` mark for
+  // bookkeeping consistency — otherwise every later boot would replay the same reply again
+  // and `deliveredReplyOf`/`undeliveredReplyOf` would disagree with reality forever.
+  async function markReplyDelivered(fromId, toId, replyTo, { sessionId } = {}) {
+    const record = undeliveredReplyOf(fromId, toId, replyTo)
+    if (record === undefined) return false
+    const book = pairBook(record.from, record.to)
+    rt.ledger.append(book, {
+      event: 'delivered',
+      id: record.id,
+      sessionId: sessionId ?? record.sessionId,
+      time: Date.now(),
+    })
+    await rt.ledger.written(book).catch(() => {})
+    return true
+  }
+
   function deliveredFailuresOf(fromId, toId, requestId, targetSessionId, parentWork) {
     if (typeof fromId !== 'string' || typeof toId !== 'string' || typeof requestId !== 'string' || requestId === '') return []
     if (rt.botOf(fromId) === undefined || rt.botOf(toId) === undefined) return []
@@ -272,6 +325,7 @@ export function install(rt) {
     coordWorkId,
     coordThroughSeq,
     coordExactSeq,
+    shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
@@ -382,6 +436,7 @@ export function install(rt) {
       } else {
         await rt.ensureCapabilities?.(targetSessionId)
         const agent = await resolveAgent(targetSessionId)
+        if (shouldEnqueue?.() === false) return exchangeId
         if (steer) agent.steer(message, { idempotencyKey: idemKey })
         else agent.followup(message, { idempotencyKey: idemKey })
         enqueued = true
@@ -494,6 +549,8 @@ export function install(rt) {
     exchangeOf,
     exchangeById,
     deliveredReplyOf,
+    undeliveredReplyOf,
+    markReplyDelivered,
     wasReplyDelivered,
     deliveredFailuresOf,
     wasFailureRequestDelivered,

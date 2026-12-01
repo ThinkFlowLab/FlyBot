@@ -67,6 +67,33 @@ async function events(response) {
   })
 }
 
+test('session pages and follow frames carry the stored IDs for only their events', async (t) => {
+  const user = { type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '@Chief' }] } }
+  const assistant = { type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text: '@Chief' }] } } }
+  const record = event => ({ type: 'event', event })
+  const page = { cursor: 1, records: [record(user)] }
+  const opening = { type: 'snapshot', ...page }
+  const { ctx, call, open, stop } = start({
+    page: async () => page,
+    follow: (request, signal) => frames([opening, record(assistant)], signal),
+  })
+  t.after(stop)
+  ctx.workspaceRegistry = { get: () => undefined }
+  await call('state', {})
+  for (const event of [user, assistant]) {
+    for (const listener of ctx.listeners.get('session/event')) {
+      if (listener.length >= 2) listener({ id: 'm1' }, event)
+    }
+  }
+  const refs = [{ start: 0, end: 6, botId: 'm1' }]
+  const earlier = (await call('session-page', { sessionId: 'm1', beforeSeq: 2 })).value
+  assert.deepEqual(earlier.records[0].event.botMentions.lines, refs)
+  const [snapshot, live] = await events(await open('id=m1'))
+  assert.deepEqual(snapshot.data.records[0].event.botMentions.lines, refs)
+  assert.deepEqual(live.data.event.botMentions.assistant, [refs])
+  assert.equal(user.botMentions, undefined)
+})
+
 test('the recorded follow keeps DSH\'s promise: one opening, then every event in order, the reply alongside', () => {
   const [opening, ...rest] = LIVE
   assert.equal(opening.type, 'snapshot')

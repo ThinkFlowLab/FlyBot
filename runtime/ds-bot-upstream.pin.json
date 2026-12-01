@@ -2,16 +2,16 @@
   "repo": "Fei2411/DS-Bot",
   "url": "https://github.com/Fei2411/DS-Bot",
   "license": "Apache-2.0",
-  "tag": "v0.4.3",
-  "commit": "5a9dc8d3dc9e2dc22679a97e7028476ace62640c",
-  "committed": "2026-11-29T22:37:49+00:00",
-  "version": "0.4.3",
+  "tag": "v0.4.5",
+  "commit": "eafb1caa20a3861c831c54733ba784d9d2138def",
+  "committed": "2026-12-01T09:16:19-08:00",
+  "version": "0.4.5",
   "dsh": "0.2.2-rc.5",
   "note": "runtime/ds-bot-upstream/<path> is byte-identical to upstream <commit>:<path> (git object ids below). Never edit it; FlyBot changes live outside it (see runtime/ds-bot-upstream/UPSTREAM.md). Update with: node scripts/ds-bot-upstream.mjs sync <tag>",
   "paths": {
     "ds-bot": {
       "type": "tree",
-      "id": "434a917889081cb83bdde0c18cd54702587fd91e",
+      "id": "42cd6c6c2781a699b6a6f346be36249bbfb8ad6d",
       "mode": "040000"
     },
     "link": {
@@ -21,13 +21,23 @@
     },
     "app/package.json": {
       "type": "blob",
-      "id": "ef99e26354316c6e2e9939e8e9adcc3828f795d9",
+      "id": "da0c24411cf8a79307607caea4142c3723d84c82",
       "mode": "100644"
     },
     "app/ui/src": {
       "type": "tree",
-      "id": "3926d002e4f23c8fb6766688fe27d2368b8ea8e6",
+      "id": "d3c89e341233e9b3bdab22dbfedff4b67caf15e5",
       "mode": "040000"
+    },
+    "mobile/src/team/gated.ts": {
+      "type": "blob",
+      "id": "fc59c4950e64dfa77b182d4409bc2f48ed6074ed",
+      "mode": "100644"
+    },
+    "start.ps1": {
+      "type": "blob",
+      "id": "23580fa2fa4ee66ef9319e46e84fe03c894c9eb2",
+      "mode": "100644"
     },
     "app/src/chatgpt-relay.mjs": {
       "type": "blob",
@@ -37,16 +47,6 @@
     "app/src/locale-match.mjs": {
       "type": "blob",
       "id": "98bfd5a6dd3f6b495f19bfc077d2708fb3bc40d1",
-      "mode": "100644"
-    },
-    "mobile/src/team/gated.ts": {
-      "type": "blob",
-      "id": "fc59c4950e64dfa77b182d4409bc2f48ed6074ed",
-      "mode": "100644"
-    },
-    "start.ps1": {
-      "type": "blob",
-      "id": "8b9fa46128bf866b8b8f7b4812a0ab696e84a8ec",
       "mode": "100644"
     },
     "scripts/check-pure-base-sync.mjs": {
@@ -96,7 +96,7 @@
     },
     "NOTICE": {
       "type": "blob",
-      "id": "1ac054d2a0324b760cddac6d5d91ea6da954d499",
+      "id": "2bcc8a674ca8757a54af2af00349f346369cd7ae",
       "mode": "100644"
     }
   }

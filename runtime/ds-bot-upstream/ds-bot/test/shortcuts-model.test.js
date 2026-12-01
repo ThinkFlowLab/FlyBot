@@ -437,9 +437,11 @@ test('visibleSidebarTargets keeps a Bot in place when its open row has no time y
   }
   roster.byId = Object.fromEntries(roster.bots.map(bot => [bot.id, bot]))
   // Opening a conversation can add its row before any message gives it a time.
-  const targets = visibleSidebarTargets(roster, {
-    'bot-new': { retainedBy: { mainView: 1 } },
-    'bot-old': { updatedAt: 200 },
-  })
-  assert.deepEqual(targets.map(item => item.id), ['bot-main', 'bot-new', 'bot-old'])
+  for (const updatedAt of [undefined, 0, -1, Number.NaN, Infinity]) {
+    const targets = visibleSidebarTargets(roster, {
+      'bot-new': { retainedBy: { mainView: 1 }, updatedAt },
+      'bot-old': { updatedAt: 200 },
+    })
+    assert.deepEqual(targets.map(item => item.id), ['bot-main', 'bot-new', 'bot-old'])
+  }
 })

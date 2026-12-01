@@ -1,5 +1,6 @@
 import { createElement as h, useMemo, useState } from 'react'
 import { t } from './i18n.js'
+import { sliceMentionRefs } from '../shared/mentions.js'
 
 // A message past FOLD_AT shows folded: its first lines, then "Show all". A Bot's reply in
 // its own chat is what the user reads, so it folds only past FOLD_HUGE, where rendering
@@ -79,7 +80,8 @@ export function foldView(text, limit = FOLD_AT, markdown = true) {
     head = cutAt(head, cut > 0 ? cut : PREVIEW_CHARS)
   }
   if (head.trim() === '') head = cutAt(body, PREVIEW_CHARS)
-  if (!markdown) return { head }
+  const start = text.length - body.length
+  if (!markdown) return { head, start }
   let opened = openedFence(head.split('\n'))
   if (opened !== null && head.split('\n').slice(opened.line + 1).join('').trim() === '') {
     // The cut kept only the fence marker (a card opening like ```dsh-ui on
@@ -88,13 +90,14 @@ export function foldView(text, limit = FOLD_AT, markdown = true) {
     head = cutAt(body, PREVIEW_CHARS)
     opened = openedFence(head.split('\n'))
   }
-  if (opened === null) return { head }
+  if (opened === null) return { head, start }
   // A fence the preview cut open loses its language tag: a downstream
   // renderer (dsh-ui cards) would otherwise claim the half message and the
   // expansion remounts its subtree looking like a no-op.
   const lines = head.split('\n')
   lines[opened.line] = opened.marker
   return {
+    start,
     head: `${lines.join('\n')}\n${opened.marker}`,
     // The markdown before the block and the part of the block the preview
     // keeps: the half block is drawn outside the host's Markdown, whose own
@@ -107,19 +110,19 @@ export function foldView(text, limit = FOLD_AT, markdown = true) {
 
 // The line a long message that went as a file starts with (the host's attachLong) is
 // for the model; the chat shows "Show all" instead.
-export const stripLongNote = text => text.replace(/^\[A long message: \d+ characters\.[^\]\n]*\]\n/, '')
+export { stripLongNote } from '../shared/assistant-text.js'
 
 // `shown`: the text to show now; `control`: what goes under it (null for a short text).
 // `whole`, when `text` is only the start of the message: its `length`, and `load()`,
 // which reads it whole ({ text, whole }). `live`: still streaming, never folded.
 // `markdown`: false for plain text.
-export function useFold(text, { limit = FOLD_AT, whole, live = false, markdown = true } = {}) {
+export function useFold(text, { limit = FOLD_AT, whole, live = false, markdown = true, mentionRefs } = {}) {
   const [open, setOpen] = useState(false)
   const [read, setRead] = useState()
   const cut = whole !== undefined && whole.length > text.length
   // A message kept only in part folds whatever the length of its start.
   const view = useMemo(() => (live ? null : foldView(text, cut ? ALWAYS : limit, markdown)), [text, live, limit, markdown, cut])
-  if (view === null) return { shown: text, control: null }
+  if (view === null) return { shown: text, control: null, shownMentionRefs: mentionRefs }
   // Expansion and copying share the same full text, including attachment posts.
   const readWhole = async () => {
     if (typeof read?.text === 'string') return read
@@ -141,7 +144,11 @@ export function useFold(text, { limit = FOLD_AT, whole, live = false, markdown =
       setOpen(true)
       if (cut) await readWhole()
     }
-    return { shown, folded: true, code, codeHead: view.codeHead, control: h('span', { className: 'bt-fold' }, h('button', { type: 'button', className: 'bt-more', onClick: show }, t('Show all · {count} characters', { count }))) }
+    return {
+      shown, folded: true, code, codeHead: view.codeHead,
+      shownMentionRefs: sliceMentionRefs(mentionRefs, view.start, view.start + shown.length),
+      control: h('span', { className: 'bt-fold' }, h('button', { type: 'button', className: 'bt-more', onClick: show }, t('Show all · {count} characters', { count }))),
+    }
   }
   const loaded = typeof read?.text === 'string' ? read : undefined
   const note = !cut || read === undefined || read === 'loading' || loaded?.whole ? null
@@ -149,6 +156,7 @@ export function useFold(text, { limit = FOLD_AT, whole, live = false, markdown =
       : t('Only the start of this message is kept here')
   return {
     shown: loaded?.text ?? text,
+    shownMentionRefs: loaded === undefined ? mentionRefs : whole?.mentionRefs ?? mentionRefs,
     control: h('span', { className: 'bt-fold' },
       note ? h('span', { className: 'bt-fold-note' }, note) : null,
       h('button', { type: 'button', className: 'bt-more', onClick: () => setOpen(false) }, t('Show less'))),
