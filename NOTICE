@@ -19,7 +19,9 @@ entirely original to OpenTeamily.
 
 The FlyBot runtime image recipe (runtime/flybot-image/Dockerfile) additionally
 installs packages that are not all vendored in this repository, including
-@deepseek-ai/dsh@0.2.2-rc.1 and its production direct dependencies. One of
+@deepseek-ai/dsh and its production direct dependencies. The recipe builds the
+dsh version named in runtime/ds-bot-upstream.pin.json, which as of this notice
+is @deepseek-ai/dsh@0.2.2-rc.5. One of
 those dependencies, @deepseek-ai/dsh-skill-office, depends on
 @deepseek-ai/libreoffice-kit (MPL-2.0). Corresponding source and notices
 for kit 0.1.5, and for the Linux wasm engine package that a default image
@@ -63,6 +65,7 @@ not a legal opinion and this repository still does not offer a public
 redistributable runtime image.
 
 The vendored DS-Bot NOTICE was reviewed in
-docs/reuse-audit/DS-BOT-NOTICE-REVIEW.md. @deepseek-ai/dsh@0.2.2-rc.1 npm
-tarball correspondence with the git tag's compiled JavaScript remains
-explicitly unverified.
+docs/reuse-audit/DS-BOT-NOTICE-REVIEW.md. That review covered the
+@deepseek-ai/dsh@0.2.2-rc.1 npm tarball; the image now builds the pinned
+0.2.2-rc.5, whose npm tarball correspondence with the git tag's compiled
+JavaScript remains explicitly unverified.

@@ -169,6 +169,11 @@ def check_shipped() -> int:
                 npm.get("version"),
                 "records the shipped version as unaudited",
             )
+        if pin_dsh and f"@deepseek-ai/dsh@{pin_dsh}" not in notice:
+            print(f"FAIL: root NOTICE does not name the shipped DSH version @deepseek-ai/dsh@{pin_dsh}")
+            errors += 1
+        elif pin_dsh:
+            print(f"OK root NOTICE names the shipped DSH version @deepseek-ai/dsh@{pin_dsh}")
     if kit.get("license") != LIBREOFFICE_LICENSE or "blocker" not in (kit.get("redistribution") or ""):
         print("FAIL: libreoffice-kit MPL clearance blocker not recorded")
         errors += 1
