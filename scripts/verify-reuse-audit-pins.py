@@ -123,9 +123,10 @@ def check_shipped() -> int:
             errors += 1
         else:
             print(f"OK on-disk {rel}")
-    npm = ((shipped.get("dsh_0_2_2_rc_1") or {}).get("npm") or {})
-    git = ((shipped.get("dsh_0_2_2_rc_1") or {}).get("git") or {})
-    kit = ((shipped.get("dsh_0_2_2_rc_1") or {}).get("libreoffice_kit") or {})
+    record = shipped.get("dsh_0_2_2_rc_1") or {}
+    npm = record.get("npm") or {}
+    git = record.get("git") or {}
+    kit = record.get("libreoffice_kit") or {}
     if npm.get("integrity") != DSH_INTEGRITY:
         print("FAIL: DSH 0.2.2-rc.1 integrity pin drifted")
         errors += 1
@@ -136,6 +137,38 @@ def check_shipped() -> int:
         errors += 1
     else:
         print("OK DSH git tag", DSH_TAG_COMMIT, "correspondence still unverified")
+    pin_path = ROOT / "runtime" / "ds-bot-upstream.pin.json"
+    if not pin_path.is_file():
+        print("FAIL: missing runtime/ds-bot-upstream.pin.json")
+        errors += 1
+    else:
+        pin_dsh = (json.loads(pin_path.read_text()).get("dsh") or "")
+        recipe_dsh = ((shipped.get("image_recipe") or {}).get("dsh") or "")
+        snapshot_dsh = ((shipped.get("image_recipe") or {}).get("dsh_audit_snapshot") or "")
+        status = record.get("audit_status") or {}
+        if not pin_dsh:
+            print("FAIL: upstream pin records no dsh version")
+            errors += 1
+        elif recipe_dsh != pin_dsh:
+            print(f"FAIL: image_recipe.dsh {recipe_dsh!r} != pin dsh {pin_dsh!r}")
+            errors += 1
+        elif status.get("audited_version") != npm.get("version") or snapshot_dsh != npm.get("version"):
+            print("FAIL: DSH audit snapshot must name the audited npm version", npm.get("version"))
+            errors += 1
+        elif status.get("shipped_version") != pin_dsh:
+            print(f"FAIL: DSH audit snapshot shipped_version {status.get('shipped_version')!r} != pin dsh {pin_dsh!r}")
+            errors += 1
+        elif status.get("shipped_version_audited") is not False:
+            print("FAIL: DSH audit snapshot must not claim the shipped version was audited")
+            errors += 1
+        else:
+            print(
+                "OK image recipe DSH",
+                recipe_dsh,
+                "matches the pin; audited snapshot",
+                npm.get("version"),
+                "records the shipped version as unaudited",
+            )
     if kit.get("license") != LIBREOFFICE_LICENSE or "blocker" not in (kit.get("redistribution") or ""):
         print("FAIL: libreoffice-kit MPL clearance blocker not recorded")
         errors += 1

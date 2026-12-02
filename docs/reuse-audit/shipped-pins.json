@@ -984,7 +984,27 @@
         "gitHead": null,
         "integrity": "sha512-BCxXCMZDs/VLLh64SwKNw/me7Qx1I7Be4qxWwYVRRm8tJoOB8fL7qg6CmXhSXeUqsKt72t8RaKCX4EN+5nocVg=="
       }
-    ]
+    ],
+    "audit_status": {
+      "audited_version": "0.2.2-rc.1",
+      "shipped_version": "0.2.2-rc.5",
+      "shipped_version_audited": false,
+      "shipped_source": "runtime/ds-bot-upstream.pin.json dsh is passed as the DSH_VERSION build-arg by .github/workflows/flybot-runtime-image.yml and installed at runtime/flybot-image/Dockerfile:41",
+      "audited_npm": {
+        "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.2.2-rc.1.tgz",
+        "file_count": 20,
+        "unpacked_size_bytes": 76416
+      },
+      "shipped_npm": {
+        "tarball": "https://registry.npmjs.org/@deepseek-ai/dsh/-/dsh-0.2.2-rc.5.tgz",
+        "integrity": "sha512-cNbp12tLYLUTXaVli7zwwMjzmmEVCD1PRldg4oKtXM4+lFYckcaliMS2PU/FoThB4iAN/fKOSID0nrtRZU4Gjw==",
+        "shasum": "b540ae0577939a34c43fdc6bf44f034b2de040e5",
+        "file_count": 536,
+        "unpacked_size_bytes": 6230712,
+        "registry_read_date_asia_shanghai": "2026-12-01"
+      },
+      "blocker": "The image installs DSH 0.2.2-rc.5; the file and dependency audit in this record covers 0.2.2-rc.1 (20 files, 76416 bytes unpacked) and 0.2.2-rc.5 (536 files, 6230712 bytes unpacked) was not read file by file. Do not treat this inventory as an audit of what ships, and do not publish a redistributable image."
+    }
   },
   "vendored_npm_lockfiles": {
     "runtime/ds-bot-upstream/ds-bot/package-lock.json": {
@@ -3139,7 +3159,8 @@
   "image_recipe": {
     "dockerfile": "runtime/flybot-image/Dockerfile",
     "base": "node:24-bookworm-slim",
-    "dsh": "0.2.2-rc.1",
+    "dsh": "0.2.2-rc.5",
+    "dsh_audit_snapshot": "0.2.2-rc.1",
     "runtime_apt": [
       "ca-certificates",
       "git",
@@ -3161,6 +3182,8 @@
     "KaTeX font file attachments were not reviewed file-by-file (KaTeX is listed MIT in DSH notices)",
     "Whether official Claude Code payloads enter the default image was not proven",
     "DS-Bot v0.3.6 NOTICE (sha256 4c7d3e4e..., 15557 bytes) was hashed; it was not a complete legal re-read of every new attribution",
-    "Trademarks and brand assets remain unverified"
+    "Trademarks and brand assets remain unverified",
+    "The shipped DSH 0.2.2-rc.5 npm tarball (536 files, 6230712 bytes unpacked, npm integrity sha512-cNbp12tLYLUTXaVli7zwwMjzmmEVCD1PRldg4oKtXM4+lFYckcaliMS2PU/FoThB4iAN/fKOSID0nrtRZU4Gjw==) was not read file by file; this record's file and dependency audit covers 0.2.2-rc.1 only",
+    "Whether runtime/flybot-image/Dockerfile:102-109 contributes any @deepseek-ai package to the image is unverified: against the vendored tree the same npm command reports 'up to date' and installs none (the five are peerDependencies '*'), so those packages come from the global dsh install and the web profile install"
   ]
 }

@@ -48,6 +48,20 @@ class ShippedLicenseInventoryTests(unittest.TestCase):
         )
         self.assertIsNone(npm["gitHead_in_registry_metadata"])
         self.assertEqual(npm["direct_dependency_count"], 90)
+        record = self.shipped["dsh_0_2_2_rc_1"]
+        recipe = self.shipped["image_recipe"]
+        pin = json.loads((ROOT / "runtime" / "ds-bot-upstream.pin.json").read_text())
+        self.assertEqual(recipe["dsh"], pin["dsh"])
+        self.assertEqual(recipe["dsh_audit_snapshot"], npm["version"])
+        status = record["audit_status"]
+        self.assertEqual(status["audited_version"], npm["version"])
+        self.assertEqual(status["shipped_version"], pin["dsh"])
+        self.assertIs(status["shipped_version_audited"], False)
+        self.assertEqual(
+            status["shipped_npm"]["integrity"],
+            "sha512-cNbp12tLYLUTXaVli7zwwMjzmmEVCD1PRldg4oKtXM4+lFYckcaliMS2PU/FoThB4iAN/fKOSID0nrtRZU4Gjw==",
+        )
+        self.assertIn("0.2.2-rc.5", status["blocker"])
         git = self.shipped["dsh_0_2_2_rc_1"]["git"]
         self.assertEqual(git["commit"], "66491b05e3f05ad35bcdd4f6cd7ed26041d9e3db")
         self.assertTrue(git["npm_tarball_correspondence"].startswith("unverified"))
