@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { Platform } from "../src/platform.js";
 import { buildServer } from "../src/server.js";
@@ -133,4 +136,16 @@ test("a configured proxy cidr is believed, and only it", async (t) => {
   assert.equal(await addressOfCreate(s.app, A, "646464", { remoteAddress: "10.1.2.3", xff: "198.51.100.7" }), "198.51.100.7");
   const B = await ownerWithBot(s.app, "sven");
   assert.equal(await addressOfCreate(s.app, B, "656565", { remoteAddress: "203.0.113.9", xff: "198.51.100.8" }), "203.0.113.9");
+});
+
+test("the isolated Bot Social overlay's TRUST_PROXY default is one the service accepts", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const overlay = readFileSync(resolve(here, "../../../deploy/isolated/bot-social.compose.yml"), "utf8");
+  const line = overlay.split("\n").find((text) => text.includes("TRUST_PROXY:"));
+  assert.ok(line, "the overlay sets TRUST_PROXY");
+  const match = /TRUST_PROXY:.*:-([^}]*)\}/.exec(line);
+  assert.ok(match, "the overlay gives TRUST_PROXY a default");
+  const parsed = loadTrustProxy(match[1]);
+  assert.equal(parsed.kind, "cidrs");
+  assert.ok(parsed.peers.length > 0);
 });
