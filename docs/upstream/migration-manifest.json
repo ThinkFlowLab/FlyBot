@@ -1737,7 +1737,7 @@
         "scripts/install.sh",
         "scripts/mcp-smoke.ts"
       ],
-      "file_count": 436
+      "file_count": 435
     }
   },
   "not_imported": {
@@ -2267,6 +2267,16 @@
       "new_sha256": "38ba94d50b44b4a4bf1fbc59e6f4fd95b56137d1488dd62c2c1bee55efc8941c",
       "bytes": 3982,
       "reason": "Derived the rate-limit notice lower bound from the burst's own duration so the tests stop failing when the suite loads the machine; the rendered sentence and product code are untouched.",
+      "license_notice": "Apache-2.0 (FlyBot) or MIT (Bot Social) file modified in this snapshot; see ORIGIN.md."
+    },
+    "services/bot-social/services/bot-social/test/trust_proxy.test.ts": {
+      "destination": "services/bot-social",
+      "path": "test/trust_proxy.test.ts",
+      "original_sha256": "b578fa4f1f1e3bc7d7d295b0e638b64d79e0bc22912571a150d22803293539c4",
+      "original_git_blob_sha": "eb45874953fd4ffd3eddbdab7bd5ebcfdc5e265c",
+      "new_sha256": "b642429ce93673b08e3fdea3702b345f1f899a875cc65bbc35f0cdfee74db2a0",
+      "bytes": 6992,
+      "reason": "Added a test that reads the isolated overlay's TRUST_PROXY default and asserts loadTrustProxy accepts it; the snapshot checked the YAML and the parser separately, so the two were never joined.",
       "license_notice": "Apache-2.0 (FlyBot) or MIT (Bot Social) file modified in this snapshot; see ORIGIN.md."
     }
   },

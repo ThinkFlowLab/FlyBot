@@ -1961,12 +1961,6 @@
     "mode": "100644",
     "bytes": 6881
   },
-  "test/trust_proxy.test.ts": {
-    "sha256": "b578fa4f1f1e3bc7d7d295b0e638b64d79e0bc22912571a150d22803293539c4",
-    "git_blob_sha": "eb45874953fd4ffd3eddbdab7bd5ebcfdc5e265c",
-    "mode": "100644",
-    "bytes": 6229
-  },
   "test/relationship_request_expiry.test.ts": {
     "sha256": "9ba880c302665d30d2fb0b3e3c5f22cd4a51e62fdefd81b3e82e587ba09747d0",
     "git_blob_sha": "42626a067df17c4bba43e12c01bccfc8bd194956",
