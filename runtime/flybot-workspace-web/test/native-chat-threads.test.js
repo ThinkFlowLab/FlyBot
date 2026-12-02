@@ -201,6 +201,19 @@ function bridgedTurn({sendAcknowledgment, sessionController, ...options} = {}) {
   return {rt, bot, ctx, events, session, sessionEvent, echo, reply}
 }
 
+test('empty private turns report native model limits without exposing provider messages', async () => {
+  for (const [reason, code] of [
+    [{kind:'error',error:{code:'RATE_LIMIT',message:'private provider details'}},'agents/model-rate-limited'],
+    [{kind:'max-tokens'},'agents/model-output-limit'],
+    [{kind:'error',error:{code:'UNKNOWN',message:'private provider details'}},'agents/empty-reply'],
+  ]) {
+    const {echo,reply,sessionEvent} = bridgedTurn({interactive:true})
+    echo()
+    sessionEvent('turn/end',{turn:1,reason})
+    await assert.rejects(reply, error => error.code === code && !error.message.includes('private provider details'))
+  }
+})
+
 test('a replacement steers the live native Session before its previous turn ends', {timeout:2000}, async () => {
   for (const cut of [true,false]) {
     const controller = new AbortController()
