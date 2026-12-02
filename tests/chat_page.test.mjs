@@ -1545,7 +1545,7 @@ test('a durable failed reply can be retried in place after reload and a lost ret
   const key = 'msg-retryable-text';
   const id = 'd'.repeat(32);
   const user = {id: 'original-question', role: 'user', client_key: key, body: '为什么需要复核？'};
-  const failed = {id, role: 'assistant', client_key: key, status: 'failed', attempt: 1, can_retry: true};
+  const failed = {id, role: 'assistant', client_key: key, status: 'failed', error_code: 'model-rate-limited', attempt: 1, can_retry: true};
   const running = {...failed, status: 'running', attempt: 2, can_retry: false};
   const succeeded = {...running, status: 'succeeded', body: '复核可以发现遗漏。'};
   let started = false, finished = false;
@@ -1569,6 +1569,7 @@ test('a durable failed reply can be retried in place after reload and a lost ret
     const list = el('message-list');
     const retry = descendants(list.children.at(-1)).find(node => node.dataset.privateReplyRetry);
     assert.equal(retry.textContent, '重试回复');
+    assert.ok(descendants(list.children.at(-1)).some(node => node.textContent === '模型服务限流，请稍后重试。'));
     el('chat-body').value = '保留输入框';
     await Promise.all([fire(retry, 'click'), fire(retry, 'click')]);
     assert.equal(mutations.length, 1);

@@ -3445,6 +3445,12 @@ export function mount(document, {fetcher = globalThis.fetch.bind(globalThis)} = 
       configure.href = '/settings#model-api';
       configure.textContent = uiLabel('查看模型设置', 'View model settings');
       body.append(configure);
+    } else if (failed && item.error_code === 'model-rate-limited') {
+      body.textContent = item.can_retry === true
+        ? uiLabel('模型服务限流，请稍后重试。', 'The model service is rate limited. Try again later.')
+        : uiLabel('模型服务限流。', 'The model service is rate limited.');
+    } else if (failed && item.error_code === 'model-output-limit') {
+      body.textContent = uiLabel('模型达到输出上限，未能生成回复。', 'The model reached its output limit before producing a reply.');
     } else if (failed && ['reply-blocked','reply-interrupted'].includes(item.error_code)) {
       body.textContent = uiLabel('这条回复已中断，执行结果未确认。', 'The reply was interrupted. Its outcome is unconfirmed.');
     } else if (item.role === 'assistant' && item.status === 'failed' && item.error_code !== 'session/attachment-invalid') {

@@ -351,7 +351,11 @@ export function runTurn(rt, ctx, botId, text, requestId, timeoutMs = 170000, fil
       if ((managedGroup || admissionOnly) && disposed) { finish(emptyReply()); return }
       const reply = parts.join('\n\n').trim()
       if (reply) finish(null, {text:reply, sessionId:session.id, turnId:event.data?.turnId ?? event.turnId ?? null})
-      else if (event.data?.error || (managedGroup && reason && reason.kind !== 'completed')) finish(new Error('DS-Bot turn failed'))
+      else if (admissionOnly && reason?.kind === 'error' && reason.error?.code === 'RATE_LIMIT') {
+        finish(Object.assign(new Error('Model service rate limit reached'), {code:'agents/model-rate-limited'}))
+      } else if (admissionOnly && reason?.kind === 'max-tokens') {
+        finish(Object.assign(new Error('Model reached its output limit before writing a reply'), {code:'agents/model-output-limit'}))
+      } else if (event.data?.error || (managedGroup && reason && reason.kind !== 'completed')) finish(new Error('DS-Bot turn failed'))
       else finish(emptyReply())
     }
     function recoverPrivateTurn(sessionId) {
