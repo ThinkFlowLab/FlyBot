@@ -11,7 +11,7 @@ export const DEFAULT_FILES = [
   '/data/secrets/model-api.json',
 ]
 export const ENV_FILE = 'FLYBOT_WORKSPACE_MODEL_API_FILE'
-const ALLOWED_PREFIXES = ['/run/secrets/', '/data/secrets/']
+export const ALLOWED_PREFIXES = ['/run/secrets/', '/data/secrets/']
 const MAX_BYTES = 16 * 1024
 const PROVIDER = /^[a-z0-9][a-z0-9-]{0,63}$/
 const MODEL = /^[A-Za-z0-9._:/-]{1,128}$/
@@ -123,10 +123,10 @@ export function readModelApiFile(path) {
   return contentsToModelApi(readFileSync(assertAllowedPath(path), 'utf8'))
 }
 
-export function resolveModelApiPath(env = process.env) {
+export function resolveModelApiPath(env = process.env, defaults = DEFAULT_FILES) {
   const configured = env[ENV_FILE]
   if (configured && configured.trim() !== '') return configured.trim()
-  for (const candidate of DEFAULT_FILES) {
+  for (const candidate of defaults) {
     try {
       statSync(candidate)
       return candidate
@@ -135,8 +135,8 @@ export function resolveModelApiPath(env = process.env) {
   return undefined
 }
 
-export function loadModelApi(env = process.env) {
-  const path = resolveModelApiPath(env)
+export function loadModelApi(env = process.env, defaults = DEFAULT_FILES) {
+  const path = resolveModelApiPath(env, defaults)
   if (path === undefined) return undefined
   return readModelApiFile(path)
 }

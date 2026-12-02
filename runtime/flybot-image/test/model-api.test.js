@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, chmodSync, rmSync }
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
-import { applyModelApi, contentsToModelApi, keyRefFor, loadModelApi, parseModelApi, readModelApiFile, redact, resolveModelApiPath, ModelApiError } from '../model-api.js'
+import { ALLOWED_PREFIXES, applyModelApi, contentsToModelApi, DEFAULT_FILES, keyRefFor, loadModelApi, parseModelApi, readModelApiFile, redact, resolveModelApiPath, ModelApiError } from '../model-api.js'
 
 const sample = {
   provider: 'deepseek',
@@ -77,8 +77,15 @@ test('reads only allowlisted secret paths and skips a missing file', () => {
   const sneaky = join(secrets, 'link.json')
   symlinkSync(outside, sneaky)
   assert.throws(() => readModelApiFile(sneaky), ModelApiError)
-  assert.equal(resolveModelApiPath({}), undefined)
-  assert.equal(loadModelApi({}), undefined)
+  // The default file list is host state, not recipe state: a provisioned host
+  // really does have /run/secrets/flybot-workspace-model-api.json. Pass an
+  // explicit empty list so this test stays hermetic, then check the defaults
+  // themselves are allowlisted.
+  assert.equal(resolveModelApiPath({}, []), undefined)
+  assert.equal(loadModelApi({}, []), undefined)
+  for (const path of DEFAULT_FILES) {
+    assert.ok(ALLOWED_PREFIXES.some((prefix) => path.startsWith(prefix)), `${path} must live under an allowlisted secret directory`)
+  }
   rmSync(root, { recursive: true, force: true })
 })
 
