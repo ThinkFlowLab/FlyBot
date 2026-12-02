@@ -45,6 +45,39 @@ test('image matches the compose manager contract (UID 1000, port 8080, healthche
   assert.match(engine, /'target': '\/data'/)
 })
 
+test('the recipe takes DSH_VERSION from the build-arg and never bakes a default', () => {
+  const docker = read('Dockerfile')
+  const pin = JSON.parse(readFileSync(join(repo, 'runtime', 'ds-bot-upstream.pin.json'), 'utf8'))
+  assert.match(pin.dsh, /^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$/, 'the pin must name a concrete DSH version')
+
+  // A default here is how 0.2.2-rc.1 outlived the pin: a bare `docker build`
+  // installed the stale release without failing. Fail fast instead.
+  assert.doesNotMatch(docker, /^\s*ARG DSH_VERSION=/m)
+  let guarded = 0
+  for (const stage of docker.split(/^FROM /m).slice(1)) {
+    const lines = stage.split('\n')
+    const arg = lines.findIndex((line) => /^\s*ARG DSH_VERSION\s*$/.test(line))
+    const guard = lines.findIndex((line) => /test -n "\$DSH_VERSION"/.test(line))
+    const use = lines.findIndex((line, index) => index !== guard && /\$\{?DSH_VERSION\}?/.test(line))
+    if (arg === -1) {
+      assert.equal(use, -1, 'a stage that installs DSH packages must declare DSH_VERSION as a required build-arg')
+      continue
+    }
+    assert.ok(guard > arg, 'each stage must reject an empty DSH_VERSION')
+    assert.ok(use === -1 || guard < use, 'the DSH_VERSION check must run before the version is first used')
+    guarded += 1
+  }
+  assert.equal(guarded, 2, 'the build stage and the final stage both install DSH packages')
+
+  // Every documented build path reads the version from the pin, so a literal
+  // cannot drift away from it.
+  for (const rel of ['.github/workflows/flybot-runtime-image.yml', 'docs/GETTING_STARTED.md', 'runtime/flybot-image/README.md']) {
+    const text = readFileSync(join(repo, rel), 'utf8')
+    assert.doesNotMatch(text, /DSH_VERSION=["']?[0-9][^"'\s$]*/, `${rel} must not pass a literal DSH_VERSION`)
+    assert.match(text, /ds-bot-upstream\.pin\.json|steps\.pin\.outputs\.dsh/, `${rel} must read DSH_VERSION from the pin`)
+  }
+})
+
 test('the shell health probe accepts a ready DSH listener and fails on an unavailable service', async (t) => {
   let status = 401
   const server = createServer((_req, res) => res.writeHead(status).end())

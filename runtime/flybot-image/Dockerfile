@@ -24,7 +24,13 @@ COPY flybot-workspace-web/PAGES_NOT_BUNDLED.md /PAGES_NOT_BUNDLED.md
 FROM ${NODE_IMAGE} AS build
 
 ARG NPM_REGISTRY=https://registry.npmjs.org/
-ARG DSH_VERSION=0.2.2-rc.1
+# DSH_VERSION is deliberately default-less. CI, docs/GETTING_STARTED.md and the
+# deploy build all pass it from runtime/ds-bot-upstream.pin.json ("dsh"), so a
+# bare build without the build-arg must fail here instead of quietly installing
+# whatever default the recipe happened to carry.
+ARG DSH_VERSION
+
+RUN test -n "$DSH_VERSION" || { echo "DSH_VERSION build-arg is required: pass --build-arg DSH_VERSION=<dsh from runtime/ds-bot-upstream.pin.json>" >&2; exit 1; }
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends python3 make g++ \
@@ -40,7 +46,9 @@ RUN apt-get update \
 FROM ${NODE_IMAGE}
 
 ARG NPM_REGISTRY=https://registry.npmjs.org/
-ARG DSH_VERSION=0.2.2-rc.1
+ARG DSH_VERSION
+
+RUN test -n "$DSH_VERSION" || { echo "DSH_VERSION build-arg is required: pass --build-arg DSH_VERSION=<dsh from runtime/ds-bot-upstream.pin.json>" >&2; exit 1; }
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

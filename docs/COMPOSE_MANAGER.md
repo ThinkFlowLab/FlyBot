@@ -21,8 +21,10 @@ The manager runs the isolated DS-Bot containers and reports verified state back 
   Image contract: UID/GID1000, `/data` writable by that UID (image directory
   ownership is copied to a new named volume), read-only rootfs except `/data`
   and tmpfs `/tmp`, TCP8080 if optionally published, and a functioning Docker
-  HEALTHCHECK. Operators can build that image from `runtime/flybot-image/` and
-  pass the resulting `name@sha256:…` to `--compose-image`. See the
+  HEALTHCHECK. Operators can build that image from `runtime/flybot-image/` with
+  `--build-arg DSH_VERSION=<dsh in runtime/ds-bot-upstream.pin.json>` (the recipe
+  has no baked default and refuses an empty one), then pass the resulting
+  `name@sha256:…` to `--compose-image`. See the
   [runtime image workflow](../.github/workflows/flybot-runtime-image.yml) for the
   build inputs and [licensing notes](LICENSING.md) for redistribution status.
   A passing Docker healthcheck is required before the manager publishes the container route. Supply
