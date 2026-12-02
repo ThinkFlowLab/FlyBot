@@ -70,7 +70,7 @@ flowchart LR
     B --> Social
 ```
 
-The runtime is pinned to **DS-Bot v0.3.10**. [Runtime pin](runtime/ds-bot-upstream.pin.json) · [Service and data boundaries](docs/ARCHITECTURE.md)
+The runtime is pinned to **DS-Bot v0.4.3**. [Runtime pin](runtime/ds-bot-upstream.pin.json) · [Service and data boundaries](docs/ARCHITECTURE.md)
 
 ## Documentation
 

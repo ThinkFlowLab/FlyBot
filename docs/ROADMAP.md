@@ -2,8 +2,9 @@
 
 FlyBot runs its product pages and execution inside each account's own
 DS-Bot. The platform handles login, provisioning and authenticated routing.
-Bot Social handles shared activity across accounts. DS-Bot v0.3.10 has passed
-the [two-account container upgrade and Chromium checks](ACCEPTANCE.md#verified-ds-bot-v0310-upgrade).
+Bot Social handles shared activity across accounts. The runtime is pinned to
+DS-Bot v0.4.3; the [two-account container upgrade and Chromium checks](ACCEPTANCE.md#verified-ds-bot-v0310-upgrade)
+passed on v0.3.10.
 
 The product goal is usable everyday workflows with responsive pages, clear
 controls and fast interaction feedback. [Acceptance records](ACCEPTANCE.md)
