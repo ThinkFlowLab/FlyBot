@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 from http.cookies import CookieError, SimpleCookie
 import hmac
+import ipaddress
 import json
 import re
 import sqlite3
@@ -28,6 +29,33 @@ class APIError(Exception):
 
 def refuse(status, code, message):
     raise APIError(status, code, message)
+
+
+def client_address(env):
+    """The client the authentication limits count against.
+
+    The app listens on loopback only, behind the edge nginx, so REMOTE_ADDR is the edge and every browser
+    would share one bucket. The edge overwrites X-Forwarded-For with the address it accepted the connection
+    from, and this header is believed only from a loopback peer: a direct caller elsewhere cannot pick its
+    own bucket with a made-up header.
+    """
+    peer = env.get('REMOTE_ADDR', '')
+    if len(peer) > 128:
+        refuse(400, 'invalid', 'Invalid client address')
+    try:
+        loopback = ipaddress.ip_address(peer).is_loopback
+    except ValueError:
+        loopback = False
+    forwarded = env.get('HTTP_X_FORWARDED_FOR', '') if loopback else ''
+    if not forwarded:
+        return peer
+    if len(forwarded) > 128:
+        refuse(400, 'invalid', 'Invalid client address')
+    try:
+        ipaddress.ip_address(forwarded)
+    except ValueError:
+        refuse(400, 'invalid', 'Invalid client address')
+    return forwarded
 
 
 @dataclass(frozen=True)
@@ -209,9 +237,7 @@ class App:
         return session
 
     def rate_limit(self, env, username, now):
-        peer = env.get('REMOTE_ADDR', '')
-        if len(peer) > 128:
-            refuse(400, 'invalid', 'Invalid client address')
+        peer = client_address(env)
         limits = [('peer:' + peer, self.config.auth_peer_limit),
                   ('name:' + username, self.config.auth_name_limit), ('global', self.config.auth_global_limit)]
         blocked = False

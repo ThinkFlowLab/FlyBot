@@ -305,7 +305,41 @@ class ManagementTests(unittest.TestCase):
         self.assertEqual(limited['body']['error']['code'], 'rate_limited')
         self.assertEqual(dict(limited['headers'])['Retry-After'], str(self.config.auth_window))
 
-    def test_origin_configuration_requires_explicit_loopback_cookie_downgrade(self):
+    def test_peer_rate_limit_counts_each_client_behind_the_edge(self):
+        self.app.config = replace(self.app.config, auth_peer_limit=1)
+
+        def attempt(username, forwarded):
+            return Client(self.app).call('POST', '/v1/auth/register',
+                                         {'username': username, 'password': PASSWORD},
+                                         {'HTTP_X_FORWARDED_FOR': forwarded})
+
+        self.assertEqual(attempt('alice', '198.51.100.1')['status'], 201)
+        # A different client behind the same loopback edge gets its own bucket...
+        self.assertEqual(attempt('bob', '198.51.100.2')['status'], 201)
+        # ...while the first client's next request is still limited against its own address.
+        limited = attempt('carol', '198.51.100.1')
+        self.assertEqual(limited['status'], 429)
+        self.assertEqual(limited['body']['error']['code'], 'rate_limited')
+
+    def test_peer_rate_limit_ignores_a_forwarded_header_from_a_direct_caller(self):
+        self.client.register()
+        self.app.config = replace(self.app.config, auth_peer_limit=1)
+        direct = Client(self.app, peer='203.0.113.9')
+        first = direct.call('POST', '/v1/auth/login', {'username': 'alice', 'password': 'not-the-passphrase-1'},
+                            {'HTTP_X_FORWARDED_FOR': '198.51.100.7'})
+        second = direct.call('POST', '/v1/auth/login', {'username': 'alice', 'password': 'not-the-passphrase-2'},
+                             {'HTTP_X_FORWARDED_FOR': '198.51.100.8'})
+        self.assertEqual(first['status'], 401)
+        # The header did not split the bucket: both attempts counted against the one connecting address.
+        self.assertEqual(second['status'], 429)
+
+    def test_forwarded_header_from_the_edge_must_be_one_address(self):
+        bad = Client(self.app).call('POST', '/v1/auth/register', {'username': 'alice', 'password': PASSWORD},
+                                    {'HTTP_X_FORWARDED_FOR': '198.51.100.1, 10.0.0.1'})
+        self.assertEqual(bad['status'], 400)
+        self.assertEqual(bad['body']['error']['code'], 'invalid')
+
+
         for origin in ['http://example.test', 'https://user:pass@example.test', 'https://example.test/path', 'https://example.test?x=y']:
             with self.assertRaises(ValueError):
                 Config(origin)
