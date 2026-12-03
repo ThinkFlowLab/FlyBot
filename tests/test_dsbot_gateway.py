@@ -568,7 +568,14 @@ class GatewayTest(unittest.TestCase):
         self.assertIn('proxy_set_header X-OT-Owner-Username $ot_owner_username;', browser)
         self.assertIn('proxy_set_header X-OT-Owner-Username "";', external)
 
-    def test_bot_social_socket_routes_only_shared_runtime_api(self):
+    def test_nginx_hands_the_edge_the_client_address_to_the_auth_limits(self):
+        conf = gw.nginx_config(gw.load_routes(), '127.0.0.1:8080', 8081, key='k' * 40)
+        block = conf.split('\n  location / {', 1)[1].split('\n  }', 1)[0]
+        self.assertIn('proxy_set_header X-Forwarded-For $remote_addr;', block)
+        # Appending keeps a caller-supplied address in front of the one this edge accepted.
+        self.assertNotIn('$proxy_add_x_forwarded_for', block)
+
+
         routes = gw.load_routes()
         conf = gw.nginx_config(routes, '127.0.0.1:8080', 8081, key=KEY, bot_social='bot-social:8787',
                                bot_social_socket=True)

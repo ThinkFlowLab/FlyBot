@@ -769,6 +769,9 @@ __WORKSPACE_LOGIN_REWRITE__
   location / {
     proxy_pass http://__PLATFORM__;
     proxy_set_header Host $host;
+    # Overwrite, never append: the platform believes this header only from its loopback peer, so it must
+    # carry the address this edge accepted, not a value the caller put in front of it.
+    proxy_set_header X-Forwarded-For $remote_addr;
     proxy_set_header X-OT-Gateway-Key "";
   }
 }
