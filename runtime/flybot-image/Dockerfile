@@ -138,7 +138,7 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --start-interval=500m
     CMD ["sh", "/opt/flybot-workspace/runtime/flybot-image/healthcheck.sh"]
 
 LABEL org.opencontainers.image.title="FlyBot FlyBot runtime" \
-      org.opencontainers.image.description="Self-host FlyBot runtime: unmodified DS-Bot v0.3.6 plus the social host adapter, served by dsh web on 8080." \
+      org.opencontainers.image.description="Self-host FlyBot runtime: unmodified DS-Bot v0.4.3 plus the social host adapter, served by dsh web on 8080." \
       org.opencontainers.image.source="https://github.com/ThinkFlowLab/FlyBot" \
       org.opencontainers.image.licenses="MIT AND Apache-2.0"
 
