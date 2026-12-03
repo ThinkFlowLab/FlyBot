@@ -2269,7 +2269,7 @@
       "reason": "Derived the rate-limit notice lower bound from the burst's own duration so the tests stop failing when the suite loads the machine; the rendered sentence and product code are untouched.",
       "license_notice": "Apache-2.0 (FlyBot) or MIT (Bot Social) file modified in this snapshot; see ORIGIN.md."
     },
-    "services/bot-social/services/bot-social/test/trust_proxy.test.ts": {
+    "services/bot-social/test/trust_proxy.test.ts": {
       "destination": "services/bot-social",
       "path": "test/trust_proxy.test.ts",
       "original_sha256": "b578fa4f1f1e3bc7d7d295b0e638b64d79e0bc22912571a150d22803293539c4",
