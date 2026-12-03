@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -137,6 +138,7 @@ def check_shipped() -> int:
         errors += 1
     else:
         print("OK DSH git tag", DSH_TAG_COMMIT, "correspondence still unverified")
+    dockerfile = (ROOT / "runtime/flybot-image/Dockerfile").read_text()
     pin_path = ROOT / "runtime" / "ds-bot-upstream.pin.json"
     if not pin_path.is_file():
         print("FAIL: missing runtime/ds-bot-upstream.pin.json")
@@ -183,6 +185,17 @@ def check_shipped() -> int:
             errors += 1
         elif expected_upstream:
             print(f"OK root NOTICE names the vendored upstream {expected_upstream}")
+        pin_name = pin_repo.rsplit("/", 1)[-1]
+        expected_label = f"{pin_name} {pin_tag}".strip()
+        label = re.search(r'org\.opencontainers\.image\.description="([^"]*)"', dockerfile)
+        if not label:
+            print("FAIL: image recipe has no org.opencontainers.image.description label")
+            errors += 1
+        elif expected_label and expected_label not in label.group(1):
+            print(f"FAIL: image recipe description label does not name the vendored upstream {expected_label}")
+            errors += 1
+        else:
+            print(f"OK image recipe description label names the vendored upstream {expected_label}")
     if kit.get("license") != LIBREOFFICE_LICENSE or "blocker" not in (kit.get("redistribution") or ""):
         print("FAIL: libreoffice-kit MPL clearance blocker not recorded")
         errors += 1
@@ -191,7 +204,6 @@ def check_shipped() -> int:
         errors += 1
     else:
         print("OK libreoffice-kit MPL-2.0 clearance still blocked; source offer recorded")
-    dockerfile = (ROOT / "runtime/flybot-image/Dockerfile").read_text()
     if "does not close issue" in dockerfile.lower() or "closes issue" in dockerfile.lower():
         print("FAIL: Dockerfile uses GitHub closing-keyword phrasing")
         errors += 1
