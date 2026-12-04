@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { findMessageRow, messageJumpTarget } from '../src/client/message-jump.js'
+import { findMessageRow, messageAnchor, messageJumpTarget } from '../src/client/message-jump.js'
+import { stackReplies } from '../src/shared/group-replies.js'
 
 test('a palette response hit prefers the reply when its prompt has the same text', () => {
   const snippet = 'Repeat this phrase'
@@ -51,4 +52,51 @@ test('a synthetic DM hit finds a unique response even when its guessed turn diff
   rows.push(match, reply('dm', 3))
   assert.equal(findMessageRow(root, target), undefined)
   assert.equal(messageJumpTarget('group', { ...target, group: true }), null)
+})
+
+test('a group result jump matches by messageId alone, including stacked roomSeqs', () => {
+  const target = messageJumpTarget('room-1', { group: true, role: 'response', messageId: 'line:12' })
+  assert.deepEqual(target, {
+    sessionId: 'room-1',
+    snippet: undefined,
+    synthetic: false,
+    role: 'response',
+    group: true,
+    messageId: 'line:12',
+  })
+  const attrs = messageAnchor('room-1', undefined, 'response', 'line:11', ['line:11', 'line:12'])
+  assert.equal(attrs['data-bt-message-id'], 'line:11')
+  assert.equal(attrs['data-bt-message-ids'], 'line:11 line:12')
+  const row = { getAttribute: name => attrs[name] }
+  const root = { querySelectorAll: selector => (selector === '[data-bt-message-id]' ? [row] : []) }
+  assert.equal(findMessageRow(root, target), row)
+  assert.equal(findMessageRow(root, { ...target, messageId: 'line:11' }), row)
+  assert.equal(findMessageRow(root, { ...target, messageId: 'line:13' }), undefined)
+})
+
+test('a group result jump matches across earlier room parts via sessionIds', () => {
+  const target = messageJumpTarget('room-part-2', {
+    group: true,
+    role: 'response',
+    messageId: 'line:12',
+    sessionIds: ['room-part-2', 'room-1', 'room-part-1'],
+  })
+  const earlierAttrs = messageAnchor('room-part-1', undefined, 'response', 'line:12')
+  const unrelatedAttrs = messageAnchor('other-room', undefined, 'response', 'line:12')
+  const earlierRow = { getAttribute: name => earlierAttrs[name] }
+  const unrelatedRow = { getAttribute: name => unrelatedAttrs[name] }
+  const root = { querySelectorAll: selector => (selector === '[data-bt-message-id]' ? [unrelatedRow, earlierRow] : []) }
+  assert.equal(findMessageRow(root, target), earlierRow)
+  assert.equal(findMessageRow(root, messageJumpTarget('room-part-2', { group: true, role: 'response', messageId: 'line:12' })), undefined)
+})
+
+test('stackReplies collects all roomSeqs across stacked posts from the same Bot', () => {
+  const stacked = stackReplies([
+    { botId: 'b', text: 'First update', roomSeq: 11, time: 100 },
+    { botId: 'b', text: 'Final result', roomSeq: 12, time: 200 },
+    { botId: 'c', text: 'Another bot', roomSeq: 13, time: 300 },
+  ])
+  assert.equal(stacked.length, 2)
+  assert.deepEqual(stacked[0].roomSeqs, [11, 12])
+  assert.deepEqual(stacked[1].roomSeqs, [13])
 })

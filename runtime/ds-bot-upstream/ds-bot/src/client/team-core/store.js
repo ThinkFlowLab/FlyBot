@@ -29,8 +29,10 @@ export function persistPrefs(prefs, storage = globalThis.localStorage) {
   if (!prefs || typeof prefs !== 'object') return
   const out = {}
   for (const key of CACHED_PREF_KEYS) out[key] = prefs[key]
+  const serialized = JSON.stringify(out)
   try {
-    storage?.setItem?.(STORAGE.prefs, JSON.stringify(out))
+    if (storage?.getItem?.(STORAGE.prefs) === serialized) return
+    storage?.setItem?.(STORAGE.prefs, serialized)
   } catch { /* storage unavailable */ }
 }
 

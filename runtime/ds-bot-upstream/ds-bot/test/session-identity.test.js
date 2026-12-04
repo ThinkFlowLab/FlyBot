@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
+import { stableCacheKey } from '../src/host/cache-key.js'
 import { fakeContext } from './fake-ctx.js'
 
 // Some routes (OpenCode Go among them) turn down every model request that names no
@@ -120,7 +121,7 @@ for (const sessionId of ['b2', 'g3']) {
     const result = await preStep({ agent: { id: sessionId, session }, messages: [], step: 2, signal: new AbortController().signal }, () => next)
     assert.equal(result, next)
     assert.equal(bench.compacted, 1)
-    assert.deepEqual(bench.requests.map(request => [request.sessionId, request.purpose]), [[sessionId, 'compaction']])
+    assert.deepEqual(bench.requests.map(request => [request.sessionId, request.purpose]), [[stableCacheKey('compact', sessionId), 'steward']])
   })
 }
 
@@ -131,7 +132,7 @@ test('an image in a Bot chat is read for that chat, and the chat gets the readin
   const message = { role: 'user', source: { kind: 'user' }, content: [{ type: 'image', attachment }, { type: 'text', text: 'What is this?' }] }
   const chunks = await drain(ctx.llm.stream({ provider: 'deepseek', model: 'v4', sessionId: 'b2', messages: [message] }))
   assert.equal(chunks.at(-1).reason.kind, 'stop')
-  assert.deepEqual(bench.requests.map(request => [request.model, request.sessionId]), [['vision', 'b2'], ['v4', 'b2']])
+  assert.deepEqual(bench.requests.map(request => [request.model, request.sessionId]), [['vision', 'b2'], ['v4', stableCacheKey('session', 'b2')]])
   assert.equal(bench.requests[0].messages[0].content[0].type, 'image')
   assert.match(bench.requests[1].messages[0].content[0].text, /A red triangle\./)
 })

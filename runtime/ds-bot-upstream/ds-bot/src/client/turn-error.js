@@ -25,6 +25,7 @@ const KEY_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH'])
 // the same way, so Retry waits for the fix.
 const CREDENTIAL_CODES = new Set([...KEY_CODES, ...SIGNED_OUT])
 const PAUSED_CODES = new Set(['TURN_PAUSED_LOOP', 'TURN_PAUSED_SWITCH_LIMIT'])
+const INPUT_CONTENT_BLOCKED = 'INPUT_CONTENT_BLOCKED'
 
 // The sentence for one failure. `status` is the HTTP status, when the host has it.
 export function failureText(code, { name, provider, status }) {
@@ -40,6 +41,7 @@ export function failureText(code, { name, provider, status }) {
     case 'CONTENT_REFUSED': return status === undefined
       ? t('{provider} refused this request under its content safety policy. Edit the input or start a new chat.', { provider })
       : t('{provider} refused this request under its content safety policy ({status}). Edit the input or start a new chat.', { provider, status })
+    case INPUT_CONTENT_BLOCKED: return t('The model service blocked this input.')
     case 'QUOTA': return status === undefined
       ? t('{provider} is out of balance or quota.', { provider })
       : t('{provider} is out of balance or quota ({status}).', { provider, status })
@@ -76,13 +78,14 @@ export function fixesFor(code, { canSignIn, official, topUp, onAccount = false }
     case 'QUOTA': return official ? ['top-up'] : []
     case 'ACCOUNT_QUOTA': return topUp ? ['top-up'] : []
     case 'NO_ADAPTER': return ['model']
+    case INPUT_CONTENT_BLOCKED: return ['new-part']
     case 'CONTEXT_WINDOW_EXCEEDED': return ['new-part', 'model']
     case 'MODEL_SWITCH_COMPACTION_FAILED': return ['model', 'model-settings']
     default: return []
   }
 }
 
-export const retryShown = (code, blocked) => !CREDENTIAL_CODES.has(code) || blocked === undefined
+export const retryShown = (code, blocked) => code !== INPUT_CONTENT_BLOCKED && (!CREDENTIAL_CODES.has(code) || blocked === undefined)
 
 const FIX_LABELS = {
   key: () => t('Enter API key'),
@@ -91,7 +94,7 @@ const FIX_LABELS = {
   'sign-in': signedIn => (signedIn ? t('Use the DeepSeek account') : t('Sign in with a DeepSeek account')),
   'use-account': () => t('Use a DeepSeek account instead'),
   'sign-in-again': () => t('Sign in again'),
-  'new-part': () => t('Start a new part'),
+  'new-part': code => code === INPUT_CONTENT_BLOCKED ? t('Start a clean part') : t('Start a new part'),
   model: () => t('Pick another model'),
   'top-up': () => t('Top up ↗'),
 }
@@ -258,7 +261,7 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
       return h('a', { key: fix, className: `${className} bt-fail-link`, href: data.code === 'ACCOUNT_QUOTA' ? topUp : TOP_UP_URL, target: '_blank', rel: 'noopener noreferrer' }, FIX_LABELS[fix]())
     }
     if (fix === 'new-part') {
-      return h('button', { key: fix, type: 'button', className, disabled: switching !== 'idle', onClick: startNewPart }, switching === 'idle' ? FIX_LABELS[fix]() : t('Starting a new part…'))
+      return h('button', { key: fix, type: 'button', className, disabled: switching !== 'idle', onClick: startNewPart }, switching === 'idle' ? FIX_LABELS[fix](data.code) : t('Starting a new part…'))
     }
     const toggles = keyHere && (fix === 'key' || fix === 'rekey')
     return h('button', { key: fix, type: 'button', className, 'aria-expanded': toggles ? keying : undefined, onClick: () => runs[fix]() }, FIX_LABELS[fix](signedIn))

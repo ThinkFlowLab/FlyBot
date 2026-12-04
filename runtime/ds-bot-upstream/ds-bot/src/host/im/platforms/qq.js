@@ -112,8 +112,9 @@ const getToken = async (fields, env) => {
 
 export default {
   id: 'qq',
-  // Checked before the reply text drops the image tag, so an oversized image leaves a notice.
+  // Checked before the reply text drops the local link, so an oversized upload leaves a notice.
   imageMaxBytes: DIRECT_UPLOAD_LIMIT,
+  fileMaxBytes: DIRECT_UPLOAD_LIMIT,
 
   async check(fields, env) {
     const { token } = await getToken(fields, env)
@@ -399,6 +400,25 @@ export default {
       open(false)
     })()
 
+    const sendMedia = async (chat, item, { fileType, fallbackName, label }) => {
+      const bytes = Buffer.isBuffer(item?.data) ? item.data : Buffer.from(item?.data ?? [])
+      if (bytes.length === 0 || bytes.length > DIRECT_UPLOAD_LIMIT) {
+        throw Object.assign(new Error(`QQ ${label} must be non-empty and at most 5 MiB`), { permanent: true })
+      }
+      const msgId = lastMsgId.get(chat.key)
+      const base = chat.kind === 'direct' ? `/v2/users/${chat.key}` : `/v2/groups/${chat.key}`
+      const { file_info: fileInfo } = await api(env, token, `${base}/files`, {
+        method: 'POST',
+        body: { file_type: fileType, file_name: item.name || fallbackName, file_data: bytes.toString('base64'), srv_send_msg: false },
+      })
+      if (typeof fileInfo !== 'string' || fileInfo === '') throw new Error(`QQ ${label} upload returned no file_info`)
+      const sent = await api(env, token, `${base}/messages`, {
+        method: 'POST',
+        body: { msg_type: 7, media: { file_info: fileInfo }, ...nextReply(msgId) },
+      })
+      return { messageId: String(sent?.id ?? '') }
+    }
+
     return {
       send: async (chat, message) => {
         const text = String(message.text ?? '')
@@ -432,24 +452,16 @@ export default {
         delivered.delete(message)
         return { messageId }
       },
-      sendImage: async (chat, image) => {
-        const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
-        if (bytes.length === 0 || bytes.length > DIRECT_UPLOAD_LIMIT) {
-          throw Object.assign(new Error('QQ image must be non-empty and at most 5 MiB'), { permanent: true })
-        }
-        const msgId = lastMsgId.get(chat.key)
-        const base = chat.kind === 'direct' ? `/v2/users/${chat.key}` : `/v2/groups/${chat.key}`
-        const { file_info: fileInfo } = await api(env, token, `${base}/files`, {
-          method: 'POST',
-          body: { file_type: 1, file_name: image.name || 'image.png', file_data: bytes.toString('base64'), srv_send_msg: false },
-        })
-        if (typeof fileInfo !== 'string' || fileInfo === '') throw new Error('QQ image upload returned no file_info')
-        const sent = await api(env, token, `${base}/messages`, {
-          method: 'POST',
-          body: { msg_type: 7, media: { file_info: fileInfo }, ...nextReply(msgId) },
-        })
-        return { messageId: String(sent?.id ?? '') }
-      },
+      sendImage: async (chat, image) => sendMedia(chat, image, {
+        fileType: 1,
+        fallbackName: 'image.png',
+        label: 'image',
+      }),
+      sendFile: async (chat, file) => sendMedia(chat, file, {
+        fileType: 4,
+        fallbackName: 'file',
+        label: 'file',
+      }),
       stop: () => {
         stopped = true
         stopping.abort()

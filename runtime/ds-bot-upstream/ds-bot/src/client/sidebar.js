@@ -5,12 +5,13 @@ import { FishLogo } from './dsh-primitives.js'
 import { inkFill } from './inks.js'
 import { isMainOf, sectionCollapsed } from './sources.js'
 import { currentPart, previewOf, relativeShort } from './text.js'
+import { activityTime } from '../shared/conversation-order.js'
+import { orderedTeamEntries } from './sidebar-order.js'
 import { PlusIcon, SearchIcon, SidebarIcon, GaugeIcon, ClockIcon, GearIcon, PinMarkIcon, ConnectorIcon, PlugIcon, SwitchIcon, CloudDownloadIcon, SignInIcon, SignOutIcon, SlidersIcon, ChevronRightIcon, DotsIcon, FolderIcon } from './icons.js'
 import { lookOf, MAIN_LOOK } from './characters.js'
 import { botState, lastTurnFailed, latestTurnOf, BotMark, BotAvatar, RoomAvatar } from './mark.js'
 export { botPendingOf } from './mark.js'
 import { AgentBadge } from './agent-badge.js'
-import { SidebarTaskPill, taskCountsOf } from './bot-tasks.js'
 import { reducedMotion } from './activity-row.js'
 import { Shimmer, workPhrase } from './cells.js'
 import { SPRING_GLIDE, SPRING_POP, SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, liveSprings, stepMenuFocus, useLinger, useViewport, viewBottom } from './motion.js'
@@ -21,7 +22,7 @@ import { quietly } from './diagnostics.js'
 import { frameLayout, dragColumn, RAIL_WIDTH, FALLBACK_SIDEBAR_WIDTH, userSidebarToggle } from './frame-layout.js'
 import { chatRoom, dshCollapsed } from './chat-room.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
-import { InboxEntry, waitLineOf, waitsOf } from './inbox.js'
+import { InboxEntry, waitLineOf, waitsOf } from './inbox-summary.js'
 
 // Maximum retries to collapse DSH's own sidebar before stopping, so a shell that
 // stays uncollapsed never spins data-bt-collapsing and re-renders forever (#2050).
@@ -90,12 +91,14 @@ const sameBotRow = (a, b) => a.bot === b.bot
   && a.roster.byId === b.roster.byId
   && a.roster.roomsById === b.roster.roomsById
   && a.roster.exchangeTurns === b.roster.exchangeTurns
+  && a.roster.botTails?.[a.bot.id]?.preview === b.roster.botTails?.[b.bot.id]?.preview
   && a.roster.inbox === b.roster.inbox
 
 const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked, onDragStart }) {
   const id = bot.id
   const part = currentPart(bot)
-  const preview = useSessions(list => previewOf(list, part, roster.exchangeTurns[part]))
+  const livePreview = useSessions(list => previewOf(list, part, roster.exchangeTurns[part]))
+  const preview = livePreview || roster.botTails?.[id]?.preview
   const completionUnread = useBotCompletions(unread => unread[part] === true)
   const running = useSessionStatus(map => map.get(part)?.running === true)
   const active = useSessionRetainInfo(part, info => (info?.retainedBy?.mainView ?? 0) > 0)
@@ -118,13 +121,12 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   // a running turn paused on a card still wears the alert mark; any remaining
   // 'alert' activity comes from a group, background-task, or unanswerable approval
   // and is stripped while the foreground turn runs.
-  const taskCounts = taskCountsOf({ bot })
   const failed = lastTurnFailed(bot, useSessions(list => latestTurnOf(list, part)))
   const dmDoing = asks.blocking ? 'alert' : doing === 'alert' ? undefined : doing
-  const markAlert = Boolean(asks.blocking) || (asks.deferred !== undefined && asks.deferred.kind !== 'blocked') || taskCounts.waitingApproval > 0
+  const markAlert = Boolean(asks.blocking) || (asks.deferred !== undefined && asks.deferred.kind !== 'blocked')
   const state = botState(running || away, dmDoing, markAlert, {
     failed,
-    background: taskCounts.active > 0,
+    background: false,
     replied: finished,
   })
   const waitLine = waitLineOf(asks.blocking)
@@ -142,8 +144,7 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
     actions.openMenu({ kind: 'bot', id, x: event.clientX, y: event.clientY })
   }
   const pinned = bot.pinned === true && !tile
-  const openTasks = () => { actions.openSession(id); actions.openTaskDeck?.(id) }
-  const label = [bot.name, main ? t('Main Bot') : '', pinned ? t('Pinned') : '', running || away ? t('Working') : '', taskCounts.active > 0 ? t('{count} background tasks running', { count: taskCounts.active }) : '', waitsFor, waitLine || deferredWaitLine || '', unread ? t('Unread activity') : ''].filter(Boolean).join(', ')
+  const label = [bot.name, main ? t('Main Bot') : '', pinned ? t('Pinned') : '', running || away ? t('Working') : '', waitsFor, waitLine || deferredWaitLine || '', unread ? t('Unread activity') : ''].filter(Boolean).join(', ')
   if (tile && wide) {
     return h('div', { className: 'bt-tile-wrap' }, h('button', {
       type: 'button', className: 'bt-tile', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
@@ -152,8 +153,7 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
     h(BotAvatar, { bot, size: 60, state, main: true }),
     alert && !active && state !== 'alert' ? h('span', { className: 'bt-dot bt-dot-wait', 'aria-hidden': true }) : null,
     h('span', { className: 'bt-tile-name' }, bot.name),
-    bot.role ? h('span', { className: 'bt-chip' }, bot.role) : null,
-    h(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })))
+    bot.role ? h('span', { className: 'bt-chip' }, bot.role) : null))
   }
   return h('button', {
     type: 'button', className: 'bt-row', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
@@ -165,7 +165,7 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   h(BotAvatar, { bot, size: wide ? 36 : 44, state, main }),
   pinned && !wide ? h(PinMark) : null,
   wide ? h('span', { className: 'bt-row-body' },
-    h('span', { className: 'bt-row-name' }, h('span', { className: 'bt-row-title' }, bot.name), bot.engine ? h(AgentBadge, { engine: bot.engine }) : null, pinned ? h(PinMark) : null, h(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })),
+    h('span', { className: 'bt-row-name' }, h('span', { className: 'bt-row-title' }, bot.name), bot.engine ? h(AgentBadge, { engine: bot.engine }) : null, pinned ? h(PinMark) : null),
     waitLine ? h('span', { className: 'bt-row-preview bt-row-preview-wait' }, waitLine)
       : runningLine ? h('span', { className: 'bt-row-preview' }, runningLine)
         : awayLine ? h('span', { className: 'bt-row-preview' }, awayLine)
@@ -207,9 +207,7 @@ const RoomRow = memo(function RoomRow({ room, roster, actions, useSessions, useS
   const workingLine = first ? workLine(first.name, members[0], members.length - 1) : null
   if (room.hidden && !active) return null
   const pinned = room.pinned === true
-  const taskCounts = taskCountsOf({ room, roster })
-  const openTasks = () => { actions.openSession(id); actions.openTaskDeck?.(id) }
-  const label = [room.name, pinned ? t('Pinned') : '', members.length > 0 ? t('Working') : '', taskCounts.active > 0 ? t('{count} background tasks running', { count: taskCounts.active }) : '', waitLine ?? ''].filter(Boolean).join(', ')
+  const label = [room.name, pinned ? t('Pinned') : '', members.length > 0 ? t('Working') : '', waitLine ?? ''].filter(Boolean).join(', ')
   return h('button', {
     type: 'button', className: 'bt-row', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
     'data-room-id': id, title: wide ? undefined : room.name,
@@ -221,7 +219,7 @@ const RoomRow = memo(function RoomRow({ room, roster, actions, useSessions, useS
   h(RoomAvatar, { room, roster, size: wide ? 36 : 44 }),
   pinned && !wide ? h(PinMark) : null,
   wide ? h('span', { className: 'bt-row-body' },
-    h('span', { className: 'bt-row-name' }, h('span', { className: 'bt-row-title' }, room.name), pinned ? h(PinMark) : null, h(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })),
+    h('span', { className: 'bt-row-name' }, h('span', { className: 'bt-row-title' }, room.name), pinned ? h(PinMark) : null),
     approval ? h('span', { className: 'bt-row-preview bt-row-preview-wait' }, waitLine)
       : workingLine ? h('span', { className: 'bt-row-preview' }, workingLine)
         : preview ? h('span', { className: 'bt-row-preview' }, preview) : null) : null,
@@ -288,7 +286,7 @@ function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, 
       id,
       // A blank Session's title is the workspace folder name; show the label instead.
       title: row?.blank === true ? '' : (row?.displayTitle ?? row?.title ?? ''),
-      at: row?.updatedAt ?? 0,
+      at: activityTime(row?.updatedAt),
       running: row?.running === true,
       active: (row?.retainedBy?.mainView ?? 0) > 0,
     }
@@ -516,21 +514,41 @@ function useListGlide(listRef, layout, key) {
   const tops = useRef({ layout, map: new Map() })
   useLayoutEffect(() => {
     const list = listRef.current
-    if (!list) return
-    const next = new Map()
-    const still = reducedMotion() || tops.current.layout !== layout
-    for (const row of list.querySelectorAll('[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]')) {
-      if (row.closest?.('[aria-hidden="true"]')) continue
-      const id = row.dataset.secId ? `sec:${row.dataset.secId}` : (row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId)
-      // offsetTop ignores transforms, so a glide in flight does not skew the next one.
-      const top = row.offsetTop
-      next.set(id, top)
-      const before = tops.current.map.get(id)
-      if (!still && before !== undefined && Math.abs(before - top) > 0.5) {
-        row.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], SPRING_GLIDE)
+    if (!list) return undefined
+    const measure = (animate) => {
+      const next = new Map()
+      for (const row of list.querySelectorAll('[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]')) {
+        if (row.closest?.('[aria-hidden="true"]')) continue
+        const id = row.dataset.secId ? `sec:${row.dataset.secId}` : (row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId)
+        // offsetTop ignores transforms, so a glide in flight does not skew the next one.
+        const top = row.offsetTop
+        next.set(id, top)
+        if (animate) {
+          const before = tops.current.map.get(id)
+          if (before !== undefined && Math.abs(before - top) > 0.5) {
+            row.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], SPRING_GLIDE)
+          }
+        }
       }
+      tops.current = { layout, map: next }
     }
-    tops.current = { layout, map: next }
+    const still = reducedMotion() || tops.current.layout !== layout || tops.current.map.size === 0
+    if (!still) {
+      measure(true)
+      return undefined
+    }
+    if (reducedMotion()) {
+      tops.current = { layout, map: new Map() }
+      return undefined
+    }
+    // Defer initial/layout-switch baseline capture past first paint so boot never
+    // triggers a forced synchronous layout for rows that have no prior position to glide from.
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(() => measure(false))
+      return () => cancelAnimationFrame(id)
+    }
+    measure(false)
+    return undefined
   }, [layout, key])
 }
 
@@ -613,21 +631,14 @@ export function TeamSidebar(props) {
   const updated = useSessions(list => {
     const stamps = {}
     for (const id of list.ids) {
-      // A row opened before its first message has no time yet; the Bot keeps its place.
-      const at = list.byId[id]?.updatedAt
-      if (Number.isFinite(at)) stamps[id] = at
+      const at = activityTime(list.byId[id]?.updatedAt)
+      if (at > 0) stamps[id] = at
     }
     return JSON.stringify(stamps)
   })
   const order = useMemo(() => {
     const stamps = JSON.parse(updated)
-    const entries = [
-      ...roster.bots.filter(bot => bot.id !== roster.mainBotId).map(bot => ({ kind: 'bot', item: bot, at: stamps[currentPart(bot)] ?? bot.createdAt })),
-      ...roster.rooms.map(room => ({ kind: 'room', item: room, at: stamps[currentPart(room)] ?? room.createdAt })),
-      // The Agent sorts by its most recent Session, falling back to when it was added.
-      ...(roster.agents ?? []).map(agent => ({ kind: 'agent', item: agent, at: Math.max(0, ...agent.sessions.map(id => stamps[id] ?? 0)) || agent.createdAt })),
-    ]
-    return entries.sort((a, b) => Number(Boolean(b.item.pinned)) - Number(Boolean(a.item.pinned)) || b.at - a.at)
+    return orderedTeamEntries(roster, id => stamps[id])
   }, [roster, updated])
   const sections = useMemo(() => {
     const sections = roster.sections ?? []
@@ -1743,9 +1754,9 @@ export const SIDEBAR_CSS = `
 .bt-sec-edit input{width:100%;box-sizing:border-box;height:24px;padding:0 8px;border:0;border-radius:6px;background:var(--bt-card);color:var(--bt-ink);font:inherit;font-size:12px;line-height:16px;font-weight:600;outline:none;box-shadow:inset 0 0 0 1.5px var(--bt-accent)}
 .bt-sec-body{display:grid;grid-template-rows:1fr;transition:grid-template-rows ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-sec[data-collapsed=true] .bt-sec-body{grid-template-rows:0fr}
-.bt-sec-body-in{overflow:hidden;min-height:0;display:flex;flex-direction:column;gap:3px;position:relative}
+.bt-sec-body-in{overflow:hidden;min-height:0;display:flex;flex-direction:column;gap:3px;padding-left:10px;position:relative}
 .bt-sec[data-collapsed=false] .bt-sec-body-in{padding-top:2px}
-.bt-sec[data-collapsed=false]:hover .bt-sec-body-in::before{content:'';position:absolute;left:10px;top:6px;bottom:6px;width:1.5px;border-radius:999px;background:var(--bt-line-2);opacity:.55;pointer-events:none}
+.bt-sec[data-collapsed=false]:hover .bt-sec-body-in::before{content:'';position:absolute;left:3px;top:6px;bottom:6px;width:1.5px;border-radius:999px;background:var(--bt-line-2);opacity:.55;pointer-events:none}
 .bt-rail-sec{display:flex;flex-direction:column;align-items:center;gap:4px;width:100%}
 .bt-rail-sec-div{display:flex;align-items:center;justify-content:center;width:100%;padding:5px 0 2px;cursor:pointer}
 .bt-rail-sec-pill{width:22px;height:3px;border-radius:999px;background:var(--bt-line-2);transition:width .14s ease,background-color .14s ease}

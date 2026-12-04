@@ -6,7 +6,7 @@ import { build } from 'esbuild'
 
 const { outputFiles } = await build({
   stdin: {
-    contents: "export * from './src/client/bot-settings.js'; export { registerShape } from './src/client/themes.js'",
+    contents: "export * from './src/client/bot-settings.js'; export { applyFolderOp } from './src/client/folder-menu.js'; export { registerShape } from './src/client/themes.js'",
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -20,10 +20,10 @@ const react = {
 }
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
-  module, exports: module.exports,
+  module, exports: module.exports, setTimeout, clearTimeout,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, registerShape } = module.exports
+const { AvatarEditor, BotSettingsForm, CharacterGrid, InlineText, applyFolderOp, registerShape } = module.exports
 
 function walk(node, found = []) {
   if (Array.isArray(node)) { for (const child of node) walk(child, found); return found }
@@ -114,30 +114,108 @@ test('RunModeCard combines Engine and Model into one card without prose hints', 
   assert.doesNotMatch(text, /Answers through this CLI/)
 })
 
-test('extra folders are listed under the working folder and saved as one list', () => {
+test('working folder uses a fixed-height staged multi-select picker without layout-shifting chips', async () => {
   const saved = []
-  const actions = { updateBot: (id, patch) => saved.push([id, patch]) }
+  const actions = { updateBot: (id, patch) => { saved.push([id, patch]); return true } }
   const roster = { mainBotIds: [], mainBotId: null, rooms: [], models: [], memory: false }
   const tree = walk(BotSettingsForm({ bot: { ...bot, workDir: '/work', extraDirs: ['/site', '/api'] }, roster, actions, run: fn => fn }))
-  const list = tree.find(node => node.props?.value?.[0] === '/site' && typeof node.props.onSave === 'function')
-  const rows = walk(list.type(list.props))
-  const remove = rows.find(node => node.props?.['aria-label'] === 'Remove /site')
-  remove.props.onClick()
-  const adder = rows.find(node => node.props?.adding === true)
-  adder.props.onPick('/docs')
-  adder.props.onPick('/api')
-  // The lists come from the bundle's own realm.
-  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [['b', { extraDirs: ['/api'] }], ['b', { extraDirs: ['/site', '/api', '/docs'] }]])
+  const picker = tree.find(node => node.props?.workDir === '/work' && typeof node.props.onChange === 'function')
+  assert.ok(picker, 'BotSettingsForm renders unified WorkingFolders picker')
+  assert.equal(picker.props.multiple, true)
+
+  const rows = walk(picker.type(picker.props))
+  // No chip list rendered underneath the trigger so toggling folders never shifts surrounding rows.
+  assert.equal(rows.some(node => node.props?.className === 'bt-folder-chips'), false)
+  const menu = rows.find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+  assert.ok(menu, 'WorkingFolders wires FolderMenu with atomic onCommit')
+
+  // Verify applyFolderOp semantics for staged multi-select (Team workspace toggle, add, promote, collapse).
+  const plain = value => JSON.parse(JSON.stringify(value))
+  let sel = { workDir: '', extraDirs: [] }
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/web', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '', extraDirs: ['/web'] }, 'adding a folder while on Team workspace keeps Team workspace selected')
+  sel = applyFolderOp(sel, { type: 'toggleDefault', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/web', extraDirs: [] }, 'unchecking Team workspace promotes the first extra folder')
+  sel = applyFolderOp(sel, { type: 'toggleDefault', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/web', extraDirs: ['/team'] }, 'checking Team workspace on a Bot with an explicit primary adds Team workspace as an extra without changing workDir')
+  sel = applyFolderOp(sel, { type: 'toggleDefault', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/web', extraDirs: [] }, 'unchecking Team workspace when it is an extra removes it without changing workDir')
+  sel = applyFolderOp(sel, { type: 'addMany', paths: ['/team', '/api', '/docs', '/web'], teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/web', extraDirs: ['/team', '/api', '/docs'] }, 'addMany keeps explicit primary workDir intact when Team workspace is included')
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/web', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '', extraDirs: ['/api', '/docs'] }, 'unchecking explicit primary when Team workspace is next promotes Team workspace back to default')
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/team', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/api', extraDirs: ['/docs'] })
+  sel = applyFolderOp(sel, { type: 'toggle', path: '/api', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/docs', extraDirs: [] })
+  sel = applyFolderOp(sel, { type: 'collapseSingle', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '/docs', extraDirs: [] })
+  sel = applyFolderOp(sel, { type: 'pickSingle', path: '/team', teamPath: '/team' })
+  assert.deepEqual(plain(sel), { workDir: '', extraDirs: [] })
+  // Group mode (`teamPath: ''`) still toggles "Each Bot's own folder" by switching primary to ''.
+  assert.deepEqual(plain(applyFolderOp({ workDir: '/web', extraDirs: [] }, { type: 'toggleDefault', teamPath: '' })), { workDir: '', extraDirs: ['/web'] })
+
+  await Promise.all([
+    menu.props.onCommit({ workDir: '/work', extraDirs: ['/api', '/docs'] }),
+    menu.props.onCommit({ workDir: '/solo', extraDirs: [] }),
+  ])
+  assert.deepEqual(JSON.parse(JSON.stringify(saved)), [
+    ['b', { workDir: '/work', extraDirs: ['/api', '/docs'] }],
+    ['b', { workDir: '/solo', extraDirs: [] }],
+  ])
+
+  // Optimistic updates serialize commits, roll back on false/rejection, and clear when server state arrives early.
+  const cells = []
+  let slot = 0
+  const realHooks = { useState: react.useState, useRef: react.useRef }
+  react.useState = initial => { const mine = slot++; cells[mine] ??= { value: typeof initial === 'function' ? initial() : initial }; return [cells[mine].value, next => { cells[mine].value = typeof next === 'function' ? next(cells[mine].value) : next }] }
+  react.useRef = initial => { const mine = slot++; cells[mine] ??= { value: { current: initial } }; return cells[mine].value }
+  try {
+    const writes = []
+    let releaseFirst
+    const onChange = (next) => {
+      writes.push({ workDir: next.workDir, extraDirs: [...next.extraDirs] })
+      if (writes.length === 1) return new Promise((resolve) => { releaseFirst = () => resolve(false) })
+      return Promise.resolve(true)
+    }
+    const renderPicker = (workDir, extraDirs = []) => {
+      slot = 0
+      return walk(picker.type({ workDir, extraDirs, multiple: true, actions: {}, run: fn => fn, onChange }))
+    }
+    const menu1 = renderPicker(undefined, []).find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+    const p1 = menu1.props.onCommit({ workDir: '/bad', extraDirs: [] })
+    const p2 = menu1.props.onCommit({ workDir: '/good', extraDirs: ['/api'] })
+    const duringFlight = renderPicker(undefined, []).find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+    assert.equal(duringFlight.props.value, '/good')
+    assert.deepEqual(JSON.parse(JSON.stringify(duringFlight.props.extraDirs)), ['/api'])
+    await Promise.resolve()
+    // Simulate SSE delivering normalized server state while commit is still in flight.
+    renderPicker('/good', ['/api'])
+    releaseFirst()
+    assert.equal(await p1, false)
+    assert.equal(await p2, true)
+    // Optimistic state cleared cleanly so subsequent server changes are never masked.
+    const afterExternal = renderPicker('/other', []).find(node => node.props?.multiple === true && typeof node.props.onCommit === 'function')
+    assert.equal(afterExternal.props.value, '/other')
+    assert.deepEqual(JSON.parse(JSON.stringify(afterExternal.props.extraDirs)), [])
+    assert.deepEqual(JSON.parse(JSON.stringify(writes)), [
+      { workDir: '/bad', extraDirs: [] },
+      { workDir: '/good', extraDirs: ['/api'] },
+    ])
+  } finally {
+    Object.assign(react, realHooks)
+  }
+
   // A Bot with extra folders clears them before it becomes private.
   const privacy = tree.find(node => node.props?.label === 'Private')
   assert.equal(privacy.props.disabled, true)
   assert.equal(privacy.props.hint, 'Remove its extra folders first.')
-  // A local agent owns its file permissions and has no extra-folder controls.
+  // A local agent Bot also uses multi-select WorkingFolders.
   const local = settings({ ...bot, workDir: '/work', engine: 'local-codex', extraDirs: ['/site'] })
-  assert.equal(local.some(node => typeof node.props?.onSave === 'function' && Array.isArray(node.props.value ?? [])), false)
-  // A private Bot has no list to edit.
+  assert.equal(local.some(node => node.props?.workDir === '/work' && node.props?.multiple === true), true)
+  // A private Bot stays single-select.
   const closed = settings({ ...bot, workDir: '/work', private: true })
-  assert.equal(closed.some(node => typeof node.props?.onSave === 'function' && Array.isArray(node.props.value ?? [])), false)
+  assert.equal(closed.some(node => node.props?.workDir === '/work' && node.props?.multiple === false), true)
 })
 
 // One InlineText with working state, so a test can type into it, press keys and blur it.

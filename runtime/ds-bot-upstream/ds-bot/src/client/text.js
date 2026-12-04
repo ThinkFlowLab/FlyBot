@@ -1,20 +1,24 @@
 // -------------------------------------------------------------------------
 // Text helpers
 import { dateLocale, t } from './i18n.js'
-import { mentionSpans } from '../shared/mentions.js'
+import { resolvedMentionSpans } from '../shared/mentions.js'
+import { stripToolCallTags } from '../shared/assistant-text.js'
+
+export { stripToolCallTags }
 
 export const MENTION_ORIGIN = 'https://bots.local/'
 
 // The Bots a text calls, by the rule the group host reads (shared/mentions.js). The
 // speaker's own name takes part so that it is never read as a shorter name inside it
 // ("@新 Bot" in "@新 Bot 2"); it then stays plain text.
-export function linkMentions(text, bots, selfId) {
+export function linkMentions(text, bots, selfId, time, refs) {
   if (!text || !text.includes('@')) return text
   let out = ''
   let cursor = 0
-  for (const span of mentionSpans(text, bots)) {
+  for (const span of resolvedMentionSpans(text, bots, time, { refs })) {
     if (!span.bot || span.bot.id === selfId) continue
-    out += `${text.slice(cursor, span.start)}[${text.slice(span.start + 1, span.end).replace(/[[\]\\]/g, '\\$&')}](${MENTION_ORIGIN}${span.bot.id})`
+    const label = span.renamed ? span.bot.name : text.slice(span.start + 1, span.end)
+    out += `${text.slice(cursor, span.start)}[${label.replace(/[[\]\\]/g, '\\$&')}](${MENTION_ORIGIN}${span.bot.id})`
     cursor = span.end
   }
   return cursor === 0 ? text : out + text.slice(cursor)
@@ -243,16 +247,33 @@ export function mentionTarget(event) {
   return anchor ? anchor.getAttribute('href').slice(MENTION_ORIGIN.length) : null
 }
 
-function clock(ms) {
-  return new Date(ms).toLocaleTimeString(dateLocale(), { hour: 'numeric', minute: '2-digit' })
+const MAX_DATE_MS = 8_640_000_000_000_000
+const dateFormatters = new Map()
+function formatDateCached(ms, key, options) {
+  const value = ms instanceof Date ? ms.getTime() : ms
+  if (typeof value !== 'number' || !Number.isFinite(value) || Math.abs(value) > MAX_DATE_MS) return 'Invalid Date'
+  const locale = dateLocale()
+  const cacheKey = `${locale}\0${key}`
+  let fmt = dateFormatters.get(cacheKey)
+  if (fmt === undefined) {
+    fmt = new Intl.DateTimeFormat(locale, options)
+    if (dateFormatters.size > 32) dateFormatters.clear()
+    dateFormatters.set(cacheKey, fmt)
+  }
+  return fmt.format(value)
 }
+
+export function clockTime(ms) {
+  return formatDateCached(ms, 'hm', { hour: 'numeric', minute: '2-digit' })
+}
+const clock = clockTime
 const midnight = value => new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime()
 const daysBefore = (date, now) => Math.round((midnight(new Date(now)) - midnight(date)) / 86400000)
 export function dayLabel(ms) {
   const date = new Date(ms)
   const today = new Date()
   const sameDay = date.toDateString() === today.toDateString()
-  return sameDay ? t('Today {time}', { time: clock(ms) }) : `${date.toLocaleDateString(dateLocale(), { weekday: 'short', month: 'short', day: 'numeric' })} ${clock(ms)}`
+  return sameDay ? t('Today {time}', { time: clock(ms) }) : `${formatDateCached(date, 'wmd', { weekday: 'short', month: 'short', day: 'numeric' })} ${clock(ms)}`
 }
 
 // The time separator's stamp: "Today 1:12 AM", "Yesterday 9:03 PM", "Thu, Sep 3 4:20 PM".
@@ -263,7 +284,10 @@ export function clockLabel(time, now = Date.now()) {
   if (days === 0) return t('Today {time}', { time: stamp })
   if (days === 1) return t('Yesterday {time}', { time: stamp })
   const sameYear = date.getFullYear() === new Date(now).getFullYear()
-  return `${date.toLocaleDateString(dateLocale(), { weekday: 'short', month: 'short', day: 'numeric', ...(sameYear ? {} : { year: 'numeric' }) })} ${stamp}`
+  const day = sameYear
+    ? formatDateCached(date, 'wmd', { weekday: 'short', month: 'short', day: 'numeric' })
+    : formatDateCached(date, 'wmdy', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
+  return `${day} ${stamp}`
 }
 
 // A message's own stamp: today only the clock, an earlier day named as a separator does.
@@ -278,7 +302,7 @@ export function relativeShort(ms) {
   if (diff < 3_600_000) return t('{n} min', { n: Math.floor(diff / 60_000) })
   if (diff < 86_400_000) return t('{n} h', { n: Math.floor(diff / 3_600_000) })
   if (diff < 30 * 86_400_000) return t('{n} d', { n: Math.floor(diff / 86_400_000) })
-  return new Date(ms).toLocaleDateString(dateLocale(), { month: 'short', day: 'numeric' })
+  return formatDateCached(ms, 'md', { month: 'short', day: 'numeric' })
 }
 
 // A running clock: "8s", "1m 8s", "1h 2m 8s", in every language.
@@ -288,26 +312,6 @@ export function elapsedLabel(ms) {
   return `${hours > 0 ? `${hours}h ` : ''}${total >= 60 ? `${Math.floor(total / 60) % 60}m ` : ''}${total % 60}s`
 }
 
-// A model that writes its tool call in DSML form can leave the closing tags in
-// the text block DSH hands the chat. They are wire syntax, not part of the reply.
-const DSML_CLOSING_TAG = /<\/DSML\s+(?:invoke|calls)\s*>/i
-const DSML_EDGE_TOP = /^(?:[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?:\r?\n|$))+/i
-const DSML_EDGE_END = /(?:\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*)+$/i
-const DSML_TAG_LINE = /\r?\n[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*(?=\r?\n)/gi
-const DSML_TAG_INLINE = /[ \t]*<\/DSML\s+(?:invoke|calls)\s*>[ \t]*/gi
-export const stripToolCallTags = (text) => {
-  const value = String(text ?? '')
-  if (!DSML_CLOSING_TAG.test(value)) return value
-  return value
-    .replace(DSML_EDGE_TOP, '')
-    .replace(DSML_EDGE_END, '')
-    .replace(DSML_TAG_LINE, '')
-    .replace(DSML_TAG_INLINE, (match, offset, whole) => {
-      const before = offset > 0 ? whole[offset - 1] : ''
-      const after = whole[offset + match.length] ?? ''
-      return before && after && !/\s/.test(before) && !/\s/.test(after) ? ' ' : ''
-    })
-}
 export const contentText = content => (content ?? [])
   .filter(block => block?.type === 'text')
   .map(block => (typeof block.text === 'string' ? stripToolCallTags(block.text) : ''))

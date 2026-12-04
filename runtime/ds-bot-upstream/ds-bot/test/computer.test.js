@@ -36,6 +36,12 @@ function setup({ team = TEAM, services = {} } = {}) {
   return { ctx, home, rt }
 }
 
+const deepFreeze = (value) => {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value
+  for (const key of Object.getOwnPropertyNames(value)) deepFreeze(value[key])
+  return Object.freeze(value)
+}
+
 test('the catalog classifies every provider call into observe, background, foreground', () => {
   // cua observe
   for (const method of ['getCapabilities', 'listApps', 'findApps', 'getApp', 'listWindows', 'getState', 'listActions', 'screenshot', 'permissionStatus', 'applicationIcons']) {
@@ -1782,7 +1788,10 @@ test('two different apps with the exact same display name each require separate 
   for (let i = 0; i < 50 && Object.keys(rt.computerLive().asks).length === 0; i++) await new Promise(resolve => setImmediate(resolve))
   assert.equal(Object.keys(rt.computerLive().asks).length, 1)
   await rt.computerEndpoint('app-answer', { id: Object.keys(rt.computerLive().asks)[0], answer: 'deny' })
-  assert.equal((await getB).isError, true)
+  const refused = await getB
+  assert.equal(refused.isError, true)
+  assert.deepEqual(refused.error, { message: 'The user did not allow Writer to use Notes.' })
+  assert.deepEqual(refused.content, [{ type: 'text', text: 'Error: The user did not allow Writer to use Notes.' }])
   assert.equal((await gate({ name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-b' } }, agent: { id: 'w1' }, callId: 'cb' }, allow)).kind, 'deny')
   // Denying h-b must not affect h-a.
   assert.equal(await gate({ name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-a' } }, agent: { id: 'w1' }, callId: 'ca2' }, allow), 'allowed')
@@ -1841,6 +1850,8 @@ test('legacy display-name-only grants never match and dirty empty-key records ar
   await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
 
   // Empty and whitespace keys were cleaned on load and do not appear in computerView().
+  assert.equal(Object.hasOwn(rt.botOf('w1').computer.apps, ''), false)
+  assert.equal(Object.hasOwn(rt.botOf('w1').computer.apps, '   '), false)
   const viewApps = rt.computerView().bots.w1.apps
   assert.equal(Object.hasOwn(viewApps, ''), false)
   assert.equal(Object.hasOwn(viewApps, '   '), false)
@@ -1936,6 +1947,85 @@ test('prototype property names never false-match grantFor or revokeApp', async (
     assert.equal((await pending).isError, true)
     assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: key }), true)
   }
+})
+
+test('computerGate leaves stringified cua params untouched for plain Sessions and when the switch is off (#1101 #2410)', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const allow = async () => 'allowed'
+
+  const plainArguments = deepFreeze({ method: 'getCapabilities', params: '{}' })
+  const plain = { name: 'cua', arguments: plainArguments, agent: { id: 'plain' }, callId: 'pre-plain-off' }
+  assert.equal(await gate(plain, allow), 'allowed')
+  assert.equal(plain.arguments, plainArguments)
+  assert.deepEqual(plainArguments, { method: 'getCapabilities', params: '{}' })
+
+  const offArguments = deepFreeze({ method: 'getCapabilities', params: '{}' })
+  const off = { name: 'cua', arguments: offArguments, agent: { id: 'w1' }, callId: 'pre-bot-off' }
+  const offDecision = await gate(off, allow)
+  assert.equal(offDecision.kind, 'deny')
+  assert.match(offDecision.reason, /Computer use is off/)
+  assert.equal(off.arguments, offArguments)
+  assert.deepEqual(offArguments, { method: 'getCapabilities', params: '{}' })
+})
+
+test('computerGate repairs object-valued cua params strings before validation and classification (#2410)', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const allow = async () => 'allowed'
+
+  // The batch executor parses the outer JSON, then pre-execute runs before the
+  // provider's `execute` validates it with Zod. A stringified object must become
+  // that object here, or validation rejects the call before the provider can run it.
+  const capabilityArguments = deepFreeze({ method: 'getCapabilities', params: '{}' })
+  const capabilities = { name: 'cua', arguments: capabilityArguments, agent: { id: 'w1' }, callId: 'pre-caps' }
+  assert.equal(await gate(capabilities, allow), 'allowed')
+  assert.notStrictEqual(capabilities.arguments, capabilityArguments)
+  assert.deepEqual(capabilityArguments, { method: 'getCapabilities', params: '{}' })
+  assert.deepEqual(capabilities.arguments.params, {})
+
+  // Classification reads the repaired object too: a system-pointer move is foreground,
+  // not a background mouseMove merely because params arrived as a string.
+  const moveArguments = deepFreeze({ method: 'mouseMove', params: JSON.stringify({ useSystemPointer: true }) })
+  const move = { name: 'cua', arguments: moveArguments, agent: { id: 'w1' }, callId: 'pre-move' }
+  const moveDecision = await gate(move, allow)
+  assert.equal(moveDecision.kind, 'deny')
+  assert.match(moveDecision.reason, /foreground/)
+  assert.deepEqual(moveArguments, { method: 'mouseMove', params: JSON.stringify({ useSystemPointer: true }) })
+  assert.deepEqual(move.arguments.params, { useSystemPointer: true })
+
+  // A protected getApp target is refused after the same repair, even when params
+  // arrived as a string.
+  const protectedParams = JSON.stringify({ selector: 'Keychain Access' })
+  const protectedArguments = deepFreeze({ method: 'getApp', params: protectedParams })
+  const protectedCall = { name: 'cua', arguments: protectedArguments, agent: { id: 'w1' }, callId: 'pre-protected' }
+  const protectedDecision = await gate(protectedCall, allow)
+  assert.equal(protectedDecision.kind, 'deny')
+  assert.match(protectedDecision.reason, /protected/)
+  assert.deepEqual(protectedArguments, { method: 'getApp', params: protectedParams })
+  assert.deepEqual(protectedCall.arguments.params, { selector: 'Keychain Access' })
+
+  // Malformed JSON and JSON values that are not plain objects stay strict validation failures:
+  // the guard neither crashes nor silently coerces them.
+  for (const bad of ['not json', '[]', 'null', '123', '"str"', 'true']) {
+    const exec = { name: 'cua', arguments: { method: 'getCapabilities', params: bad }, agent: { id: 'w1' }, callId: `pre-bad-${bad}` }
+    assert.equal(await gate(exec, allow), 'allowed', bad)
+    assert.equal(exec.arguments.params, bad, bad)
+  }
+
+  // An inherited params property is not enough to rewrite the call: only the
+  // object JSON itself supplies the nested value.
+  const inheritedArguments = deepFreeze(Object.assign(Object.create({ params: '{}' }), { method: 'getCapabilities' }))
+  const inherited = { name: 'cua', arguments: inheritedArguments, agent: { id: 'w1' }, callId: 'pre-inherited' }
+  assert.equal(await gate(inherited, allow), 'allowed')
+  assert.equal(inherited.arguments, inheritedArguments)
+  assert.equal(Object.hasOwn(inheritedArguments, 'params'), false)
 })
 
 test('llm/stream normalizes cua params sent as a JSON object string (#2410)', async (t) => {

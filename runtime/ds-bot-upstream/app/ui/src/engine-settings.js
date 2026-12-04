@@ -28,6 +28,7 @@ import {
 } from '../../../ds-bot/src/client/icons.js'
 import { toTraditional } from '../../../ds-bot/src/client/locales/zh-tw.js'
 import { BotMark } from '../../../ds-bot/src/client/mark.js'
+import { Segmented } from '../../../ds-bot/src/client/motion.js'
 import { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { SelectMenu } from '../../../ds-bot/src/client/select-menu.js'
 import { relativeShort } from '../../../ds-bot/src/client/text.js'
@@ -4198,7 +4199,83 @@ function shortFolderName(cwd) {
   return parts[parts.length - 1] ?? ''
 }
 
-export function ArchivedSessionsPage({ readOnly = false, onRestoredSession }) {
+function InactiveSessionsPreview({ readOnly, onOpenSession }) {
+  const [preview, setPreview] = useState(null)
+  const [busy, setBusy] = useState(true)
+  const [error, setError] = useState('')
+  const mounted = useRef(true)
+
+  const load = useCallback(async () => {
+    const next = await call('engine-inactive-sessions')
+    if (mounted.current) setPreview(next)
+  }, [])
+
+  const refresh = useCallback(() => {
+    setBusy(true)
+    setError('')
+    void load().catch(failure => {
+      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
+    }).finally(() => {
+      if (mounted.current) setBusy(false)
+    })
+  }, [load])
+
+  useEffect(() => {
+    mounted.current = true
+    refresh()
+    return () => { mounted.current = false }
+  }, [refresh])
+
+  const changeDays = async (days) => {
+    if (readOnly || busy || days === preview?.days) return
+    setBusy(true)
+    setError('')
+    try {
+      const next = await call('engine-inactive-sessions-set', { days })
+      if (!mounted.current) return
+      setPreview({ ...next, sessions: next.enabled ? null : [] })
+      if (next.enabled) await load()
+    } catch (failure) {
+      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
+  }
+
+  const label = t('Preview after')
+  return h(EngineSection, { title: t('Inactive Classic sessions') },
+    h(EngineRow, { label, hint: t('Nothing is archived automatically.') },
+      h(Segmented, { label, value: preview?.days }, [null, 7, 30, 90].map(days => h('button', {
+        key: days ?? 'off',
+        type: 'button',
+        disabled: readOnly || busy,
+        'aria-pressed': preview?.days === days,
+        onClick: () => { void changeDays(days) },
+      }, days === null ? t('Off') : t('{count} days', { count: days }))))),
+    busy ? h('div', { className: 'dsb-engine-empty', role: 'status' }, t('Loading…')) : null,
+    error ? h('div', { className: 'bt-set-row' },
+      h('div', { className: 'bt-set-copy' }, h(StatusAlert, { error })),
+      preview?.sessions == null ? h('button', {
+        type: 'button',
+        className: 'bt-soft bt-soft-sm',
+        onClick: refresh,
+      }, t('Retry')) : null) : null,
+    !busy && preview?.enabled && preview.sessions?.length === 0
+      ? h('div', { className: 'dsb-engine-empty' }, t('No inactive Classic sessions.'))
+      : null,
+    !busy ? preview?.sessions?.map(entry => h('button', {
+      key: entry.id,
+      type: 'button',
+      className: 'bt-set-row',
+      onClick: () => onOpenSession(entry.id),
+    },
+    h('span', { className: 'bt-set-copy' },
+      h('span', null, entry.title || t('New session')),
+      h('span', { className: 'bt-set-hint' }, t('Inactive for {count} days', { count: entry.inactiveDays }))),
+    h('span', { className: 'bt-chevron', 'aria-hidden': true }, h(ChevronRightIcon)))) : null)
+}
+
+export function ArchivedSessionsPage({ readOnly = false, close, onRestoredSession, onOpenClassicSession }) {
   const [sessions, setSessions] = useState(() => archivedCache)
   const [loading, setLoading] = useState(() => archivedCache === null)
   const [busyId, setBusyId] = useState('')
@@ -4240,14 +4317,16 @@ export function ArchivedSessionsPage({ readOnly = false, onRestoredSession }) {
     }
   }
 
-  if (loading && sessions === null) {
-    return h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
-  }
-
   const list = sessions ?? []
   return h('div', { className: 'dsb-engine-page', 'data-engine-section': 'archived-sessions' },
+    h(InactiveSessionsPreview, { readOnly, onOpenSession: sessionId => {
+      onOpenClassicSession?.(sessionId)
+      close?.()
+    } }),
     h(StatusAlert, { error }),
-    list.length === 0
+    loading && sessions === null
+      ? h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
+      : list.length === 0
       ? h('div', { className: 'dsb-engine-empty' }, t('No archived sessions.'))
       : h(EngineSection, {},
         list.map(entry => h(EngineRow, {

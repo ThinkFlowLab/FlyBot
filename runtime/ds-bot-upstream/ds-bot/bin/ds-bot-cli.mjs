@@ -126,6 +126,9 @@ function usage() {
     '  event                   Submit an external event to /v1/events',
     '  health                  Check local API server health',
     '  doctor [--fix]          Diagnose or repair stale DSH package pins',
+    '  repair-session <log> <output>   Write a repaired copy of an offline v4 session log',
+    '  repair-session --check <log>    Run fail-all diagnostics on a v4 session log',
+    '  repair-session --in-place <log> Repair a v4 session log in place after verified backup',
     '',
     'Global options:',
     '  --endpoint <url>        Override base URL (default: auto-discover api-endpoint.json)',
@@ -269,6 +272,97 @@ export async function main(argv) {
   if (command === 'doctor') {
     const result = spawnSync(process.execPath, [DOCTOR_BIN, 'doctor', ...rest], { stdio: 'inherit' })
     return result.status ?? 1
+  }
+  if (command === 'repair-session') {
+    let checkOnly = false
+    let inPlace = false
+    let asJson = false
+    const positional = []
+    const repairUsage = [
+      'Usage:',
+      '  ds-bot repair-session <session.v4.jsonl.zstd> <new-output-file> [--json]',
+      '  ds-bot repair-session --check <session.v4.jsonl.zstd> [--json]',
+      '  ds-bot repair-session --in-place <session.v4.jsonl.zstd> [--json]',
+    ].join('\n')
+    for (const arg of rest) {
+      if (arg === '--check' || arg === '--diagnose') checkOnly = true
+      else if (arg === '--in-place') inPlace = true
+      else if (arg === '--json') asJson = true
+      else if (arg.startsWith('--')) {
+        console.error(`Unknown option: ${arg}\n${repairUsage}`)
+        return 2
+      } else {
+        positional.push(arg)
+      }
+    }
+    if (checkOnly && inPlace) {
+      console.error('Cannot combine --check and --in-place.\n' + repairUsage)
+      return 2
+    }
+    if ((checkOnly || inPlace) ? positional.length !== 1 : positional.length !== 2) {
+      console.error(repairUsage)
+      return 2
+    }
+    try {
+      const { checkSessionLog, repairSessionDetailed, summarizeViolations } = await import('./repair-session.mjs')
+      if (checkOnly) {
+        const report = checkSessionLog(positional[0])
+        if (asJson) {
+          console.log(JSON.stringify(report, null, 2))
+        } else if (report.valid) {
+          console.log(`Session is valid (${report.eventCount} event(s)).`)
+        } else {
+          console.error(`Session log has ${report.violations.length} violation(s): ${summarizeViolations(report.violations)}`)
+          for (const v of report.violations) {
+            const loc = v.seq >= 0 ? `seq ${v.seq} (${v.type})` : v.type
+            console.error(`  - [${v.code}] ${loc}: ${v.message}`)
+          }
+          if (report.repairable) {
+            const parts = []
+            if (report.movedBlocks > 0) parts.push(`move ${report.movedBlocks} out-of-turn block(s)`)
+            if (report.droppedOrphanToolResults > 0) parts.push(`drop ${report.droppedOrphanToolResults} orphan tool/result row(s)`)
+            if (report.seqGapFixed) parts.push('renumber seq gaps')
+            console.error(`Repairable (${report.strategy}): ${parts.join(', ') || report.strategy}.`)
+          } else {
+            console.error(`Not automatically repairable: ${report.reason ?? 'unknown reason'}`)
+          }
+        }
+        return report.valid ? 0 : 1
+      }
+      const details = repairSessionDetailed(positional[0], positional[1], { inPlace })
+      if (asJson) {
+        console.log(JSON.stringify(details, null, 2))
+      } else if (!details.repaired) {
+        console.log('Session already loads. No file written.')
+      } else {
+        const actions = []
+        if (details.movedBlocks > 0) actions.push(`Repaired ${details.movedBlocks} out-of-turn block(s)`)
+        if (details.droppedOrphanToolResults > 0) {
+          actions.push(`${actions.length > 0 ? 'and dropped' : 'Dropped'} ${details.droppedOrphanToolResults} orphan tool/result row(s) (${details.droppedCount} event(s) removed, renumbered ${details.eventCountAfter} event(s))`)
+        }
+        if (actions.length === 0) {
+          actions.push(`Repaired session (${details.strategy}, ${details.eventCountAfter} event(s))`)
+        }
+        const suffix = inPlace
+          ? `Original backup saved at ${details.backupPath}.`
+          : 'Original log unchanged.'
+        console.log(`${actions.join(' ')}. ${suffix}`)
+      }
+      return 0
+    } catch (error) {
+      if (asJson) {
+        console.log(JSON.stringify({ repaired: false, error: error.message, violations: error.violations ?? [] }, null, 2))
+      } else {
+        console.error(`Session repair refused: ${error.message}`)
+        if (Array.isArray(error.violations) && error.violations.length > 0) {
+          for (const v of error.violations) {
+            const loc = v.seq >= 0 ? `seq ${v.seq} (${v.type})` : v.type
+            console.error(`  - [${v.code}] ${loc}: ${v.message}`)
+          }
+        }
+      }
+      return 1
+    }
   }
 
   const { flags, positional } = parseFlags(rest)

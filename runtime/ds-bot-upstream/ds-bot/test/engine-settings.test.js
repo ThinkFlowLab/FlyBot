@@ -3,8 +3,17 @@ import { test } from 'node:test'
 import Schema from '@deepseek-ai/schemastery'
 import { install as installChannel } from '../src/host/channel.js'
 import { install as installEngineSettings } from '../src/host/engine-settings.js'
+import { install as installSchedules } from '../src/host/schedules.js'
 import { remoteAccessError } from '../src/host/phone.js'
 import { createRemoteService } from '../src/host/remote.js'
+
+const activityMessage = (time, source = 'user') => ({ type: 'user/message', time, data: { source: { kind: source } } })
+
+const idleObservation = events => ({
+  events,
+  projections: { values: { inbox: { 'next-turn': [], 'next-step': [] }, userQuestions: { active: [] } } },
+  [Symbol.dispose]() {},
+})
 
 function fakeContext(overrides = {}) {
   const services = new Map(Object.entries(overrides.services ?? {}))
@@ -380,6 +389,332 @@ test('engine-plugins, engine-presets, engine-archived, and engine-classic-sessio
   assert.deepEqual(adopted, [{ agentId: 'a1', sessionId: 's-archived-1' }])
 })
 
+test('Classic inactivity preview is off by default and filters out active, uncertain, and protected sessions', async () => {
+  const day = 86_400_000
+  const now = Date.now()
+  const old = now - 40 * day
+  const older = now - 60 * day
+  const summary = (sessionId, updatedAt = old, values = {}) => ({
+    sessionId, updatedAt, running: false, blank: false,
+    projections: { values: { title: sessionId, sessionListMetadata: { lastPromptAt: updatedAt }, ...values } },
+  })
+  const items = [
+    { ...summary('ordinary', old, {
+      userQuestions: { active: [], settled: [{ callId: 'settled' }] },
+    }), cwd: '/work' },
+    summary('paused-schedule', older),
+    summary('archived'), summary('team'),
+    { ...summary('running'), running: true }, { ...summary('blank'), blank: true },
+    { ...summary('subagent'), origin: 'subagent' }, summary('live-turn'),
+    summary('pending-recovery'), summary('active-subagents'),
+    summary('recent', now - day), summary('zero', 0),
+    { ...summary('recent-list-activity'), updatedAt: now - day },
+    { ...summary('missing-timestamp'), updatedAt: undefined },
+    { ...summary('missing-projection'), projections: undefined },
+    { ...summary('no-user-activity'), projections: { values: { sessionListMetadata: { lastPromptAt: null } } } },
+    summary('approval'), summary('descendant-approval'), summary('question'), summary('view'), summary('unread'),
+    summary('native-question', old, {
+      userQuestions: { active: [{ callId: 'q', state: 'continued' }], settled: [] },
+    }),
+    summary('queued-input', old, { inbox: { 'next-turn': [{}], 'next-step': [] } }),
+    summary('live-inbox'), summary('live-running'),
+    summary('scheduled'), summary('legacy-scheduled'), summary('job'), summary('unknown-jobs'),
+    summary('empty-history'), summary('unreadable-history'),
+    summary('unowned'),
+  ]
+  const archived = ['archived']
+  let listCalls = 0
+  let scheduleCalls = 0
+  const historyReads = []
+  let archiveCalls = 0
+  let saves = 0
+  let scheduleError
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions: items.filter(item => item.sessionId !== 'unowned').map(item => item.sessionId).concat('missing-row') } },
+    sessionController: { async list() { listCalls++; return { items } } },
+    workspaceRegistry: {
+      archivedSessionIds: archived,
+      list: () => [{ id: 'ws-1', sessionIds: ['ordinary'] }],
+      async archiveSession() { archiveCalls++ },
+    },
+    services: {
+      sessionQuery: { async observeSession(id) {
+        historyReads.push(id)
+        if (id === 'unreadable-history') throw new Error('Session journal unavailable')
+        const events = id === 'empty-history' ? [] : [activityMessage(items.find(item => item.sessionId === id).updatedAt)]
+        return idleObservation(events)
+      } },
+      agents: new Map([
+        ['live-inbox', { status: 'idle', inbox: { nextStep: [{}] } }],
+        ['live-running', { status: 'running' }],
+      ]),
+      schedule: { async catalog() {
+        scheduleCalls++
+        if (scheduleError !== undefined) throw scheduleError
+        return [
+          { status: 'active', target: { kind: 'session', sessionId: 'scheduled' } },
+          { status: 'active', sessionId: 'legacy-scheduled' },
+          { status: 'paused', target: { kind: 'session', sessionId: 'paused-schedule' } },
+        ]
+      } },
+    },
+  })
+  installSchedules(rt)
+  rt.save = async ({ commit }) => { saves++; commit() }
+  rt.isTeamSession = id => id === 'team'
+  rt.waitsForApproval = id => id === 'approval'
+  rt.hasPendingApproval = id => id === 'descendant-approval'
+  rt.hasPendingRecovery = id => id === 'pending-recovery'
+  rt.hasSubagents = id => id === 'active-subagents'
+  rt.live = new Map([['live-turn', { turn: {} }]])
+  rt.unreadOf = id => id === 'unread' ? [{}] : []
+  rt.runningJobs = id => id === 'unknown-jobs' ? undefined : id === 'job' ? [{}] : []
+  state.questions.question = {}
+  state.views.view = {}
+
+  const preview = async () => {
+    const response = await rt.channelCall('engine-inactive-sessions', {})
+    assert.equal(response.ok, true, JSON.stringify(response))
+    return response.value
+  }
+  const setThreshold = days => rt.channelCall('engine-inactive-sessions-set', { days })
+  const off = { enabled: false, days: null, sessions: [] }
+  assert.deepEqual(await preview(), off)
+  assert.deepEqual([listCalls, scheduleCalls, saves], [0, 0, 0])
+  assert.deepEqual(historyReads, [])
+
+  assert.equal((await setThreshold(30)).ok, true)
+  assert.equal(state.prefs.classicInactivityDays, 30)
+  assert.deepEqual(await preview(), { enabled: true, days: 30, sessions: [
+    { id: 'paused-schedule', title: 'paused-schedule', updatedAt: older, inactiveDays: 60 },
+    { id: 'ordinary', title: 'ordinary', updatedAt: old, inactiveDays: 40, workspaceId: 'ws-1', cwd: '/work' },
+  ] })
+  for (const value of [undefined, 0, 14, '30', true]) {
+    assert.equal((await setThreshold(value)).error.code, 'bot/invalid')
+  }
+  assert.equal(state.prefs.classicInactivityDays, 30)
+  assert.equal(saves, 1)
+  scheduleError = new Error('Schedule catalog unavailable')
+  assert.equal((await rt.channelCall('engine-inactive-sessions', {})).ok, false)
+  scheduleError = undefined
+  assert.equal((await setThreshold(7)).ok, true)
+  assert.equal((await setThreshold(90)).ok, true)
+  assert.deepEqual(await preview(), { enabled: true, days: 90, sessions: [] })
+  assert.equal((await setThreshold(null)).ok, true)
+  assert.equal(Object.hasOwn(state.prefs, 'classicInactivityDays'), false)
+  assert.deepEqual(await preview(), off)
+  assert.deepEqual(archived, ['archived'])
+  assert.equal(archiveCalls, 0)
+})
+
+test('Classic inactivity preview never treats persistence fallback creation time as activity', async () => {
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions: ['persisted'] } },
+    sessionController: { async list() { throw new Error('list unavailable') } },
+    services: {
+      sessionPersistence: { async list() { return [{ header: { id: 'persisted', createdAt: 1700000000000 }, eventCount: 20 }] } },
+    },
+  })
+  state.prefs.classicInactivityDays = 7
+  const result = await rt.channelCall('engine-inactive-sessions', {})
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.deepEqual(result.value, { enabled: true, days: 7, sessions: [] })
+})
+
+test('Classic inactivity preview counts durable schedule deliveries even after tasks end or pause', async () => {
+  const day = 86_400_000
+  const now = Date.now()
+  const lastPromptAt = now - 40 * day
+  const yesterday = new Date(now - day).toISOString()
+  const earlier = now - 35 * day
+  const sessions = ['ended', 'paused', 'old-delivery', 'other-target', 'executing']
+  const delivery = (targetSessionId, deliveredAt) => ({
+    targetSessionId, deliveredAt, scheduledAt: deliveredAt, messageId: `delivery-${targetSessionId}`,
+  })
+  const target = sessionId => ({ kind: 'session', sessionId })
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions } },
+    sessionController: { async list() { return { items: sessions.map(sessionId => ({
+      sessionId, updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
+    })) } } },
+    services: {
+      sessionQuery: { async observeSession(id) {
+        const events = [activityMessage(lastPromptAt)]
+        if (id === 'ended' || id === 'paused') events.push(activityMessage(now - day, 'schedule'))
+        if (id === 'old-delivery') events.push(activityMessage(earlier, 'schedule'))
+        return idleObservation(events)
+      } },
+      schedule: { async catalog() { return [
+        { status: 'ended', target: target('ended'), lastDelivery: delivery('ended', yesterday) },
+        { status: 'paused', target: target('other-target'), lastDelivery: delivery('paused', yesterday) },
+        { status: 'paused', target: target('old-delivery'), lastDelivery: delivery('old-delivery', new Date(earlier).toISOString()) },
+        { status: 'ended', target: target('old-delivery'), lastDelivery: delivery('old-delivery', new Date(now - 45 * day).toISOString()) },
+        { status: 'ended', target: target('executing'), executionActive: true },
+      ] } },
+    },
+  })
+  installSchedules(rt)
+  state.prefs.classicInactivityDays = 30
+
+  const result = await rt.channelCall('engine-inactive-sessions', {})
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.deepEqual(result.value.sessions.map(({ id, updatedAt, inactiveDays }) => ({ id, updatedAt, inactiveDays })), [
+    { id: 'other-target', updatedAt: lastPromptAt, inactiveDays: 40 },
+    { id: 'old-delivery', updatedAt: earlier, inactiveDays: 35 },
+  ])
+})
+
+test('Classic inactivity preview counts retained deliveries to a former schedule target', async () => {
+  const day = 86_400_000
+  const now = Date.now()
+  const lastPromptAt = now - 40 * day
+  const receipt = (targetSessionId, messageId, daysAgo) => ({
+    targetSessionId, messageId, deliveredAt: new Date(now - daysAgo * day).toISOString(),
+  })
+  const latest = receipt('new-chat', 'new-delivery', 1)
+  let historyReads = 0
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions: ['old-chat'] } },
+    sessionController: { async list() { return { items: [{
+      sessionId: 'old-chat', updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
+    }] } } },
+    services: {
+      sessionQuery: { async observeSession() {
+        return idleObservation([activityMessage(lastPromptAt), activityMessage(now - 2 * day, 'schedule')])
+      } },
+      schedule: {
+        async catalog() { return [{
+          id: 'recurring', kind: 'daily', status: 'active', target: { kind: 'session', sessionId: 'new-chat' },
+          involvedSessionIds: ['old-chat', 'new-chat'], lastDelivery: latest,
+        }] },
+        async history() {
+          historyReads++
+          throw new Error('Schedule history unavailable')
+        },
+      },
+    },
+  })
+  installSchedules(rt)
+  state.prefs.classicInactivityDays = 30
+
+  const result = await rt.channelCall('engine-inactive-sessions', {})
+  assert.deepEqual(result.value, { enabled: true, days: 30, sessions: [] })
+  assert.equal(historyReads, 0)
+})
+
+for (const { name, days, deliveredDaysAgo } of [
+  { name: 'completed task is deleted', days: 30, deliveredDaysAgo: 1 },
+  { name: 'receipt is pruned after retargeting', days: 90, deliveredDaysAgo: 45 },
+]) {
+  test(`Classic inactivity preview still counts a schedule delivery when its ${name}`, async () => {
+    const day = 86_400_000
+    const now = Date.now()
+    const lastPromptAt = now - 120 * day
+    const deliveredAt = now - deliveredDaysAgo * day
+    const receipt = { targetSessionId: 'classic', deliveredAt: new Date(deliveredAt).toISOString() }
+    const latest = { targetSessionId: 'new-chat', deliveredAt: new Date(now - day).toISOString() }
+    let receiptRemoved = false
+    const { rt, state } = makeHarness({
+      agents: { a1: { id: 'a1', sessions: ['classic'] } },
+      sessionController: { async list() { return { items: [{
+        sessionId: 'classic', updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
+      }] } } },
+      services: {
+        sessionQuery: { async observeSession() {
+          return idleObservation([
+            activityMessage(lastPromptAt),
+            { type: 'agent/inbox/spliced', time: deliveredAt, data: { target: 'next-turn', start: 0, inserted: [{ source: { kind: 'schedule' } }] } },
+            { type: 'agent/inbox/spliced', time: deliveredAt, data: { target: 'next-turn', start: 0, removedCount: 1, inserted: [] } },
+          ])
+        } },
+        schedule: {
+          async catalog() {
+            if (days === 30 && receiptRemoved) return []
+            return [{
+              id: 'task', status: days === 30 ? 'ended' : 'active',
+              target: { kind: 'session', sessionId: days === 30 ? 'classic' : 'new-chat' },
+              lastDelivery: days === 30 ? receipt : latest,
+            }]
+          },
+          async history() { return { records: receiptRemoved ? [latest] : [receipt] } },
+        },
+      },
+    })
+    installSchedules(rt)
+    state.prefs.classicInactivityDays = days
+    const expected = { enabled: true, days, sessions: [] }
+    assert.deepEqual((await rt.channelCall('engine-inactive-sessions', {})).value, expected)
+    receiptRemoved = true
+    assert.deepEqual((await rt.channelCall('engine-inactive-sessions', {})).value, expected)
+  })
+}
+
+test('Classic inactivity preview checks exact pending input for cold sessions', async () => {
+  const lastPromptAt = Date.now() - 120 * 86_400_000
+  const emptyInbox = { 'next-turn': [], 'next-step': [] }
+  const emptyQuestions = { active: [] }
+  const queued = { source: { kind: 'user' } }
+  const byId = {
+    'next-turn': { inbox: { ...emptyInbox, 'next-turn': [queued] }, userQuestions: emptyQuestions },
+    'next-step': { inbox: { ...emptyInbox, 'next-step': [queued] }, userQuestions: emptyQuestions },
+    question: { inbox: emptyInbox, userQuestions: { active: [{ callId: 'q', state: 'continued' }] } },
+    'unknown-inbox': { userQuestions: emptyQuestions },
+    'unknown-questions': { inbox: emptyInbox },
+    idle: { inbox: emptyInbox, userQuestions: emptyQuestions },
+  }
+  const sessions = Object.keys(byId)
+  const reads = []
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions } },
+    sessionController: { async list() { return { items: sessions.map(sessionId => ({
+      sessionId, updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
+    })) } } },
+    services: { sessionQuery: { async observeSession(id, { projectionMode }) {
+      reads.push(projectionMode)
+      return {
+        events: [activityMessage(lastPromptAt)],
+        ...(projectionMode === 'none' ? {} : { projections: { values: byId[id] } }),
+        [Symbol.dispose]() {},
+      }
+    } } },
+  })
+  state.prefs.classicInactivityDays = 90
+
+  const result = await rt.channelCall('engine-inactive-sessions', {})
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.value.sessions.map(({ id }) => id), ['idle'])
+  assert.deepEqual(reads, sessions.map(() => 'all'))
+})
+
+test('Classic inactivity preview rejects a timeout after finding a candidate', async (t) => {
+  const deadline = new AbortController()
+  t.mock.method(AbortSignal, 'timeout', () => deadline.signal)
+  const lastPromptAt = Date.now() - 120 * 86_400_000
+  const sessions = ['first', 'slow', 'third']
+  const reads = []
+  const { rt, state } = makeHarness({
+    agents: { a1: { id: 'a1', sessions } },
+    sessionController: { async list() { return { items: sessions.map(sessionId => ({
+      sessionId, updatedAt: lastPromptAt, projections: { values: { sessionListMetadata: { lastPromptAt } } },
+    })) } } },
+    services: { sessionQuery: { async observeSession(id, { signal }) {
+      reads.push(id)
+      if (id === 'slow') {
+        deadline.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+        signal.throwIfAborted()
+      }
+      return idleObservation([activityMessage(lastPromptAt)])
+    } } },
+  })
+  state.prefs.classicInactivityDays = 90
+
+  const result = await rt.channelCall('engine-inactive-sessions', {})
+  assert.deepEqual(reads, ['first', 'slow'])
+  assert.equal(result.ok, false, JSON.stringify(result))
+  assert.match(result.error.message, /timed out/)
+  assert.equal(result.value, undefined)
+})
+
 test('read-only windows can read engine settings but cannot mutate; phone and remote reject all engine-* endpoints', async () => {
   const { rt } = makeHarness({
     readOnly: 'Another dsh holds this team',
@@ -398,17 +733,18 @@ test('read-only windows can read engine settings but cannot mutate; phone and re
     ['engine-presets-read', { id: 'standard' }],
     ['engine-archived-list', {}],
     ['engine-classic-sessions', {}],
+    ['engine-inactive-sessions', {}],
   ]) {
     const res = await rt.channelCall(readEp, body)
     assert.equal(res.ok, true, `${readEp} should be allowed read-only`)
   }
-  for (const writeEp of ['engine-settings-mutate', 'engine-account-signin', 'engine-plugins-install', 'engine-presets-default', 'engine-archived-unarchive']) {
+  for (const writeEp of ['engine-settings-mutate', 'engine-account-signin', 'engine-plugins-install', 'engine-presets-default', 'engine-archived-unarchive', 'engine-inactive-sessions-set']) {
     const res = await rt.channelCall(writeEp, {})
     assert.equal(res.ok, false, `${writeEp} must be refused read-only`)
     assert.equal(res.error.code, 'bot/read-only')
   }
 
-  for (const ep of ['engine-settings-list', 'engine-settings-mutate', 'engine-account-state', 'engine-classic-sessions', 'plugins-list', 'plugins-install', 'plugins-custom-save', 'plugins-source-save']) {
+  for (const ep of ['engine-settings-list', 'engine-settings-mutate', 'engine-account-state', 'engine-classic-sessions', 'engine-inactive-sessions', 'engine-inactive-sessions-set', 'plugins-list', 'plugins-install', 'plugins-custom-save', 'plugins-source-save']) {
     assert.equal(remoteAccessError({ deviceId: 'p1', kind: 'phone' }, ep).code, 'bot/refused')
     assert.equal(remoteAccessError({ deviceId: 'b1', kind: 'browser' }, ep).code, 'bot/refused')
   }

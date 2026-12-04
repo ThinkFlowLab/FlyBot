@@ -36,10 +36,12 @@ const rerender = () => { idx = 0; concrete = expand(module.exports.CreateBot(pro
 // — in local mode without a picked CLI the menu does not render at all, and stale
 // props would act on the wrong mode.
 let modelMenuProps = null
+let presetMenuProps = null
 let cliListProps = null
 const react = {
   createElement: (type, p, ...children) => {
     if (typeof type === 'function' && type.name === 'ModelMenu') modelMenuProps = p
+    if (typeof type === 'function' && type.name === 'AgentPresetMenu') presetMenuProps = p
     if (typeof type === 'function' && type.name === 'CliList') cliListProps = p
     return { type, props: { ...p, children } }
   },
@@ -103,6 +105,18 @@ test('the form opens on Built-in engine and can create at once', () => {
   assert.equal(button('Built-in engine').props['aria-pressed'], true)
   assert.equal(button('Local agent').props['aria-pressed'], false)
   assert.equal(button('Create').props.disabled, false)
+})
+
+test('the full-column form owns both picker portals but the inline form leaves them to Settings', () => {
+  render({ models: MODELS })
+  assert.equal(concrete.props['aria-modal'], true)
+  assert.ok(concrete.props.ref)
+  assert.equal(modelMenuProps.portalRef, concrete.props.ref)
+  assert.equal(presetMenuProps.portalRef, concrete.props.ref)
+
+  render({ models: MODELS }, { inline: true })
+  assert.equal(modelMenuProps.portalRef, undefined)
+  assert.equal(presetMenuProps.portalRef, undefined)
 })
 
 test('a name another Bot has blocks Create on both sides', () => {

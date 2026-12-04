@@ -12,7 +12,7 @@ import {
   SIDE_SOURCE, SIDE_TOKEN, matchSideClaim, matchSideEnter, matchSideSpace, sideQueryMatches, sideSurface, submitSide,
 } from './side-model.js'
 
-function SideEntry({ chatId, entry, actions }) {
+function SideEntry({ chatId, sessionId, entry, actions }) {
   const [cancelling, setCancelling] = useState(false)
   const question = typeof entry.question === 'string' ? entry.question : ''
   const answer = typeof entry.answer === 'string' ? entry.answer : ''
@@ -33,7 +33,7 @@ function SideEntry({ chatId, entry, actions }) {
       : h('div', { className: 'bt-side-a' },
           entry.status === 'cancelled' ? h('p', { className: 'bt-side-status' }, t('Cancelled')) : null,
           entry.status === 'failed' ? h('p', { className: 'bt-side-fail' }, failureText(entry)) : null,
-          answer !== '' ? h(MarkdownText, { text: answer, labels: mdLabels(), variant: 'compact' }) : null))
+          answer !== '' ? h(MarkdownText, { text: answer, labels: mdLabels(), variant: 'compact', ...(sessionId ? { sessionId } : {}) }) : null))
 }
 
 export function SideChatView({ subject, chat, roster, actions }) {
@@ -62,7 +62,7 @@ export function SideChatView({ subject, chat, roster, actions }) {
   return h('div', { className: 'bt-sidechat' },
     h('p', { className: 'bt-side-note' }, t('Answered from progress so far; nothing was run')),
     h('div', { className: 'bt-side-scroll', ref: scroll },
-      entries.map(entry => h(SideEntry, { key: entry.id, chatId: chat.id, entry, actions }))),
+      entries.map(entry => h(SideEntry, { key: entry.id, chatId: chat.id, sessionId: subject, entry, actions }))),
     h('div', { className: 'bt-side-form' },
       h('textarea', {
         className: 'bt-side-input', rows: 1, value: draft, autoFocus: true,

@@ -658,30 +658,13 @@ test('F6 (real ReactLoopAgent + durability): pre-step orders silent notes before
   assert.match(unreadAfter[0].payload?.renderedText ?? '', /Silent note #1$/)
   assert.match(unreadAfter[54].payload?.renderedText ?? '', /Silent note #55$/)
 
-  // 3) handoffForeground migrates unread SQLite notes via moveSilentNotes to new foreground session, AND
-  //    cancel_work on a bot-handoff task targets the task work without polluting foreground chat!
+  // 3) cancel_work stops an active delegation work cleanly.
   const host3 = await startHost(t, { team: makeTeam() })
-  host3.emit('dm-b', 'turn/start', { turn: 1 })
-  host3.emit('dm-b', 'tool/call', { callId: 'c1', name: 'bash', arguments: '{}' })
-  await host3.tool('note_bot', { to: 'Writer', note: 'Keep across handoff' }, 'dm-a')
-  const newFgSid = await host3.rt.handoffForeground(host3.rt.botOf('b'), 'dm-b', [])
-  const reboundFg = host3.rt.coordDb.getWorkBySessionId(newFgSid)
-  assert.ok(reboundFg !== undefined, 'handoffForeground must rebind fg work to new foreground session')
-  assert.ok(host3.rt.coordDb.listInbox(reboundFg.workId, { unreadOnly: true }).some(m => m.kind === 'note' && (m.payload?.text ?? '').includes('Keep across handoff')), 'unread silent note must survive handoffForeground on new foreground')
-
-  // Spawn a bot-handoff task for Reviewer (busy foreground), then cancel_work -> cancels task without polluting dm-c!
-  host3.emit('dm-c', 'turn/start', { turn: 1 })
-  host3.emit('dm-c', 'tool/call', { callId: 'c2', name: 'bash', arguments: '{}' })
-  await host3.tool('delegate_work', { to: 'Reviewer', goal: 'bg work to cancel' }, 'dm-a')
-  const bgTask = host3.rt.botOf('c').tasks.find(item => item.origin === 'bot-handoff')
-  assert.ok(bgTask, 'bot-handoff task created')
-  const taskNotes = []
-  host3.agents.get(bgTask.sessionId).appendNote = (msg) => { taskNotes.push(msg) }
-  const fgCallsBeforeCancel = host3.agents.get('dm-c').calls.length
+  await host3.tool('delegate_work', { to: 'Reviewer', goal: 'work to cancel' }, 'dm-a')
+  const openDelegation = host3.rt.coordDb.listWorks({ botId: 'c', limit: 20 }).find(w => w.kind === 'task' && !['done', 'failed', 'stopped'].includes(w.status))
+  assert.ok(openDelegation, 'delegation work created')
   await host3.tool('cancel_work', { target: 'Reviewer', reason: 'no longer needed' }, 'dm-a')
-  assert.equal(host3.rt.coordDb.getWork(bgTask.exchangeId).status, 'stopped', 'cancel_work must stop background task work')
-  assert.equal(taskNotes.some(m => m.source?.role === 'cancelled'), true, 'cancel_work silent notice must target background task session')
-  assert.equal(host3.agents.get('dm-c').calls.length, fgCallsBeforeCancel, 'cancel_work on background task must NOT pollute foreground chat')
+  assert.equal(host3.rt.coordDb.getWork(openDelegation.workId).status, 'stopped', 'cancel_work must stop delegated work')
 
   // 4) moveSilentNotes rebinds unread zero-wake notes in SQLite across part switches without waking
   //    or duplicating, and a transient dispatch failure keeps both silent notes and waking requests
@@ -844,25 +827,19 @@ test('F10 + State Hygiene + Weixin: deleteBot/startup prune requests & pair ledg
   assert.equal(host.rt.state.requests['c\u0000chat\u0000drop-on-delete'], undefined, 'deleteBot must clean deleted Bot requests')
   assert.equal(existsSync(join(host.home, 'ledger', 'pair-a-c.jsonl')), false, 'deleteBot must drop deleted Bot pair ledgers')
 
-  // pruneSettledTasks archives pruned settled task sessions when > MAX_SETTLED_TASKS (50).
+  // pruneSettledTasks archives legacy pruned settled task sessions when > MAX_SETTLED_TASKS (50) during upgrade reconciliation.
   const chief = host.rt.botOf('a')
-  chief.tasks = Array.from({ length: 50 }, (_, idx) => ({
+  chief.tasks = Array.from({ length: 51 }, (_, idx) => ({
     id: `k_old_${idx}`, title: `Old ${idx}`, brief: 'old', from: 'dm-a', sessionId: `old-task-sess-${idx}`,
     segments: idx === 0 ? [{ sessionId: 'old-task-seg-0', endedAt: 1 }] : [],
     origin: 'task-start', status: 'completed', startedAt: idx + 1, updatedAt: idx + 1, endedAt: idx + 2,
   }))
-  const startRes = await host.tool('task_start', { title: 'Task 51', brief: 'triggers prune' }, 'dm-a')
-  assert.match(startRes, /^Started background task/, `task_start failed: ${startRes}`)
-  const newestTask = chief.tasks.at(-1)
-  host.agents.get(newestTask.sessionId).inbox.nextTurn.length = 0
-  host.emit(newestTask.sessionId, 'turn/start', { turn: 1 })
-  host.emit(newestTask.sessionId, 'assistant/message', assistantText('Done 51'))
-  host.emit(newestTask.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await host.rt.reconcileTasksAfterRestart()
   await settle(() => archiveCalls.some(c => c.sid === 'old-task-sess-0'), 4000, 'pruneSettledTasks must archive pruned task session')
   await settle(() => archiveCalls.some(c => c.sid === 'old-task-seg-0'), 4000, 'pruneSettledTasks must archive pruned task segments too')
   assert.equal(archiveCalls.find(c => c.sid === 'old-task-seg-0').opts?.stopActivity, undefined, 'archiving a pruned task must not forcibly stop Session activity')
 
-  // 2) F10: feed.js skips taskOwners events & streams, and displayItems/feed/tails suppress silent [PASS] on Bot-triggered own-chat turns!
+  // 2) F10: displayItems/feed/tails suppress silent [PASS] on Bot-triggered own-chat turns!
   const abort = new AbortController()
   t.after(() => abort.abort())
   const feedRes = await host.routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed', { signal: abort.signal }))
@@ -890,16 +867,6 @@ test('F10 + State Hygiene + Weixin: deleteBot/startup prune requests & pair ledg
   host.rt.chatTail('dm-a')
   await realDelay(20)
 
-  // Start an active task on Chief and emit assistant/message + stream -> MUST NOT appear in foreground SSE feed!
-  await host.tool('task_start', { title: 'Hidden task', brief: 'bg work' }, 'dm-a')
-  const activeTask = host.rt.botOf('a').tasks.find(item => item.title === 'Hidden task')
-  host.emit(activeTask.sessionId, 'turn/start', { turn: 1 })
-  host.emit(activeTask.sessionId, 'assistant/message', assistantText('raw background task output'))
-  for (const fn of host.ctx.listeners.get('agent/assistant-stream') ?? []) {
-    fn({ agent: { id: activeTask.sessionId }, frame: { type: 'start', attemptId: 'att-task', turn: 1 } })
-    fn({ agent: { id: activeTask.sessionId }, frame: { type: 'chunk', attemptId: 'att-task', chunk: { type: 'text-delta', text: 'raw task stream' } } })
-  }
-
   // Emit a Bot-triggered own-chat reply turn outputting [PASS] -> suppressed in feed AND chatTail BEFORE turn/end!
   host.emit('dm-a', 'turn/start', { turn: 20 })
   host.emit('dm-a', 'user/message', { content: textBlock('[Work completed by Writer · closed]\ndone'), source: { kind: SOURCE_KIND, role: 'reply', senderSessionId: 'b', exchangeId: 'rep-pass-1' } })
@@ -912,7 +879,6 @@ test('F10 + State Hygiene + Weixin: deleteBot/startup prune requests & pair ledg
   host.emit('dm-a', 'turn/end', { turn: 21, reason: { kind: 'completed' } })
 
   await settle(() => received.some(e => e.event === 'message' && e.data?.item?.text === '（收工。）'), 1500)
-  assert.equal(received.some(e => e.data?.sessionId === activeTask.sessionId), false, 'feed.js must never publish taskOwners events or streams')
   assert.equal(received.some(e => e.event === 'message' && e.data?.item?.text === '[PASS]'), false, 'feed.js must never flash silent [PASS] on Bot-triggered turn')
   assert.equal(host.rt.chatTail('dm-a')?.preview, '（收工。）', 'sidebar tail must show real user turn, never [PASS]')
 
@@ -1028,7 +994,7 @@ test('P1 merge regression (turns.js): aborted turn settles live roomWaiter witho
   assert.equal(added2[0].source?.deferred, true)
 })
 
-test('P1 merge regression (resume.js): SQLite restart recovery delivers pending child replies and reports targeting task:<id> with attachments isolated per Bot', async (t) => {
+test('P1 merge regression (resume.js): SQLite restart recovery delivers pending child replies and reports targeting delegated works with attachments isolated per Bot', async (t) => {
   const home = tempHome('ds-bot-task-work-recover-')
 
   const attachment = { attachmentId: 'att-task-sub-1', mediaType: 'text/plain', name: 'build.log' }
@@ -1037,22 +1003,12 @@ test('P1 merge regression (resume.js): SQLite restart recovery delivers pending 
       r1: { id: 'r1', name: 'Ops', members: ['a', 'b', 'c'], mode: 'admin', admin: 'a', named: true, sessions: { a: 'ga', b: 'gb', c: 'gc' }, log: [], seq: 0, seen: {} },
     },
   })
-  team.bots.b.tasks = [{
-    id: 'k_1', title: 'Build', brief: 'run build', from: 'dm-b', sessionId: 'task-b-1',
-    segments: [], origin: 'task-start', workId: 'task:k_1', parentWorkId: 'w_parent',
-    status: 'running', startedAt: 1, updatedAt: 1,
-  }]
-  team.bots.a.tasks = [{
-    id: 'k_other', title: 'Other', brief: 'other work', from: 'dm-a', sessionId: 'task-a-1',
-    segments: [], origin: 'task-start', workId: 'task:k_other',
-    status: 'running', startedAt: 1, updatedAt: 1,
-  }]
 
   const db = openCoordinationDb({ path: join(home, 'coordination.sqlite') })
   try {
-    db.createWork({ workId: 'task:k_1', botId: 'b', kind: 'task', logicalAddress: 'task:k_1', status: 'idle', sessionId: 'task-b-1' })
+    db.createWork({ workId: 'w_k_1', botId: 'b', kind: 'task', logicalAddress: 'task:w_k_1', status: 'idle', sessionId: 'dm-b' })
     db.receiveMessage({
-      workId: 'task:k_1',
+      workId: 'w_k_1',
       kind: 'result',
       dedupKey: 'ex-task-reply-1',
       senderBotId: 'c',
@@ -1061,15 +1017,15 @@ test('P1 merge regression (resume.js): SQLite restart recovery delivers pending 
         role: 'reply',
         exchangeId: 'ex-task-reply-1',
         replyTo: 'w_sub_1',
-        work: 'task:k_1',
+        work: 'w_k_1',
         renderedText: '[Work completed by Reviewer]\nBuild log ready',
         files: [attachment],
-        source: { replyTo: 'w_sub_1', work: 'task:k_1', senderName: 'Reviewer' },
+        source: { replyTo: 'w_sub_1', work: 'w_k_1', senderName: 'Reviewer' },
       },
       wake: true,
     })
     db.receiveMessage({
-      workId: 'task:k_1',
+      workId: 'w_k_1',
       kind: 'result',
       dedupKey: 'ex-task-report-1',
       senderBotId: 'c',
@@ -1078,20 +1034,20 @@ test('P1 merge regression (resume.js): SQLite restart recovery delivers pending 
         role: 'report',
         exchangeId: 'ex-task-report-1',
         roomId: 'r1',
-        work: 'task:k_1',
+        work: 'w_k_1',
         renderedText: '[Group chat "Ops" · replies to your post]\nOps confirmed green',
-        source: { roomId: 'r1', work: 'task:k_1' },
+        source: { roomId: 'r1', work: 'w_k_1' },
       },
       wake: true,
     })
-    db.createWork({ workId: 'task:k_other', botId: 'a', kind: 'task', logicalAddress: 'task:k_other', status: 'paused', sessionId: 'task-a-1' })
+    db.createWork({ workId: 'w_k_other', botId: 'a', kind: 'task', logicalAddress: 'task:w_k_other', status: 'paused', sessionId: 'dm-a' })
     db.receiveMessage({
-      workId: 'task:k_other',
+      workId: 'w_k_other',
       kind: 'result',
       dedupKey: 'ex-foreign-task-reply',
       senderBotId: 'c',
-      bodyPreview: 'Belongs to Chief task, not Writer',
-      payload: { role: 'reply', exchangeId: 'ex-foreign-task-reply', renderedText: 'Belongs to Chief task, not Writer' },
+      bodyPreview: 'Belongs to Chief work, not Writer',
+      payload: { role: 'reply', exchangeId: 'ex-foreign-task-reply', renderedText: 'Belongs to Chief work, not Writer' },
       wake: false,
     })
   } finally {
@@ -1101,13 +1057,12 @@ test('P1 merge regression (resume.js): SQLite restart recovery delivers pending 
   const host = await startHost(t, { home, team })
   await host.rt.adoptLiveWork()
 
-  await settle(() => (host.agents.get('task-b-1')?.calls.length ?? 0) >= 1, 2000, 'pending reply and report for task:k_1 must recover on restart')
+  await settle(() => (host.agents.get('dm-b')?.calls.length ?? 0) >= 1, 2000, 'pending reply and report for w_k_1 must recover on restart')
 
-  const delivered = host.agents.get('task-b-1').calls.map(([, msg]) => msg)
+  const delivered = host.agents.get('dm-b').calls.map(([, msg]) => msg)
   const combined = delivered.map(m => textOf(m.content)).join('\n')
-  assert.match(combined, /Build log ready/, 'deferred child reply targeting task:<id> work node must be recovered')
-  assert.match(combined, /Ops confirmed green/, 'deferred group report targeting task:<id> work node must be recovered')
-  assert.deepEqual(delivered.flatMap(m => m.content.filter(b => b.type === 'file').map(b => b.attachment)), [attachment], 'recovered task child reply must preserve file attachments')
-  assert.doesNotMatch(combined, /Belongs to Chief task, not Writer/, 'task:<id> owned by another Bot must not leak here')
-  assert.equal(host.rt.botOf('b').tasks.find(item => item.id === 'k_1')?.status, 'running', 'task with recovered replies must stay active, not be marked interrupted')
+  assert.match(combined, /Build log ready/, 'deferred child reply targeting delegated work node must be recovered')
+  assert.match(combined, /Ops confirmed green/, 'deferred group report targeting delegated work node must be recovered')
+  assert.deepEqual(delivered.flatMap(m => m.content.filter(b => b.type === 'file').map(b => b.attachment)), [attachment], 'recovered child reply must preserve file attachments')
+  assert.doesNotMatch(combined, /Belongs to Chief work, not Writer/, 'work owned by another Bot must not leak here')
 })

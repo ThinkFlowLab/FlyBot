@@ -2,16 +2,16 @@
   "repo": "Fei2411/DS-Bot",
   "url": "https://github.com/Fei2411/DS-Bot",
   "license": "Apache-2.0",
-  "tag": "v0.4.3",
-  "commit": "5a9dc8d3dc9e2dc22679a97e7028476ace62640c",
-  "committed": "2026-11-29T22:37:49+00:00",
-  "version": "0.4.3",
+  "tag": "v0.4.6",
+  "commit": "5af851bb634f97f6db3c12bc08d0bd68204ec292",
+  "committed": "2026-12-02T22:36:57-08:00",
+  "version": "0.4.6",
   "dsh": "0.2.2-rc.5",
   "note": "runtime/ds-bot-upstream/<path> is byte-identical to upstream <commit>:<path> (git object ids below). Never edit it; FlyBot changes live outside it (see runtime/ds-bot-upstream/UPSTREAM.md). Update with: node scripts/ds-bot-upstream.mjs sync <tag>",
   "paths": {
     "ds-bot": {
       "type": "tree",
-      "id": "434a917889081cb83bdde0c18cd54702587fd91e",
+      "id": "0b2eb992d655d4427431523d76f8bab556d9df8f",
       "mode": "040000"
     },
     "link": {
@@ -21,13 +21,23 @@
     },
     "app/package.json": {
       "type": "blob",
-      "id": "ef99e26354316c6e2e9939e8e9adcc3828f795d9",
+      "id": "3e95391468e714fc63c966ed0218d7cfa170e91b",
       "mode": "100644"
     },
     "app/ui/src": {
       "type": "tree",
-      "id": "3926d002e4f23c8fb6766688fe27d2368b8ea8e6",
+      "id": "7315a63a1aadbfc97b952f5a5b5fd63b480d074b",
       "mode": "040000"
+    },
+    "mobile/src/team/gated.ts": {
+      "type": "blob",
+      "id": "fc59c4950e64dfa77b182d4409bc2f48ed6074ed",
+      "mode": "100644"
+    },
+    "start.ps1": {
+      "type": "blob",
+      "id": "23580fa2fa4ee66ef9319e46e84fe03c894c9eb2",
+      "mode": "100644"
     },
     "app/src/chatgpt-relay.mjs": {
       "type": "blob",
@@ -39,16 +49,6 @@
       "id": "98bfd5a6dd3f6b495f19bfc077d2708fb3bc40d1",
       "mode": "100644"
     },
-    "mobile/src/team/gated.ts": {
-      "type": "blob",
-      "id": "fc59c4950e64dfa77b182d4409bc2f48ed6074ed",
-      "mode": "100644"
-    },
-    "start.ps1": {
-      "type": "blob",
-      "id": "8b9fa46128bf866b8b8f7b4812a0ab696e84a8ec",
-      "mode": "100644"
-    },
     "scripts/check-pure-base-sync.mjs": {
       "type": "blob",
       "id": "1b1c1c970b26570837ad675e22aaa08300f2bf61",
@@ -56,7 +56,7 @@
     },
     "scripts/check-release-milestone.mjs": {
       "type": "blob",
-      "id": "cdfa4a3b70b2e2a80f2424aa2cc01f2fc351bf53",
+      "id": "e21c3ec204cb2c4be9488499c457022c5d3002e8",
       "mode": "100644"
     },
     "scripts/scan.mjs": {
@@ -96,7 +96,7 @@
     },
     "NOTICE": {
       "type": "blob",
-      "id": "1ac054d2a0324b760cddac6d5d91ea6da954d499",
+      "id": "2bcc8a674ca8757a54af2af00349f346369cd7ae",
       "mode": "100644"
     }
   }

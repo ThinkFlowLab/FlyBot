@@ -13,6 +13,7 @@ import { viewReply } from '../parts.js'
 import { textOf } from '../text.js'
 import { turnFailure } from '../turns.js'
 import { usageChunk } from '../usage.js'
+import { sanitizeRunError } from './routes.js'
 
 const EVENT_BUFFER_MAX = 400
 const IDEMPOTENCY_MAX_LEN = 200
@@ -553,12 +554,31 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
+  function prepareApiGroupPrompt(requestId) {
+    const tracker = active.get(byRequestId.get(requestId))
+    if (tracker?.run.target.kind !== 'group') return undefined
+    return sessionId => {
+      if (disposed || isTerminal(tracker.run.status)) {
+        throw Object.assign(new Error('Group run stopped before dispatch'), { code: 'api/cancelled' })
+      }
+      const room = rt.roomOf(tracker.run.target.id)
+      if (room === undefined) throw Object.assign(new Error('Group not found'), { code: 'api/not-found' })
+      if (rt.sessionOfRoom(room) !== sessionId || isRoomBusyForLaunch(room.id, sessionId, tracker)) return false
+      tracker.dispatched = true
+      tracker.dispatchSessionId = sessionId
+      return true
+    }
+  }
+
+  // A group can have unrelated work while this Run's prompt is queued. Only the
+  // matching user/message starts attribution, even after submission to DSH.
+  const tracksGroupWork = ({ run }) => run.target.kind === 'group' && run.startedAtMs !== null && !isTerminal(run.status)
+
   // Reactive active-tracker helpers (no duplicate bySession/byRoom/byTaskId index maps).
   const activeGroupTrackers = (roomId) => {
     const out = []
     for (const tracker of active.values()) {
-      if (!isTerminal(tracker.run.status) && tracker.dispatched !== false
-        && tracker.run.target.kind === 'group' && tracker.run.target.id === roomId) {
+      if (tracksGroupWork(tracker) && tracker.run.target.id === roomId) {
         out.push(tracker)
       }
     }
@@ -566,7 +586,7 @@ export function createRunCoordinator(rt, auth) {
   }
   const hasAnyActiveGroupTracker = () => {
     for (const tracker of active.values()) {
-      if (!isTerminal(tracker.run.status) && tracker.dispatched !== false && tracker.run.target.kind === 'group') return true
+      if (tracksGroupWork(tracker)) return true
     }
     return pendingGroupLaunches.size > 0
   }
@@ -637,22 +657,36 @@ export function createRunCoordinator(rt, auth) {
       },
       pendingAction: record.pendingAction ? { ...record.pendingAction } : null,
       usage: { ...record.usage },
-      error: record.error ? { ...record.error } : null,
+      // The stored error is written by turn failures and restart reconciliation,
+      // whose messages can carry operator-facing detail (corrupt-session repair
+      // guidance names absolute session-log paths). External readers only ever
+      // see the scrubbed form; the raw object stays internal.
+      error: record.error ? sanitizeRunError({ ...record.error }) : null,
     }
   }
 
   function emitRunEvent(tracker, type, data) {
     tracker.eventSeq += 1
-    const entry = { id: `${tracker.run.runId}:${tracker.eventSeq}`, event: type, data: { runId: tracker.run.runId, ...data } }
+    // Single-run and global SSE frames (both live and replayed) are external-
+    // facing: scrub any error payload once here and reuse it for every stream.
+    const payload = {
+      runId: tracker.run.runId,
+      ...data,
+      ...(data?.error !== undefined && data.error !== null ? { error: sanitizeRunError(data.error) } : {}),
+    }
+    const entry = {
+      id: `${tracker.run.runId}:${tracker.eventSeq}`,
+      event: type,
+      data: payload,
+    }
     tracker.events.push(entry)
     if (tracker.events.length > EVENT_BUFFER_MAX) tracker.events.shift()
     for (const listener of tracker.listeners) {
       try { listener(entry) } catch { /* isolate subscriber errors */ }
     }
     rt.apiEmitGlobal?.(type, {
-      runId: tracker.run.runId,
       target: tracker.run.target,
-      ...data,
+      ...payload,
     })
   }
 
@@ -667,6 +701,7 @@ export function createRunCoordinator(rt, auth) {
     const { run } = tracker
     if (isTerminal(run.status)) return
     pendingGroupLaunches.delete(tracker)
+    if (tracker.tryLaunch) tracker.tryLaunch = null
     if (typeof text === 'string' && text.trim() !== '' && run.output.text.trim() === '') {
       run.output.text = text.trim()
     }
@@ -677,10 +712,11 @@ export function createRunCoordinator(rt, auth) {
     run.finishedAtMs = Date.now()
     run.pendingAction = null
     run.error = error
+    tracker.uploadAbort?.abort()
     tracker.releaseSlot?.()
     tracker.releaseSlot = null
 
-    byRequestId.delete(tracker.requestId)
+    if (!tracker.withdrawPendingGroupPrompt) byRequestId.delete(tracker.requestId)
     syncRoomFeedTap()
     settlePersistedWork(run)
 
@@ -692,7 +728,10 @@ export function createRunCoordinator(rt, auth) {
     })
     wakeWaiters(tracker)
     // Keep tracker briefly for tail SSE readers, then drop active handle.
-    setTimeout(() => { active.delete(run.runId) }, 30_000).unref?.()
+    setTimeout(() => {
+      active.delete(run.runId)
+      if (tracker.withdrawPendingGroupPrompt) byRequestId.delete(tracker.requestId)
+    }, 30_000).unref?.()
     if (run.target.kind === 'group') tryPendingGroupLaunches(run.target.id)
   }
 
@@ -731,8 +770,9 @@ export function createRunCoordinator(rt, auth) {
   // Inspects whether a Bot/session/room currently has any open human-interaction card
   // by reading `rt.coordDb` `waits` alongside live host card state.
   function detectPendingAction(tracker) {
-    if (tracker.dispatched === false) return null
     const { run } = tracker
+    if (run.target.kind === 'group' && !tracksGroupWork(tracker)) return null
+    if (tracker.dispatched === false) return null
     const botId = run.target.kind === 'bot' ? run.target.id : undefined
     const roomId = run.target.kind === 'group' ? run.target.id : undefined
     const sessionIds = run.target.kind === 'bot' && run.mode === 'chat' ? [run.sessionId] : [...tracker.sessions]
@@ -908,9 +948,22 @@ export function createRunCoordinator(rt, auth) {
     return true
   }
 
-  function isRoomBusyForLaunch(roomId, roomSid) {
+  function isRoomBusyForLaunch(roomId, roomSid, requestingTracker) {
+    // A submitted API prompt owns the next API launch even before DSH opens
+    // its turn. Once it starts, hold later API launches through settlement.
+    for (const tracker of active.values()) {
+      if (tracker !== requestingTracker && tracker.run.target.kind === 'group' && tracker.run.target.id === roomId
+        && tracker.dispatched && !isTerminal(tracker.run.status)) return true
+    }
     const memberBusy = [...rt.groupOwners].some(([sid, owner]) => owner.roomId === roomId && rt.live.get(sid)?.turn !== undefined)
     return rt.roomActive?.(roomId) === true || memberBusy || rt.live.get(roomSid)?.turn !== undefined
+  }
+
+  function deferGroupLaunch(tracker) {
+    if (isTerminal(tracker.run.status)) return
+    pendingGroupLaunches.add(tracker)
+    syncRoomFeedTap()
+    schedulePendingGroupLaunchRecheck()
   }
 
   function schedulePendingGroupLaunchRecheck() {
@@ -1035,6 +1088,16 @@ export function createRunCoordinator(rt, auth) {
     }
   }
 
+  function stopBlockedPartRuns(messages) {
+    for (const message of messages) {
+      const runId = byRequestId.get(message?.source?.rpcId)
+      const tracker = active.get(runId)
+      if (tracker?.run.status === 'queued' && tracker.run.target.kind === 'bot' && tracker.run.mode === 'chat') {
+        finishRun(tracker, 'stopped', { error: { code: 'api/stopped', message: 'The queued prompt stayed in the previous part after a provider content block' } })
+      }
+    }
+  }
+
   function handleSessionEvent(session, event) {
     const sid = session?.id
     if (!sid || !event) return
@@ -1070,6 +1133,7 @@ export function createRunCoordinator(rt, auth) {
             tracker.lastRoomSeq = Math.max(tracker.lastRoomSeq, Number(room?.seq ?? 0))
             tracker.run.status = 'running'
             tracker.run.startedAtMs ??= Date.now()
+            syncRoomFeedTap()
             syncWorkMeta(tracker.run)
             emitRunEvent(tracker, 'run.started', { sessionId: sid, partId: sid })
           } else if (tracker.run.mode === 'chat' && turn !== undefined && tracker.run.status === 'queued') {
@@ -1296,9 +1360,9 @@ export function createRunCoordinator(rt, auth) {
   // Track approval open/settled transitions for active runs.
   const offApproval = rt.onApproval?.((kind, data) => {
     for (const tracker of active.values()) {
-      if (isTerminal(tracker.run.status) || tracker.dispatched === false) continue
+      if (isTerminal(tracker.run.status)) continue
       const match = tracker.run.target.kind === 'group'
-        ? data?.roomId === tracker.run.target.id
+        ? tracksGroupWork(tracker) && data?.roomId === tracker.run.target.id
         : tracker.run.mode === 'chat'
           ? tracker.chatTurn !== undefined && data?.sessionId === tracker.run.sessionId
           : (tracker.sessions.has(data?.sessionId) || (tracker.run.taskId && data?.taskId === tracker.run.taskId))
@@ -1415,16 +1479,58 @@ export function createRunCoordinator(rt, auth) {
         const current = detectPendingAction(tracker)
         if (current === null) clearWaitingHuman(tracker)
       }
-      if (tracker.run.target.kind === 'group' && tracker.dispatched !== false && tracker.roomHeardActivity) {
+      if (tracksGroupWork(tracker) && tracker.roomHeardActivity) {
         scheduleGroupSettleCheck(tracker)
       }
     }
     tryPendingGroupLaunches()
   })
 
-  async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey }) {
-    if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
-    const cleanMode = mode === 'task' ? 'task' : 'chat'
+  async function sendChatPrompt(tracker, principal, text, attachments, requestSignal) {
+    const { run: record, uploadAbort } = tracker
+    const dispatchSignal = requestSignal ? AbortSignal.any([requestSignal, uploadAbort.signal]) : uploadAbort.signal
+    const checkFileDispatch = async () => {
+      await auth?.reloadTokensAsync?.()
+      if (requestSignal?.aborted) throw Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' })
+      if (disposed || isTerminal(record.status)) {
+        throw Object.assign(new Error('Run ended before dispatch'), { status: 409, code: 'api/cancelled' })
+      }
+      assertRunAuthorized(record, principal)
+      if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
+    }
+    const content = text === '' ? [] : [{ type: 'text', text }]
+    const files = []
+    for (const attachment of attachments) {
+      if (attachment.mime !== undefined) {
+        await checkFileDispatch()
+        const bytes = await attachment.load(dispatchSignal)
+        content.push({ type: 'image', mediaType: attachment.mime, data: bytes.toString('base64') })
+      } else {
+        files.push({ id: attachment.id, name: attachment.name, load: attachment.load, contentIndex: content.length + files.length })
+      }
+    }
+    return rt.sendUser({
+      sessionId: record.target.id,
+      content,
+      requestId: record.requestId,
+      idempotencyKey: record.requestId,
+      files,
+      checkFileDispatch,
+      dispatchSignal,
+      fileReceipts: files.length > 0 ? (tracker.fileReceipts ??= new Map()) : undefined,
+      beforePrompt: record.target.kind === 'bot' ? () => { tracker.dispatched = true } : undefined,
+    })
+  }
+
+  async function startBotRun({ principal, bot, text, mode = 'chat', title, attachments = [], idempotencyKey, signal }) {
+    if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
+    if (mode === 'task') {
+      throw Object.assign(
+        new Error('External API mode="task" was retired because per-Bot background task sessions were removed (#2808). Use mode="chat" instead.'),
+        { status: 410, code: 'bot/unsupported' },
+      )
+    }
+    const cleanMode = 'chat'
     const cleanText = String(text ?? '').trim()
     if (cleanText === '' && attachments.length === 0) {
       throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })
@@ -1469,6 +1575,7 @@ export function createRunCoordinator(rt, auth) {
       run: record,
       requestId,
       sessions: new Set(),
+      dispatched: false,
       events: [],
       eventSeq: 0,
       listeners: new Set(),
@@ -1477,6 +1584,7 @@ export function createRunCoordinator(rt, auth) {
       lastRoomSeq: 0,
       roomHeardActivity: false,
       releaseSlot: slot.release,
+      uploadAbort: new AbortController(),
     }
     active.set(runId, tracker)
     byRequestId.set(requestId, runId)
@@ -1515,11 +1623,7 @@ export function createRunCoordinator(rt, auth) {
         tracker.sessions.add(started.sessionId)
         emitRunEvent(tracker, 'run.started', { sessionId: started.sessionId, partId: started.sessionId, taskId: started.id })
       } else {
-        const content = [
-          ...(cleanText !== '' ? [{ type: 'text', text: cleanText }] : []),
-          ...attachments.map(att => att.block),
-        ]
-        await rt.sendUser({ sessionId: bot.id, content, requestId, idempotencyKey: requestId })
+        await sendChatPrompt(tracker, principal, cleanText, attachments, signal)
         const afterSid = rt.chatOf(bot.id)
         if (afterSid && record.status === 'queued') {
           record.sessionId = afterSid
@@ -1531,13 +1635,14 @@ export function createRunCoordinator(rt, auth) {
       return { run: toPublicView(record), replayed: false }
     } catch (error) {
       if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
+      if (record.status === 'stopped' && !tracker.dispatched) return { run: toPublicView(record), replayed: false }
       finishRun(tracker, 'failed', { error: { code: error?.code ?? 'api/send-failed', message: error?.message ?? String(error) } })
       throw error
     }
   }
 
-  async function startGroupRun({ principal, room, text, mentions = [], attachments = [], idempotencyKey }) {
-    if (!writes()) throw Object.assign(new Error(rt.readOnly() ?? 'Host is read-only'), { status: 503, code: 'bot/read-only' })
+  async function startGroupRun({ principal, room, text, mentions = [], attachments = [], idempotencyKey, signal }) {
+    if (!writes()) throw Object.assign(new Error('Host is read-only'), { status: 503, code: 'bot/read-only' })
     let cleanText = String(text ?? '').trim()
     if (cleanText === '' && attachments.length === 0) {
       throw Object.assign(new Error('Message text or attachments required'), { status: 400, code: 'api/invalid' })
@@ -1603,7 +1708,9 @@ export function createRunCoordinator(rt, auth) {
       lastRoomSeq: Number(room.seq ?? 0),
       roomHeardActivity: false,
       releaseSlot: slot.release,
+      uploadAbort: new AbortController(),
       tryLaunch: null,
+      requestSignal: signal,
     }
     active.set(runId, tracker)
     byRequestId.set(requestId, runId)
@@ -1631,24 +1738,18 @@ export function createRunCoordinator(rt, auth) {
     const launch = async () => {
       if (disposed || launching || tracker.dispatched || isTerminal(record.status)) return
       const currentRoomSid = rt.sessionOfRoom(room) ?? roomSid
-      if (isRoomBusyForLaunch(room.id, currentRoomSid)) {
-        pendingGroupLaunches.add(tracker)
-        syncRoomFeedTap()
-        schedulePendingGroupLaunchRecheck()
+      if (isRoomBusyForLaunch(room.id, currentRoomSid, tracker)) {
+        deferGroupLaunch(tracker)
         return
       }
       launching = true
       pendingGroupLaunches.delete(tracker)
       try {
-        tracker.dispatched = true
         tracker.lastRoomSeq = Number(room.seq ?? 0)
         syncRoomFeedTap()
-        rt.clearImOrigin?.(currentRoomSid)
-        const content = [
-          ...(cleanText !== '' ? [{ type: 'text', text: cleanText }] : []),
-          ...attachments.map(att => att.block),
-        ]
-        await rt.sendUser({ sessionId: room.id, content, requestId, idempotencyKey: requestId })
+        // IM origin follows the admitted user/message in the IM event listener.
+        const result = await sendChatPrompt(tracker, principal, cleanText, attachments, tracker.requestSignal)
+        if (result?.deferred === true) deferGroupLaunch(tracker)
         syncWorkMeta(record)
         if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
       } catch (error) {
@@ -1660,6 +1761,8 @@ export function createRunCoordinator(rt, auth) {
     }
     tracker.tryLaunch = launch
     await launch()
+    // A queued Run belongs to the API, even after its successful POST has returned.
+    tracker.requestSignal = undefined
     if (!tracker.dispatched && !isTerminal(record.status)) {
       syncWorkMeta(record)
       if (idemRecord.key !== undefined) inflightIdem.delete(idemRecord.key)
@@ -1743,26 +1846,118 @@ export function createRunCoordinator(rt, auth) {
     return list.slice(0, cap).map(toPublicView)
   }
 
-  async function waitForRun(runId, waitSeconds) {
+  function assertRunAuthorized(record, principal) {
+    if (!principal) return
+    const tokenErr = principal.currentError?.()
+    if (tokenErr) {
+      throw Object.assign(new Error(tokenErr.message), { status: tokenErr.status, code: tokenErr.code })
+    }
+    if (principal.isCurrent?.() === false) {
+      throw Object.assign(new Error('Token authorization changed'), { status: 403, code: 'api/token-changed' })
+    }
+    if (record.target.kind === 'bot') {
+      const access = principal.assertBotAccess?.(record.target.id)
+      if (access && !access.ok) {
+        throw Object.assign(new Error(access.message), { status: access.status, code: access.code })
+      }
+    } else if (record.target.kind === 'group') {
+      const access = principal.assertRoomAccess?.(record.target.id)
+      if (access && !access.ok) {
+        throw Object.assign(new Error(access.message), { status: access.status, code: access.code })
+      }
+    }
+  }
+
+  async function waitForRun(runId, waitSeconds, { principal, signal } = {}) {
     const record = loadRunRecord(runId)
     if (record === undefined) return null
+    if (principal) await auth?.reloadTokensAsync?.()
+    assertRunAuthorized(record, principal)
+    if (signal?.aborted) {
+      throw Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' })
+    }
     if (isTerminal(record.status) || record.status === 'waiting_human') return toPublicView(record)
     const tracker = active.get(runId)
     if (tracker === undefined) return toPublicView(record)
     const ms = Math.max(0, Math.min(300_000, Math.round(Number(waitSeconds) * 1_000)))
     if (ms === 0) return toPublicView(record)
-    return await new Promise((resolve) => {
+    const snapshot = await new Promise((resolve, reject) => {
+      let settled = false
       let timer
-      const done = (snapshot) => {
-        if (timer !== undefined) clearTimeout(timer)
+      let expiryTimer
+      let offTokenChange
+      let offSavedWait
+      const cleanup = () => {
+        if (timer !== undefined) { clearTimeout(timer); timer = undefined }
+        if (expiryTimer !== undefined) { clearTimeout(expiryTimer); expiryTimer = undefined }
+        offTokenChange?.()
+        offTokenChange = undefined
+        offSavedWait?.()
+        offSavedWait = undefined
+        signal?.removeEventListener?.('abort', onAbort)
         const idx = tracker.waiters.indexOf(done)
         if (idx >= 0) tracker.waiters.splice(idx, 1)
-        resolve(snapshot)
       }
+      const fail = (error) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(error)
+      }
+      const done = (snap) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        try {
+          assertRunAuthorized(record, principal)
+        } catch (error) {
+          reject(error)
+          return
+        }
+        resolve(snap)
+      }
+      const onAbort = () => {
+        fail(Object.assign(new Error('Client closed request'), { status: 499, code: 'api/client-closed' }))
+      }
+      const checkAuth = () => {
+        try {
+          assertRunAuthorized(record, principal)
+        } catch (error) {
+          fail(error)
+        }
+      }
+      tracker.waiters.push(done)
       timer = setTimeout(() => done(toPublicView(record)), ms)
       timer.unref?.()
-      tracker.waiters.push(done)
+      if (principal) {
+        offTokenChange = auth?.onTokenChange?.(checkAuth)
+        offSavedWait = rt.onSaved?.(checkAuth)
+        if (typeof principal.expiresAt === 'number' && Number.isFinite(principal.expiresAt)) {
+          const remaining = principal.expiresAt - Date.now()
+          if (remaining <= 0) {
+            checkAuth()
+            return
+          }
+          if (remaining < ms) {
+            expiryTimer = setTimeout(checkAuth, remaining)
+            expiryTimer.unref?.()
+          }
+        }
+      }
+      if (signal) {
+        if (signal.aborted) {
+          onAbort()
+          return
+        }
+        signal.addEventListener?.('abort', onAbort, { once: true })
+      }
+      if (principal) checkAuth()
     })
+    if (principal) {
+      await auth?.reloadTokensAsync?.()
+      assertRunAuthorized(record, principal)
+    }
+    return snapshot
   }
 
   function subscribeRun(runId, listener, { lastEventId } = {}) {
@@ -1787,6 +1982,36 @@ export function createRunCoordinator(rt, auth) {
     return () => tracker.listeners.delete(listener)
   }
 
+  function withdrawQueuedGroupPrompt(agent, message) {
+    try {
+      agent.inbox.remove(message.id)
+    } catch (error) {
+      rt.warn('ds-bot: withdrawing an external API group prompt failed: %s', error)
+    }
+  }
+
+  // The SDK can complete prompt admission after the caller starts cancellation.
+  // Discard the exact late inbox occurrence before it can wake a turn.
+  const offGroupPromptInsertion = ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    const tracker = active.get(byRequestId.get(message.source?.rpcId))
+    if (tracker?.withdrawPendingGroupPrompt === true) withdrawQueuedGroupPrompt(agent, message)
+  })
+
+  function withdrawPendingGroupPrompt(record, tracker) {
+    if (record.requestId === undefined) return
+    const registry = ctx.get?.('agents')
+    const room = rt.roomOf(record.target.id)
+    const currentSid = room === undefined ? undefined : rt.sessionOfRoom(room)
+    for (const sid of new Set([tracker?.dispatchSessionId, record.sessionId, currentSid])) {
+      if (sid === undefined) continue
+      const agent = registry?.get(sid)
+      if (agent?.inbox === undefined) continue
+      for (const message of [...agent.inbox.nextStep, ...agent.inbox.nextTurn]) {
+        if (message.source?.rpcId === record.requestId) withdrawQueuedGroupPrompt(agent, message)
+      }
+    }
+  }
+
   async function cancelRun(runId, principal) {
     const found = getRunForPrincipal(runId, principal)
     if (!found.ok) return found
@@ -1798,7 +2023,12 @@ export function createRunCoordinator(rt, auth) {
       return { ok: true, run: toPublicView(record) }
     }
     if (record.target.kind === 'group') {
-      await rt.stopRoomWork?.(record.target.id)
+      if (tracker !== undefined && tracksGroupWork(tracker)) {
+        await rt.stopRoomWork?.(record.target.id)
+      } else {
+        if (tracker !== undefined) tracker.withdrawPendingGroupPrompt = true
+        withdrawPendingGroupPrompt(record, tracker)
+      }
     } else if (record.mode === 'task' && record.taskId) {
       await rt.stopTask?.(record.target.id, record.taskId, 'cancelled via API')
     } else {
@@ -1960,10 +2190,13 @@ export function createRunCoordinator(rt, auth) {
     disposed = true
     if (rt.reconcileApiRuns === reconcileInterruptedApiRunsAsync) rt.reconcileApiRuns = undefined
     if (rt.onApiCardClosed === onApiCardClosed) rt.onApiCardClosed = undefined
+    if (rt.prepareApiGroupPrompt === prepareApiGroupPrompt) rt.prepareApiGroupPrompt = undefined
+    if (rt.stopBlockedPartRuns === stopBlockedPartRuns) rt.stopBlockedPartRuns = undefined
     detachListeners()
     offApproval?.()
     offTaskEvent?.()
     offWorkSettled?.()
+    offGroupPromptInsertion?.()
     offFeed?.()
     offSaved?.()
     pendingGroupLaunches.clear()
@@ -1972,12 +2205,15 @@ export function createRunCoordinator(rt, auth) {
       pendingLaunchTimer = null
     }
     for (const tracker of active.values()) {
+      tracker.uploadAbort?.abort()
       for (const resolve of tracker.waiters.splice(0, tracker.waiters.length)) resolve(toPublicView(tracker.run))
     }
   }
 
   rt.reconcileApiRuns = reconcileInterruptedApiRunsAsync
   rt.onApiCardClosed = onApiCardClosed
+  rt.prepareApiGroupPrompt = prepareApiGroupPrompt
+  rt.stopBlockedPartRuns = stopBlockedPartRuns
   reconcileInterruptedApiRuns()
 
   return {

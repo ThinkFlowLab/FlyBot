@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import fs, { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { format } from 'node:util'
+import { stableCacheKey } from '../src/host/cache-key.js'
 import { createRuntime } from '../index.js'
 import {
   MEMORY_LIMITS, addLink, cleanEntry, cleanTopic, formatEntry, insertEntry, looksLikeKey,
@@ -200,11 +202,11 @@ async function ownMemoryOf(ctx, sessionId, history = []) {
   const decision = await step({ agent, messages: [], step: 1, signal: AbortSignal.timeout(10_000) }, async () => ({ kind: 'enter', messages: [] }))
   return decision.messages.find(message => message.source?.kind === 'ds-bot-own-memory')
 }
-async function groupMemoryOf(ctx, sessionId, history = []) {
+async function groupMemoryOf(ctx, sessionId, history = [], kind = 'ds-bot-group-memory') {
   const step = ctx.listeners.get('agent/pre-step').find(listener => /isGroupMemory|memoryUpdate/.test(String(listener)))
   const agent = { id: sessionId, session: { deriveMessages: () => history } }
   const decision = await step({ agent, messages: [], step: 1, signal: AbortSignal.timeout(10_000) }, async () => ({ kind: 'enter', messages: [] }))
-  return decision.messages.find(message => message.source?.kind === 'ds-bot-group-memory')
+  return decision.messages.find(message => message.source?.kind === kind)
 }
 
 // The summary is written to disk after the model answers; a fixed wait is too short on
@@ -1469,6 +1471,27 @@ async function reviewed(call) {
   throw new Error('the memory review did not finish')
 }
 
+for (const [label, message, saved, expectedCalls] of [
+  ['skips a recorded content block', undefined, 'INPUT_CONTENT_BLOCKED', 0],
+  ['skips a content block whose saved failure was cleared on recovery', '400: {"code":"data_inspection_failed"}', undefined, 0],
+  ['runs after an ordinary 400', '400: {"code":"invalid_request_error"}', 'INVALID_REQUEST', 1],
+]) {
+  test(`memory review ${label}`, async t => {
+    const history = { b2: message === undefined ? ownChat : [...ownChat, {
+      event: { seq: 12, type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'INVALID_REQUEST', message } } } },
+    }] }
+    const { ctx, rt, call, requests, stop } = start({
+      history, replies: [JSON.stringify({ changes: [] })], config: { memoryReviewDelayMs: 0 },
+    })
+    t.after(() => stop())
+    await call('state', {})
+    if (saved !== undefined) rt.botOf('b2').failures = { b2: { turn: 1, code: saved } }
+    ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+    await reviewed(call)
+    assert.equal(requests.length, expectedCalls)
+  })
+}
+
 test('when a turn ends, the memory review keeps what the user said, through the same rules', async (t) => {
   const history = {
     b2: [
@@ -1494,7 +1517,7 @@ test('when a turn ends, the memory review keeps what the user said, through the 
   ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
   await reviewed(call)
   assert.equal(requests.length, 1)
-  assert.equal(requests[0].sessionId, 'mem-review:b2')
+  assert.equal(requests[0].sessionId, stableCacheKey('mem-review:b2'))
   assert.match(requests[0].system, /^You keep the long-term memory of one Bot/)
   assert.doesNotMatch(requests[0].system, /"team": true/)
   assert.equal(requests[0].messages[0].content[0].text, [
@@ -2233,13 +2256,19 @@ test('recall reads a topic again only once its file has changed', async (t) => {
   const memory = join(home, 'memory')
   const reads = []
   const realRead = fs.readFileSync
+  const realReadAsync = fsp.readFile
   fs.readFileSync = (path, ...rest) => {
     if (String(path).startsWith(memory) && String(path).endsWith('.md')) reads.push(String(path))
     return realRead(path, ...rest)
   }
+  fsp.readFile = (path, ...rest) => {
+    if (String(path).startsWith(memory) && String(path).endsWith('.md')) reads.push(String(path))
+    return realReadAsync(path, ...rest)
+  }
   syncBuiltinESMExports()
   t.after(() => {
     fs.readFileSync = realRead
+    fsp.readFile = realReadAsync
     syncBuiltinESMExports()
   })
   assert.match(textOf(await recallOf(ctx, 'b2', asked)), /发版前先跑真机检查/)
@@ -2270,13 +2299,19 @@ test('bot_recall search reads a file again only once it has changed, and still f
   const memory = join(home, 'memory')
   const reads = []
   const realRead = fs.readFileSync
+  const realReadAsync = fsp.readFile
   fs.readFileSync = (path, ...rest) => {
     if (String(path).startsWith(memory) && String(path).endsWith('.md')) reads.push(String(path))
     return realRead(path, ...rest)
   }
+  fsp.readFile = (path, ...rest) => {
+    if (String(path).startsWith(memory) && String(path).endsWith('.md')) reads.push(String(path))
+    return realReadAsync(path, ...rest)
+  }
   syncBuiltinESMExports()
   t.after(() => {
     fs.readFileSync = realRead
+    fsp.readFile = realReadAsync
     syncBuiltinESMExports()
   })
   assert.equal(await search(), first)
@@ -2958,10 +2993,164 @@ test('a turn whose Session moves to a fresh part before its review is still revi
   assert.deepEqual(Object.keys(JSON.parse(read('reviewed.json'))), ['chat:b2'])
 })
 
+test('an opt-in model routes automatic reviews, not memory panel calls', async (t) => {
+  const replies = [JSON.stringify({ changes: [] }), JSON.stringify({ changes: [] }), 'You like tea.', JSON.stringify({ reply: 'No changes.', changes: [] })]
+  const { ctx, call, tool, requests, stop } = start({ replies, models: ['v4', 'flash'], config: { memoryReviewDelayMs: 0 } })
+  t.after(() => stop())
+  assert.equal((await call('state', {})).value.memoryReview, true)
+  await tool('bot_remember', { text: 'Likes tea' }, 'b2')
+  assert.equal((await call('set-prefs', { memoryReviewModel: 'deepseek/flash' })).value.memoryReviewModel, 'deepseek/flash')
+  for (const id of ['b2', 'g3']) {
+    ctx.emit('agent/status', { agent: { id }, status: 'idle' })
+    await reviewed(call)
+  }
+  await call('memory-view', { botId: 'b2', summarize: true })
+  await summarized(call)
+  assert.equal((await call('memory-view', { botId: 'b2' })).value.summary?.text, 'You like tea.')
+  assert.equal((await call('memory-ask', { botId: 'b2', text: 'What do you remember?' })).ok, true)
+  assert.deepEqual(requests.map(request => request.model), ['flash', 'flash', 'v4', 'v4'])
+  assert.equal((await call('set-prefs', { memoryReviewModel: null })).value.memoryReviewModel, undefined)
+})
+
+test('a selected review API model reports failure without falling back and does not replace a local CLI', async (t) => {
+  const replies = [{ text: '', finish: 'error', failure: '403 Forbidden' }, JSON.stringify({ changes: [] })]
+  const started = start({ replies, models: ['v4', 'flash', 'review'], defaultModel: 'flash', config: { memoryReviewDelayMs: 0 } })
+  const { ctx, call, requests, warnings, stop } = started
+  t.after(() => stop())
+  await call('state', {})
+  assert.equal((await call('set-prefs', { memoryReviewModel: 'deepseek/review' })).ok, true)
+  ctx.emit('agent/status', { agent: { id: 'g3' }, status: 'idle' })
+  await reviewed(call)
+  assert.deepEqual(requests.map(request => request.model), ['review'])
+  assert.ok(warnings.some(line => /memory review of .* failed: .*403 Forbidden/.test(line)), warnings.join('\n'))
+  const asked = onLocalAgent(started, JSON.stringify({ changes: [] }))
+  assert.equal((await call('set-prefs', { memoryReviewModel: 'local-codex-cli/gpt-5' })).ok, false)
+  assert.equal((await call('state', {})).value.prefs.memoryReviewModel, 'deepseek/review')
+  ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+  await reviewed(call)
+  assert.deepEqual(asked.map(request => `${request.route}/${request.model}`), ['local-codex-cli/gpt-5'])
+  assert.equal(requests.length, 1)
+})
+
+test('switching off review during write preparation prevents an automatic removal from committing', async (t) => {
+  const replies = [JSON.stringify({ changes: [{ op: 'remove', entry: 1 }] })]
+  const { ctx, home, call, tool, read, journal, stop } = start({ replies, config: { memoryReviewDelayMs: 0 } })
+  t.after(() => stop())
+  await tool('bot_remember', { text: 'Likes tea' }, 'b2')
+  let prepared = false
+  const resume = Promise.withResolvers()
+  const realWrite = fsp.writeFile
+  fsp.writeFile = async (path, ...args) => {
+    const result = await realWrite(path, ...args)
+    if (String(path).startsWith(join(home, 'memory', '.pending.json.'))) {
+      prepared = true
+      await resume.promise
+    }
+    return result
+  }
+  syncBuiltinESMExports()
+  try {
+    ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+    await until(() => prepared)
+    assert.equal((await call('set-prefs', { memoryReview: false })).ok, true)
+  } finally {
+    fsp.writeFile = realWrite
+    syncBuiltinESMExports()
+    resume.resolve()
+  }
+  assert.match(await tool('bot_remember', { text: 'Likes coffee' }, 'b2'), /^Saved/)
+  assert.match(read('bots', 'b2', 'MEMORY.md'), /Likes tea/)
+  assert.deepEqual(journal().map(row => row.op), ['add', 'add'])
+})
+
+test('a group Session refreshes only its review note when automatic review changes', async (t) => {
+  const { ctx, call, stop } = start()
+  t.after(() => stop())
+  await call('state', {})
+  const first = await groupMemoryOf(ctx, 'g3')
+  assert.match(textOf(first), /The memory review after each turn/)
+  assert.equal((await call('set-prefs', { memoryReview: false })).ok, true)
+  const off = await groupMemoryOf(ctx, 'g3', [first], 'ds-bot-group-memory-review')
+  assert.match(textOf(off), /Automatic memory review is off/)
+  assert.equal(await groupMemoryOf(ctx, 'g3', [first, off], 'ds-bot-group-memory-review'), undefined)
+  assert.equal((await call('set-prefs', { memoryReview: true })).ok, true)
+  const on = await groupMemoryOf(ctx, 'g3', [first, off], 'ds-bot-group-memory-review')
+  assert.match(textOf(on), /The memory review after each turn/)
+  assert.equal(await groupMemoryOf(ctx, 'g3', [first, off, on], 'ds-bot-group-memory-review'), undefined)
+})
+
+test('a review toggle keeps unseen group edits outside the capped snapshot available as updates', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  twoMembers(home)
+  const { ctx, call, tool, stop } = start({ home })
+  t.after(() => stop())
+  ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 2_500 } })
+  await tool('bot_remember', { text: 'The release date is Friday' }, 'g2')
+  const own = await ownMemoryOf(ctx, 'g3')
+  const group = await groupMemoryOf(ctx, 'g3')
+  assert.match(textOf(group), /The release date is Friday/)
+  const replacement = `The release date is Monday. ${'Additional release context with several words. '.repeat(5).trim()}`
+  await tool('bot_remember', { text: replacement, replace: 'The release date is Friday' }, 'g2')
+  assert.equal((await call('set-prefs', { memoryReview: false })).ok, true)
+  const step = ctx.listeners.get('agent/pre-step').find(listener => /memoryUpdate/.test(String(listener)))
+  const agent = { id: 'g3', session: { deriveMessages: () => [own, group] } }
+  const decision = await step({ agent, messages: [], step: 1, signal: AbortSignal.timeout(10_000) }, async () => ({ kind: 'enter', messages: [] }))
+  const reviewNote = decision.messages.find(message => textOf(message).includes('Automatic memory review is off'))
+  assert.equal(reviewNote?.source.kind, 'ds-bot-group-memory-review')
+  assert.equal(decision.messages.some(message => message.source?.kind === 'ds-bot-group-memory'), false)
+  assert.doesNotMatch(textOf(reviewNote), /release date is Monday/)
+  const update = decision.messages.find(message => message.source?.kind === 'ds-bot-memory-update')
+  assert.match(textOf(update), /Changed in group memory by Writer: "The release date is Friday" is now "The release date is Monday/)
+})
+
+test('the automatic review preference switches off pending reviews without switching off memory', async (t) => {
+  const { ctx, call, section, tool, requests, stop } = start({ config: { memoryReviewDelayMs: 200 } })
+  t.after(() => stop())
+  await call('state', {})
+  assert.match(section('b2'), /After each of your turns/)
+  ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+  assert.equal((await call('state', {})).value.memoryReviews, 1)
+  assert.equal((await call('set-prefs', { memoryReview: false })).value.memoryReview, false)
+  assert.equal((await call('state', {})).value.memoryReviews, 0)
+  assert.match(section('b2'), /Call it in that same turn, before you reply/)
+  assert.match(await tool('bot_remember', { text: 'Likes tea' }, 'b2'), /^Saved/)
+  ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+  assert.equal((await call('state', {})).value.memoryReviews, 0)
+  assert.equal(requests.length, 0)
+  assert.equal((await call('set-prefs', { memoryReview: true })).value.memoryReview, undefined)
+  assert.match(section('b2'), /After each of your turns/)
+})
+
+test('switching off a running review ignores its late answer and persists across restart', async (t) => {
+  const answer = Promise.withResolvers()
+  const first = start({ replies: [answer.promise], models: ['v4', 'flash'], config: { memoryReviewDelayMs: 0 } })
+  t.after(() => first.stop({ keep: true }))
+  try {
+    await first.call('state', {})
+    assert.equal((await first.call('set-prefs', { memoryReviewModel: 'deepseek/flash' })).ok, true)
+    first.ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+    await until(() => first.requests.length === 1)
+    assert.equal((await first.call('set-prefs', { memoryReview: false })).ok, true)
+    assert.equal(first.requests[0].signal.aborted, true)
+  } finally {
+    answer.resolve(JSON.stringify({ changes: [{ op: 'add', text: 'The user likes tea' }] }))
+  }
+  await reviewed(first.call)
+  assert.equal(existsSync(join(first.home, 'memory', 'bots', 'b2', 'MEMORY.md')), false)
+  await first.stop({ keep: true })
+  const second = start({ home: first.home, config: { memoryReviewDelayMs: 0 } })
+  t.after(() => second.stop())
+  const state = (await second.call('state', {})).value
+  assert.equal(state.memoryReview, false)
+  assert.equal(state.prefs.memoryReviewModel, 'deepseek/flash')
+  second.ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
+  assert.equal((await second.call('state', {})).value.memoryReviews, 0)
+})
+
 test('config.memoryReview false leaves memory to the Bots\' own bot_remember calls', async (t) => {
   const { ctx, call, section, requests, stop } = start({ config: { memoryReview: false, memoryReviewDelayMs: 0 } })
   t.after(() => stop())
-  assert.equal(ctx.calls.filter(entry => entry === 'on agent/status').length, 5)
+  assert.equal(ctx.calls.filter(entry => entry === 'on agent/status').length, 6)
   await call('state', {})
   assert.match(section('b2'), /Call it in that same turn, before you reply/)
   ctx.emit('agent/status', { agent: { id: 'b2' }, status: 'idle' })
@@ -2993,7 +3182,7 @@ test('a memory summary names a dedicated memory cache session on both of its tri
   const view = (await call('memory-view', { botId: 'b2' })).value
   assert.equal(view.error, null)
   assert.equal(view.summary?.text, 'You like tea.')
-  assert.deepEqual(requests.map(request => [request.sessionId, request.maxTokens, request.purpose]), [['mem-panel:b2', 16384, undefined], ['mem-panel:b2', 32768, undefined]])
+  assert.deepEqual(requests.map(request => [request.sessionId, request.maxTokens, request.purpose]), [[stableCacheKey('mem-panel:b2'), 16384, undefined], [stableCacheKey('mem-panel:b2'), 32768, undefined]])
 })
 
 test('a memory panel question names a dedicated memory cache session', async (t) => {
@@ -3002,7 +3191,7 @@ test('a memory panel question names a dedicated memory cache session', async (t)
   const answer = await call('memory-ask', { botId: 'b2', text: 'What do you remember?' })
   assert.equal(answer.ok, true)
   assert.equal(answer.value.reply, 'You have no entries yet.')
-  assert.equal(requests[0].sessionId, 'mem-panel:b2')
+  assert.equal(requests[0].sessionId, stableCacheKey('mem-panel:b2'))
 })
 
 test('a memory review of a Bot chat names a dedicated memory cache session and saves its changes', async (t) => {
@@ -3015,7 +3204,7 @@ test('a memory review of a Bot chat names a dedicated memory cache session and s
   ctx.emit('agent/status', { agent: { id: 'b2', session: idleSession }, status: 'idle' })
   await reviewed(call)
   assert.equal(requests.length, 1)
-  assert.equal(requests[0].sessionId, 'mem-review:b2')
+  assert.equal(requests[0].sessionId, stableCacheKey('mem-review:b2'))
   assert.match(read('bots', 'b2', 'MEMORY.md'), /The user wants this remembered/)
 })
 
@@ -3033,6 +3222,48 @@ test('a memory review of a group names the group chat', async (t) => {
   assert.match(read('groups', 'r1', 'MEMORY.md'), /Keep replies under one page/)
 })
 
+test('group memory review does not send rejected history, even after a clean part', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
+  const team = structuredClone(TEAM)
+  const room = team.rooms.r1
+  room.log.push({ who: 'User', text: 'Rejected group input', seq: ++room.seq })
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  const { ctx, rt, call, requests, stop } = start({
+    home, config: { memoryReviewDelayMs: 0 },
+    replies: [JSON.stringify({ changes: [] })],
+  })
+  t.after(() => stop())
+  await call('state', {})
+  const session = { ...idleSession, id: 'g3' }
+  const agent = { id: 'g3', session }
+  rt.lateRoomFailure = async () => {}
+  const emit = event => {
+    for (const listener of ctx.listeners.get('session/event')) listener(session, event)
+  }
+  ctx.emit('agent/status', { agent, status: 'running' })
+  emit({ type: 'turn/start', data: { turn: 1 } })
+  emit({ type: 'turn/end', data: { turn: 1, reason: {
+    kind: 'error', error: { code: 'INVALID_REQUEST', message: '400: {"code":"data_inspection_failed"}' },
+  } } })
+  ctx.emit('agent/status', { agent, status: 'idle' })
+  await reviewed(call)
+  assert.equal(rt.botOf('b3').failures.g3.code, 'INPUT_CONTENT_BLOCKED')
+  assert.deepEqual(requests.map(request => textOf(request.messages[0])), [])
+
+  const live = rt.roomOf(room.id)
+  live.segments = { b3: [{ sessionId: 'g3', endedAt: Date.now() }] }
+  live.sessions.b3 = 'g3-fresh'
+  delete rt.botOf('b3').failures.g3
+  live.log.push({ who: 'User', text: 'Fresh group input', seq: ++live.seq })
+  await rt.save()
+  ctx.emit('agent/status', { agent: { id: 'g3-fresh' }, status: 'idle' })
+  await reviewed(call)
+  assert.equal(requests.length, 1)
+  const prompt = textOf(requests[0].messages[0])
+  assert.match(prompt, /Fresh group input/)
+  assert.doesNotMatch(prompt, /Rejected group input|Keep everything you send me under one page/)
+})
+
 test('a memory call isolates its cache session across chat parts while billing usage to the current part', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-memory-'))
   const team = structuredClone(TEAM)
@@ -3042,7 +3273,7 @@ test('a memory call isolates its cache session across chat parts while billing u
   t.after(() => stop())
   const answer = await call('memory-ask', { botId: 'b2', text: 'Which part?' })
   assert.equal(answer.ok, true)
-  assert.equal(requests[0].sessionId, 'mem-panel:b2')
+  assert.equal(requests[0].sessionId, stableCacheKey('mem-panel:b2'))
   const meter = ctx.listeners.get('llm/stream').find(listener => /tags\.get/.test(String(listener)))
   for await (const chunk of meter(requests[0], async function* () { yield { type: 'usage', usage: { inputTokens: 30, outputTokens: 5 } } })) assert.equal(chunk.type, 'usage')
   const usage = (await call('usage', { timeZone: 'UTC' })).value

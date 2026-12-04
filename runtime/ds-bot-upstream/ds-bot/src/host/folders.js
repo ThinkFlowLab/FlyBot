@@ -26,7 +26,7 @@ export const dshHomeOf = value => resolve(expandHome(value?.trim() ? value : joi
 export function install(rt) {
   const { ctx, state } = rt
 
-  const teamFolder = () => ctx.workspaceRegistry.get?.(state.workspaceId)?.path
+  const teamFolder = () => ctx.workspaceRegistry?.get?.(state.workspaceId)?.path
   // The desktop app names the folder the user chose for the Bots' files.
   const defaultTeamFolder = () => rt.config.workspace ?? (process.env.DS_BOT_WORKSPACE?.trim() || join(rt.home, 'workspace'))
   // A member's own pick inside one group, made with working_directory there: a path,
@@ -208,9 +208,16 @@ export function install(rt) {
           return 'workspace-write'
         }
       }
-      const agents = await Promise.all(sessions.map(id => rt.resolveAgent(id)))
+      const sessionModes = await Promise.all(sessions.map(async (id) => {
+        if (rt.inspectSession !== undefined) {
+          const inspected = await rt.inspectSession(id, session => policy.resolve({ session }).mode)
+          if (inspected?.ok) return inspected.value
+        }
+        const entry = await rt.resolveAgent(id)
+        return policy.resolve({ session: entry.session }).mode
+      }))
       const modes = places.length === 0 ? [fallback] : [
-        ...agents.map(entry => policy.resolve({ session: entry.session }).mode),
+        ...sessionModes,
         ...places.filter(place => Object.hasOwn(place, 'preset')).map(place => presetMode(place.preset)),
       ]
       if (!modes.includes('workspace-write')) return

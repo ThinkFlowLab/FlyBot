@@ -6,6 +6,7 @@ import { FishLogo } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ArchiveIcon, DotsIcon, FolderIcon, PencilIcon, PlusIcon, SidebarIcon } from '../../../ds-bot/src/client/icons.js'
 import { relativeShort } from '../../../ds-bot/src/client/text.js'
+import { activityTime } from '../../../ds-bot/src/shared/conversation-order.js'
 
 const sessionLabel = session => (!session.blank && session.title && session.title.trim() !== '' ? session.title : t('New session'))
 
@@ -137,7 +138,7 @@ export function ClassicSidebar({ useRoster, useSessions, useSessionStatus, useUi
       order,
       blank,
       title: blank ? '' : (row?.displayTitle || row?.title || ''),
-      at: row?.updatedAt ?? 0,
+      at: activityTime(row?.updatedAt),
       running: row?.running === true,
       active: (row?.retainedBy?.mainView ?? 0) > 0,
     }

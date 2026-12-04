@@ -17,7 +17,6 @@ import { install as installGroups } from '../src/host/groups.js'
 import { install as installLocalAgents, parseCliSemver, versionSupportsFork } from '../src/host/local-agents/index.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
-import { install as installBotTasks } from '../src/host/bot-tasks.js'
 import { REPLY_KIND, SOURCE_KIND } from '../src/host/constants.js'
 
 const clock = ts => `T${ts}`
@@ -609,66 +608,6 @@ test('D8: versionSupportsFork, Codex thread/fork RPC + unsupported cache, and Cl
   assert.equal(records.get('child-claude')?.forkFrom, true)
   assert.equal(records.get('child-claude')?.cliSessionId, 'cli-abc')
   await adapter.dispose()
-})
-
-test('D8: task_start fork gating uses ContextRuntime window occupancy ratio (<= 60% forks, > 60% fresh)', async (t) => {
-  const home = mkdtempSync(join(tmpdir(), 'dsb-pr4-fork-ratio-'))
-  const ctx = makeMockCtx()
-  t.after(async () => {
-    await ctx.dispose()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-  })
-
-  writeFileSync(join(home, 'state.json'), JSON.stringify({
-    version: 1, revision: 1,
-    bots: { b1: { id: 'b1', name: 'Coder', sessionId: 'dm-1', model: 'p/m', createdAt: 1, segments: [], tasks: [] } },
-    rooms: {}, exchanges: [], prefs: {},
-  }))
-
-  let currentWorkingTokens = 40_000 // 40k / 96k usable = 41.6% <= 60%
-  const forkCalls = []
-  const delivered = []
-  const fakeSession = {
-    id: 'dm-1',
-    seq: 10,
-    requestHeader: () => ({ config: { provider: 'p', model: 'm' } }),
-    snapshotEvents: () => [
-      { seq: 1, type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Keep the schema intact' }] } },
-    ],
-  }
-  const agents = new Map([['dm-1', { id: 'dm-1', session: fakeSession }]])
-  ctx.set('agents', agents)
-  ctx.set('tokenMeter', { measure: () => ({ total: currentWorkingTokens }) })
-  const rt = {
-    ctx, home, statePath: join(home, 'state.json'), config: {}, teamTools: [], roomProgress: new Map(), live: new Map(),
-    warn() {},
-    workDirOf: () => undefined,
-    sessionTokens: () => currentWorkingTokens,
-    openTaskPart: async (bot, fromSid, baseTask, opts) => {
-      forkCalls.push(opts.fork)
-      const sessionId = `task-s-${forkCalls.length}`
-      const stored = { ...baseTask, sessionId, segments: [], startSeq: 0 }
-      bot.tasks.push(stored)
-      return { sessionId, forked: opts.fork === true, task: stored }
-    },
-    deliver: async (payload) => { delivered.push(payload) },
-  }
-  installStore(rt)
-  installContextRuntime(rt)
-  installBotTasks(rt)
-  await rt.load()
-
-  // Under 60% occupancy -> forks!
-  const under = await rt.startTask('dm-1', { title: 'Under ratio', brief: 'Do A' })
-  assert.equal(under.forked, true)
-  assert.equal(forkCalls[0], true)
-
-  // Over 60% occupancy (70k / 96k = 72.9% > 60%) -> skips fork and includes fallback context!
-  currentWorkingTokens = 70_000
-  const over = await rt.startTask('dm-1', { title: 'Over ratio', brief: 'Do B' })
-  assert.equal(over.forked, false)
-  assert.equal(forkCalls[1], false)
-  assert.match(delivered[1].text, /Keep the schema intact/)
 })
 
 test('L9/D9: forgetLocalAgentSession and pruneLocalAgentSessions remove stale state.localAgents.sessions entries', async (t) => {

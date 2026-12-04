@@ -10,7 +10,10 @@ import {
 import { BotMark } from '../../../ds-bot/src/client/mark.js'
 import { relativeShort } from '../../../ds-bot/src/client/text.js'
 import { ALL_WORDS } from '../../../ds-bot/src/shared/mentions.js'
-import { PlanModeIcon } from './classic-controls.js'
+
+const PlanModeIcon = () => h('svg', { width: 14, height: 14, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+  h('rect', { x: 4, y: 3.5, width: 12, height: 13, rx: 2 }),
+  h('path', { d: 'M7 7.5h6M7 10.5h6M7 13.5h3.5' }))
 
 const CLASSIC_COMMAND_FACES = {
   compact: { label: 'Compact conversation', description: 'Summarize earlier messages to free context', icon: LayersIcon },

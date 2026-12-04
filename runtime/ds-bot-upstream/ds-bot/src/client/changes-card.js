@@ -34,7 +34,7 @@ export function ChangesCard({ changes, actions }) {
 }
 
 export const CHANGES_CSS = `
-.bt-changes{display:flex;flex-direction:column;gap:4px;max-width:min(560px,100%);margin:6px 0 0 46px;padding:7px 10px;border:1px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card);color:var(--bt-ink);font-size:12px;line-height:17px;text-align:left;cursor:pointer;font-family:inherit}
+.bt-changes{display:flex;flex-direction:column;gap:4px;width:max-content;max-width:min(560px,100%);box-sizing:border-box;margin:6px 0 0 30px;padding:7px 10px;border:1px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card);color:var(--bt-ink);font-size:12px;line-height:17px;text-align:left;cursor:pointer;font-family:inherit}
 .bt-changes:hover{border-color:var(--bt-accent);background:var(--bt-hover)}
 .bt-changes:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-changes-head{display:flex;align-items:center;gap:6px;min-width:0}

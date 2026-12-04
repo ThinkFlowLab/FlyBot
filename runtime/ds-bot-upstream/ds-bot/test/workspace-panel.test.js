@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -206,9 +206,19 @@ test('workspace-list keeps the first 500 sorted entries of a large folder', asyn
   const { rt } = createRuntime(workDir, { dshHome })
   const list = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '' })
   assert.equal(list.truncated, true)
+  assert.equal(list.total, 523)
+  assert.equal(list.offset, 0)
   assert.equal(list.entries.length, 500)
   assert.deepEqual(list.entries.slice(0, 4).map(e => e.name), ['z-dir-0', 'z-dir-1', 'z-dir-2', 'f-000.txt'])
   assert.equal(list.entries.at(-1).name, 'f-496.txt')
+
+  const page2 = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '', offset: 500 })
+  assert.equal(page2.truncated, false)
+  assert.equal(page2.total, 523)
+  assert.equal(page2.offset, 500)
+  assert.equal(page2.entries.length, 23)
+  assert.equal(page2.entries[0].name, 'f-497.txt')
+  assert.equal(page2.entries.at(-1).name, 'f-519.txt')
 })
 
 test('workspace-list leaves out folder junctions inside and outside the workspace', async (t) => {
@@ -1809,4 +1819,146 @@ test('host-only ds-bot:workspace-resolve-target IPC honors moved session folders
 
   await rt.terminalDispose()
   assert.equal(ipc.listenerCount('message'), 0, 'host IPC listener cleans up on dispose')
+})
+
+test('workspace panel lists, reads, searches, resolves IPC targets, and opens terminals across multiple extra project folders', async (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'dsb-ws-multi-'))
+  t.after(() => { rmSync(base, { recursive: true, force: true }) })
+  const primaryDir = join(base, 'proj-a')
+  const extraDir = join(base, 'proj-b')
+  const outsideDir = join(base, 'outside')
+  const dshHome = join(base, 'dsh-data')
+  mkdirSync(join(primaryDir, 'src'), { recursive: true })
+  mkdirSync(join(extraDir, 'docs'), { recursive: true })
+  mkdirSync(outsideDir, { recursive: true })
+  mkdirSync(join(dshHome, 'bot'), { recursive: true })
+  writeFileSync(join(primaryDir, 'src', 'app.js'), 'export const a = 1\n')
+  writeFileSync(join(extraDir, 'docs', 'guide.md'), '# Project B Guide\n')
+  writeFileSync(join(outsideDir, 'secret.txt'), 'nope')
+
+  const realPrimary = realpathSync.native(primaryDir)
+  const realExtra = realpathSync.native(extraDir)
+  const ipc = new EventEmitter()
+  const replies = []
+  ipc.send = (msg) => { replies.push(msg) }
+
+  const { rt } = createRuntime(realPrimary, {
+    dshHome,
+    extraRt: {
+      hostIpc: ipc,
+      extraDirsOf: ({ botId }) => (botId === 'b1' ? [realExtra] : []),
+    },
+  })
+
+  // 1. Root list returns both primary and extra project folders.
+  const primaryList = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '' })
+  assert.equal(primaryList.root, realPrimary)
+  assert.equal(primaryList.roots.length, 2)
+  assert.equal(primaryList.roots[0].path, realPrimary)
+  assert.equal(primaryList.roots[0].primary, true)
+  assert.equal(primaryList.roots[1].path, realExtra)
+  assert.equal(primaryList.roots[1].primary, false)
+
+  // 2. Listing, reading, and searching inside the selected extra project folder work cleanly.
+  const extraList = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '', root: realExtra })
+  assert.equal(extraList.root, realExtra)
+  assert.equal(extraList.entries.some(e => e.name === 'docs' && e.kind === 'dir'), true)
+
+  const readByRoot = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'docs/guide.md', root: realExtra })
+  assert.equal(readByRoot.kind, 'markdown')
+  assert.equal(readByRoot.root, realExtra)
+  assert.match(readByRoot.text, /Project B Guide/)
+
+  // 3. Reading by absolute path in an extra folder auto-matches the containing root.
+  const readAbs = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: join(realExtra, 'docs', 'guide.md') })
+  assert.equal(readAbs.kind, 'markdown')
+  assert.equal(readAbs.root, realExtra)
+  assert.equal(readAbs.path, 'docs/guide.md')
+
+  // 4. Searching in the selected extra project finds its files.
+  const searchExtra = await rt.workspaceEndpoint('search', { sessionId: 'b1', root: realExtra, query: 'guide' })
+  assert.equal(searchExtra.entries.some(e => e.path === 'docs/guide.md'), true)
+
+  // 5. Unlisted roots and outside absolute paths remain strictly refused.
+  await assert.rejects(
+    () => rt.workspaceEndpoint('list', { sessionId: 'b1', path: '', root: outsideDir }),
+    err => err?.code === 'bot/refused' && /not allowed/i.test(err.message),
+  )
+  await assert.rejects(
+    () => rt.workspaceEndpoint('read', { sessionId: 'b1', path: join(outsideDir, 'secret.txt') }),
+    err => err?.code === 'bot/refused' && /outside the active workspace/i.test(err.message),
+  )
+
+  // 6. Cross-root file symlinks between authorized folders are visible and readable, while escapes stay blocked.
+  try {
+    symlinkSync(join(realExtra, 'docs', 'guide.md'), join(realPrimary, 'linked-guide.md'))
+    symlinkSync(join(outsideDir, 'secret.txt'), join(realPrimary, 'escape-secret.txt'))
+    const linkedList = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '' })
+    assert.equal(linkedList.entries.some(e => e.name === 'linked-guide.md' && e.kind === 'file'), true)
+    assert.equal(linkedList.entries.some(e => e.name === 'escape-secret.txt'), false)
+    const linkedRead = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'linked-guide.md' })
+    assert.equal(linkedRead.kind, 'markdown')
+    assert.equal(linkedRead.root, realExtra)
+    assert.match(linkedRead.text, /Project B Guide/)
+    await assert.rejects(
+      () => rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'escape-secret.txt' }),
+      err => err?.code === 'bot/refused',
+    )
+  } catch { /* Windows without symlink privilege */ }
+
+  // 7. Main-process IPC target resolution honors allowed extra roots and rejects outside roots.
+  const ask = async (payload) => {
+    const id = `multi-${replies.length + 1}`
+    const before = replies.length
+    ipc.emit('message', { type: 'ds-bot:workspace-resolve-target', id, ...payload })
+    for (let i = 0; i < 40 && replies.length === before; i += 1) {
+      await new Promise(r => setTimeout(r, 5))
+    }
+    return replies.find(m => m?.type === 'ds-bot:workspace-resolve-target-response' && m.id === id)
+  }
+  const okExtra = await ask({ sessionId: 'b1', path: 'docs/guide.md', expectedRoot: realExtra })
+  assert.equal(okExtra?.result?.root, realExtra)
+  assert.ok(okExtra?.result?.target?.endsWith(join('docs', 'guide.md')))
+
+  const badExtra = await ask({ sessionId: 'b1', path: 'secret.txt', expectedRoot: outsideDir })
+  assert.equal(badExtra?.error?.code, 'bot/stale')
+
+  // Cross-root file symlinks also resolve through the main-process IPC path, while escapes stay refused.
+  try {
+    const okLinkedIpc = await ask({ sessionId: 'b1', path: 'linked-guide.md', expectedRoot: realPrimary })
+    assert.equal(okLinkedIpc?.result?.root, realPrimary)
+    assert.ok(okLinkedIpc?.result?.target?.endsWith(join('docs', 'guide.md')))
+    const badLinkedIpc = await ask({ sessionId: 'b1', path: 'escape-secret.txt', expectedRoot: realPrimary })
+    assert.equal(badLinkedIpc?.error?.code, 'bot/refused')
+  } catch { /* Windows without symlink privilege */ }
+
+  // 8. If the primary folder is removed/moved, surviving extra folders remain discoverable and reachable.
+  rmSync(realPrimary, { recursive: true, force: true })
+  const missingPrimaryList = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '' })
+  assert.equal(missingPrimaryList.missing, true)
+  assert.equal(missingPrimaryList.roots.some(r => r.path === realExtra && r.primary === false), true, 'missing primary fallback still exposes surviving extra folders')
+
+  const survivingExtraList = await rt.workspaceEndpoint('list', { sessionId: 'b1', path: '', root: realExtra })
+  assert.equal(survivingExtraList.root, realExtra)
+  assert.equal(survivingExtraList.entries.some(e => e.name === 'docs' && e.kind === 'dir'), true)
+
+  const survivingExtraRead = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'docs/guide.md', root: realExtra })
+  assert.equal(survivingExtraRead.kind, 'markdown')
+  assert.equal(survivingExtraRead.root, realExtra)
+
+  const survivingAbsRead = await rt.workspaceEndpoint('read', { sessionId: 'b1', path: join(realExtra, 'docs', 'guide.md') })
+  assert.equal(survivingAbsRead.kind, 'markdown')
+  assert.equal(survivingAbsRead.root, realExtra)
+
+  const survivingIpc = await ask({ sessionId: 'b1', path: 'docs/guide.md', expectedRoot: realExtra })
+  assert.equal(survivingIpc?.result?.root, realExtra)
+  assert.ok(survivingIpc?.result?.target?.endsWith(join('docs', 'guide.md')))
+
+  await assert.rejects(
+    () => rt.workspaceEndpoint('read', { sessionId: 'b1', path: 'src/app.js' }),
+    err => err?.code === 'bot/not-found',
+    'unqualified relative requests still report primary folder missing',
+  )
+
+  await rt.terminalDispose()
 })

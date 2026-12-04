@@ -3,14 +3,16 @@ import { t } from './i18n.js'
 import { reducedMotion, SPRING_TAP } from './motion.js'
 
 export const quoteMarkdown = text => text.replace(/\r\n?/gu, '\n').split('\n').map(line => `> ${line}`).join('\n')
-const withAnnotation = (text, annotation) => annotation.trim() ? `${text}\n\n${annotation.trim()}` : text
-export const annotatedMessage = (text, annotation) => quoteMarkdown(withAnnotation(text, annotation))
+export const annotatedMessage = (text, annotation) => [quoteMarkdown(text), annotation.trim()].filter(Boolean).join('\n\n')
 export const annotationKey = event => event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229
   ? event.ctrlKey || event.metaKey ? 'send' : 'add'
   : null
 
 export function insertAnnotation(inputActions, text, annotation) {
-  return inputActions.insertQuote(withAnnotation(text, annotation))
+  const note = annotation.trim()
+  if (typeof inputActions.insertAnnotation === 'function') return inputActions.insertAnnotation(text, note)
+  if (!inputActions.insertQuote(text)) return false
+  return note === '' || inputActions.insertText(`\n\n${note}\n\n`, inputActions.captureInsertion())
 }
 
 // The host's quote interaction owns admission. This renderer keeps the host's
@@ -38,12 +40,12 @@ export function TextSelectionAction({ sessionId, dismiss, readText, clearSelecti
 
   // Selection and navigation changes belong to the host. Explicit closes linger
   // here so this card can play its exit before releasing the same host surface.
-  const close = () => {
-    clearSelection()
+  const finish = () => {
     setClosing(true)
     clearTimeout(closeTimer.current)
     closeTimer.current = setTimeout(dismiss, reducedMotion() ? 0 : 160)
   }
+  const close = () => { clearSelection(); finish() }
   const closeNative = () => { clearSelection(); dismiss() }
   const quoteText = () => excerpt ?? readText()
   const quoteOnly = () => {
@@ -61,7 +63,8 @@ export function TextSelectionAction({ sessionId, dismiss, readText, clearSelecti
     const text = quoteText()
     if (text === null) { close(); return }
     if (closing) return
-    if (insertAnnotation(inputActions, text, annotation)) close()
+    // Insertion focuses the composer. Clearing the DOM selection now would remove its caret.
+    if (insertAnnotation(inputActions, text, annotation)) finish()
   }
   const send = async () => {
     const text = quoteText()

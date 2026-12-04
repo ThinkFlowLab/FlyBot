@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { serviceOf } from './services.js'
 import { own } from './store.js'
 
 // The text answer every team tool gives (tools.js exports the same shape).
@@ -360,7 +361,8 @@ export function install(rt) {
     sub.effect(() => {
       let unregister
       try {
-        const service = ctx.get?.('speechToText') ?? ctx.speechToText
+        const service = serviceOf(ctx, 'speechToText')
+        if (typeof service?.register !== 'function') return
         unregister = service.register(asrProvider)
         asrRegistration = 'registered'
         scheduleAsrRefresh()

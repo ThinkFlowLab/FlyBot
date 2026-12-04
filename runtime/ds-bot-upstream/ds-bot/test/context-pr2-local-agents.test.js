@@ -139,7 +139,10 @@ function makePartsHarness({ local = true, context = { used: 220_000, size: 262_0
     config: {},
     state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
     warn: (...args) => warnings.push(format(...args)),
-    async save() {
+    async save({ stage, commit } = {}) {
+      const revert = stage?.()
+      revert?.()
+      commit?.()
       if (bot.sessionId) rt.chatOwners.set(bot.sessionId, bot.id)
     },
     async load() {},
@@ -572,7 +575,42 @@ test('D1: local note failure before reaching CLI (LOCAL_AGENT_BUSY) stays on par
 // L6: Local canMakeRoom ignores DSH tokenMeter & recoverOverflowPart escape hatch
 // ---------------------------------------------------------------------------
 
-test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverOverflowPart starts a clean bare part', async () => {
+test('an input-content block neither auto-recovers as overflow nor wakes queued input in the blocked part', async () => {
+  const failure = { code: 'INVALID_REQUEST', message: '400: {"code":"data_inspection_failed","message":"Prompt is too long"}' }
+  const lastEnd = { type: 'turn/end', data: { reason: { kind: 'error', error: failure } } }
+  const parts = makePartsHarness({ local: false, lastEnd })
+  for (const listener of parts.ctx.listeners.get('agent/request-error') ?? []) {
+    assert.equal(await listener({ agent: parts.agent, failure, signal: AbortSignal.timeout(5000) }, () => 'next'), 'next')
+  }
+  assert.equal(parts.rt.isSwitchingPart('s1'), false)
+  assert.equal(parts.rt.liveOf('s1').overflowFailure, undefined)
+  let wakes = 0
+  parts.agent.inbox.nextTurn.push(user('queued', 'Still waiting to be sent'))
+  parts.agent.inbox.remove = () => true
+  parts.agent.send = () => { wakes += 1 }
+  parts.ctx.emit('agent/status', { agent: parts.agent, status: 'idle' })
+  await Promise.resolve()
+  assert.equal(wakes, 0)
+})
+
+test('clean recovery can use a saved content block, but rejects unrelated failures and stale records', async () => {
+  for (const code of ['CONTENT_REFUSED', 'CONTENT_POLICY', 'INVALID_REQUEST']) {
+    const parts = makePartsHarness({ local: false })
+    parts.bot.failures = { s1: { code } }
+    await assert.rejects(parts.rt.recoverNewPart('b1', 's1'), /does not need a recovery switch/)
+  }
+
+  const stale = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+  stale.bot.failures = { s1: { code: 'INPUT_CONTENT_BLOCKED' } }
+  await assert.rejects(stale.rt.recoverNewPart('b1', 's1'), /does not need a recovery switch/)
+
+  const parts = makePartsHarness({ local: false })
+  parts.bot.failures = { s1: { code: 'INPUT_CONTENT_BLOCKED' } }
+  assert.deepEqual(await parts.rt.recoverNewPart('b1', 's1'), { sessionId: 's2' })
+  assert.deepEqual(parts.followed, [])
+})
+
+test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverNewPart starts a clean bare part', async () => {
   // Fresh local part with a handoff and NO post-handoff messages + unreported CLI used:
   // canMakeRoom must return false (cannot shrink) instead of falling back to DSH tokenMeter.
   const handoffMsg = user('h1', '[Handoff · part 2]\n...', { kind: 'bot', role: 'handoff', handoff: true })
@@ -595,9 +633,9 @@ test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverOverfl
   assert.equal(parts.bot.sessionId, 's1')
   assert.equal(parts.rt.liveOf('s1').overflowFailure, true)
 
-  // Now invoke recoverOverflowPart (backed by `new-part` endpoint): switches cleanly to bare part s2.
+  // The new-part endpoint switches cleanly to bare part s2.
   parts.bot.failures = { s1: { turn: 1, code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Prompt is too long' } }
-  const result = await parts.rt.recoverOverflowPart('b1', 's1')
+  const result = await parts.rt.recoverNewPart('b1', 's1')
   assert.equal(result.sessionId, 's2')
   assert.equal(parts.bot.sessionId, 's2')
   assert.equal(parts.bot.failures, undefined)
@@ -605,8 +643,7 @@ test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverOverfl
   assert.match(handoffText, /starts without the latest messages from the previous part/)
   assert.equal(parts.followed.at(-1)?.source?.resume, undefined, 'bare recovery handoff must not auto-resume failing turn')
 
-  // Calling recoverOverflowPart on a healthy part without an overflow failure is rejected.
-  await assert.rejects(parts.rt.recoverOverflowPart('b1', 's2'), /does not need an overflow recovery switch/)
+  await assert.rejects(parts.rt.recoverNewPart('b1', 's2'), /does not need a recovery switch/)
 
   // Helper to run the agent/request-error middleware chain in reverse-prepend order.
   const dispatchRequestError = async (harness, failure) => {

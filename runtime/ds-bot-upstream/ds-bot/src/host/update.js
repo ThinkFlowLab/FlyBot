@@ -2,8 +2,11 @@
 // installed from (the npm registry, or a GitHub tag for a versioned git install)
 // and, when the user asks, reinstall it through DSH's plugin manager. A new version
 // runs from the next DSH start. A linked or local checkout is never offered one.
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { replaceFile } from './files.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'))
 export const OFFICIAL_REGISTRY = 'https://registry.npmjs.org/'
@@ -13,6 +16,13 @@ export const CHECK_TTL_MS = 10 * 60_000
 export const FETCH_TIMEOUT_MS = 8000
 // The first check waits until the host has settled its own start.
 const STARTUP_DELAY_MS = 90_000
+// Slow registries can take >10 minutes without printing progress while downloading a
+// tarball (#2574); use a 30-minute silence bound for in-place upgrades.
+export const IN_PLACE_IDLE_TIMEOUT_MS = 30 * 60_000
+// Bounded fresh timeout for repairing node_modules after a failed/aborted upgrade.
+export const ROLLBACK_REPAIR_TIMEOUT_MS = 2 * 60_000
+const PLUGIN_OPERATIONS = '@deepseek-ai/dsh-plugin-manager/operations'
+const ATOMIC_WRITE = '@deepseek-ai/dsh-atomic-write'
 const VERSION = /^v?(\d+\.\d+\.\d+(?:-[\w.]+)?)(?:\+[\w.]+)?$/
 
 /** A release version without its `v` and build metadata, or null. */
@@ -110,10 +120,213 @@ const releasesUrl = () => {
 
 export const STARS_TTL_MS = 60 * 60_000
 
+async function loadDshModule(ctx, specifier) {
+  const loader = ctx.get?.('loader')
+  if (typeof loader?.import === 'function') {
+    try {
+      const loaded = await loader.import(specifier)
+      return loader.unwrapExports?.(loaded) ?? loaded?.default ?? loaded
+    } catch { /* fall through to direct import */ }
+  }
+  try {
+    return await import(specifier)
+  } catch {
+    return null
+  }
+}
+
+// An existing manifest/lockfile keeps its own permission mode when overwritten: a
+// shared POSIX profile often carries 0o644, and silently tightening it to 0o600 on
+// every rollback write can break other accounts that share the profile.
+function existingMode(filePath) {
+  try {
+    return existsSync(filePath) ? (statSync(filePath).mode & 0o777) : 0o600
+  } catch {
+    return 0o600
+  }
+}
+
+async function writeFileAtomically(filePath, content, atomic) {
+  const mode = existingMode(filePath)
+  if (typeof atomic?.writeFileAtomic === 'function') {
+    await atomic.writeFileAtomic(filePath, content, { mode })
+    return
+  }
+  const temp = `${filePath}.${randomBytes(6).toString('hex')}.tmp`
+  try {
+    await writeFile(temp, content, { mode, flag: 'wx' })
+    await replaceFile(temp, filePath)
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => {})
+    throw error
+  }
+}
+
+function readInstalledPackageState(dir, name) {
+  const pkgDir = join(dir, 'node_modules', name)
+  const manifestPath = join(pkgDir, 'package.json')
+  if (!existsSync(manifestPath)) return { exists: false, raw: undefined, version: null, entryExists: false, entryRaw: undefined }
+  try {
+    const raw = readFileSync(manifestPath, 'utf8')
+    const parsed = JSON.parse(raw)
+    const version = cleanVersion(parsed?.version)
+    const main = typeof parsed?.main === 'string' && parsed.main.trim() !== '' ? parsed.main.trim() : 'index.js'
+    const candidate = join(pkgDir, main)
+    const entryPath = existsSync(candidate) || /\.[cm]?js$/i.test(main)
+      ? candidate
+      : existsSync(`${candidate}.js`) ? `${candidate}.js` : candidate
+    let entryExists = false
+    let entryRaw
+    if (existsSync(entryPath)) {
+      try {
+        entryRaw = readFileSync(entryPath, 'utf8')
+        entryExists = true
+      } catch {
+        entryExists = false
+      }
+    }
+    return { exists: true, raw, version, entryExists, entryRaw }
+  } catch {
+    return { exists: true, raw: undefined, version: null, entryExists: false, entryRaw: undefined }
+  }
+}
+
+const NON_REGISTRY_ALIASED_PROTOCOL = /^(workspace|jsr|catalog|portal|patch):/i
+const NPM_ALIAS_PACKAGE = /^npm:(@[^/\s@]+\/[^/\s@]+|[^/\s@]+)(?:@[\s\S]*)?$/i
+
+function parseNpmAliasPackage(spec) {
+  return typeof spec === 'string' ? NPM_ALIAS_PACKAGE.exec(spec)?.[1] ?? null : null
+}
+
+function readProfileDependencySpec(pkgContent, name) {
+  if (typeof pkgContent !== 'string') return null
+  try {
+    const parsed = JSON.parse(pkgContent)
+    const spec = parsed?.dependencies?.[name] ?? parsed?.optionalDependencies?.[name]
+    return typeof spec === 'string' && spec.trim() !== '' ? spec.trim() : null
+  } catch {
+    return null
+  }
+}
+
+function snapshotProfileState(dir) {
+  const files = ['package.json', 'pnpm-lock.yaml'].map((name) => {
+    const filePath = join(dir, name)
+    return { name, filePath, content: existsSync(filePath) ? readFileSync(filePath, 'utf8') : undefined }
+  })
+  const installed = readInstalledPackageState(dir, PKG.name)
+  const manifest = files.find(file => file.name === 'package.json')?.content
+  return {
+    files,
+    hadLockfile: files.some(file => file.name === 'pnpm-lock.yaml' && file.content !== undefined),
+    originalSpec: readProfileDependencySpec(manifest, PKG.name),
+    installed,
+    oldVersion: installed.exists ? installed.version : cleanVersion(PKG.version),
+  }
+}
+
+async function restoreProfileFiles(files, atomic, note) {
+  let ok = true
+  for (const { filePath, content } of files) {
+    try {
+      const current = existsSync(filePath) ? readFileSync(filePath, 'utf8') : undefined
+      if (current === content) continue
+      if (content === undefined) await rm(filePath, { force: true })
+      else await writeFileAtomically(filePath, content, atomic)
+    } catch (error) {
+      ok = false
+      note('ds-bot: rollback failed to restore %s: %s', filePath, error?.message ?? error)
+    }
+  }
+  return ok
+}
+
+function inspectInstalledState(after, snapshot) {
+  if (!snapshot.installed.exists) {
+    return after.exists
+      ? { ok: false, reason: `unexpected installed package ${after.version ?? 'unreadable'} remains` }
+      : { ok: true, reason: null }
+  }
+  if (!after.exists) {
+    return { ok: false, reason: `installed package is missing (expected ${snapshot.oldVersion})` }
+  }
+  if (after.version !== snapshot.oldVersion) {
+    return { ok: false, reason: `installed version is ${after.version ?? 'unreadable'} (expected ${snapshot.oldVersion})` }
+  }
+  if (snapshot.installed.raw !== undefined && after.raw !== snapshot.installed.raw) {
+    return { ok: false, reason: `installed package.json does not match pre-update snapshot for ${snapshot.oldVersion}` }
+  }
+  if (!after.entryExists) {
+    return { ok: false, reason: `installed entry file is missing for ${after.version ?? 'unreadable'}` }
+  }
+  if (snapshot.installed.entryExists && after.entryRaw !== snapshot.installed.entryRaw) {
+    return { ok: false, reason: `installed entry file content does not match pre-update snapshot for ${after.version}` }
+  }
+  return { ok: true, reason: null }
+}
+
+function rollbackRepairArgs(snapshot, chosen) {
+  if (snapshot.hadLockfile) {
+    return ['install', '--frozen-lockfile', '--prefer-offline', '--force']
+  }
+  if (!snapshot.installed.exists) {
+    return ['install', '--config.lockfile=false', '--prefer-offline', '--force']
+  }
+  const spec = snapshot.originalSpec
+  if (spec) {
+    if (/^npm:/i.test(spec)) {
+      const aliasPkg = parseNpmAliasPackage(spec)
+      const pinned = Boolean(aliasPkg && snapshot.oldVersion)
+      return [
+        'add',
+        pinned ? `${PKG.name}@npm:${aliasPkg}@${snapshot.oldVersion}` : `${PKG.name}@${spec}`,
+        ...(pinned ? ['--save-exact'] : []),
+        '--config.lockfile=false',
+        '--prefer-offline',
+        '--force',
+        ...(chosen.registry ? [`--registry=${chosen.registry}`] : []),
+      ]
+    }
+    if (NON_REGISTRY_ALIASED_PROTOCOL.test(spec)) {
+      return [
+        'add',
+        `${PKG.name}@${spec}`,
+        '--config.lockfile=false',
+        '--prefer-offline',
+        '--force',
+      ]
+    }
+    const kind = sourceOf(spec).kind
+    if ((kind !== 'registry' && kind !== 'unknown') || /^[a-z][a-z0-9+.-]*:/i.test(spec)) {
+      return [
+        'add',
+        spec,
+        '--config.lockfile=false',
+        '--prefer-offline',
+        '--force',
+      ]
+    }
+  }
+  // Without an original lockfile, running `pnpm install` against a range like
+  // `^0.4.2` could resolve to the NEW version. Pin the exact old version during
+  // repair and then atomically restore the original package.json (and remove
+  // any lockfile pnpm created).
+  return [
+    'add',
+    `${PKG.name}@${snapshot.oldVersion}`,
+    '--save-exact',
+    '--config.lockfile=false',
+    '--prefer-offline',
+    '--force',
+    ...(chosen.registry ? [`--registry=${chosen.registry}`] : []),
+  ]
+}
+
 export function install(rt) {
   const { ctx, config } = rt
   const enabled = config.updateCheck !== false
   const manager = () => ctx.get?.('pluginManager')
+  const lifetime = new AbortController()
 
   const status = {
     name: PKG.name, current: PKG.version, latest: null, source: 'unknown', notesUrl: releasesUrl(),
@@ -122,6 +335,9 @@ export function install(rt) {
   // Where the newest version was found, and the spec that installs it.
   let target = null
   let checking = null
+  // The in-flight update/rollback promise: stopping DSH aborts the running pnpm, but
+  // the rollback repair that follows must finish rather than die with the host.
+  let inFlight = null
 
   // A remove-and-install update under hot reload drops this host with its bundle;
   // a note in the data folder carries the result to the start that follows it.
@@ -239,67 +455,218 @@ export function install(rt) {
     const chosen = target
     Object.assign(status, { phase: 'installing', error: null })
     const options = chosen.registry ? { registry: chosen.registry } : {}
-    // Removing this bundle disposes our context before the promise answers, so the
-    // continuation uses plain fs for the note and a guarded logger.
     const note = (template, ...args) => { try { rt.warn(template, ...args) } catch { /* our context is disposed */ } }
-    const mark = (error) => {
+    const mark = async (error) => {
       if (markerPath === null) return
       try {
-        writeFileSync(markerPath, JSON.stringify({
+        await writeFileAtomically(markerPath, JSON.stringify({
           from: PKG.version, to: chosen.version, spec: chosen.spec, startedAt: new Date().toISOString(),
           ...(error === undefined ? {} : { error: String(error).slice(0, 600) }),
-        }))
+        }), null)
       } catch { /* a note that cannot be written just is not there */ }
     }
-    // A refused removal leaves this version running, with nothing for a later start to report.
-    const unmark = () => { if (markerPath !== null) try { unlinkSync(markerPath) } catch { /* already gone */ } }
-    void Promise.resolve(service.installBundle(chosen.spec, options))
-      .then(async (result) => {
-        if (result?.error?.code !== 'already-installed') return result
-        // With HMR the plugin manager refuses to install a package the profile already
-        // depends on: remove the bundle (which unloads this host) and install it again.
-        if (typeof service.removeBundle !== 'function') return { error: { code: 'not-removable' } }
-        // Asked before removal drops this host: the spec that puts the old version
-        // back. A registry spec is a range that can resolve to the failed release
-        // again, so pin the version that is actually running.
-        const oldSpec = await Promise.resolve(installSpecOf(ctx)).catch(() => undefined)
-        const previous = typeof oldSpec === 'string' && sourceOf(oldSpec).kind === 'registry' ? `${PKG.name}@${PKG.version}` : oldSpec
-        // The bundle is gone now; a failed install leaves no DS Bot unless the old one goes back.
-        const restore = async (failed) => {
-          if (typeof previous !== 'string' || previous === '') return failed
-          const back = await Promise.resolve(service.installBundle(previous, sourceOf(previous).kind === 'registry' && chosen.registry ? { registry: chosen.registry } : {})).catch(error => ({ error: { code: error?.message ?? 'restore failed' } }))
-          if (back?.error) {
-            note('ds-bot: could not reinstall %s after the failed update: %s', previous, back.error.diagnostic ?? back.error.code)
-            return failed
+
+    // Under HMR, DSH's `pluginManager.installBundle` refuses already-installed packages
+    // with `already-installed`, and removing `ds-bot` before reinstalling leaves an
+    // uninstalled gap where a restart, cancellation, or slow-network timeout wipes DS Bot
+    // from the profile (#2574). Upgrade in place through DSH's profile package operation
+    // under the same profile lock so the running version stays installed until the new
+    // package is validated and linked; the new version loads on the next DSH start.
+    const upgradeInPlace = async () => {
+      const profile = ctx.get?.('profileContext')
+      const hasCustomRunner = typeof rt.runPluginCommand === 'function'
+      if (typeof profile?.dir !== 'string' || profile.dir === '' || (!hasCustomRunner && (typeof profile.installAnchor !== 'string' || profile.installAnchor === ''))) {
+        return {
+          application: 'failed',
+          error: {
+            code: 'in-place-unavailable',
+            diagnostic: `In-place update is unavailable in this profile; update ${PKG.name} from DSH Plugins or run "pnpm add ${chosen.spec}" in the profile directory.`,
+          },
+        }
+      }
+      const operations = hasCustomRunner ? null : await loadDshModule(ctx, PLUGIN_OPERATIONS)
+      const atomic = hasCustomRunner ? null : await loadDshModule(ctx, ATOMIC_WRITE)
+      if (!hasCustomRunner && (typeof atomic?.withFileLock !== 'function' || typeof operations?.runProfilePnpm !== 'function')) {
+        return {
+          application: 'failed',
+          error: {
+            code: 'in-place-unavailable',
+            diagnostic: `In-place update is unavailable in this profile because DSH transactional profile locking is unavailable; update ${PKG.name} from DSH Plugins or run "pnpm add ${chosen.spec}" in the profile directory.`,
+          },
+        }
+      }
+      const context = {
+        profile: profile.name ?? 'default',
+        dir: profile.dir,
+        installAnchor: profile.installAnchor ?? '',
+        cwd: profile.cwd ?? profile.dir,
+        ...(profile.home ? { home: profile.home } : {}),
+      }
+      const args = [
+        'add',
+        chosen.spec,
+        ...(chosen.registry ? ['--save-exact', `--registry=${chosen.registry}`] : []),
+      ]
+      // The profile's configured package manager wins; without one the plugin
+      // manager's own configured pnpm command beats a bare 'pnpm', which a host that
+      // relies on the configured path does not have on PATH.
+      const managerPnpm = typeof manager()?.pnpmCommand === 'string' && manager().pnpmCommand.trim() !== '' ? manager().pnpmCommand.trim() : undefined
+      const baseOptions = {
+        execution: 'service',
+        ...(profile.packageManager ?? { command: managerPnpm ?? 'pnpm' }),
+        outputBytes: 16_384,
+      }
+      const runOptions = {
+        ...baseOptions,
+        signal: lifetime.signal,
+        activateNewBundles: true,
+        idleTimeoutMs: IN_PLACE_IDLE_TIMEOUT_MS,
+        expected: { name: PKG.name, version: chosen.version },
+      }
+      const rollbackProfile = async (snapshot, invoke) => {
+        // Never bind rollback to `lifetime.signal` (which may already be aborted on host
+        // shutdown/restart): atomically restore package.json + pnpm-lock.yaml first, then
+        // remove any corrupted/mismatched installed package and repair node_modules under
+        // a fresh bounded timeout so pnpm genuinely re-materializes it.
+        const restored = await restoreProfileFiles(snapshot.files, atomic, note)
+        if (!restored) return 'failed to restore profile manifest/lockfile'
+        const beforeRepair = inspectInstalledState(readInstalledPackageState(profile.dir, PKG.name), snapshot)
+        if (beforeRepair.ok) return null
+        const pkgDir = join(profile.dir, 'node_modules', PKG.name)
+        if (existsSync(pkgDir)) {
+          try {
+            // Windows file handles from an antivirus or the just-killed pnpm child
+            // release with a delay; plain rm fails the first time they are still held.
+            await rm(pkgDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+          } catch (error) {
+            note('ds-bot: rollback could not remove corrupted node_modules/%s before repair: %s', PKG.name, error?.message ?? error)
           }
-          return `${failed}; ${previous} was reinstalled`
         }
-        // A removal deselects the bundle before it unloads and removes the package, so
-        // one that fails afterwards leaves the profile changed (`changed`) without DS Bot.
-        // Selecting the bundle again undoes that; if the package is gone too, the old
-        // version is installed again. A removal that throws ran nothing (lock timeout).
-        const recover = async (failed) => {
-          const on = await Promise.resolve(service.setBundleEnabled?.(PKG.name, true)).catch(() => null)
-          if (on && !on.error && ['applied', 'restart-required'].includes(on.application)) return `${failed}; ${PKG.name} was enabled again`
-          return restore(failed)
-        }
-        mark()
-        const removed = await Promise.resolve(service.removeBundle(PKG.name)).catch((error) => { unmark(); throw error })
-        if (removed?.error) {
-          if (removed.changed) mark(await recover(removed.error.diagnostic ?? removed.error.code))
-          else unmark()
-          return { error: removed.error }
+        const repairOptions = {
+          ...baseOptions,
+          signal: AbortSignal.timeout(ROLLBACK_REPAIR_TIMEOUT_MS),
+          activateNewBundles: false,
+          idleTimeoutMs: ROLLBACK_REPAIR_TIMEOUT_MS,
         }
         try {
-          const again = await service.installBundle(chosen.spec, options)
-          // A failure also arrives as an application state with no error; the
-          // result check below rejects every one of those, so restore sees the
-          // same failures it does.
-          if (again?.error || !['applied', 'restart-required'].includes(again?.application)) mark(await restore(again?.error?.diagnostic ?? again?.error?.code ?? `install ${again?.application ?? 'failed'}`))
-          return again
+          const repairArgs = rollbackRepairArgs(snapshot, chosen)
+          let repaired
+          let restoredAfterRepair = true
+          if (!snapshot.hadLockfile && snapshot.installed.exists) {
+            try {
+              repaired = await invoke(repairArgs, repairOptions)
+            } finally {
+              restoredAfterRepair = await restoreProfileFiles(snapshot.files, atomic, note)
+            }
+          } else {
+            repaired = await invoke(repairArgs, repairOptions)
+          }
+          const verified = inspectInstalledState(readInstalledPackageState(profile.dir, PKG.name), snapshot)
+          if (repaired?.exitCode !== 0 || repaired?.timedOut === true || !restoredAfterRepair || !verified.ok) {
+            const detail = repaired?.timedOut === true
+              ? 'repair timed out'
+              : repaired?.exitCode !== 0
+                ? `pnpm exited ${repaired?.exitCode ?? 'unknown'}`
+                : !restoredAfterRepair
+                  ? 'failed to restore profile manifest after repair'
+                  : verified.reason
+            note('ds-bot: rollback restored manifest/lockfile but failed to repair node_modules/%s to %s: %s', PKG.name, snapshot.oldVersion, detail)
+            return detail
+          }
+          return null
         } catch (error) {
-          mark(await restore(error?.message ?? String(error)))
+          const detail = error?.message ?? String(error)
+          note('ds-bot: rollback restored manifest/lockfile but node_modules/%s repair threw: %s', PKG.name, detail)
+          return detail
+        }
+      }
+      const runWithRollback = async (invoke) => {
+        const snapshot = snapshotProfileState(profile.dir)
+        if (!snapshot.oldVersion) {
+          return {
+            unavailable: `In-place update is unavailable because the installed ${PKG.name} version could not be determined.`,
+          }
+        }
+        let run
+        try {
+          run = await invoke(args, runOptions)
+        } catch (error) {
+          await rollbackProfile(snapshot, invoke)
           throw error
+        }
+        if (lifetime.signal.aborted || run?.exitCode !== 0 || run?.timedOut === true) {
+          const rollbackError = await rollbackProfile(snapshot, invoke)
+          if (rollbackError) return { ...run, rollbackError }
+        }
+        return run
+      }
+      // DSH 0.2.2-rc.5 exposes no HMR-serialized in-place upgrade API: `installBundle`
+      // refuses already-installed packages under HMR, `updateBundle` still removes the
+      // bundle before reinstalling (reintroducing the #2574 uninstall gap on crash or
+      // restart), and `hmr.runExclusive` cannot safely wrap a multi-minute network pnpm
+      // run or shutdown rollback because HMR disposal awaits queued exclusive tasks and
+      // rejects new ones once closing. Holding DSH's profile `package.json` file lock
+      // via `withFileLock` + `runProfilePnpm` serializes the entire snapshot + upgrade +
+      // rollback/repair transaction against all `pluginManager` and CLI package mutations.
+      const run = hasCustomRunner
+        ? await runWithRollback((cmdArgs, cmdOptions) => rt.runPluginCommand(context, cmdArgs, cmdOptions))
+        : await atomic.withFileLock(
+          join(profile.dir, 'package.json'),
+          () => runWithRollback((cmdArgs, cmdOptions) => operations.runProfilePnpm(context, cmdArgs, cmdOptions)),
+          { waitMs: 120_000 },
+        )
+      if (run?.unavailable) {
+        return {
+          application: 'failed',
+          error: { code: 'in-place-unavailable', diagnostic: run.unavailable },
+        }
+      }
+      if (lifetime.signal.aborted) {
+        const diagnostic = run?.rollbackError
+          ? `update cancelled (rollback repair failed: ${run.rollbackError})`
+          : 'update cancelled'
+        return { application: 'cancelled', error: { code: 'cancelled', diagnostic } }
+      }
+      if (run?.exitCode !== 0 || run?.timedOut === true) {
+        const tail = typeof run?.output === 'string' ? run.output.trim().slice(-400) : ''
+        const baseDiagnostic = run?.incompatible?.length
+          ? `incompatible-version: ${run.incompatible.map(item => `${item.name}@${item.version}`).join(', ')}`
+          : run?.unmet
+            ? (tail ? `${run.unmet}: ${tail}` : run.unmet)
+            : run?.timedOut
+              ? (tail || 'pnpm timed out')
+              : (tail || `pnpm exited ${run?.exitCode ?? 'unknown'}`)
+        const diagnostic = run?.rollbackError
+          ? `${baseDiagnostic} (rollback repair failed: ${run.rollbackError})`
+          : baseDiagnostic
+        return {
+          application: 'failed',
+          error: {
+            code: run?.incompatible?.length ? 'incompatible-version' : (run?.unmet ?? 'operation-error'),
+            diagnostic,
+          },
+        }
+      }
+      // Record the completed in-place update so the next DSH start reports `updated` once.
+      await mark()
+      return { application: 'restart-required', version: chosen.version }
+    }
+
+    Promise.resolve(service.installBundle(chosen.spec, options))
+      .then(async (result) => {
+        if (result?.error?.code !== 'already-installed') return result
+        if (lifetime.signal.aborted) {
+          return { application: 'cancelled', error: { code: 'cancelled', diagnostic: 'update cancelled' } }
+        }
+        // Track and drain ONLY the DS Bot-owned in-place transaction (never the initial
+        // `service.installBundle` call, which may itself await fiber disposal during DSH
+        // HMR reconciliation and would otherwise deadlock shutdown until timeout).
+        const run = upgradeInPlace()
+        inFlight = run
+        try {
+          return await run
+        } finally {
+          if (inFlight === run) inFlight = null
         }
       })
       .then((result) => {
@@ -315,14 +682,33 @@ export function install(rt) {
     return view()
   }
 
-  if (enabled) {
-    ctx.effect(() => {
-      const timer = setTimeout(() => { void check() }, STARTUP_DELAY_MS)
-      // A pending first check never keeps the process alive.
-      timer.unref?.()
-      return () => clearTimeout(timer)
-    }, 'ds-bot: update check')
-  }
+  ctx.effect(() => {
+    const timer = enabled ? setTimeout(() => { void check() }, STARTUP_DELAY_MS) : null
+    // A pending first check never keeps the process alive.
+    timer?.unref?.()
+    return async () => {
+      if (timer !== null) clearTimeout(timer)
+      lifetime.abort()
+      // Disposal of the host must not kill a rollback mid-repair: the launcher that
+      // exits after disposal would leave node_modules without the plugin. Wait for
+      // the update chain to settle, bounded so a hung repair cannot hang shutdown.
+      const pending = inFlight
+      if (pending !== null) {
+        let timeout
+        try {
+          await Promise.race([
+            pending.catch(() => {}),
+            new Promise((resolve) => {
+              timeout = setTimeout(resolve, ROLLBACK_REPAIR_TIMEOUT_MS + 10_000)
+              timeout.unref?.()
+            }),
+          ])
+        } catch { /* draining never blocks disposal with an error */ } finally {
+          if (timeout !== undefined) clearTimeout(timeout)
+        }
+      }
+    }
+  }, 'ds-bot: update check')
 
   Object.assign(rt, { updateCheck: check, updateStart: start, updateView: view, repoStars })
 }

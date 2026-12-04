@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { isAbsolute, sep } from 'node:path'
-import { BlockAssembler } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { stableCacheKey } from './cache-key.js'
 import { splitRef, textOf } from './text.js'
 import { REFERENCE_KIND, REPLY_KIND } from './constants.js'
 import { isFileTool } from './native-targets.js'
@@ -9,7 +10,6 @@ export const REVIEW_TIMEOUT_MS = 30_000
 const INPUT_MAX = 96_000
 const INSPECT_MAX_CALLS = 6
 const INSPECT_TEXT_MAX = 32 * 1024
-
 // A failure of the automatic review itself, never a verdict on the action. The
 // code is the stable diagnostic key persisted in the audit record; the message
 // stays internal.
@@ -280,9 +280,19 @@ function groupContext(direct, records, relaySessionId) {
 
 export async function reviewContext(rt, owner, signal) {
   for (const id of reviewSessionIds(rt, owner)) {
-    const agent = await rt.resolveAgent(id)
-    if (agent?.session?.id !== id) throw reviewError('evidence-incomplete', 'An approval context Session is unavailable; review manually')
-    const pending = [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
+    let pending
+    if (rt.readSessionInbox !== undefined) {
+      const state = await rt.readSessionInbox(id)
+      const matchedId = state?.agent?.session?.id ?? state?.session?.id ?? state?.header?.id
+      if (state === undefined || matchedId !== id || state.inboxPresent === false) {
+        throw reviewError('evidence-incomplete', 'An approval context Session is unavailable; review manually')
+      }
+      pending = [...(state.nextStep ?? []), ...(state.nextTurn ?? [])]
+    } else {
+      const agent = await rt.resolveAgent(id)
+      if (agent?.session?.id !== id) throw reviewError('evidence-incomplete', 'An approval context Session is unavailable; review manually')
+      pending = [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
+    }
     if (pending.some(message => ['user', REFERENCE_KIND, REPLY_KIND].includes(message.source?.kind))) {
       throw reviewError('stale-context', 'Pending user input needs manual review')
     }
@@ -1016,18 +1026,22 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   // withholds the entire call; what crosses is the structurally redacted
   // form. Shape survives so judgment survives; the material itself never
   // leaves the host.
-  const buildInput = evidenceItems => {
+  const buildInitialInput = () => {
     const structure = {
       tool: request.toolName,
       action: payloadAction,
       context: fullContext,
-      ...(evidenceItems.length > 0 ? { evidence: evidenceItems } : {}),
     }
     const raw = JSON.stringify(structure)
     return { raw, text: JSON.stringify(redactValue(structure)) }
   }
+  const buildEvidenceInput = item => {
+    const structure = { evidence: [item] }
+    const raw = JSON.stringify(structure)
+    return { raw, text: JSON.stringify(redactValue(structure)) }
+  }
 
-  const firstInput = buildInput([])
+  const firstInput = buildInitialInput()
   if (firstInput.text.length > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
   // Secret substitution would hide the very data being approved. Keep that
   // case manual — the scan runs on the raw payload, before any structural
@@ -1044,15 +1058,18 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   let rounds = 0
   let verdict
   let evidenceIncomplete = false
+  const ownerSessionId = owner.ownerSessionId ?? owner.sessionId ?? 'owner'
+  const reviewSessionId = stableCacheKey('approval', ownerSessionId, request.callId ?? owner.sessionId ?? 'review')
+  let messages = [createUserMessage({ content: [{ type: 'text', text: firstInput.text }], source: { kind: 'user' } })]
+  let inputLength = firstInput.text.length
   for (;;) {
     rounds += 1
     if (rounds > INSPECT_MAX_CALLS + 1) throw reviewError('input-limit', 'The review used up its inspection budget')
-    const messages = [{ role: 'user', content: [{ type: 'text', text: buildInput(evidenceItems).text }] }]
     rt.tagUsage?.(messages, { sessionId: owner.sessionId, kind: 'approval' })
     const assembler = new BlockAssembler()
     try {
       for await (const chunk of rt.ctx.llm.stream({
-        ...route, system: REVIEW_SYSTEM, messages, tools: [],
+        ...route, system: REVIEW_SYSTEM, messages, tools: [], sessionId: reviewSessionId,
         maxTokens: Math.min(info?.defaultMaxTokens ?? 8000, 8000), signal,
       })) assembler.push(chunk)
     } catch (error) {
@@ -1087,9 +1104,27 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
     } else {
       evidenceItems.push({ kind: inspection.kind, target: inspection.target, result })
     }
-    const nextInput = buildInput(evidenceItems)
-    if (nextInput.text.length > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
+    const nextInput = buildEvidenceInput(evidenceItems.at(-1))
+    inputLength += output.length + nextInput.text.length
+    if (inputLength > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
     if (rt.redactSecrets && rt.redactSecrets(nextInput.raw) !== nextInput.raw) throw reviewError('protected-evidence', 'The action contains protected information; review it manually')
+    const replayInspection = JSON.stringify(redactValue({
+      inspect: {
+        kind: inspection.kind,
+        ...(inspection.target === undefined ? {} : { target: inspection.target }),
+        reason: inspection.reason,
+      },
+    }))
+    messages = [...messages,
+      createAssistantMessage({
+        content: [{ type: 'text', text: replayInspection }],
+        source: { provider: route.provider, model: route.model },
+      }),
+      createUserMessage({
+        content: [{ type: 'text', text: nextInput.text }],
+        source: { kind: 'user' },
+      }),
+    ]
   }
 
   try {

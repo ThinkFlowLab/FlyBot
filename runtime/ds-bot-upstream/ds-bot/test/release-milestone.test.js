@@ -8,6 +8,7 @@ import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   collectClosingIssuesFromGit,
+  collectGitRangeState,
   compareSemver,
   evaluatePrMergeGuard,
   evaluateReleaseMilestone,
@@ -493,6 +494,701 @@ describe('release milestone gate', () => {
     ], gitDir)
     assert.equal(cliOk.status, 0, cliOk.stderr)
     assert.match(cliOk.stdout, /passed/u)
+  })
+
+  it('supports daily release train mode: allows open non-blocker milestone items, blocks on release-blocker/P0, and exempts fixes in dev', async () => {
+    // Pure unit checks for dailyTrain mode
+    const noMilestonePass = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.9',
+      milestones: [],
+      openItems: [],
+      releaseBlockerItems: [],
+      dailyTrain: true,
+    })
+    assert.equal(noMilestonePass.ok, true)
+    assert.equal(noMilestonePass.reason, 'daily-train-clean')
+
+    const nonBlockerMilestonePass = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.3',
+      milestones: [{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 2 }],
+      openItems: [
+        { number: 2432, title: 'Feature tracking', state: 'open', labels: [{ name: 'enhancement' }] },
+        { number: 2501, title: 'Draft PR', state: 'open', pull_request: {}, labels: [{ name: 'P2' }] },
+      ],
+      releaseBlockerItems: [],
+      dailyTrain: true,
+    })
+    assert.equal(nonBlockerMilestonePass.ok, true)
+    assert.equal(nonBlockerMilestonePass.reason, 'daily-train-clean')
+
+    const p0AndBlockerFail = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.3',
+      milestones: [{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 2 }],
+      openItems: [
+        { number: 2432, title: 'Feature tracking', state: 'open', labels: [{ name: 'enhancement' }] },
+        { number: 2600, title: 'Crash on launch', state: 'open', labels: [{ name: 'P0' }] },
+      ],
+      releaseBlockerItems: [
+        { number: 2601, title: 'Data loss on save', state: 'open', labels: [{ name: 'release-blocker' }] },
+      ],
+      dailyTrain: true,
+    })
+    assert.equal(p0AndBlockerFail.ok, false)
+    assert.equal(p0AndBlockerFail.reason, 'release-blockers-remaining')
+    assert.deepEqual(p0AndBlockerFail.blockingItems.map(i => i.number), [2600, 2601])
+
+    const resolvedBlockerPass = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.3',
+      milestones: [{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 1 }],
+      openItems: [
+        { number: 2600, title: 'Crash on launch', state: 'open', labels: [{ name: 'P0' }] },
+      ],
+      releaseBlockerItems: [
+        { number: 2601, title: 'Data loss on save', state: 'open', labels: [{ name: 'release-blocker' }] },
+      ],
+      resolvedIssueNumbers: [2600, 2601],
+      dailyTrain: true,
+    })
+    assert.equal(resolvedBlockerPass.ok, true)
+    assert.deepEqual(resolvedBlockerPass.resolvedPendingMain.map(i => i.number), [2600, 2601])
+
+    // Open PR labeled release-blocker is never exempted by resolvedIssueNumbers, is ignored only via ignorePrNumber,
+    // and duplicate issue entries across openItems + releaseBlockerItems are deduplicated cleanly.
+    const blockerPrAndDedup = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.3',
+      milestones: [{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 1 }],
+      openItems: [
+        { number: 2601, title: 'Data loss on save', state: 'open', labels: [{ name: 'release-blocker' }, { name: 'P0' }] },
+      ],
+      releaseBlockerItems: [
+        { number: 2601, title: 'Data loss on save', state: 'open', labels: [{ name: 'release-blocker' }] },
+        { number: 2602, title: 'Blocking PR', state: 'open', pull_request: {}, labels: [{ name: 'release-blocker' }] },
+        { number: 2699, title: 'Self release PR', state: 'open', pull_request: {}, labels: [{ name: 'release-blocker' }] },
+      ],
+      ignorePrNumber: 2699,
+      resolvedIssueNumbers: [2602],
+      dailyTrain: true,
+    })
+    assert.equal(blockerPrAndDedup.ok, false)
+    assert.deepEqual(blockerPrAndDedup.blockingItems.map(i => i.number), [2601, 2602])
+
+    // --allow-open reports warning without failing under dailyTrain.
+    const allowedWarning = evaluateReleaseMilestone({
+      targetVersion: 'v0.4.3',
+      milestones: [],
+      openItems: [],
+      releaseBlockerItems: [
+        { number: 2601, title: 'Data loss on save', state: 'open', labels: [{ name: 'release-blocker' }] },
+      ],
+      allowOpen: true,
+      dailyTrain: true,
+    })
+    assert.equal(allowedWarning.ok, true)
+    assert.equal(allowedWarning.allowedOpen, true)
+    assert.equal(allowedWarning.reason, 'release-blockers-allowed')
+
+    // HTTP + CLI integration check with mock GitHub API
+    let blockerList = [{ number: 3001, title: 'Critical blocker', state: 'open', labels: [{ name: 'release-blocker' }] }]
+    const server = createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      res.setHeader('content-type', 'application/json')
+      if (url.pathname === '/repos/acme/daily/milestones') {
+        res.end(JSON.stringify([{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 1 }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/daily/issues' && url.searchParams.get('milestone') === '4') {
+        res.end(JSON.stringify([{ number: 2432, title: 'Non-blocker feature', state: 'open', labels: [{ name: 'enhancement' }] }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/daily/issues' && url.searchParams.get('labels') === 'release-blocker') {
+        res.end(JSON.stringify(blockerList))
+        return
+      }
+      if (url.pathname === '/repos/acme/daily/issues/2432/timeline') {
+        res.end(JSON.stringify([{
+          event: 'cross-referenced',
+          source: { issue: { number: 2555, state: 'closed', pull_request: {}, repository: { full_name: 'acme/daily' } } },
+        }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/daily/pulls/2555') {
+        res.end(JSON.stringify({
+          number: 2555,
+          merged: true,
+          merged_at: '2026-11-29T00:00:00Z',
+          base: { ref: 'dev' },
+          title: 'feat: finish tracking item',
+          body: 'Fixes #2432',
+          merge_commit_sha: 'deadbeef',
+        }))
+        return
+      }
+      res.statusCode = 404
+      res.end(JSON.stringify({ message: 'Not Found' }))
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address()
+    const apiBase = `http://127.0.0.1:${String(port)}`
+    try {
+      const blocked = await runReleaseMilestoneCheck({
+        version: 'v0.4.3',
+        repo: 'acme/daily',
+        apiBase,
+        dailyTrain: true,
+      })
+      assert.equal(blocked.ok, false)
+      assert.equal(blocked.reason, 'release-blockers-remaining')
+      assert.deepEqual(blocked.blockingItems.map(i => i.number), [3001])
+
+      // Non-blocking milestone issue fixed via PR body-only `Fixes #2432` is still discovered for auto-fixes.
+      blockerList = []
+      const withTimelineFix = await runReleaseMilestoneCheck({
+        version: 'v0.4.3',
+        repo: 'acme/daily',
+        apiBase,
+        headRef: 'origin/dev',
+        cwd: tmpdir(),
+        dailyTrain: true,
+      })
+      assert.equal(withTimelineFix.ok, true)
+      assert.deepEqual(withTimelineFix.resolvedPendingMain.map(i => i.number), [2432])
+      const cliPass = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [
+          MILESTONE_SCRIPT,
+          '--version', 'v0.4.3',
+          '--repo', 'acme/daily',
+          '--api-base', apiBase,
+          '--daily-train',
+          '--json',
+        ], { cwd: PLUGIN_ROOT, stdio: ['ignore', 'pipe', 'pipe'] })
+        let stdout = ''
+        let stderr = ''
+        child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8') })
+        child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8') })
+        child.once('error', reject)
+        child.once('close', (status) => { resolve({ status, stdout, stderr }) })
+      })
+      assert.equal(cliPass.status, 0, cliPass.stderr)
+      const parsed = JSON.parse(cliPass.stdout)
+      assert.equal(parsed.ok, true)
+      assert.equal(parsed.reason, 'daily-train-clean')
+    } finally {
+      await new Promise(resolve => server.close(resolve))
+    }
+  })
+
+  it('excludes reverted commit-message and timeline-PR fixes in baseRef..headRef while respecting re-reverts and later replacement PRs', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-milestone-revert-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+    const g = (args) => {
+      const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: gitEnv })
+      assert.equal(r.status, 0, r.stderr)
+      return r.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.email', 'test@example.com'])
+    g(['config', 'user.name', 'Test'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'base'])
+    const mainSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/main', mainSha])
+
+    // 1. Commit-message fix (#201) then reverted (revert message quotes "Fixes #201").
+    writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: issue 201 (Fixes #201)'])
+    const fix201Sha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Revert "fix: issue 201 (Fixes #201)"', '-m', `This reverts commit ${fix201Sha}.`])
+    const revert201Sha = g(['rev-parse', 'HEAD'])
+
+    // 2. Timeline-only PR (#2555 fixing #2432) merged then reverted before release.
+    writeFileSync(join(dir, 'feature.txt'), 'pr-2555\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Merge pull request #2555 from acme/feat-2432'])
+    const pr2555Sha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'feature.txt'), '')
+    g(['add', '.'])
+    g(['commit', '-m', 'Revert "Merge pull request #2555 from acme/feat-2432"', '-m', `This reverts commit ${pr2555Sha}.`])
+    const revert2555Sha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', revert2555Sha])
+
+    assert.deepEqual([...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })], [])
+
+    let replacementPr = null
+    const server = createServer((req, res) => {
+      const url = new URL(req.url, 'http://127.0.0.1')
+      res.setHeader('content-type', 'application/json')
+      if (url.pathname === '/repos/acme/rev/milestones') {
+        res.end(JSON.stringify([{ number: 4, title: 'v0.4.3', state: 'open', open_issues: 1 }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/issues' && url.searchParams.get('milestone') === '4') {
+        res.end(JSON.stringify([{ number: 2432, title: 'Tracking item', state: 'open', labels: [{ name: 'enhancement' }] }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/issues' && url.searchParams.get('labels') === 'release-blocker') {
+        res.end(JSON.stringify([{ number: 201, title: 'Critical regression', state: 'open', labels: [{ name: 'release-blocker' }] }]))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/issues/201/timeline') {
+        res.end(JSON.stringify([]))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/issues/2432/timeline') {
+        const refs = [
+          {
+            event: 'cross-referenced',
+            source: { issue: { number: 2555, state: 'closed', pull_request: {}, repository: { full_name: 'acme/rev' } } },
+          },
+          {
+            event: 'cross-referenced',
+            source: { issue: { number: 2557, state: 'closed', pull_request: {}, repository: { full_name: 'acme/rev' } } },
+          },
+        ]
+        if (replacementPr) {
+          refs.push({
+            event: 'cross-referenced',
+            source: { issue: { number: 2556, state: 'closed', pull_request: {}, repository: { full_name: 'acme/rev' } } },
+          })
+        }
+        res.end(JSON.stringify(refs))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/pulls/2555') {
+        res.end(JSON.stringify({
+          number: 2555,
+          merged: true,
+          merged_at: '2026-11-29T00:00:00Z',
+          base: { ref: 'dev' },
+          title: 'feat: tracking item (Fixes #2432)',
+          body: 'Fixes #2432',
+          merge_commit_sha: pr2555Sha,
+        }))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/pulls/2557') {
+        res.end(JSON.stringify({
+          number: 2557,
+          merged: true,
+          merged_at: '2026-11-29T01:00:00Z',
+          base: { ref: 'dev' },
+          title: 'Revert "feat: tracking item (Fixes #2432)"',
+          body: `Reverts acme/rev#2555\n\n* Revert "feat: tracking item (Fixes #2432)"\n\nThis reverts commit ${pr2555Sha}.`,
+          merge_commit_sha: revert2555Sha,
+        }))
+        return
+      }
+      if (url.pathname === '/repos/acme/rev/pulls/2556' && replacementPr) {
+        res.end(JSON.stringify(replacementPr))
+        return
+      }
+      res.statusCode = 404
+      res.end(JSON.stringify({ message: 'Not Found' }))
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    t.after(() => new Promise(resolve => server.close(resolve)))
+    const apiBase = `http://127.0.0.1:${String(server.address().port)}`
+
+    // Both reverted fixes must be excluded: blocker #201 still blocks, and non-blocker #2432 is NOT emitted as resolvedPendingMain.
+    const revertedRes = await runReleaseMilestoneCheck({
+      version: 'v0.4.3',
+      repo: 'acme/rev',
+      apiBase,
+      baseRef: 'origin/main',
+      headRef: 'origin/dev',
+      cwd: dir,
+      dailyTrain: true,
+    })
+    assert.equal(revertedRes.ok, false)
+    assert.deepEqual(revertedRes.blockingItems.map(i => i.number), [201])
+    assert.deepEqual(revertedRes.resolvedPendingMain, [])
+
+    // 3. Re-reverting the revert restores #201, and a replacement PR #2556 restores #2432.
+    writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Revert "Revert fix 201"', '-m', `This reverts commit ${revert201Sha}.`])
+    writeFileSync(join(dir, 'feature.txt'), 'pr-2556\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Merge pull request #2556 from acme/feat-2432-v2'])
+    const pr2556Sha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', pr2556Sha])
+    replacementPr = {
+      number: 2556,
+      merged: true,
+      merged_at: '2026-11-30T00:00:00Z',
+      base: { ref: 'dev' },
+      title: 'feat: tracking item v2',
+      body: 'Fixes #2432',
+      merge_commit_sha: pr2556Sha,
+    }
+
+    const restoredRes = await runReleaseMilestoneCheck({
+      version: 'v0.4.3',
+      repo: 'acme/rev',
+      apiBase,
+      baseRef: 'origin/main',
+      headRef: 'origin/dev',
+      cwd: dir,
+      dailyTrain: true,
+    })
+    assert.equal(restoredRes.ok, true, restoredRes.message)
+    assert.deepEqual(restoredRes.resolvedPendingMain.map(i => i.number).sort((a, b) => a - b), [201, 2432])
+  })
+
+  it('honors author-written Fixes in revert commit bodies while stripping the auto-quoted reverted subject', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-milestone-revert-body-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+    const g = (args) => {
+      const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: gitEnv })
+      assert.equal(r.status, 0, r.stderr)
+      return r.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.email', 'test@example.com'])
+    g(['config', 'user.name', 'Test'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'base'])
+    g(['update-ref', 'refs/remotes/origin/main', g(['rev-parse', 'HEAD'])])
+
+    // Fix whose SUBJECT carries the closing keyword, then reverted. The revert author
+    // explicitly fixes blocker #244 in the revert body: it must count, while the auto-quoted
+    // `Fixes #201` inside the `Revert "..."` subject line must not.
+    writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: issue 201 (Fixes #201)'])
+    const fix201Sha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "fix: issue 201 (Fixes #201)"',
+      '-m', `This reverts commit ${fix201Sha}.`,
+      '-m', 'Rolling back a bad interaction with the parser.\n\nFixes #244',
+    ])
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    assert.deepEqual(
+      [...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })],
+      [244],
+      'revert commit must honor its own author-written Fixes #244 while stripping the auto-quoted Fixes #201',
+    )
+
+    // A plain revert WITHOUT author-written Fixes must add nothing at all.
+    writeFileSync(join(dir, 'other.txt'), 'x\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: unrelated change (Resolves #245)'])
+    const otherSha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'other.txt'), '')
+    g(['add', '.'])
+    g(['commit', '-m', 'Revert "chore: unrelated change (Resolves #245)"', '-m', `This reverts commit ${otherSha}.`])
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    assert.deepEqual(
+      [...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })],
+      [244],
+      'revert without author-written Fixes must strip the quoted subject and close nothing new',
+    )
+
+    // Squash-merged GitHub Revert PR (`Revert "..." (#501)`), merge-commit Revert PR
+    // (`Merge pull request #502 ...\n\nRevert "..."`), and external-target `Reapply "..."`
+    // must never leak reverted closing keywords from their quoted subjects.
+    writeFileSync(join(dir, 'sq.txt'), 'a\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: squash target (Fixes #246) (#500)'])
+    const sqSha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'sq.txt'), '')
+    g(['add', '.'])
+    g(['commit', '-m', 'Revert "fix: squash target (Fixes #246) (#500)" (#501)', '-m', `This reverts commit ${sqSha}.`])
+    writeFileSync(join(dir, 'mg.txt'), 'b\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Merge pull request #502 from acme/revert-247', '-m', 'Revert "fix: merge target (Fixes #247)"'])
+    writeFileSync(join(dir, 'reapply.txt'), 'c\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'Reapply "fix: shipped earlier (Fixes #248)"', '-m', 'This reverts commit deadbeef1234.'])
+    writeFileSync(join(dir, 'bullet.txt'), 'd\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: rollback multi-commit revert (#503)', '-m', '* Revert "fix: bullet target (Fixes #249)"\n- fix lint'])
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    assert.deepEqual(
+      [...collectClosingIssuesFromGit({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })],
+      [244],
+      'squash revert PRs, merge-commit revert PRs, bulleted revert summaries, and external Reapply commits must not leak quoted Fixes',
+    )
+  })
+
+  it('processes reverts strictly after their targets inside merge topologies despite skewed committer dates', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-milestone-topo-'))
+    t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }))
+    const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+    const g = (args, envExtra = {}) => {
+      const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8', env: { ...gitEnv, ...envExtra } })
+      assert.equal(r.status, 0, r.stderr)
+      return r.stdout.trim()
+    }
+    const at = (date) => ({ GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date })
+    g(['init', '-b', 'main'])
+    g(['config', 'user.email', 'test@example.com'])
+    g(['config', 'user.name', 'Test'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'base'], at('2024-12-31T00:00:00'))
+    g(['update-ref', 'refs/remotes/origin/main', g(['rev-parse', 'HEAD'])])
+
+    // Feature branch: fix commit T (very old date) plus follow-up work.
+    g(['checkout', '-b', 'feature'])
+    writeFileSync(join(dir, 'fix.txt'), 'fix\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: crash (Fixes #210)'], at('2025-01-01T00:00:00'))
+    const fixSha = g(['rev-parse', 'HEAD'])
+    writeFileSync(join(dir, 'f2.txt'), 'f2\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'f2'], at('2025-01-02T00:00:00'))
+
+    // Mainline merges the feature branch, then reverts T with a heavily skewed (ancient)
+    // committer date. With default date ordering the revert can surface BEFORE its target
+    // when the target re-enters the priority queue through a second merge path, which would
+    // treat T as an external revert and leak Fixes #210. --topo-order must prevent that.
+    g(['checkout', 'main'])
+    writeFileSync(join(dir, 'u1.txt'), 'u1\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'u1'], at('2025-01-03T00:00:00'))
+    g(['merge', '--no-edit', 'feature', '-m', 'm1'], at('2025-01-04T00:00:00'))
+    g(['revert', '--no-edit', fixSha], at('2020-01-01T00:00:00'))
+
+    // Second merge path so T is reachable both through and around the revert.
+    g(['checkout', 'feature'])
+    writeFileSync(join(dir, 'f3.txt'), 'f3\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'f3'], at('2025-01-05T00:00:00'))
+    g(['checkout', 'main'])
+    g(['merge', '--no-edit', 'feature', '-m', 'm2'], at('2025-01-06T00:00:00'))
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    const state = collectGitRangeState({ baseRef: 'origin/main', headRef: 'origin/dev', repo: 'acme/rev', cwd: dir })
+    assert.deepEqual(
+      [...state.closingIssues],
+      [],
+      'skewed-date revert inside a merge topology must still exclude the reverted fix',
+    )
+    assert.ok(
+      state.revertedShas.has(fixSha.toLowerCase()),
+      'reverted target commit must be recorded in revertedShas',
+    )
+  })
+
+  it('collectGitRangeState strips quoted original Fixes from edited revert subjects while keeping author-written Fixes', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-edited-revert-'))
+    t.after(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
+    const g = (args) => {
+      const res = spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
+      assert.equal(res.status, 0, res.stderr || res.stdout)
+      return res.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.name', 'Test'])
+    g(['config', 'user.email', 'test@example.com'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: base'])
+    const baseSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/main', baseSha])
+
+    // Original fix commit mentioning Fixes #201 in its subject.
+    writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: parser crash (Fixes #201)'])
+    const fixSha = g(['rev-parse', 'HEAD'])
+
+    // Edited revert subject with trailing explanation AND a separate author-written Fixes #202 in the body.
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "fix: parser crash (Fixes #201)" due to a regression',
+      '-m', `This reverts commit ${fixSha}.\n\nFixes #202`,
+    ])
+    const revertSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', revertSha])
+
+    const state = collectGitRangeState({ baseRef: 'origin/main', headRef: 'origin/dev', cwd: dir })
+    assert.deepEqual(
+      [...state.closingIssues],
+      [202],
+      'quoted Fixes #201 in edited revert subject must be stripped while body Fixes #202 is preserved',
+    )
+    assert.ok(state.revertedShas.has(fixSha.toLowerCase()))
+  })
+
+  it('collectGitRangeState strips inner-quoted revert subjects and Markdown blockquotes without leaking Fixes', (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-quoted-revert-'))
+    t.after(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
+    const g = (args) => {
+      const res = spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
+      assert.equal(res.status, 0, res.stderr || res.stdout)
+      return res.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.name', 'Test'])
+    g(['config', 'user.email', 'test@example.com'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: base'])
+    const baseSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/main', baseSha])
+
+    // Commit 1: original subject contains unescaped double quotes before Fixes #201.
+    writeFileSync(join(dir, 'file.txt'), 'fix-201\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: handle "Ready" label (Fixes #201)'])
+    const fix201Sha = g(['rev-parse', 'HEAD'])
+
+    // Standard revert of Commit 1 + Markdown blockquote quoting the original PR text.
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "fix: handle "Ready" label (Fixes #201)"',
+      '-m', `This reverts commit ${fix201Sha}.\n\n> Original PR:\n> Fixes #201\n> Revert "fix: handle "Ready" label (Fixes #201)"`,
+    ])
+
+    // Commit 2: original subject has inner double quotes, and edited revert appends a quoted reason + Fixes #204.
+    writeFileSync(join(dir, 'file.txt'), 'fix-203\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: quote "Draft" state (Fixes #203)'])
+    const fix203Sha = g(['rev-parse', 'HEAD'])
+
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "fix: quote "Draft" state (Fixes #203)" due to "flaky" CI (Fixes #204)',
+      '-m', `This reverts commit ${fix203Sha}.`,
+    ])
+
+    // Commit 3: external revert (target not in range) with inner double quotes in subject (tests fallback path).
+    writeFileSync(join(dir, 'file.txt'), 'ext\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "fix: external "Beta" flag (Fixes #205)" (#999)',
+      '-m', 'This reverts commit deadbeef1234567890deadbeef1234567890dead.',
+    ])
+
+    // Commit 4: blockquote separating "fix" from a later "#206" reference must NEVER join them into "fix #206".
+    writeFileSync(join(dir, 'file.txt'), 'quote-sep\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'docs: follow-up notes',
+      '-m', '## Follow-up fix\n> Do not change the wire format.\n#206 tracks the remaining work.',
+    ])
+
+    // Commit 5: unknown-SHA revert whose original subject contains inner quotes around a
+    // closing directive AND a trailing explanation must fail closed and NEVER leak #207.
+    writeFileSync(join(dir, 'file.txt'), 'ext-adversarial\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "docs: document the trailer "- Fixes #207:" syntax" (roll back confusing copy)',
+      '-m', 'This reverts commit cafebabe1234567890cafebabe1234567890cafe.',
+    ])
+
+    // Commit 6: revert of an older commit already on main (verified via git show -s --format=%s)
+    // preserves author-written Fixes #208 even before a quoted word in the trailing explanation.
+    writeFileSync(join(dir, 'file.txt'), 'revert-main\n')
+    g(['add', '.'])
+    g([
+      'commit',
+      '-m', 'Revert "chore: base" (Fixes #208, see "base" note)',
+      '-m', `This reverts commit ${baseSha}.`,
+    ])
+
+    g(['update-ref', 'refs/remotes/origin/dev', g(['rev-parse', 'HEAD'])])
+
+    const state = collectGitRangeState({ baseRef: 'origin/main', headRef: 'origin/dev', cwd: dir })
+    assert.deepEqual(
+      [...state.closingIssues].sort((a, b) => a - b),
+      [204, 208],
+      'reverted inner-quoted Fixes (#201, #203, #205, #207) and blockquote-bridged #206 must be excluded while verified #204 and #208 are preserved',
+    )
+    assert.ok(state.revertedShas.has(fix201Sha.toLowerCase()))
+    assert.ok(state.revertedShas.has(fix203Sha.toLowerCase()))
+  })
+
+  it('timeline lookup fails closed when a revert PR title quotes an original PR title containing inner quotes', async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-timeline-revert-'))
+    t.after(() => { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
+    const g = (args) => {
+      const res = spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
+      assert.equal(res.status, 0, res.stderr || res.stdout)
+      return res.stdout.trim()
+    }
+    g(['init', '-b', 'main'])
+    g(['config', 'user.name', 'Test'])
+    g(['config', 'user.email', 'test@example.com'])
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: base'])
+    const baseSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/main', baseSha])
+
+    // Commit whose subject ends right before an inner quote in the original PR title.
+    writeFileSync(join(dir, 'file.txt'), 'alt\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'fix: allow empty alt='])
+    const origSha = g(['rev-parse', 'HEAD'])
+
+    writeFileSync(join(dir, 'file.txt'), 'base\n')
+    g(['add', '.'])
+    g(['commit', '-m', 'chore: merge revert PR #555'])
+    const revertMergeSha = g(['rev-parse', 'HEAD'])
+    g(['update-ref', 'refs/remotes/origin/dev', revertMergeSha])
+
+    const fakeFetch = async (url) => {
+      const u = String(url)
+      if (u.includes('/milestones')) {
+        return new Response(JSON.stringify([{ number: 1, title: 'v0.4.6', state: 'open' }]), { status: 200 })
+      }
+      if (u.includes('labels=release-blocker') || u.includes('milestone=1')) {
+        return new Response(JSON.stringify([
+          { number: 42, title: 'Blocker', state: 'open', labels: [{ name: 'release-blocker' }] },
+        ]), { status: 200 })
+      }
+      if (u.includes('/issues/42/timeline')) {
+        return new Response(JSON.stringify([
+          { event: 'cross-referenced', source: { issue: { number: 555, state: 'closed', pull_request: {} } } },
+        ]), { status: 200 })
+      }
+      if (u.includes('/pulls/555')) {
+        return new Response(JSON.stringify({
+          number: 555,
+          merged: true,
+          merged_at: '2026-12-01T00:00:00Z',
+          merge_commit_sha: revertMergeSha,
+          title: 'Revert "fix: allow empty alt="" (Fixes #42)" (roll back)',
+          body: `This reverts commit ${origSha}.`,
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify([]), { status: 200 })
+    }
+
+    const result = await runReleaseMilestoneCheck({
+      version: '0.4.6',
+      dailyTrain: true,
+      baseRef: 'origin/main',
+      headRef: 'origin/dev',
+      cwd: dir,
+      token: 'test-token',
+      fetchImpl: fakeFetch,
+    })
+    assert.equal(result.ok, false, 'revert PR quoting inner-quoted original PR title must NOT exempt blocker #42')
   })
 })
 

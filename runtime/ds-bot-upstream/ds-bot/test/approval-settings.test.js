@@ -79,6 +79,70 @@ test('groups inherit member review unless they select a shared mode', async () =
   assert.equal(modes.get('fresh-private'), 'workspace-write')
 })
 
+test('a new group Session inherits the committed Bot preset after its room override was cleared', async () => {
+  const { rt, bot, room, modes, closed } = setup()
+  delete room.sessions.b
+  rt.groupOwners.delete('g')
+  rt.groupSessionsOf = () => Object.values(room.sessions)
+  await rt.setRoomPermission(room, 'workspace-write')
+  await rt.setRoomPermission(room, null)
+
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const resolveAgent = rt.resolveAgent
+  rt.resolveAgent = async id => {
+    if (id === 'b') {
+      started.resolve(id)
+      await resume.promise
+    }
+    return resolveAgent(id)
+  }
+  const edit = (async () => {
+    const staged = await rt.prepareBotPermission(bot, 'read-only')
+    try {
+      let restarts
+      do {
+        await staged.refresh()
+        restarts = staged.apply()
+      } while (restarts === undefined)
+      await restarts
+    } finally {
+      staged.dispose()
+    }
+  })()
+  try {
+    assert.equal(await Promise.race([started.promise, edit]), 'b')
+    room.sessions.b = 'fresh-group'
+    rt.groupOwners.set('fresh-group', { roomId: room.id, botId: bot.id })
+    await rt.applyPermission(bot, 'fresh-group', room)
+    assert.equal(modes.get('fresh-group'), 'danger-full-access')
+  } finally {
+    resume.resolve()
+  }
+  await edit
+  assert.equal(bot.permission, 'read-only')
+  assert.equal(modes.get('b'), 'read-only')
+  assert.equal(modes.get('fresh-group'), 'read-only')
+  assert.ok(closed.includes('fresh-group'))
+})
+
+test('a fresh part gets the committed preset even before it replaces the current Session', async () => {
+  const { rt, bot, modes } = setup()
+  const staged = await rt.prepareBotPermission(bot, 'read-only')
+  try {
+    await staged.refresh()
+    await rt.applyPermission(bot, 'fresh-part')
+    assert.equal(modes.get('fresh-part'), 'danger-full-access')
+    assert.equal(staged.apply(), undefined)
+    await staged.refresh()
+    await staged.apply()
+  } finally {
+    staged.dispose()
+  }
+  rt.chatOf = () => 'fresh-part'
+  assert.equal(modes.get(rt.chatOf(bot.id)), 'read-only')
+})
+
 test('children keep inherited policies and read-only boundaries while review caps full access', async () => {
   const { rt, bot, policies, modes } = setup()
   await rt.setPermission(bot, 'review')

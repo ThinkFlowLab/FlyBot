@@ -21,7 +21,7 @@ MIT License, Copyright (c) 2026 DeepSeek
     fixture use a generic JSON schema; the captured parameter schemas and
     descriptions are from DeepSeek Harness.
   - mobile/src/ui/icons.tsx FishLogo, app/ui/src/primitives.js FishLogo, and
-    ds-bot/src/client/provider-logos.js DEEPSEEK_PATH draw DSH's official mark,
+    ds-bot/src/client/provider-logo-data.js DeepSeek mark draw DSH's official mark,
     the path of FishLogo in @deepseek-ai/dsh-client-ui-primitives (owner: DeepSeek),
     to name the DSH Agent and DeepSeek provider across the phone app, desktop
     window, and model provider cards.
@@ -289,6 +289,18 @@ GitHub Copilot (GitHub), Kimi (Moonshot AI), MiniMax (MiniMax), Mistral AI (Mist
 OpenAI (OpenAI). DS Bot is not affiliated with or endorsed by these owners.
 Vector marks from Simple Icons (https://simpleicons.org), CC0-1.0.
 Devin, OpenAI and Antigravity marks from the vendors' application icons.
+
+Provider and model logos (ds-bot/src/client/provider-logo-data.js)
+The marks identify third-party model providers and model families in Settings -> Providers
+and Usage views across desktop, Web, and mobile. Each is a trademark of its owner:
+DeepSeek, OpenAI, Anthropic / Claude, Google / Gemini, xAI / Grok, Alibaba / Qwen,
+Moonshot AI / Kimi, Zhipu / Z.ai, MiniMax, Mistral AI, Meta, OpenRouter, Ollama, Groq,
+Volcengine, Doubao, ByteDance Seed, SiliconFlow, Cohere, Together AI, Hugging Face,
+Xiaomi / MiMo, StepFun, Tencent / Hunyuan, 01.AI / Yi, Cerebras, LM Studio,
+Microsoft Azure, GitHub Copilot, Cloudflare, Vercel, Cognition / Devin, Cursor,
+Antigravity, OpenCode, Cline, and Windsurf. DS Bot is not affiliated with or endorsed by
+these owners. Marks reuse agent-logos.js, Simple Icons (CC0-1.0), and official vendor
+icons.
 
 Plugin logos (ds-bot/src/client/plugin-marks.js)
 The browser plugin marks identify their respective projects. Each is a trademark

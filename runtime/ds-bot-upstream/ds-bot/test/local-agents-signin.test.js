@@ -12,7 +12,7 @@ import { build } from 'esbuild'
 import { Context } from '@deepseek-ai/cordis'
 import { LlmRuntime } from '@deepseek-ai/dsh-llm'
 import { ENGINES } from '../src/host/local-agents/engines.js'
-import { probeSignIn, refreshSearchDirs } from '../src/host/local-agents/discover.js'
+import { cmdkeyHasTarget, probeSignIn, refreshSearchDirs } from '../src/host/local-agents/discover.js'
 import { install as installLocalAgents } from '../src/host/local-agents/index.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -252,33 +252,75 @@ test('Antigravity with unknown sign-in renders its logo, Sign in button, no stat
   assert.deepEqual(written, ['agy acp --login'])
 })
 
-test('Antigravity detects sign-in via macOS Keychain or acp_token.json fallback (#2479)', async (t) => {
+test('Antigravity detects sign-in via macOS Keychain, Windows Credential Manager, or file fallbacks (#2479, #2684)', async (t) => {
   const { signedIn } = ENGINES['local-antigravity']
   const agy = '/bench/bin/agy'
   const root = mkdtempSync(join(tmpdir(), 'dsb-antigravity-signin-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const emptyHome = join(root, 'empty')
   const fromExit = code => t.mock.fn((_file, _args, options) => spawn(process.execPath, ['-e', `process.exit(${code})`], options))
+  const fromStdout = (output, code = 0) => t.mock.fn((_file, _args, options) => spawn(
+    process.execPath,
+    ['-e', 'process.stdout.write(process.argv[1]); process.exit(Number(process.argv[2]))', output, String(code)],
+    options,
+  ))
   const hit = fromExit(0)
   const miss = fromExit(44) // security returns 44 for an item not found.
-  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', spawnKeychain: hit }), true)
+  const winMiss = fromStdout('\nCurrently stored credentials:\n\n* NONE *\n')
+  const winHit = fromStdout('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity\n    Type: Generic\n    User: antigravity\n    Local machine persistence\n')
+  const winHitZh = fromStdout('\n当前保存的凭据:\n\n    目标: LegacyGeneric:target=gemini:antigravity\n    类型: 普通\n    用户: antigravity\n')
+
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', spawnKeychain: hit, spawnWinCred: winHit }), true)
   const [file, args, options] = hit.mock.calls[0].arguments
   assert.equal(file, '/usr/bin/security')
   assert.deepEqual(args, ['find-generic-password', '-s', 'gemini', '-a', 'antigravity'])
   assert.equal(options.stdio, 'ignore')
-  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', spawnKeychain: miss }), null)
+  assert.equal(winHit.mock.callCount(), 0, 'darwin never invokes Windows cmdkey')
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', spawnKeychain: miss, spawnWinCred: winHit }), null)
+  assert.equal(winHit.mock.callCount(), 0, 'darwin never invokes Windows cmdkey even after keychain miss')
 
   const unavailable = t.mock.fn((_file, _args, options) => spawn(join(process.execPath, 'missing'), [], options))
-  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', spawnKeychain: unavailable }), null)
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'darwin', spawnKeychain: unavailable, spawnWinCred: winHit }), null)
 
-  for (const platform of ['linux', 'win32']) {
-    assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform, spawnKeychain: hit }), null)
-  }
+  // Windows Credential Manager (`zalando/go-keyring` -> `gemini:antigravity`)
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', env: { SystemRoot: 'C:\\Windows' }, spawnKeychain: hit, spawnWinCred: winHit }), true)
+  assert.equal(hit.mock.callCount(), 1, 'win32 never invokes macOS Keychain')
+  const [winFile, winArgs, winOpts] = winHit.mock.calls[0].arguments
+  assert.equal(winFile, 'C:\\Windows\\System32\\cmdkey.exe')
+  assert.deepEqual(winArgs, ['/list'])
+  assert.equal(winOpts.windowsHide, true)
+
+  // Localized Chinese Windows output and fallback to bare cmdkey.exe when SystemRoot is absent
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', env: {}, spawnKeychain: hit, spawnWinCred: winHitZh }), true)
+  assert.equal(winHitZh.mock.calls[0].arguments[0], 'cmdkey.exe')
+
+  // ENOENT on SystemRoot\System32\cmdkey.exe falls back to bare cmdkey.exe
+  const enoentThenHit = t.mock.fn((cmd, _args, opts) => {
+    if (cmd !== 'cmdkey.exe') return spawn(join(root, 'missing-cmdkey'), [], opts)
+    return spawn(process.execPath, ['-e', 'process.stdout.write(process.argv[1])', '\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity\n'], opts)
+  })
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', env: { SystemRoot: 'C:\\Windows' }, spawnWinCred: enoentThenHit }), true)
+  assert.deepEqual(enoentThenHit.mock.calls.map(c => c.arguments[0]), ['C:\\Windows\\System32\\cmdkey.exe', 'cmdkey.exe'])
+
+  // Non-zero exit or spawn error from cmdkey is inconclusive (null), never false
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', env: {}, spawnWinCred: fromStdout('', 1) }), null)
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', env: {}, spawnWinCred: unavailable }), null)
+
+  // Linux never invokes either OS keychain helper
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'linux', spawnKeychain: hit, spawnWinCred: winHit }), null)
   assert.equal(hit.mock.callCount(), 1)
+  assert.equal(winHit.mock.callCount(), 1)
 
+  // Isolated profile never reads global Windows Credential Manager
+  assert.equal(await probeSignIn(agy, signedIn, { home: emptyHome, platform: 'win32', isolated: true, spawnKeychain: hit, spawnWinCred: winHit }), null)
+  assert.equal(winHit.mock.callCount(), 1)
+
+  // File fallbacks: CLI `antigravity-oauth-token` and legacy `acp_token.json`
   const home = join(root, 'home')
-  const tokenFile = join(home, '.gemini', 'antigravity-acp', 'acp_token.json')
-  mkdirSync(dirname(tokenFile), { recursive: true })
+  const cliTokenFile = join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token')
+  const acpTokenFile = join(home, '.gemini', 'antigravity-acp', 'acp_token.json')
+  mkdirSync(dirname(cliTokenFile), { recursive: true })
+  mkdirSync(dirname(acpTokenFile), { recursive: true })
   for (const invalid of [
     '',
     'not json',
@@ -293,18 +335,115 @@ test('Antigravity detects sign-in via macOS Keychain or acp_token.json fallback 
     '{"refresh_token":{}}',
     '{"refresh_token":[]}',
     '{"refresh_token":null}',
+    '{"token":{"refresh_token":""}}',
   ]) {
-    writeFileSync(tokenFile, invalid)
-    assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'win32', spawnKeychain: hit }), null, `rejects ${invalid}`)
+    writeFileSync(cliTokenFile, invalid)
+    writeFileSync(acpTokenFile, invalid)
+    assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'win32', spawnKeychain: hit, spawnWinCred: winMiss }), null, `rejects ${invalid}`)
   }
 
-  writeFileSync(tokenFile, JSON.stringify({ refresh_token: 'rt-antigravity', access_token: 'at-antigravity' }))
-  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'win32', spawnKeychain: hit }), true)
-  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'linux', spawnKeychain: hit }), true)
-  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'darwin', spawnKeychain: miss }), true)
+  // CLI file fallback (top-level refresh_token and nested token.refresh_token)
+  writeFileSync(cliTokenFile, JSON.stringify({ token: { refresh_token: 'rt-cli' } }))
+  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'win32', spawnKeychain: hit, spawnWinCred: winMiss }), true)
+  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'linux', spawnKeychain: hit, spawnWinCred: winMiss }), true)
+  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'darwin', spawnKeychain: miss, spawnWinCred: winMiss }), true)
+  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'win32', isolated: true, spawnKeychain: hit, spawnWinCred: winMiss }), null, 'isolated profile never falls back to global CLI token file')
+
+  // Clear CLI file and verify acp_token.json fallback still works (#2479)
+  rmSync(cliTokenFile)
+  writeFileSync(acpTokenFile, JSON.stringify({ refresh_token: 'rt-antigravity', access_token: 'at-antigravity' }))
+  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'win32', spawnKeychain: hit, spawnWinCred: winMiss }), true)
+  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'linux', spawnKeychain: hit, spawnWinCred: winMiss }), true)
+  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'darwin', spawnKeychain: miss, spawnWinCred: winMiss }), true)
   assert.equal(hit.mock.callCount(), 1, 'non-darwin platforms never invoke macOS Keychain')
 
-  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'win32', isolated: true, spawnKeychain: hit }), null, 'isolated profile never falls back to global acp_token.json')
+  assert.equal(await probeSignIn(agy, signedIn, { home, platform: 'win32', isolated: true, spawnKeychain: hit, spawnWinCred: winMiss }), null, 'isolated profile never falls back to global acp_token.json')
+})
+
+test('cmdkeyHasTarget matches exact Windows Credential Manager targets across locales and rejects spoofs (#2684)', () => {
+  assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity\n    Type: Generic\n    User: antigravity\n', 'gemini:antigravity'), true)
+  assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=GEMINI:ANTIGRAVITY\n    Type: Generic\n', 'gemini:antigravity'), true)
+  assert.equal(cmdkeyHasTarget('\n当前保存的凭据:\n\n    目标: LegacyGeneric:target=gemini:antigravity\n    类型: 普通\n', 'gemini:antigravity'), true)
+  // Simulated GBK/CP936 bytes decoded as UTF-8 (replacement chars before target)
+  assert.equal(cmdkeyHasTarget('\n\ufffd\ufffd:\n\n    \ufffd\ufffd\ufffd\ufffdLegacyGeneric:target=gemini:antigravity\n    \ufffd\ufffd: \ufffd\ufffd\n', 'gemini:antigravity'), true)
+  assert.equal(cmdkeyHasTarget('\nInformations d identification :\n\n    Cible : LegacyGeneric:target=gemini:antigravity\n    Type : Generique\n', 'gemini:antigravity'), true)
+  assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: gemini:antigravity\n    Type: Generic\n', 'gemini:antigravity'), true)
+  // Second entry after another credential block
+  assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=git:https://github.com\n    Type: Generic\n    User: alice\n\n    Target: LegacyGeneric:target=gemini:antigravity\n    Type: Generic\n    User: antigravity\n', 'gemini:antigravity'), true)
+
+  // Rejects misses, prefix/suffix collisions, and User-line spoofing
+  assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n* NONE *\n', 'gemini:antigravity'), false)
+  assert.equal(cmdkeyHasTarget('\n当前保存的凭据:\n\n* 无 *\n', 'gemini:antigravity'), false)
+  assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=gemini:antigravity-other\n    Type: Generic\n', 'gemini:antigravity'), false)
+  assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=other-gemini:antigravity\n    Type: Generic\n', 'gemini:antigravity'), false)
+  assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=unrelated:entry\n    Type: Generic\n    User: gemini:antigravity\n', 'gemini:antigravity'), false)
+  assert.equal(cmdkeyHasTarget('\nCurrently stored credentials:\n\n    Target: LegacyGeneric:target=unrelated:entry\n    Type: Generic\n    User: LegacyGeneric:target=gemini:antigravity\n', 'gemini:antigravity'), false)
+  assert.equal(cmdkeyHasTarget('', 'gemini:antigravity'), false)
+  assert.equal(cmdkeyHasTarget('    Target: LegacyGeneric:target=gemini:antigravity\n', ''), false)
+})
+
+test('Grok CLI shows a cached browser login and clears it after logout (#2648)', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-grok-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const engine = ENGINES['local-grok-cli']
+  const probe = () => probeSignIn(engine.command, engine.signedIn, { home, env: {}, platform: 'win32' })
+  const dir = join(home, '.grok')
+  const file = join(dir, 'auth.json')
+  mkdirSync(dir)
+  assert.equal(await probe(), null)
+  for (const data of ['invalid json', '[]']) {
+    writeFileSync(file, data)
+    assert.equal(await probe(), null)
+  }
+  const old = '2020-01-01T00:00:00Z'
+  const session = { auth_mode: 'oidc', key: 'fixture', user_id: 'fixture', create_time: old }
+  const legacy = { ...session, auth_mode: 'web_login' }
+  const setSession = entry => writeFileSync(file, JSON.stringify({ first: legacy, second: entry }))
+  const refresh = { refresh_token: 'fixture', oidc_issuer: 'https://issuer.example', oidc_client_id: 'fixture' }
+  for (const entry of [
+    legacy, session, { ...session, ...refresh, key: ' ' }, { ...session, refresh_token: 'fixture' },
+    { ...session, expires_at: old }, { ...session, expires_at: 'invalid' },
+  ]) {
+    setSession(entry)
+    assert.equal(await probe(), null)
+  }
+  setSession({ ...session, create_time: new Date().toISOString() })
+  assert.equal(await probe(), true)
+  setSession({ ...session, expires_at: new Date(Date.now() + 86400000).toISOString() })
+  assert.equal(await probe(), true)
+  setSession({ ...session, ...refresh, expires_at: old })
+  const signedIn = await probe()
+  assert.equal(signedIn, true)
+  props = { agent: { ...engine, signedIn }, Row }
+  render()
+  assert.equal(text(collect(n => n.props?.className === 'bt-la-state')[0]), 'Signed in')
+  assert.equal(collect(n => n.type === 'button' && flatten(n).join('') === 'Sign in').length, 0)
+  writeFileSync(file, '{}')
+  assert.equal(await probe(), null)
+})
+
+test('Grok CLI uses the selected auth file before GROK_HOME or the default home (#2648)', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-grok-path-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const engine = ENGINES['local-grok-cli']
+  const probe = (env, options = {}) => probeSignIn(engine.command, engine.signedIn, { home, env, platform: 'win32', ...options })
+  const cache = JSON.stringify({ account: { auth_mode: 'oidc', key: 'fixture', user_id: 'fixture', create_time: new Date().toISOString() } })
+  mkdirSync(join(home, '.grok'))
+  writeFileSync(join(home, '.grok', 'auth.json'), cache)
+  const alternate = join(home, 'alternate')
+  mkdirSync(alternate)
+  assert.equal(await probe({ GROK_HOME: alternate }), null)
+  writeFileSync(join(alternate, 'auth.json'), cache)
+  assert.equal(await probe({ grok_home: alternate }), true)
+  const selected = join(home, 'selected.json')
+  const env = { GROK_HOME: alternate, GROK_AUTH_PATH: selected }
+  assert.equal(await probe(env), null)
+  writeFileSync(selected, cache)
+  assert.equal(await probe(env), true)
+  assert.equal(await probe({ GROK_AUTH_PATH: 'relative.json' }), null)
+  assert.equal(await probe({ GROK_AUTH_PATH: ' ' }), null)
+  assert.equal(await probe(env, { isolated: true }), null)
+  assert.equal(await probe({}, { isolated: true, extraEnv: { GROK_AUTH_PATH: selected } }), true)
 })
 
 test('CodeBuddy Code is signed in while its session file holds a login and it has not logged out (#1835)', async (t) => {

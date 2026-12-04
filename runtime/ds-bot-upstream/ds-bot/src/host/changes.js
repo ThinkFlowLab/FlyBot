@@ -160,4 +160,5 @@ export function install(rt) {
   rt.turnChanges = turnChanges
   rt.changesAvailable = changesAvailable
   rt.forgetSessionChanges = forgetSessionChanges
+  rt.onSessionReleased?.(forgetSessionChanges)
 }

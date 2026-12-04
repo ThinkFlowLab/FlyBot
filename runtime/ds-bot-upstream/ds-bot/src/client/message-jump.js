@@ -1,26 +1,51 @@
 const HIGHLIGHT_MS = 1800
 const HIGHLIGHT_CLASS = 'bt-message-jump'
 
-export const messageJumpTarget = (sessionId, target) => Number.isInteger(target?.turn)
-  && !(target.group && target.synthetic && !target.messageId)
-  ? { sessionId, turn: target.turn, snippet: target.snippet, synthetic: target.synthetic === true, role: target.role, ...(target.group ? { group: true } : {}), ...(target.messageId ? { messageId: target.messageId } : {}) }
+const hasMessageId = target => typeof target?.messageId === 'string' && target.messageId !== ''
+
+export const messageJumpTarget = (sessionId, target) => (Number.isInteger(target?.turn) || hasMessageId(target))
+  && !(target.group && target.synthetic && !hasMessageId(target))
+  ? {
+    sessionId,
+    ...(Array.isArray(target?.sessionIds) && target.sessionIds.length > 0 ? { sessionIds: target.sessionIds } : {}),
+    ...(Number.isInteger(target?.turn) ? { turn: target.turn } : {}),
+    snippet: target.snippet,
+    synthetic: target.synthetic === true,
+    role: target.role,
+    ...(target.group ? { group: true } : {}),
+    ...(hasMessageId(target) ? { messageId: target.messageId } : {}),
+  }
   : null
 
-export const messageAnchor = (sessionId, turn, role, messageId) => sessionId !== undefined
-  ? { 'data-bt-message-session': sessionId, 'data-bt-message-turn': Number.isInteger(turn) ? turn : undefined, 'data-bt-message-role': role, 'data-bt-message-id': messageId }
+export const messageAnchor = (sessionId, turn, role, messageId, messageIds) => sessionId !== undefined
+  ? {
+    'data-bt-message-session': sessionId,
+    'data-bt-message-turn': Number.isInteger(turn) ? turn : undefined,
+    'data-bt-message-role': role,
+    'data-bt-message-id': messageId,
+    ...(Array.isArray(messageIds) && messageIds.length > 1 ? { 'data-bt-message-ids': messageIds.join(' ') } : {}),
+  }
   : undefined
 
 export const sessionEventMessageId = seq => Number.isInteger(seq) ? `event:${seq}` : undefined
 
 const normalized = text => String(text ?? '').replace(/\s+/g, '').toLowerCase()
+const rowMatchesMessageId = (row, messageId) => row.getAttribute('data-bt-message-id') === messageId
+  || (row.getAttribute('data-bt-message-ids')?.split(' ').includes(messageId) ?? false)
 
-export function findMessageRow(root, { sessionId, turn, snippet, synthetic, role, group, messageId }, allowFallback = true) {
+export function findMessageRow(root, { sessionId, sessionIds, turn, snippet, synthetic, role, group, messageId }, allowFallback = true) {
   const selector = messageId ? '[data-bt-message-id]'
     : synthetic ? '[data-bt-message-session]' : `[data-bt-message-turn="${turn}"]`
+  const allowedSessions = Array.isArray(sessionIds) && sessionIds.length > 0
+    ? new Set([sessionId, ...sessionIds])
+    : null
   const rows = [...(root?.querySelectorAll(selector) ?? [])]
-    .filter(row => row.getAttribute('data-bt-message-session') === sessionId)
+    .filter((row) => {
+      const rowSession = row.getAttribute('data-bt-message-session')
+      return allowedSessions ? allowedSessions.has(rowSession) : rowSession === sessionId
+    })
   const preferred = role === undefined ? rows : rows.filter(row => row.getAttribute('data-bt-message-role') === role)
-  if (messageId) return preferred.find(row => row.getAttribute('data-bt-message-id') === messageId)
+  if (messageId) return preferred.find(row => rowMatchesMessageId(row, messageId))
   if (group) return synthetic ? undefined : preferred[0]
   const match = normalized(snippet).replace(/^…/, '')
   const matches = match ? preferred.filter(row => normalized(row.textContent).includes(match)) : []

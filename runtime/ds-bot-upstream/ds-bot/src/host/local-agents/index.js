@@ -6,9 +6,10 @@ import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { satisfies } from 'semver'
 import { serviceOf } from '../services.js'
 import { splitRef } from '../text.js'
-import { output } from '../tools.js'
+import { output, toolSchemasByName, toolSchemasOf } from '../tools.js'
 import { LocalAgentAdapter } from './adapter.js'
 import { AcpEngine } from './acp.js'
 import { CodexEngine } from './codex.js'
@@ -32,6 +33,7 @@ import {
   validateProfileDirUnique,
 } from './engines.js'
 import { findEngineExecutable, findExecutable, probeEnv, probeSignIn, probeVersion, refreshSearchDirs } from './discover.js'
+import { QuotaProbes, unsupportedQuota } from './quota.js'
 
 const SIGNED_IN_TTL_MS = 60_000
 const SIGNED_IN_RETRY_MS = 20_000
@@ -43,6 +45,9 @@ const BRIDGED_SCHEDULE_TOOLS = ['schedule_create', 'schedule_list', 'schedule_vi
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const FORBIDDEN_WINDOW_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const safeWindowKey = value => typeof value === 'string' && value !== '' && !FORBIDDEN_WINDOW_KEYS.has(value)
+const supportsQuota = (quota, version) => quota !== undefined
+  && (quota.minVersion === undefined
+    || satisfies(/\d+\.\d+\.\d+(?:-[\w.-]+)?/.exec(version ?? '')?.[0] ?? '', `>=${quota.minVersion}`))
 
 export function parseCliSemver(raw) {
   if (typeof raw !== 'string') return undefined
@@ -143,6 +148,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
 
   // Only CLIs found on this machine get a route; the scan result feeds the page.
   const found = new Map()
+  const quotaProbes = new QuotaProbes(now)
   // Isolated probe state per profile route (`route -> { signedIn, signedInAt, signInProbe, signInEpoch, signInAbort }`).
   const profileProbes = new Map()
   let nextProbeEpoch = 0
@@ -163,13 +169,15 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     for (const route of Object.keys(ENGINES)) {
       const spec = ENGINES[route]
       const path = findEngineExecutable(spec, findExecutable)
+      const prev = found.get(route)
+      if (prev?.path === path) continue
+      quotaProbes.invalidate(route)
+      prev?.versionAbort?.abort()
+      prev?.signInAbort?.abort()
       if (path === undefined) {
-        const prev = found.get(route)
-        prev?.versionAbort?.abort()
-        prev?.signInAbort?.abort()
         found.delete(route)
         clearEngineProfileProbes(route)
-      } else if (found.get(route)?.path !== path) {
+      } else {
         found.set(route, { route, name: spec.name, path, version: undefined, signIn: signInFor(spec, path) })
       }
     }
@@ -369,15 +377,21 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       rt.renewMemory?.(sessionId)
     },
     switchOnResumeLost: sessionId => rt.isBotSession?.(sessionId) === true && rt.readOnly?.() === undefined,
-    cwdFor: async (sessionId) => {
+    cwdFor: async (sessionId, session) => {
       try {
-        const agent = await rt.resolveAgent(sessionId)
-        return agent.session.header?.cwd ?? rt.workDirOf?.({ botId: rt.selfOf(sessionId), roomId: rt.groupOwners.get(sessionId)?.roomId ?? rt.taskOwners?.get(sessionId)?.roomId }) ?? rt.teamFolder?.() ?? tmpdir()
+        if (session === undefined && rt.readSessionHeader !== undefined) {
+          const header = await rt.readSessionHeader(sessionId)
+          return rt.sessionFolder?.({ id: sessionId, header }) ?? header?.cwd ?? rt.teamFolder?.() ?? tmpdir()
+        }
+        session ??= (await rt.resolveAgent(sessionId)).session
+        return rt.sessionFolder?.(session) ?? session.header?.cwd ?? rt.teamFolder?.() ?? tmpdir()
       } catch {
         return rt.teamFolder?.() ?? tmpdir()
       }
     },
+    extraDirsFor: sessionId => rt.extraDirsOfSession?.(sessionId) ?? [],
     probeCwd: () => mkdtempSync(join(tmpdir(), 'dsb-probe-')),
+    ptcRuntime: () => serviceOf(ctx, 'ptcRuntime') ?? ctx.get?.('ptcRuntime'),
     toolsFor: (options, sessionId = options?.sessionId) => {
       // DS Bot's own team tools cross the bridge; the CLI keeps its own. DSH's
       // schedule tools ride along too: they are not team tools (they belong to the
@@ -389,10 +403,25 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       // without waiting for the next adapter.stream() turn.
       const names = new Set([...rt.teamTools.map(def => def.name), 'approve_agent_action', ...BRIDGED_SCHEDULE_TOOLS])
       const liveAgent = sessionId === undefined ? undefined : ctx.get?.('agents')?.get?.(sessionId)
-      const schemas = liveAgent !== undefined && typeof ctx.tools?.schemas === 'function'
-        ? ctx.tools.schemas(liveAgent)
-        : (options?.tools ?? [])
-      return schemas.filter(tool => names.has(tool.name))
+      const live = liveAgent === undefined ? undefined : toolSchemasOf(ctx, liveAgent)
+      if (live !== undefined) return live.filter(tool => names.has(tool.name))
+      // Under a PTC root whose bulk enumeration returns only `run_code` (or throws),
+      // probe the registry per bridged tool name so Agent-scoped registrations and
+      // restrictions remain authoritative (#2553).
+      if (liveAgent !== undefined) {
+        const probed = toolSchemasByName(ctx, liveAgent, names)
+        if (probed !== undefined && probed.length > 0) return probed
+      }
+      const fromOptions = (options?.tools ?? []).filter(tool => names.has(tool.name))
+      if (fromOptions.length > 0) return fromOptions
+      // Last resort under a PTC-only stream (`options.tools === [run_code]`) when
+      // the host cannot enumerate or look up bound tools by name: project the Bot's
+      // currently scoped team/local-agent tools directly.
+      const ptcOnly = Array.isArray(options?.tools) && options.tools.some(tool => tool?.name === 'run_code')
+      if (ptcOnly && sessionId !== undefined && typeof rt.scopedToolsOf === 'function') {
+        return rt.scopedToolsOf(sessionId).filter(tool => names.has(tool.name))
+      }
+      return []
     },
   })
 
@@ -452,7 +481,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     }
     profileProbes.clear()
     registration?.()
-    await Promise.all([initialScan, adapter.dispose()])
+    await Promise.all([initialScan, quotaProbes.dispose(), adapter.dispose()])
   }, 'ds-bot: local agents')
 
   // ---------------------------------------------------------------------------
@@ -499,7 +528,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
       }
     }
     const route = splitRef(ref)?.provider ?? null
-    const baseRoute = route ? splitProfileRoute(route).baseRoute : null
+    const baseRoute = route ? (splitProfileRoute(route)?.baseRoute ?? route) : null
     const spec = baseRoute ? engineSpecOf(baseRoute, customAgents()) : undefined
     const engineKind = spec?.kind ?? null
     // Codex (`turn/steer`) and Claude Code (`stream-json` stdin) accept mid-turn steer;
@@ -547,12 +576,17 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
         ...(exec.signal ? { signal: exec.signal } : {}),
       }
       const evidence = adapter.approvalEvidence(exec.agent.session.id, exec.callId)
+        ?? (exec.rootCallId !== undefined ? adapter.approvalEvidence(exec.agent.session.id, exec.rootCallId) : undefined)
       const outcome = await (rt.requestActionApproval
         ? rt.requestActionApproval(request, evidence)
         : approval.request(request))
       // The adapter decides the CLI's option from this structured result;
-      // only an explicit {"decision":"allow"} counts.
-      return JSON.stringify({ decision: outcome === 'allowed-once' ? 'allow' : 'deny' })
+      // only an explicit {"decision":"allow"} counts. Report it in-process too:
+      // under PTC the text DSH hands back is run_code's rendered output, not
+      // this value, so parsing display text would turn an allow into a denial.
+      const decision = outcome === 'allowed-once' ? 'allow' : 'deny'
+      adapter.recordApprovalDecision(exec.agent?.session?.id, exec.rootCallId ?? exec.callId, decision)
+      return JSON.stringify({ decision })
     },
   })]
 
@@ -569,7 +603,11 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
   // ---------------------------------------------------------------------------
   // The Settings page's endpoints.
 
-  const detected = () => [...found.values()].filter(entry => registeredRoutes.has(entry.route)).map(entry => ({ route: entry.route, name: entry.name, path: entry.path, version: entry.version ?? null, signIn: entry.signIn, signedIn: entry.signedIn ?? null, supportsProfiles: supportsProfiles(entry.route) }))
+  const detected = () => [...found.values()].filter(entry => registeredRoutes.has(entry.route)).map(entry => ({
+    route: entry.route, name: entry.name, path: entry.path, version: entry.version ?? null, signIn: entry.signIn,
+    signedIn: entry.signedIn ?? null, supportsProfiles: supportsProfiles(entry.route),
+    supportsQuota: supportsQuota(ENGINES[entry.route]?.quota, entry.version),
+  }))
   const profileViewOf = (profile) => {
     const route = profileRoute(profile.baseRoute, profile.id)
     const baseFound = found.get(profile.baseRoute)
@@ -640,6 +678,10 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
 
   // One CLI's models: the first look starts that CLI, later ones read what it said.
   const localAgentModels = route => (registeredRoutes.has(route) ? adapter.probeModels(route) : Promise.resolve([]))
+  const localAgentWorkspaceModels = (route, model, cwd, options) => {
+    if (!registeredRoutes.has(route) || !adapter.specOf(route)?.modelScopedThoughtLevels) return undefined
+    return adapter.modelsInWorkspace(route, model, cwd ?? rt.teamFolder?.() ?? tmpdir(), options)
+  }
 
   async function localAgentsEndpoint(endpoint, body) {
     switch (endpoint) {
@@ -657,6 +699,30 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
         const models = await localAgentModels(String(body.route ?? ''))
         await rt.catalog?.({ fresh: true })
         return models
+      }
+      case 'local-agent-quota': {
+        const route = typeof body?.route === 'string' ? body.route : ''
+        const spec = Object.hasOwn(ENGINES, route) ? ENGINES[route] : undefined
+        const quota = spec?.quota
+        if (quota === undefined) return unsupportedQuota('engine')
+        await initialScan
+        const entry = found.get(route)
+        if (disposed || entry === undefined || !registeredRoutes.has(route)) return unsupportedQuota('unavailable')
+        return quotaProbes.read(route, {
+          refresh: body.refresh === true,
+          async probe(signal) {
+            signal.throwIfAborted()
+            if (quota.minVersion !== undefined) {
+              // An older CLI may treat an unknown slash command as a model prompt.
+              const version = await checkVersion(entry.path, spec.version ?? ['--version'], probeEnv(spec.env ?? {}), { signal })
+              signal.throwIfAborted()
+              if (!version?.ok || !supportsQuota(quota, version.version)) {
+                return { status: 'unsupported', unsupportedReason: 'version' }
+              }
+            }
+            return quota.probe(entry.path, { signal })
+          },
+        })
       }
       case 'local-agent-add': {
         const clean = validateCustom(body)
@@ -792,18 +858,72 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     return true
   }
 
+  // Holds restorable sessions across the brief window between leaving `state.bots`/`state.rooms`
+  // and landing in `workspaceRegistry.archivedSessionIds` while `archiveBotMemory`/`archiveRoomMemory`
+  // triggers `pruneSnapshots()`.
+  const retainedDuringArchive = new Map()
+  function retainLocalAgentSession(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return () => {}
+    retainedDuringArchive.set(sessionId, (retainedDuringArchive.get(sessionId) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = (retainedDuringArchive.get(sessionId) ?? 1) - 1
+      if (next <= 0) retainedDuringArchive.delete(sessionId)
+      else retainedDuringArchive.set(sessionId, next)
+    }
+  }
+
   // Prunes orphaned `state.localAgents.sessions` entries whose DS Bot sessions are no
-  // longer active (archived parts, deleted Bots, left groups, or settled tasks).
+  // longer live and cannot be restored from Archived Sessions (retired Bot parts, settled
+  // tasks, private deleted Bots, or physically deleted sessions). Active Classic chats and
+  // restorable archived sessions keep their CLI thread bindings so restore keeps continuity.
   function pruneLocalAgentSessions(liveIds) {
     if (!(liveIds instanceof Set)) return 0
     const sessions = store().sessions
+    const isTeamSession = id => (typeof rt.isTeamSession === 'function'
+      ? rt.isTeamSession(id)
+      : rt.selfOf?.(id) !== undefined
+        || rt.botOf?.(id) !== undefined
+        || rt.roomOf?.(id) !== undefined
+        || rt.pastOwners?.has?.(id) === true)
+    const privateArchiveIds = new Set()
+    for (const archive of state.privateArchives ?? []) {
+      if (typeof archive?.id === 'string') privateArchiveIds.add(archive.id)
+      for (const sid of archive?.sessionIds ?? []) {
+        if (typeof sid === 'string') privateArchiveIds.add(sid)
+      }
+    }
+    const archivedRaw = ctx.get?.('workspaceRegistry')?.archivedSessionIds ?? ctx.workspaceRegistry?.archivedSessionIds
+    const restorableArchived = new Set()
+    if (Array.isArray(archivedRaw) || archivedRaw instanceof Set) {
+      for (const sid of archivedRaw) {
+        if (typeof sid === 'string' && sid !== '' && !isTeamSession(sid) && !privateArchiveIds.has(sid)) {
+          restorableArchived.add(sid)
+        }
+      }
+    }
+    const classicAgentIds = new Set()
+    for (const agent of Object.values(state.agents ?? {})) {
+      for (const sid of agent?.sessions ?? []) {
+        if (typeof sid === 'string' && sid !== '') classicAgentIds.add(sid)
+      }
+    }
     let removed = 0
     for (const sid of Object.keys(sessions)) {
-      if (!liveIds.has(sid)) {
-        void adapter.closeSession(sid, 'session pruned').catch(() => {})
-        delete sessions[sid]
-        removed += 1
+      if (
+        liveIds.has(sid)
+        || classicAgentIds.has(sid)
+        || rt.agentOf?.(sid) !== undefined
+        || restorableArchived.has(sid)
+        || (retainedDuringArchive.get(sid) ?? 0) > 0
+      ) {
+        continue
       }
+      void adapter.closeSession(sid, 'session pruned').catch(() => {})
+      delete sessions[sid]
+      removed += 1
     }
     if (removed > 0 && rt.readOnly?.() === undefined) void rt.save().catch(() => {})
     return removed
@@ -831,13 +951,20 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
   Object.assign(rt, {
     isLocalAgentRoute, isLocalAgentRef, engineOf, engineOfBot, localAgentOf, isLocalAgentSession,
     localAgentCapability,
-    localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels,
+    localAgentRoutes: allRoutes, localAgentsEndpoint, localAgentModels, localAgentWorkspaceModels,
+    localAgentSessionCwd: (sessionId, route) => adapter.sessionCwd(sessionId, route),
+    withLocalAgentWorkspaceModels: (...args) => adapter.withWorkspaceModels(...args),
     isLocalAgentAvailable: route => registeredRoutes.has(route),
+    isLocalAgentInstalled(route) {
+      const spec = registeredRoutes.has(route) ? adapter.specOf(route) : undefined
+      return spec !== undefined && findEngineExecutable(spec, findExecutable) !== undefined
+    },
     localAgentSupportsFork,
     ensureLocalAgentForkCapability,
     forkLocalAgentSession: (fromSessionId, toSessionId, options) => adapter.forkSession(fromSessionId, toSessionId, options),
     forgetLocalAgentSession,
     pruneLocalAgentSessions,
+    retainLocalAgentSession,
     engineNameOf: ref => (isLocalAgentRef(ref) ? adapter.providerInfo(splitRef(ref).provider).name : `the model ${ref}`),
     closeLocalAgentSession: (sessionId, reason) => adapter.closeSession(sessionId, reason),
     localAgentLaunchPreset: sessionId => adapter.live.get(String(sessionId))?.preset,
@@ -846,7 +973,7 @@ export function install(rt, { probeSignIn: checkSignIn = probeSignIn, probeVersi
     // answer the context steward when the team has no model of its own.
     localAgentContext: sessionId => adapter.contextOf(String(sessionId)),
     localAgentCompact: (sessionId, signal) => adapter.compact(String(sessionId), signal),
-    localAgentNote: (sessionId, text, signal) => adapter.note(String(sessionId), text, signal),
+    localAgentNote: (sessionId, text, signal, options) => adapter.note(String(sessionId), text, signal, options),
     localAgentAsk: (sessionId, request) => adapter.ask(String(sessionId), request),
     notifyLocalAgentToolsChanged: sessionId => adapter.notifyToolsChanged(sessionId),
     localAgentBadge: (ref) => {

@@ -7,6 +7,7 @@ import { chmodSync, copyFileSync, readFileSync, statSync } from 'node:fs'
 import { chmod, mkdir, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { carryPrefixReusableCompaction } from './cache-prefix.js'
 import { cleanPassphrase, decryptSecrets, encryptSecrets, isEncryptedSecretsFile, passphraseFromEnv } from './secrets-crypto.js'
 import { createSecretRefs, hashShellValue, shellFileKey } from './secret-refs.js'
 import { createDefaultProviderRegistry } from './secret-providers/registry.js'
@@ -32,6 +33,12 @@ const SHELL_ENV_TOOLS = new Set(['bash', 'pwsh', 'terminal_open', 'terminal_send
 
 export const envName = name => `${ENV_PREFIX}${name}`
 export const envFileName = name => `${ENV_FILE_PREFIX}${name}`
+const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+// Injection is intentionally literal: the variable name must appear in the executed
+// shell command string. Scripts that reference it only internally or build the name
+// indirectly are not auto-injected.
+export const secretKeyReferenced = (command, key, { caseInsensitive = false } = {}) => typeof command === 'string' && command !== ''
+  && new RegExp(`(?<![A-Za-z0-9_])${escapeRegExp(key)}(?![A-Za-z0-9_])`, caseInsensitive ? 'i' : '').test(command)
 export const canUse = (secret, botId) => secret !== undefined && botId !== undefined
   && (secret.scope === 'all' || (Array.isArray(secret.scope) && secret.scope.includes(botId)))
 
@@ -953,11 +960,23 @@ export function install(rt) {
     }
     return { resolved, failed, errors }
   }
-  function resolveUncachedExternalForBot(botId, signal) {
+  function resolveUncachedExternalForBot(botId, signal, names) {
     if (botId === undefined || !hasUncachedExternalForBot(botId)) return
-    return resolveExternalForBot(botId, { signal }).catch(error => {
+    if (names !== undefined && names.length === 0) return
+    return resolveExternalForBot(botId, { signal, names }).catch(error => {
       if (!signal?.aborted) rt.warn('ds-bot: external secret resolution failed: %s', error?.message ?? 'error')
     })
+  }
+  const referencedExternalNames = (botId, command, caseInsensitive) => {
+    if (typeof command !== 'string' || command === '') return []
+    const names = []
+    const mode = shellMode()
+    for (const secret of secrets.values()) {
+      if (secret.kind !== 'external' || !canUse(secret, botId)) continue
+      const key = mode === 'file' ? envFileName(secret.name) : envName(secret.name)
+      if (secretKeyReferenced(command, key, { caseInsensitive })) names.push(secret.name)
+    }
+    return names
   }
   const botForSecretSession = sessionId => blocked === undefined && !store.locked ? rt.selfOf(sessionId) : undefined
   async function prepareSecretEnvForSession(sessionId, signal) {
@@ -1426,8 +1445,11 @@ export function install(rt) {
   // result (its `content`, `meta`, and `additionalContexts` too), and the registry
   // re-renders a changed success result from its redacted value.
   ctx.on('tools/execute', async (exec, next) => {
-    if (hasExternalSecrets && SHELL_ENV_TOOLS.has(exec?.name)) {
-      await resolveUncachedExternalForBot(resolveBotId(exec))
+    if (hasExternalSecrets && SHELL_ENV_TOOLS.has(exec?.name) && typeof exec?.arguments?.command === 'string') {
+      const caseInsensitive = exec?.name === 'pwsh' || process.platform === 'win32'
+      const botId = resolveBotId(exec)
+      const names = botId === undefined ? [] : referencedExternalNames(botId, exec.arguments.command, caseInsensitive)
+      if (names.length > 0) await resolveUncachedExternalForBot(botId, undefined, names)
     }
     const result = await next()
     if (!hasRedactions || result === null || typeof result !== 'object') return result
@@ -1488,10 +1510,10 @@ export function install(rt) {
     rt.carryUsageTag(options.messages, fresh)
     const llm = serviceOf(ctx, 'llm')
     if (llm === undefined) return next()
-    return llm.stream({ ...options, messages: fresh, ...(system !== undefined ? { system } : {}) })
+    return llm.stream(carryPrefixReusableCompaction(options, { ...options, messages: fresh, ...(system !== undefined ? { system } : {}) }))
   })
 
-  function resolveEnv(botForSession, declaredKeys, command = '') {
+  function resolveEnv(botForSession, declaredKeys, command = '', { referencedOnly = false, caseInsensitive = false } = {}) {
     if (rt.hasLoaded?.() === false) void rt.load()
     if (loaded === null || loadedReadOnly || rt.readOnly() !== undefined || blocked !== undefined) {
       if (loaded === null || fileStamp() !== seenStamp || (loadedReadOnly && rt.readOnly() === undefined && rt.hasLoaded?.() !== false)) {
@@ -1514,6 +1536,8 @@ export function install(rt) {
       if (typeof secretVal !== 'string') continue
       const key = mode === 'file' ? envFileName(secret.name) : envName(secret.name)
       if (declaredKeys !== undefined && !declaredKeys.has(key)) continue
+      const referenced = secretKeyReferenced(command, key, { caseInsensitive })
+      if (referencedOnly && !referenced) continue
       if (mode === 'file') {
         try {
           values[key] = secretRefs.ensureShellFileSync(botId, secret.name, secretVal)
@@ -1524,7 +1548,7 @@ export function install(rt) {
       } else {
         values[key] = secretVal
       }
-      if (command.includes(key)) {
+      if (referenced) {
         secret.lastUsedAt = Date.now()
         used = true
       }
@@ -1561,7 +1585,10 @@ export function install(rt) {
           name: 'ds-bot-secrets',
           variables,
           resolve: execution => resolveEnv(() => resolveBotId(execution), declaredKeys,
-            typeof execution.arguments?.command === 'string' ? execution.arguments.command : ''),
+            typeof execution.arguments?.command === 'string' ? execution.arguments.command : '', {
+              referencedOnly: true,
+              caseInsensitive: execution?.name === 'pwsh' || process.platform === 'win32',
+            }),
         })
       } catch (error) {
         declared = ''

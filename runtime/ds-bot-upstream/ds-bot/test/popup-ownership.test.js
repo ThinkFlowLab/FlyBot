@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { registerPopupOwner, ownedPopups } from '../src/client/popup-ownership.js'
+import { messagePopupRoot, registerPopupOwner, ownedPopups } from '../src/client/popup-ownership.js'
 
 function element(parent = null) {
   return {
@@ -12,6 +12,15 @@ function element(parent = null) {
     },
   }
 }
+
+test('message popups stay inside the history dialog and use the body elsewhere', () => {
+  const body = element()
+  const popupRoot = element()
+  const history = { querySelector: selector => selector === '[data-bt-history-popups]' ? popupRoot : null }
+  const anchor = { ownerDocument: { body }, closest: selector => selector === '[data-bt-history]' ? history : null }
+  assert.equal(messagePopupRoot(anchor), popupRoot)
+  assert.equal(messagePopupRoot({ ...anchor, closest: () => null }), body)
+})
 
 test('popup ownership excludes unrelated, missing, disconnected and closing popups', t => {
   const target = element()

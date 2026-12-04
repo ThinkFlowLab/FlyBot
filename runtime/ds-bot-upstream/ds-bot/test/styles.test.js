@@ -434,3 +434,35 @@ test('full-window modal layers keep a top drag strip in frameless windows while 
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-mem::before\{[^}]*-webkit-app-region:drag/)
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-mem-layer\[data-leaving\] \.bt-mem::before\{-webkit-app-region:initial;app-region:initial\}/)
 })
+
+test('plugin mode reserves the Windows DSH caption-menu band above the sidebar top row (#2901, #2896)', () => {
+  const sharedCss = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  const dshCss = readFileSync(new URL('../src/client/styles-dsh.js', import.meta.url), 'utf8')
+
+  // Standalone desktop app keeps the unified 52px caption band in shared SHELL_CSS.
+  assert.match(sharedCss, /html\[data-windows-titlebar\] \.bt-leftcol:not\(\[data-left=rail\]\)\{padding-top:0\}/)
+  assert.match(sharedCss, /html\[data-windows-titlebar\] \.bt-leftcol:not\(\[data-left=rail\]\) \.bt-side-top\{height:var\(--bt-titlebar-h,52px\);padding:0 2px 0 calc\(var\(--bt-caption-start,0px\) \+ 34px\);-webkit-app-region:drag;app-region:drag\}/)
+
+  // Plugin-only DSH_SHELL_CSS restores top clearance and clears drag on .bt-side-top so
+  // DSH Desktop's Windows caption menubar and the sidebar toggle stay uncovered and clickable.
+  assert.match(dshCss, /html\[data-windows-titlebar\] \.bt-leftcol:not\(\[data-left=rail\]\)\{padding-top:var\(--bt-lc-clear\)\}/)
+  assert.match(dshCss, /html\[data-windows-titlebar\] \.bt-leftcol:not\(\[data-left=rail\]\) \.bt-side-top\{height:52px;padding:0 2px 0 4px;-webkit-app-region:no-drag;app-region:no-drag\}/)
+
+  // Verify the selectors match open/drawer sidebars under html[data-windows-titlebar] and skip rail / non-Windows hosts.
+  const { window: win } = new JSDOM(`<!doctype html><html data-windows-titlebar=""><body>
+    <div class="bt-leftcol" data-left="open"><div class="bt-side-top"></div></div>
+    <div class="bt-leftcol" data-left="drawer"><div class="bt-side-top"></div></div>
+    <div class="bt-leftcol" data-left="rail"><div class="bt-rail-top"></div></div>
+  </body></html>`)
+  const colSel = 'html[data-windows-titlebar] .bt-leftcol:not([data-left=rail])'
+  const topSel = 'html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]) .bt-side-top'
+  assert.equal(win.document.querySelector('[data-left="open"]').matches(colSel), true)
+  assert.equal(win.document.querySelector('[data-left="drawer"]').matches(colSel), true)
+  assert.equal(win.document.querySelector('[data-left="rail"]').matches(colSel), false)
+  assert.equal(win.document.querySelector('[data-left="open"] .bt-side-top').matches(topSel), true)
+  assert.equal(win.document.querySelector('[data-left="drawer"] .bt-side-top').matches(topSel), true)
+
+  const { window: mac } = new JSDOM('<!doctype html><html data-platform="darwin"><body><div class="bt-leftcol" data-left="open"><div class="bt-side-top"></div></div></body></html>')
+  assert.equal(mac.document.querySelector('.bt-leftcol').matches(colSel), false)
+  assert.equal(mac.document.querySelector('.bt-side-top').matches(topSel), false)
+})

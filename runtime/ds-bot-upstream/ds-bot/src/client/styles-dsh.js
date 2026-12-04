@@ -40,6 +40,11 @@ html[data-bt-collapsing] [class*="_frame"]:has(>[class*="_sidebarCol"]){transiti
 [class*="_newSession"],nav[class*="_panelList"],[class*="_logoRow"]>[class*="_brand"],[class*="_logoRow"]:not(:has([class*="_toggle"])){display:none!important}
 html:not([data-windows-titlebar]) :not([class*="_collapsed"])>[class*="_logoRow"]{display:none!important}
 html[data-windows-titlebar] :not([class*="_collapsed"])>[class*="_logoRow"]{height:0!important;margin:0!important}
+/* DSH Desktop on Windows mounts its own caption menubar ([data-windows-menu]) in the
+   titlebar band, so keep the plugin sidebar's top row below the band instead of pulling
+   it into the caption area as the standalone desktop app does. */
+html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]){padding-top:var(--bt-lc-clear)}
+html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]) .bt-side-top{height:52px;padding:0 2px 0 4px;-webkit-app-region:no-drag;app-region:no-drag}
 /* Hide DSH's own sidebar toggles everywhere they mount: logoRow, macOS topStrip, and the
    shell.leading seat (narrow drawers <768px and collapsed macOS frames, which also carries
    DSH's New Session button on desktop). Left visible, the leading opener bleeds through

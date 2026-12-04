@@ -4,9 +4,28 @@
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutable, probeEnv, spawnAgent, terminateChild } from './discover.js'
 import { bareToolName, isMetaToolCall, sortEfforts } from './engines.js'
+import { stdioBridgePath } from './mcp-bridge.js'
 
 // The name the loopback MCP server is registered under in each thread's config.
 const MCP_SERVER = 'dsbot'
+
+function teamMcpConfig(mcp) {
+  if (mcp === undefined) return {}
+  // Codex loads ~/.codex/.env after spawning, overriding inherited proxy settings.
+  // Only the bridge to DS Bot bypasses those settings; Codex's other traffic is untouched.
+  const loopback = new URL(mcp.url).hostname
+  return { config: { mcp_servers: { [MCP_SERVER]: {
+    command: process.execPath,
+    args: [stdioBridgePath(), '--no-notification-stream'],
+    env: {
+      ELECTRON_RUN_AS_NODE: '1',
+      DSBOT_MCP_URL: mcp.url,
+      DSBOT_MCP_TOKEN: mcp.token,
+      NO_PROXY: loopback,
+      no_proxy: loopback,
+    },
+  } } } }
+}
 
 export class CodexEngine {
   constructor(route, engine, { findExecutable }) {
@@ -250,7 +269,7 @@ export class CodexEngine {
       cwd,
       ...(model && model !== 'default' ? { model } : {}),
       ...(mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' && !review ? 'never' : 'on-request' } : {}),
-      ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
+      ...teamMcpConfig(mcp),
     }
     if (thread.threadId !== undefined) {
       thread.awaitingFirstPrompt = true
@@ -273,7 +292,7 @@ export class CodexEngine {
       }
     }
     const resolvedInstructions = typeof instructions === 'function' ? instructions() : instructions
-    const reply = await peer.request('thread/start', { ...params, ...(resolvedInstructions ? { developerInstructions: resolvedInstructions } : {}), ...(ephemeral ? { ephemeral: true } : {}) }, { timeout: 60_000 })
+    const reply = await peer.request('thread/start', { ...params, ...(resolvedInstructions ? { developerInstructions: resolvedInstructions } : {}), ...(ephemeral ? { ephemeral: true } : {}) }, { timeout: 120_000 })
     thread.threadId = reply?.thread?.id ?? reply?.threadId
     thread.cwd = cwd
     thread.resumed = false
@@ -293,7 +312,7 @@ export class CodexEngine {
       ...(cwd ? { cwd } : {}),
       ...(model && model !== 'default' ? { model } : {}),
       ...(mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' && !review ? 'never' : 'on-request' } : {}),
-      ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
+      ...teamMcpConfig(mcp),
       ...(instructions ? { developerInstructions: instructions } : {}),
       ...(ephemeral ? { ephemeral: true } : {}),
     }

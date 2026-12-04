@@ -226,16 +226,17 @@ export function openFeed(onEvent) {
  * Reconnects with backoff on transient drops, stops on terminal errors (`bot/not-found`,
  * `bot/refused`, `bot/invalid`, `bot/stale`), and supports an immediate `reopen()` when the window sees
  * a frame gap or a read-only refresh signal.
- * @param {{ sessionId: string, parent?: string, mode?: string, max?: number, after?: () => number }} request
- * @param {(event: 'frame' | 'error' | 'end' | 'lost', data: any) => void} onEvent
+ * @param {{ sessionId: string, parent?: string, mode?: string, max?: number, after?: () => number, stats?: boolean }} request
+ * @param {(event: 'frame' | 'error' | 'end' | 'lost' | 'classic-stats', data: any) => void} onEvent
  * @returns {{ close: () => void, reopen: () => void }}
  */
-export function openSessionFollow({ sessionId, parent, mode, max, after }, onEvent) {
+export function openSessionFollow({ sessionId, parent, mode, max, after, stats }, onEvent) {
   const followUrl = () => {
     const params = new URLSearchParams({ id: sessionId })
     if (parent) params.set('parent', parent)
     if (mode) params.set('mode', mode)
     if (max !== undefined) params.set('max', String(max))
+    if (stats && !parent) params.set('stats', '1')
     const cursor = typeof after === 'function' ? after() : after
     if (Number.isSafeInteger(cursor) && cursor >= 0) params.set('after', String(cursor))
     return `api/bot/session?${params.toString()}`
@@ -290,6 +291,10 @@ export function openSessionFollow({ sessionId, parent, mode, max, after }, onEve
               sawFrame = true
               failures = 0
               onEvent('frame', data)
+              return !reopenNow
+            }
+            if (event === 'classic-stats' && stats && !parent) {
+              onEvent('classic-stats', data)
               return !reopenNow
             }
             if (event === 'error') {

@@ -3,7 +3,7 @@
 // caching rejected dynamic imports.
 import { Suspense, createElement as h } from 'react'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { installStyles } from '../../../ds-bot/src/client/styles.js'
+import { installStyles } from '../../../ds-bot/src/client/style-install.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
 import { SlotErrorBoundary } from './slots.js'
 

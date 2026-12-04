@@ -7,16 +7,19 @@ import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import { CONSECUTIVE_TOOL_ERROR_PAUSE, HANDOFF_ACK, isSilentTurnText, isWorkTool, LATE_ANSWER, MESSAGE_INLINE_MAX, REFERENCE_KIND, REPEAT_TOOL_CALL_PAUSE, REPEAT_TOOL_CYCLE_PAUSE, REPLY_KIND, SOURCE_KIND, STEER_CUT, USER_UI_TOOLS } from './constants.js'
 import { cleanText } from './diagnostics.js'
 import { absoluteLinks } from './links.js'
-import { splitRef, textOf } from './text.js'
+import { splitRef, stripReasoning, textOf } from './text.js'
 import { threadCurrentOfPart } from './threads.js'
 import { viaOf } from '../shared/im-platforms.js'
 import { presentedFiles } from '../shared/group-replies.js'
 import { localTeamCall } from './local-agents/engines.js'
 import { reminderText } from './schedules.js'
 import { usageChunk } from './usage.js'
+import { INPUT_CONTENT_BLOCKED, isOverloadFailure, normalizeFailureCode, providerRetryAfterMsOf } from './overload.js'
+import { serviceOf } from './services.js'
 
 // Failures only the user can fix: a key, a sign-in, a balance. They block the Bot
-// until it is fixed (`bot.blocked`, for the repair card).
+// until it is fixed (`bot.blocked`, for the repair card). Temporary overload codes
+// (`LOCAL_AGENT_BUSY`, `SERVER`, `RATE_LIMIT`) stay out of this set (#2555).
 export const BLOCKING_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'LOCAL_AGENT_MISSING', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_ERROR'])
 // Automatic loop/runaway pauses: stop visibly so the user can steer or click Continue,
 // without auto-waking queued inbox messages behind them.
@@ -28,10 +31,6 @@ const SIGN_IN_CODES = new Set(['ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT',
 
 // A failed turn's `LlmFailure`, kept to what can be shown and logged. Like DSH's own
 // error row, an AUTH failure loses its message: providers may echo part of the key.
-// DSH maps every HTTP 403 to AUTH, but an upstream also uses 403 for a content audit,
-// and the body says which one it is. A rekey cannot fix an audit, so it keeps its own
-// code; the audit body and request id stay for the card and the diagnostics.
-const CONTENT_POLICY = /content[\s_-]?polic|content[\s_-]?violation|content[\s_-]?filter|内容审计|内容安全|风险规则/i
 const REQUEST_ID = /(?:request[-_ ]?id|x-request-id)["'\s:=]+([A-Za-z0-9._:-]{6,})/i
 
 const requestIdOf = (message) => {
@@ -39,18 +38,22 @@ const requestIdOf = (message) => {
   return found === null ? undefined : found[1].replace(/[.,;:)+]+$/, '')
 }
 
+// Re-exported for the turn pipeline's existing importers (models.js, tests); the
+// implementations live in `overload.js`, which the local-agent adapter uses too.
+export { isOverloadFailure, normalizeFailureCode }
+
 export function turnFailure(error) {
-  const rawCode = typeof error?.code === 'string' && error.code !== '' ? error.code : 'UNKNOWN'
   const raw = typeof error?.message === 'string' ? error.message.trim() : ''
-  const contentPolicy = rawCode === 'AUTH' && error?.status === 403 && CONTENT_POLICY.test(raw)
-  const code = contentPolicy ? 'CONTENT_POLICY' : rawCode
+  const code = normalizeFailureCode(error)
   const message = code === 'AUTH' || raw === '' ? '' : cleanText(raw).slice(0, 500)
   const requestId = typeof error?.requestId === 'string' && error.requestId !== '' ? error.requestId : requestIdOf(raw)
+  const providerRetryAfterMs = providerRetryAfterMsOf(error)
   return {
     code,
     message,
     ...(typeof error?.status === 'number' ? { status: error.status } : {}),
     ...(requestId === undefined ? {} : { requestId }),
+    ...(providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs }),
   }
 }
 
@@ -224,10 +227,21 @@ export const promisesWork = text => typeof text === 'string' && text.trim().leng
 export function install(rt) {
   const { ctx, state } = rt
 
+  const hasCoordClaimOnInfo = (info) => (
+    typeof info?.coordWorkId === 'string' && info.coordWorkId !== ''
+    && typeof info?.coordClaimToken === 'string' && info.coordClaimToken !== ''
+    && typeof info?.coordDeliveryKey === 'string' && info.coordDeliveryKey !== ''
+  )
+
   // The retry goes where the turn's trigger came from: a group round's waiter or a
   // Bot's request keeps its exchange; anything else is a nudge in the Bot's own chat.
-  const retryTurn = (id, info, note, text) => {
-    const keeps = info !== undefined && (info.role === 'room' || info.role === 'reply' || expectsReply(info))
+  const retryTurn = (id, info, note, text, { retryDeliveryKey } = {}) => {
+    const keeps = info !== undefined && (info.role === 'room' || info.role === 'reply' || info.role === 'ask_back' || expectsReply(info))
+    const hasCoordWork = typeof info?.coordWorkId === 'string' && info.coordWorkId !== ''
+    const hasCoordClaim = hasCoordClaimOnInfo(info)
+    const nextCoordKey = hasCoordClaim && typeof retryDeliveryKey === 'string' && retryDeliveryKey !== ''
+      ? retryDeliveryKey
+      : undefined
     return rt.deliver({
       ...(keeps && info.senderSessionId ? { fromId: info.senderSessionId } : {}),
       toId: rt.selfOf(id),
@@ -235,7 +249,9 @@ export function install(rt) {
       role: keeps ? info.role : 'retry',
       ...(keeps && info.roomId ? { roomId: info.roomId } : {}),
       ...(keeps && info.exchangeId ? { exchangeId: info.exchangeId } : {}),
+      ...(nextCoordKey !== undefined ? { idempotencyKey: nextCoordKey } : (info?.role === 'ask_back' ? { idempotencyKey: randomUUID() } : {})),
       ...(info?.work ? { work: info.work } : {}),
+      ...(info?.askWork ? { askWork: info.askWork } : {}),
       ...(keeps && info.audience ? { audience: info.audience } : {}),
       ...(keeps && info.askedBy ? { askedBy: info.askedBy } : {}),
       ...(keeps && info.batchKey ? { batchKey: info.batchKey } : {}),
@@ -243,6 +259,27 @@ export function install(rt) {
       ...(info?.resultRef ? { resultRef: info.resultRef } : {}),
       ...(info?.replyTo ? { replyTo: info.replyTo } : {}),
       ...(info?.workRef ? { workRef: info.workRef } : {}),
+      ...(hasCoordWork ? { coordWorkId: info.coordWorkId } : {}),
+      ...(Number.isInteger(info?.coordThroughSeq) ? { coordThroughSeq: info.coordThroughSeq } : {}),
+      ...(Number.isInteger(info?.coordExactSeq) ? { coordExactSeq: info.coordExactSeq } : {}),
+      ...(typeof info?.coordClaimToken === 'string' && info.coordClaimToken !== '' ? { coordClaimToken: info.coordClaimToken } : {}),
+      ...(nextCoordKey !== undefined
+        ? { coordDeliveryKey: nextCoordKey }
+        : (typeof info?.coordDeliveryKey === 'string' && info.coordDeliveryKey !== '' ? { coordDeliveryKey: info.coordDeliveryKey } : {})),
+      ...(nextCoordKey !== undefined
+        ? {
+            shouldEnqueue: () => {
+              if (typeof rt.rotateCoordRetryDelivery !== 'function') return true
+              return rt.rotateCoordRetryDelivery({
+                sessionId: id,
+                workId: info.coordWorkId,
+                claimToken: info.coordClaimToken,
+                expectedDeliveryKey: info.coordDeliveryKey,
+                nextDeliveryKey: nextCoordKey,
+              }) === true
+            },
+          }
+        : {}),
       ...(keeps && info.senderRoomId ? { fromRoomId: info.senderRoomId } : {}),
       ...(keeps && info.senderPart ? { fromPart: info.senderPart } : {}),
       note,
@@ -250,8 +287,8 @@ export function install(rt) {
       text,
     })
   }
-  const retryWrittenCall = (id, info) => retryTurn(id, info, 'your tool call did not run', RETRY_TEXT)
-  const retryPromisedWork = (id, info) => retryTurn(id, info, 'you stopped before calling any tool', RETRY_PROMISE_TEXT)
+  const retryWrittenCall = (id, info, opts) => retryTurn(id, info, 'your tool call did not run', RETRY_TEXT, opts)
+  const retryPromisedWork = (id, info, opts) => retryTurn(id, info, 'you stopped before calling any tool', RETRY_PROMISE_TEXT, opts)
 
   /** @type {Map<string, {turn?:number, pending?:any, pendingText?:string, info?:any, texts:string[], opened?:boolean}>} */
   const live = new Map()
@@ -282,6 +319,13 @@ export function install(rt) {
   // late settlement notices from these stopped children must not wake the parent (#701).
   const stoppedSubagents = new Set()
   const stoppedSubagentParents = new Set()
+  // Sessions whose background tool jobs were stopped by the user; late `tool-jobs`
+  // settlement notices for stopped job IDs are suppressed without affecting new work.
+  const stoppedToolJobSessions = new Set()
+  /** @type {Map<string, Set<string>>} sessionId -> Set of stopped job IDs */
+  const stoppedJobIdsBySession = new Map()
+  /** @type {Map<string, string>} ended subagent childId -> parentSessionId while child still owns running jobs */
+  const subagentJobParents = new Map()
   // Exchanges whose promise-only opening the group already got before the retry: the
   // retried turn counts it as shown, so a [PASS] there still hands the result back.
   const promisedOpenings = new Set()
@@ -304,17 +348,29 @@ export function install(rt) {
     }
   }
 
-  const noteSubagentStart = (parentId, childId, label, since = Date.now()) => {
+  const noteSubagentStart = (parentId, childId, label, since = Date.now(), explicitWorkId) => {
     if (typeof parentId !== 'string' || parentId === '' || typeof childId !== 'string' || childId === '') return
     if (stoppedSubagents.has(childId) || (!rt.isBotSession(parentId) && !rt.roomOf(parentId))) return
     subagentParent.set(childId, parentId)
     let map = subagentsByParent.get(parentId)
     if (map === undefined) subagentsByParent.set(parentId, map = new Map())
     const existing = map.get(childId)
+    const parentEntry = live.get(parentId)
+    const entryWorkId = parentEntry?.info !== undefined
+      ? (parentEntry.info.coordWorkId ?? rt.workOf?.(parentEntry.info))
+      : undefined
+    const taskRecord = rt.taskBySession?.(parentId)?.task
+    const taskWorkId = taskRecord?.workId ?? (taskRecord?.origin === 'bot-handoff' ? taskRecord.exchangeId : undefined)
+    const workId = explicitWorkId
+      ?? existing?.workId
+      ?? entryWorkId
+      ?? taskWorkId
+      ?? rt.subWorkRun?.(childId, new Set())?.parent
     map.set(childId, {
       childId,
-      label: label || existing?.label || subagentLabelFromCall(live.get(parentId)),
+      label: label || existing?.label || subagentLabelFromCall(parentEntry),
       since: existing?.since ?? since,
+      ...(typeof workId === 'string' && workId !== '' ? { workId } : {}),
     })
     if (rt.groupOwners.has(parentId)) {
       rt.workRoomTurn?.(parentId, 'subagent')
@@ -322,7 +378,7 @@ export function install(rt) {
     }
     const taskOwner = rt.taskOwners?.get(parentId)
     if (taskOwner?.roomId !== undefined) rt.markRoomReportsWorked?.(taskOwner.roomId, taskOwner.botId)
-    const taskWork = rt.taskBySession?.(parentId)?.task?.workId
+    const taskWork = taskRecord?.workId
     if (taskWork !== undefined) rt.markWorkWorked?.(taskWork)
   }
 
@@ -334,6 +390,11 @@ export function install(rt) {
     const parentId = subagentParent.get(childId)
     subagentParent.delete(childId)
     if (parentId === undefined) return
+    if ((rt.runningJobs?.(childId)?.length ?? 0) > 0) {
+      subagentJobParents.set(childId, parentId)
+    } else {
+      subagentJobParents.delete(childId)
+    }
     const map = subagentsByParent.get(parentId)
     const label = map?.get(childId)?.label
     if (typeof label === 'string' && label !== '') {
@@ -356,39 +417,238 @@ export function install(rt) {
 
   const hasSubagents = id => (subagentsByParent.get(id)?.size ?? 0) > 0
 
+  const subagentsForWork = (sessionId, workId) => {
+    if (typeof sessionId !== 'string' || sessionId === '' || typeof workId !== 'string' || workId === '') return []
+    const map = subagentsByParent.get(sessionId)
+    if (map === undefined) return []
+    const owned = []
+    for (const [childId, info] of map) {
+      if (info?.workId === workId) owned.push(childId)
+    }
+    return owned
+  }
+
   const subagentDoingOf = (id) => {
     const active = [...(subagentsByParent.get(id)?.values() ?? [])].at(-1)
     if (active === undefined) return undefined
     return { since: active.since, tool: 'subagent', ...(active.label ? { note: active.label.slice(0, 120) } : {}) }
   }
 
-  async function stopSubagents(sessionId) {
-    const map = subagentsByParent.get(sessionId)
-    const childIds = [...(map?.keys() ?? [])]
-    for (const agent of ctx.get?.('agents')?.list?.() ?? []) {
-      const header = agent?.session?.header
-      // A fork names its parent too, but it is the user's own Session, not work to stop.
-      if (header?.parentSession === sessionId && header.origin === 'subagent' && typeof agent.id === 'string' && !childIds.includes(agent.id)) {
-        childIds.push(agent.id)
+  const isExpectedJobEndError = (error) => {
+    const code = typeof error?.code === 'string' ? error.code : ''
+    const msg = typeof error?.message === 'string' ? error.message : String(error ?? '')
+    return code === 'ENOENT' || /unknown job|not found|already[- ]?(?:finished|ended|exited|stopped)|not running/i.test(msg)
+  }
+
+  const isWakingWorkSource = (source) => {
+    if (!source || typeof source !== 'object') return false
+    if (source.kind === 'user' || source.kind === REPLY_KIND || source.kind === 'schedule') return true
+    if (source.kind === SOURCE_KIND) {
+      return source.silent !== true
+        && source.role !== 'task-handoff'
+        && source.role !== 'note'
+        && source.role !== 'cancelled'
+        && source.role !== 'stopped'
+    }
+    return false
+  }
+
+  const extractToolJobId = (source, content) => {
+    if (typeof source?.jobId === 'string' && source.jobId !== '') return source.jobId
+    const raw = typeof content === 'string' ? content : textOf(content)
+    if (typeof raw !== 'string' || raw === '') return undefined
+    const match = /^(?:background\s+job|\[job)\s+([A-Za-z0-9._:-]+)/i.exec(raw.trimStart())
+    return match?.[1]
+  }
+
+  const rememberStoppedJobId = (sessionId, jobId) => {
+    if (typeof sessionId !== 'string' || sessionId === '' || typeof jobId !== 'string' || jobId === '') return
+    let set = stoppedJobIdsBySession.get(sessionId)
+    if (set === undefined) {
+      stoppedJobIdsBySession.set(sessionId, set = new Set())
+      while (stoppedJobIdsBySession.size > STOPPED_KEPT) {
+        stoppedJobIdsBySession.delete(stoppedJobIdsBySession.keys().next().value)
       }
     }
+    rememberStopped(set, jobId)
+  }
+
+  const clearToolJobSuppression = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return
+    stoppedToolJobSessions.delete(sessionId)
+  }
+
+  const isToolJobSuppressed = (sessionId, source, content, { consume = false } = {}) => {
+    const jobId = extractToolJobId(source, content)
+    const ids = stoppedJobIdsBySession.get(sessionId)
+    if (jobId !== undefined) {
+      if (ids?.has(jobId)) {
+        if (consume) {
+          ids.delete(jobId)
+          if (ids.size === 0) stoppedJobIdsBySession.delete(sessionId)
+        }
+        return true
+      }
+      if (ids !== undefined && ids.size > 0) return false
+      return stoppedToolJobSessions.has(sessionId)
+    }
+    return (ids !== undefined && ids.size > 0) || stoppedToolJobSessions.has(sessionId)
+  }
+
+  const suppressToolJobs = (sessionId) => {
+    if (typeof sessionId === 'string' && sessionId !== '') stoppedToolJobSessions.add(sessionId)
+  }
+
+  const liveAgentInMemory = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return undefined
+    return rt.liveAgent?.(sessionId) ?? serviceOf(ctx, 'agents')?.get?.(sessionId)
+  }
+
+  const cancelAgentKeepingInbox = (sessionId, reason) => {
+    const liveAgent = liveAgentInMemory(sessionId)
+    if (liveAgent !== undefined) {
+      try { liveAgent.cancel?.(reason, { keepInbox: true }) } catch {}
+      return
+    }
+    void (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).then(agent => agent?.cancel?.(reason, { keepInbox: true })).catch(() => {})
+  }
+
+  function clearQueuedToolJobNotices(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return 0
+    const agent = liveAgentInMemory(sessionId)
+    if (agent === undefined) return 0
+    let removed = 0
+    for (const message of [...(agent.inbox?.nextStep ?? []), ...(agent.inbox?.nextTurn ?? [])]) {
+      if (message?.source?.kind === 'tool-jobs') {
+        if (agent.inbox.remove(message.id)) removed += 1
+      }
+    }
+    return removed
+  }
+
+  async function stopSessionJobs(sessionId, reason = 'stopped') {
+    if (typeof sessionId !== 'string' || sessionId === '') return false
+    const jobs = serviceOf(ctx, 'jobs')
+    const active = rt.runningJobs?.(sessionId) ?? []
+    let killedAny = false
+    for (const job of active) {
+      rememberStoppedJobId(sessionId, job.id)
+      try {
+        const res = await jobs?.kill?.(job.id, sessionId, reason)
+        if (res !== 'already-finished') killedAny = true
+      } catch (error) {
+        if (!isExpectedJobEndError(error)) {
+          rt.warn('ds-bot: stopping background job %s for %s failed: %s', job.id, sessionId, error)
+        }
+      }
+    }
+    const cleared = clearQueuedToolJobNotices(sessionId)
+    if (active.length > 0 || cleared > 0) suppressToolJobs(sessionId)
+    return killedAny || active.length > 0 || cleared > 0
+  }
+
+  const descendantSubagentIds = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return []
+    const found = []
+    const seen = new Set([sessionId])
+    const queue = [sessionId]
+    const listedAgents = serviceOf(ctx, 'agents')?.list?.() ?? []
+    while (queue.length > 0) {
+      const parentId = queue.shift()
+      for (const childId of subagentsByParent.get(parentId)?.keys() ?? []) {
+        if (typeof childId === 'string' && childId !== '' && !seen.has(childId)) {
+          seen.add(childId)
+          found.push(childId)
+          queue.push(childId)
+        }
+      }
+      for (const [childId, recordedParent] of [...subagentJobParents.entries()]) {
+        if ((rt.runningJobs?.(childId)?.length ?? 0) === 0) {
+          subagentJobParents.delete(childId)
+          continue
+        }
+        if (recordedParent === parentId && !seen.has(childId)) {
+          seen.add(childId)
+          found.push(childId)
+          queue.push(childId)
+        }
+      }
+      for (const agent of listedAgents) {
+        const header = agent?.session?.header
+        // A fork names its parent too, but it is the user's own Session, not work to stop.
+        if (header?.parentSession === parentId && header.origin === 'subagent' && typeof agent.id === 'string' && !seen.has(agent.id)) {
+          seen.add(agent.id)
+          found.push(agent.id)
+          queue.push(agent.id)
+        }
+      }
+    }
+    return found
+  }
+
+  async function stopSubagents(sessionId, options = {}) {
+    const scoped = options?.workId !== undefined || options?.childIds !== undefined
+    const map = subagentsByParent.get(sessionId)
+    let childIds
+    if (scoped) {
+      const found = []
+      const seen = new Set()
+      const addWithDescendants = (childId) => {
+        if (typeof childId !== 'string' || childId === '' || seen.has(childId)) return
+        seen.add(childId)
+        found.push(childId)
+        for (const desc of descendantSubagentIds(childId)) {
+          if (!seen.has(desc)) {
+            seen.add(desc)
+            found.push(desc)
+          }
+        }
+      }
+      if (typeof options.workId === 'string' && options.workId !== '' && map !== undefined) {
+        for (const [childId, info] of map) {
+          if (info?.workId === options.workId) addWithDescendants(childId)
+        }
+      }
+      if (options.childIds !== undefined) {
+        for (const childId of options.childIds) addWithDescendants(childId)
+      }
+      childIds = found
+    } else {
+      childIds = descendantSubagentIds(sessionId)
+    }
     if (childIds.length === 0) return false
-    subagentsByParent.delete(sessionId)
-    stoppedSubagentParents.add(sessionId)
+    if (scoped) {
+      if (map !== undefined) {
+        for (const childId of childIds) map.delete(childId)
+        if (map.size === 0) subagentsByParent.delete(sessionId)
+      }
+    } else {
+      subagentsByParent.delete(sessionId)
+      stoppedSubagentParents.add(sessionId)
+    }
+    const stoppedSet = new Set(childIds)
     for (const childId of childIds) {
+      const parentId = subagentParent.get(childId) ?? subagentJobParents.get(childId) ?? sessionId
+      subagentsByParent.delete(childId)
       subagentParent.delete(childId)
+      subagentJobParents.delete(childId)
       rememberStopped(stoppedSubagents, childId)
-      try { await ctx.get?.('subagents')?.interrupt?.(childId, { kind: 'user', parentSessionId: sessionId }) } catch {}
-      const childAgent = ctx.get?.('agents')?.get?.(childId)
+      try { await serviceOf(ctx, 'subagents')?.interrupt?.(childId, { kind: 'user', parentSessionId: parentId }) } catch {}
+      const childAgent = liveAgentInMemory(childId)
       if (childAgent !== undefined) {
         try { childAgent.cancel?.({ kind: 'user' }) } catch {}
       }
+      await stopSessionJobs(childId, 'stopped in group')
+      rt.cancelApprovals?.(childId)
     }
-    const parent = await rt.resolveAgent(sessionId).catch(() => undefined)
+    const parent = liveAgentInMemory(sessionId)
+      ?? (serviceOf(ctx, 'agents') === undefined ? await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined) : undefined)
     for (const message of [...(parent?.inbox?.nextStep ?? []), ...(parent?.inbox?.nextTurn ?? [])]) {
-      if (message?.source?.kind === 'subagent-settled' || stoppedSubagents.has(message?.source?.senderSessionId)) {
-        parent.inbox.remove(message.id)
-      }
+      const senderId = message?.source?.senderSessionId
+      const shouldRemove = scoped
+        ? (typeof senderId === 'string' && stoppedSet.has(senderId))
+        : (message?.source?.kind === 'subagent-settled' || stoppedSubagents.has(senderId))
+      if (shouldRemove) parent.inbox.remove(message.id)
     }
     return true
   }
@@ -401,29 +661,95 @@ export function install(rt) {
     if (agents?.list === undefined) return
     await rt.load()
     const known = id => rt.isBotSession(id) || rt.roomOf(id) !== undefined
+    const runningSubagents = []
     for (const agent of agents.list()) {
       if (agent?.status !== 'running') continue
       const sessionId = agent?.session?.id ?? agent?.id
       const header = agent?.session?.header
       const parentId = header?.parentSession
       if (typeof parentId === 'string' && header?.origin === 'subagent' && known(parentId)) {
-        noteSubagentStart(parentId, sessionId, undefined, Date.now())
+        runningSubagents.push({ parentId, childId: sessionId })
         continue
       }
       if (typeof sessionId !== 'string' || !known(sessionId)) continue
       const entry = liveOf(sessionId)
       if (entry.turn !== undefined) continue
-      entry.turn = RECOVERED_TURN
-      entry.opened = true
-      entry.since ??= Date.now()
+
+      const events = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : undefined
+      const startAt = Array.isArray(events) ? events.findLastIndex(ev => ev?.type === 'turn/start') : -1
+      const activeEvents = startAt >= 0 && !events.slice(startAt + 1).some(ev => ev?.type === 'turn/end')
+        ? events.slice(startAt)
+        : undefined
+      if (activeEvents !== undefined) {
+        const startEvent = activeEvents[0]
+        const realTurn = Number.isInteger(startEvent?.data?.turn) ? startEvent.data.turn : undefined
+        entry.turn = realTurn ?? RECOVERED_TURN
+        if (realTurn !== undefined) recordTurn(sessionId, realTurn)
+        entry.since ??= startEvent?.time ?? Date.now()
+        const collectTexts = entry.texts.length === 0
+        const folder = rt.sessionFolder?.(agent.session)
+        let opened = false
+        for (const ev of activeEvents.slice(1)) {
+          if (ev?.type === 'user/message') {
+            const source = ev.data?.source
+            if (source?.kind === SOURCE_KIND && (source.role === 'task-handoff' || source.silent === true || source.role === 'note' || source.role === 'cancelled' || source.role === 'stopped')) continue
+            entry.hadUserMessage = true
+            const bare = info => info?.handoff === true && info.resume !== true
+            if (!bare(source) && (source?.kind === 'user' || source?.kind === REPLY_KIND || source?.kind === 'schedule' || source?.kind === SOURCE_KIND)) {
+              entry.opened = true
+              if (!opened) {
+                opened = true
+                if (source?.kind === SOURCE_KIND) {
+                  entry.info = source
+                } else if ((source?.kind === 'user' || source?.kind === REPLY_KIND) && rt.chatOwners.has(sessionId) && !rt.taskOwners?.has(sessionId)) {
+                  entry.userInput = true
+                }
+              } else if (source?.kind === SOURCE_KIND && (expectsReply(source) || source.role === 'room') && !answersUser(source)
+                && source.exchangeId !== entry.info?.exchangeId
+                && !(entry.joined ?? []).some(joined => joined.info.exchangeId === source.exchangeId)) {
+                const blocks = Array.isArray(ev.data?.content) ? ev.data.content : []
+                const text = textOf(blocks).replace(/^\[(?:[^\r\n]*\]\r?\n|[^\]\r\n]*\])/, '')
+                const images = blocks.filter(block => block?.type === 'image' && block.attachment !== undefined && !block.offloaded).map(block => block.attachment)
+                const files = blocks.filter(block => block?.type === 'file' && block.attachment !== undefined).map(block => block.attachment)
+                entry.joined = [...(entry.joined ?? []), {
+                  info: source,
+                  text,
+                  ...(images.length > 0 ? { images } : {}),
+                  ...(files.length > 0 ? { files } : {}),
+                }]
+              }
+            }
+          } else if (ev?.type === 'tool/call') {
+            const name = String(ev.data?.name ?? '')
+            if (name !== PROGRAM_TOOL) {
+              entry.toolCount = (entry.toolCount ?? 0) + 1
+              if (USER_UI_TOOLS.has(name)) entry.uiToolCount = (entry.uiToolCount ?? 0) + 1
+            }
+          } else if (ev?.type === 'tool/ptc-dispatch-start') {
+            const name = String(ev.data?.name ?? '')
+            entry.toolCount = (entry.toolCount ?? 0) + 1
+            if (USER_UI_TOOLS.has(name)) entry.uiToolCount = (entry.uiToolCount ?? 0) + 1
+          } else if (ev?.type === 'tool/result' || ev?.type === 'tool/ptc-dispatch') {
+            const isError = ev.data?.isError === true || ev.data?.ok === false || ev.data?.error !== undefined
+            const name = String(ev.data?.message?.source?.toolName ?? ev.data?.name ?? '')
+            if (!isError && isWorkTool(name)) entry.workToolCount = (entry.workToolCount ?? 0) + 1
+          } else if (collectTexts && ev?.type === 'assistant/message') {
+            const said = textOf(ev.data?.message?.content).trim()
+            if (said !== '' && said !== HANDOFF_ACK) entry.texts.push(absoluteLinks(said, folder))
+          }
+        }
+      } else {
+        entry.turn = RECOVERED_TURN
+        entry.opened = true
+        entry.since ??= Date.now()
+      }
+
       const adoptedTask = rt.taskBySession?.(sessionId)?.task
-      if (adoptedTask?.origin === 'bot-handoff' && adoptedTask.exchangeId !== undefined && rt.ownsWork?.(rt.selfOf(sessionId), adoptedTask.exchangeId)) {
+      if (entry.info === undefined && adoptedTask?.origin === 'bot-handoff' && adoptedTask.exchangeId !== undefined && rt.ownsWork?.(rt.selfOf(sessionId), adoptedTask.exchangeId)) {
         const asker = rt.workAsker?.(adoptedTask.exchangeId)
         if (asker !== undefined) {
           entry.info = asker
-          if (entry.texts.length === 0 && typeof agent.session?.snapshotEvents === 'function') {
-            const events = agent.session.snapshotEvents()
-            const startAt = events.findLastIndex(ev => ev?.type === 'turn/start')
+          if (entry.texts.length === 0 && Array.isArray(events) && startAt >= 0) {
             for (const ev of events.slice(startAt + 1)) {
               if (ev?.type !== 'assistant/message') continue
               const said = textOf(ev.data?.message?.content).trim()
@@ -433,6 +759,10 @@ export function install(rt) {
         }
       }
       setActivity(sessionId, 'thinking')
+    }
+    // Adopt subagents after their parent turns are hydrated so workId ownership links accurately.
+    for (const { parentId, childId } of runningSubagents) {
+      noteSubagentStart(parentId, childId, undefined, Date.now())
     }
   }
 
@@ -445,7 +775,7 @@ export function install(rt) {
     if (groupOwner !== undefined) {
       await rt.stopMemberRoomTasks?.(groupOwner.roomId, groupOwner.botId, 'group round stopped')
     }
-    const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+    const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
     if (agent === undefined) return
     const entry = live.get(sessionId)
     if (entry?.turn !== undefined && entry.info?.exchangeId === exchangeId) {
@@ -477,7 +807,7 @@ export function install(rt) {
       : owned
     const running = scope.filter(id => live.get(id)?.turn !== undefined)
     for (const sid of running) {
-      const agent = await rt.resolveAgent(sid).catch(() => undefined)
+      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sid).catch(() => undefined)
       agent?.cancel?.({ kind: 'user' })
     }
     return running.length > 0
@@ -493,7 +823,7 @@ export function install(rt) {
     if (!turnRunning && !subRunning) return false
     await stopSubagents(sessionId)
     if (turnRunning) {
-      const agent = await rt.resolveAgent(sessionId).catch(() => undefined)
+      const agent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(sessionId).catch(() => undefined)
       agent?.cancel?.({ kind: 'user' })
     }
     return true
@@ -569,6 +899,7 @@ export function install(rt) {
   const noteLocalAgentEvent = (id, event) => {
     const entry = live.get(id)
     if (entry?.turn === undefined || event === undefined) return
+    entry.local = true
     if (event.type === 'idle') {
       if (entry.localDoing !== undefined) {
         entry.localDoing = undefined
@@ -576,32 +907,56 @@ export function install(rt) {
       }
       return
     }
-    if (event.type === 'thought' && entry.localDoing !== undefined) {
+    if (event.type === 'thought' && entry.localDoing !== undefined && entry.localDoing.waiting !== true) {
       entry.localDoing = undefined
       showCall(id, entry)
     }
     if (rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
+    if (event.type === 'text-block') {
+      const text = event.text.trim()
+      if (text !== '' && text !== HANDOFF_ACK && speaksInGroup(id, entry.info)) {
+        const position = entry.texts.push(absoluteLinks(text, event.cwd)) - 1
+        showSteps(id, entry, entry.texts.length)
+        if (entry.shown > position) {
+          const progress = entry.localProgress ??= new Map()
+          progress.set(event.index, event.text)
+        } else {
+          entry.texts.pop()
+        }
+      }
+      return
+    }
     if (event.type !== 'activity' && event.type !== 'status') return
     const text = String(event.text ?? '').replace(/^\s*▸\s*/, '').trim()
-    if (event.team === true) return
-    if (event.team !== false && localTeamCall(text)) return
+    if (event.team === true) {
+      if (event.type === 'activity' && text !== '') entry.localSideEffectTools = (entry.localSideEffectTools ?? 0) + 1
+      return
+    }
+    if (event.team !== false && localTeamCall(text)) {
+      if (event.type === 'activity' && text !== '') entry.localSideEffectTools = (entry.localSideEffectTools ?? 0) + 1
+      return
+    }
     const doing = localActivityOf(text)
     if (doing === undefined) return
-    entry.localDoing = doing
+    entry.localDoing = event.waiting === true ? { ...doing, waiting: true } : doing
     showCall(id, entry)
-    if (event.type === 'activity' && event.failed !== true) {
-      entry.toolCount = (entry.toolCount ?? 0) + 1
-      entry.workToolCount = (entry.workToolCount ?? 0) + 1
-      const activeWork = rt.workOf?.(entry.info)
-      if (activeWork !== undefined && rt.ownsWork?.(rt.selfOf(id), activeWork)) rt.markWorkWorked?.(activeWork)
-      const taskWork = rt.taskBySession?.(id)?.task?.workId
-      if (taskWork !== undefined) rt.markWorkWorked?.(taskWork)
-      if (rt.groupOwners.has(id)) {
-        rt.workRoomTurn?.(id, doing.tool)
-        rt.markRoomReportsWorked?.(rt.groupOwners.get(id).roomId, rt.selfOf(id))
+    if (event.type === 'activity') {
+      if (event.failed !== true) {
+        entry.toolCount = (entry.toolCount ?? 0) + 1
+        entry.workToolCount = (entry.workToolCount ?? 0) + 1
+        const activeWork = rt.workOf?.(entry.info)
+        if (activeWork !== undefined && rt.ownsWork?.(rt.selfOf(id), activeWork)) rt.markWorkWorked?.(activeWork)
+        const taskWork = rt.taskBySession?.(id)?.task?.workId
+        if (taskWork !== undefined) rt.markWorkWorked?.(taskWork)
+        if (rt.groupOwners.has(id)) {
+          rt.workRoomTurn?.(id, doing.tool)
+          rt.markRoomReportsWorked?.(rt.groupOwners.get(id).roomId, rt.selfOf(id))
+        }
+        const taskOwner = rt.taskOwners?.get(id)
+        if (taskOwner?.roomId !== undefined) rt.markRoomReportsWorked?.(taskOwner.roomId, taskOwner.botId)
+      } else {
+        entry.localSideEffectTools = (entry.localSideEffectTools ?? 0) + 1
       }
-      const taskOwner = rt.taskOwners?.get(id)
-      if (taskOwner?.roomId !== undefined) rt.markRoomReportsWorked?.(taskOwner.roomId, taskOwner.botId)
     }
   }
 
@@ -627,12 +982,14 @@ export function install(rt) {
       || (rt.workOf?.(info) !== undefined && rt.ownsWork?.(botId, rt.workOf(info)) === true))
   const speaksInGroup = (id, info) => rt.groupOwners.has(id) && !(info !== undefined && expectsReply(info))
 
-  const showSteps = (id, entry, upTo) => {
+  const showSteps = (id, entry, upTo, lastParts) => {
     const info = entry.info
-    if (entry.suppressedSubagent || !speaksInGroup(id, info) || (info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))) return
+    if (entry.suppressedSubagent || entry.suppressedToolJobs || !speaksInGroup(id, info) || (info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))) return
     for (; entry.shown < upTo; entry.shown += 1) {
-      const text = stripWrittenCalls(entry.texts[entry.shown])
-      if (text !== '') void rt.roomStepText?.(id, info, text, entry.shown === 0)?.catch(error => rt.warn('ds-bot: step text from %s not posted: %s', id, error))
+      const parts = entry.shown === entry.texts.length - 1 && lastParts !== undefined ? lastParts : [entry.texts[entry.shown]]
+      const text = parts.map(stripWrittenCalls).filter(Boolean)
+      if (text.length > 0) void rt.roomStepText?.(id, info, text, entry.shown === 0, { local: entry.local === true })
+        ?.catch(error => rt.warn('ds-bot: step text from %s not posted: %s', id, error))
     }
   }
 
@@ -658,6 +1015,9 @@ export function install(rt) {
       }
       live.delete(id)
       stoppedSubagentParents.delete(id)
+      stoppedToolJobSessions.delete(id)
+      stoppedJobIdsBySession.delete(id)
+      subagentJobParents.delete(id)
       setActivity(id, undefined)
     }
     // Stop all non-terminal SQLite works owned by this deleted Bot so parent callers wake immediately.
@@ -852,6 +1212,12 @@ export function install(rt) {
     if (keys.length > 6) {
       for (const key of keys.sort((a, b) => (failures[a].at ?? 0) - (failures[b].at ?? 0)).slice(0, keys.length - 6)) delete failures[key]
     }
+    if (failure.code === INPUT_CONTENT_BLOCKED) {
+      const owner = rt.groupOwners.get(id) ?? rt.taskOwners?.get(id) ?? rt.pastOwners?.get(id)
+      const room = rt.roomOf(owner?.roomId)
+      // The group ledger outlives any member's part. The provider did not identify which line it rejected.
+      if (Number.isSafeInteger(room?.seq)) room.memoryReviewBlockedThrough = Math.max(room.memoryReviewBlockedThrough ?? 0, room.seq)
+    }
     void rt.save().catch(() => {})
   }
   const forgetFailure = (id) => {
@@ -912,7 +1278,7 @@ export function install(rt) {
     const fixes = ({ code, provider }) => (signedIn && SIGN_IN_CODES.has(code))
       || (ref !== undefined && KEY_CODES.has(code) && (refs?.get(provider) ?? ref) === ref)
       || (code === 'MISSING_CREDENTIAL' && provider !== undefined && keyed?.has(provider) === true)
-    const lifted = Object.values(state.bots ?? {}).filter(bot => bot.blocked !== undefined && fixes(bot.blocked))
+    const lifted = Object.values(state.bots ?? {}).filter(bot => bot.blocked != null && fixes(bot.blocked))
     if (lifted.length === 0) return
     for (const bot of lifted) delete bot.blocked
     void rt.save().catch(() => {})
@@ -1013,6 +1379,7 @@ export function install(rt) {
     const currentId = rt.chatOf(bot.id)
     clearRunawayGuard(currentId)
     rt.clearAutoSwitchChain?.(currentId)
+    rt.clearToolHistoryRecovery?.(currentId)
     if (await rt.releaseKickoff(bot)) return
     if (rt.greetingOut?.(bot.id) || live.get(currentId)?.turn !== undefined) return
     const code = bot.blocked?.code ?? bot.failures?.[currentId]?.code
@@ -1064,6 +1431,38 @@ export function install(rt) {
     list.push(source)
   })
 
+  // Forward-progress session events that prove a group member turn is still alive
+  // and should reset ROOM_REPLY_TIMEOUT_MS. Bookkeeping and retry events (`llm/retry`,
+  // `assistant/attempt`, `agent/inbox/spliced`, `turn/start`, `step/start`) must not
+  // keep resetting the timeout while a provider stream is stalled.
+  const ROOM_PROGRESS_EVENTS = new Set([
+    'assistant/message',
+    'tool/call',
+    'tool/ptc-dispatch-start',
+    'tool/ptc-dispatch',
+    'tool/result',
+    'subagent/catalog',
+    'deliverables/presented',
+  ])
+  const ROOM_STREAM_PROGRESS_TYPES = new Set([
+    'block-start',
+    'block-end',
+    'text-delta',
+    'reasoning-delta',
+    'tool-call-delta',
+  ])
+  const ROOM_STREAM_TOUCH_INTERVAL_MS = 5_000
+  const lastRoomStreamTouch = new Map()
+  ctx.on?.('agent/assistant-stream', ({ agent, frame } = {}) => {
+    const id = agent?.id
+    if (id === undefined || frame?.type !== 'chunk' || !rt.groupOwners.has(id)) return
+    if (!ROOM_STREAM_PROGRESS_TYPES.has(frame.chunk?.type)) return
+    const now = Date.now()
+    if (now - (lastRoomStreamTouch.get(id) ?? 0) < ROOM_STREAM_TOUCH_INTERVAL_MS) return
+    lastRoomStreamTouch.set(id, now)
+    rt.touchRoomTurn?.(id)
+  })
+
   ctx.on('session/event', (session, event) => {
     const id = session?.id
     if (id === undefined) return
@@ -1080,7 +1479,8 @@ export function install(rt) {
       return
     }
     const entry = liveOf(id)
-    if (rt.groupOwners.has(id)) rt.touchRoomTurn?.(id)
+    if (rt.groupOwners.has(id) && ROOM_PROGRESS_EVENTS.has(event.type)) rt.touchRoomTurn?.(id)
+    if (event.type === 'turn/end') lastRoomStreamTouch.delete(id)
     switch (event.type) {
       case 'subagent/catalog': {
         const childId = event.data?.childId
@@ -1204,14 +1604,18 @@ export function install(rt) {
         entry.since = event.time ?? Date.now()
         entry.texts = []
         entry.shown = 0
+        entry.local = false
+        entry.localProgress = undefined
         entry.step = undefined
         entry.info = undefined
         entry.toolCount = 0
+        entry.localSideEffectTools = 0
         entry.workToolCount = 0
         entry.uiToolCount = 0
         entry.localDoing = undefined
         entry.usage = undefined
         entry.suppressedSubagent = false
+        entry.suppressedToolJobs = false
         entry.switched = false
         entry.lastSwitched = false
         entry.askedBackWork = undefined
@@ -1245,6 +1649,7 @@ export function install(rt) {
           entry.joined = carry.joined ?? []
           entry.later = carry.later ?? []
           entry.toolCount = carry.toolCount ?? 0
+          entry.localSideEffectTools = carry.localSideEffectTools ?? 0
           entry.workToolCount = carry.workToolCount ?? 0
           entry.uiToolCount = carry.uiToolCount ?? 0
           entry.opened = true
@@ -1288,6 +1693,9 @@ export function install(rt) {
           clearRunawayGuard(id)
           rt.clearAutoSwitchChain?.(id)
         }
+        if (source !== undefined) {
+          rt.clearToolHistoryRecovery?.(id, { source, messageId: event.data?.id ?? event.data?.message?.id })
+        }
         if (source?.kind === SOURCE_KIND && Array.isArray(entry.claimed) && entry.claimed.length > 0) {
           entry.claimed = source.exchangeId !== undefined
             ? entry.claimed.filter(item => item.exchangeId !== source.exchangeId)
@@ -1310,7 +1718,7 @@ export function install(rt) {
           }
           if (stoppedSubagentParents.has(id) || (childId !== undefined && stoppedSubagents.has(childId))) {
             entry.suppressedSubagent = true
-            void rt.resolveAgent(id).then(agent => agent?.cancel({ kind: 'hook', reason: 'ds-bot/stopped' })).catch(() => {})
+            cancelAgentKeepingInbox(id, { kind: 'hook', reason: 'ds-bot/stopped' })
             break
           }
           if (source.kind === 'subagent-settled' && childId !== undefined) {
@@ -1319,8 +1727,15 @@ export function install(rt) {
             endedSubagentLabels.delete(childId)
             if (stopReason !== undefined && rt.groupOwners.has(id)) noteSubagentFailure(id, childId, { stopReason, helper: label })
           }
-        } else if (source?.kind === 'user' || source?.kind === SOURCE_KIND) {
+        } else if (source?.kind === 'tool-jobs') {
+          if (isToolJobSuppressed(id, source, event.data?.content, { consume: true })) {
+            entry.suppressedToolJobs = true
+            cancelAgentKeepingInbox(id, { kind: 'hook', reason: 'ds-bot/stopped' })
+            break
+          }
+        } else if (isWakingWorkSource(source)) {
           stoppedSubagentParents.delete(id)
+          clearToolJobSuppression(id)
         }
         const extractRelayPayload = (content) => {
           const blocks = Array.isArray(content) ? content : []
@@ -1364,6 +1779,7 @@ export function install(rt) {
             ...(source.fromTaskId ? { fromTaskId: source.fromTaskId } : {}),
             ...(source.claims === undefined ? {} : { claims: source.claims }),
             ...(source.changes === undefined ? {} : { changes: source.changes }),
+            ...(source.duration === undefined ? {} : { duration: source.duration }),
             ...(source.member ? { member: true } : {}),
             ...(source.mentions ? { mentions: source.mentions } : {}),
             ...(source.route ? { route: source.route } : {}),
@@ -1391,6 +1807,9 @@ export function install(rt) {
             ...(source.batch ? { batch: source.batch } : {}),
             ...(source.batchEnd ? { batchEnd: true } : {}),
             ...(source.explicitDelegate ? { explicitDelegate: true } : {}),
+            ...(source.dedupAdmitted === true ? { dedupAdmitted: true } : {}),
+            ...(Array.isArray(source.dedupDuplicateIds) ? { dedupDuplicateIds: [...source.dedupDuplicateIds] } : {}),
+            ...(typeof source.fullText === 'string' && source.fullText !== '' ? { fullText: source.fullText } : {}),
             ...(source.callerExchangeId ? { callerExchangeId: source.callerExchangeId } : {}),
             ...(source.callerId ? { callerId: source.callerId } : {}),
             ...(source.parentBatchKey ? { parentBatchKey: source.parentBatchKey } : {}),
@@ -1428,7 +1847,7 @@ export function install(rt) {
             entry.pendingText = payload.text
             entry.pendingImages = payload.images
             entry.pendingFiles = payload.files
-          } else if (!opened) {
+          } else if (!opened && !entry.suppressedSubagent && !entry.suppressedToolJobs) {
             markTaken()
             claimTrigger(id, entry, source)
           } else if ((source.role === 'reply' || source.role === 'answer' || source.role === 'ask_back')
@@ -1467,6 +1886,10 @@ export function install(rt) {
             }
           }
         } else if (source?.kind === 'user' || source?.kind === REPLY_KIND) {
+          if (source.kind === REPLY_KIND && source.coordDirectContinuation === true
+            && typeof source.coordWorkId === 'string' && source.coordWorkId !== '' && entry.info === undefined) {
+            entry.info = source
+          }
           if (rt.roomOf(id) && source.kind === 'user') {
             const content = Array.isArray(event.data.content) ? event.data.content : []
             const images = content.filter(block => block?.type === 'image' && !block.offloaded).map(block => block.attachment)
@@ -1506,33 +1929,72 @@ export function install(rt) {
         }
         break
       }
-      case 'agent/inbox/spliced':
+      case 'agent/inbox/spliced': {
         if (rt.roomOf(id)) rt.nudgeRoom?.(rt.roomOf(id).id)
+        const insertedList = event.data?.inserted ?? []
+        if (insertedList.some(message => isWakingWorkSource(message?.source))) {
+          stoppedSubagentParents.delete(id)
+          clearToolJobSuppression(id)
+        }
         if (stoppedSubagentParents.has(id)) {
-          for (const inserted of event.data?.inserted ?? []) {
+          for (const inserted of insertedList) {
             if (inserted?.source?.kind === 'subagent-settled' || stoppedSubagents.has(inserted?.source?.senderSessionId)) {
-              void rt.resolveAgent(id).then(agent => agent?.inbox?.remove(inserted.id)).catch(() => {})
+              const liveAgent = liveAgentInMemory(id)
+              if (liveAgent !== undefined) liveAgent.inbox?.remove(inserted.id)
+              else void (rt.resolveLiveAgent ?? rt.resolveAgent)(id).then(agent => agent?.inbox?.remove(inserted.id)).catch(() => {})
+            }
+          }
+        }
+        for (const inserted of insertedList) {
+          if (inserted?.source?.kind === 'tool-jobs' && isToolJobSuppressed(id, inserted.source, inserted.content)) {
+            const liveAgent = liveAgentInMemory(id)
+            if (liveAgent !== undefined) {
+              if (liveAgent.inbox?.remove(inserted.id)) {
+                isToolJobSuppressed(id, inserted.source, inserted.content, { consume: true })
+              }
+            } else if (serviceOf(ctx, 'agents') === undefined) {
+              void (rt.resolveLiveAgent ?? rt.resolveAgent)(id).then((agent) => {
+                if (agent?.inbox?.remove(inserted.id)) {
+                  isToolJobSuppressed(id, inserted.source, inserted.content, { consume: true })
+                }
+              }).catch(() => {})
             }
           }
         }
         if (event.data?.target === 'next-step' && entry.turn !== undefined
-          && (event.data.inserted ?? []).some(message => message?.source?.kind === 'user')) {
+          && insertedList.some(message => message?.source?.kind === 'user')) {
           entry.steeredAt = event.time ?? Date.now()
         }
         break
+      }
       case 'assistant/message': {
-        const content = event.data?.message?.content
-        const text = textOf(content)
-        const called = Array.isArray(content) && content.some(block => block?.type === 'tool-call')
+        const content = event.data?.message?.content ?? []
+        const blocks = Array.isArray(content) ? content : []
+        const progress = entry.localProgress
+        entry.localProgress = undefined
+        const texts = blocks.map(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '' ? block.text : '')
+        const fullText = textOf(blocks)
+        const parts = texts.filter((part, index) => part !== '' && progress?.get(index) !== part)
+        const text = parts.join('\n\n').trim()
+        const folder = rt.sessionFolder?.(session)
+        const localParts = entry.local === true && speaksInGroup(id, entry.info)
+          ? parts.map(part => absoluteLinks(part, folder)) : undefined
+        const roomParts = localParts === undefined ? undefined : rt.withoutLocalRoomRetryEchoes?.(id, entry.info, localParts) ?? localParts
+        const reply = roomParts === undefined ? absoluteLinks(text, folder) : roomParts.join('\n\n').trim()
+        const called = blocks.some(block => block?.type === 'tool-call')
         const messageUsage = event.data?.usage ?? usageChunk(event.data?.stream)
         if (messageUsage !== undefined) entry.usage = messageUsage
-        if (text !== '' && text !== HANDOFF_ACK) {
-          entry.texts.push(absoluteLinks(text, rt.sessionFolder?.(session)))
-          if (entry.turn !== undefined) showSteps(id, entry, called ? entry.texts.length : entry.texts.length - 1)
+        if (reply !== '' && reply !== HANDOFF_ACK) {
+          entry.texts.push(reply)
+          if (entry.turn !== undefined) showSteps(id, entry, called ? entry.texts.length : entry.texts.length - 1, roomParts)
         }
-        entry.lastText = text
+        entry.lastText = fullText
+        entry.lastTextBlock = texts.findLast(Boolean)
+        entry.lastRoomParts = roomParts
         entry.lastCalled = called
-        entry.step = called && text !== HANDOFF_ACK ? stripWrittenCalls(text) || undefined : undefined
+        // The live doing-line is display-only: reasoning markup a gateway inlined
+        // into the text stream never shows in it.
+        entry.step = called && text !== HANDOFF_ACK ? stripReasoning(stripWrittenCalls(text)) || undefined : undefined
         break
       }
       case 'turn/end': {
@@ -1542,7 +2004,7 @@ export function install(rt) {
         const steerCut = cut !== undefined && event.data?.reason?.kind === 'aborted'
           && event.data.reason.reason?.kind === 'hook' && event.data.reason.reason.reason === STEER_CUT
         if (steerCut) {
-          entry.carry = { info: entry.info, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0, workToolCount: entry.workToolCount ?? 0, uiToolCount: entry.uiToolCount ?? 0, userInput: true }
+          entry.carry = { info: entry.info, joined: entry.joined ?? [], later: entry.later ?? [], texts: entry.texts.slice(0, cut.texts), shown: entry.shown, answers: entry.answers, toolCount: entry.toolCount ?? 0, localSideEffectTools: entry.localSideEffectTools ?? 0, workToolCount: entry.workToolCount ?? 0, uiToolCount: entry.uiToolCount ?? 0, userInput: true }
         }
         const info = entry.info
         const joined = entry.joined ?? []
@@ -1552,27 +2014,34 @@ export function install(rt) {
         const texts = entry.texts.slice(entry.shown)
         const wroteText = entry.texts.length > 0
         const shown = entry.shown > 0 || (info?.retried === true && promisedOpenings.delete(info.exchangeId))
-        const { lastText, lastCalled } = entry
+        const { lastText, lastTextBlock, lastRoomParts, lastCalled } = entry
+        const localRoom = entry.local === true && speaksInGroup(id, info)
         const usage = entry.usage
         const toolCount = entry.toolCount ?? 0
+        const localSideEffectTools = entry.localSideEffectTools ?? 0
         const workToolCount = entry.workToolCount ?? 0
         const uiToolCount = entry.uiToolCount ?? 0
         const suppressedSubagent = entry.suppressedSubagent === true
+        const suppressedToolJobs = entry.suppressedToolJobs === true
         const hadUserMessage = entry.hadUserMessage === true
         const switched = entry.switched === true
         const overflowFailure = entry.overflowFailure === true
         const watched = entry.turn !== undefined
-        const turn = entry.turn
+        const turn = Number.isInteger(event.data?.turn) ? event.data.turn : entry.turn
         const since = entry.since
         entry.turn = undefined
         entry.info = undefined
         entry.texts = []
         entry.shown = 0
+        entry.local = false
+        entry.localProgress = undefined
         entry.step = undefined
         entry.toolCount = 0
+        entry.localSideEffectTools = 0
         entry.workToolCount = 0
         entry.uiToolCount = 0
         entry.suppressedSubagent = false
+        entry.suppressedToolJobs = false
         entry.hadUserMessage = false
         entry.switched = false
         entry.overflowFailure = false
@@ -1588,15 +2057,25 @@ export function install(rt) {
         entry.localDoing = undefined
         entry.calls = undefined
         entry.lastText = undefined
+        entry.lastTextBlock = undefined
+        entry.lastRoomParts = undefined
         entry.lastCalled = undefined
         entry.usage = undefined
-        if (steerCut || suppressedSubagent) {
+        if (steerCut) {
           rt.dropRoomStepEcho?.(id)
           rt.clearGroupPresented?.(id)
-          if (suppressedSubagent && !steerCut && rt.groupOwners.has(id)) {
-            void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(error => rt.warn('ds-bot: group report settle in %s failed: %s', id, error))
-          }
           break
+        }
+        const suppressed = suppressedSubagent || suppressedToolJobs
+        if (suppressed) {
+          rt.dropRoomStepEcho?.(id)
+          rt.clearGroupPresented?.(id)
+          if (joined.length === 0 && later.length === 0) {
+            if (rt.groupOwners.has(id)) {
+              void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(error => rt.warn('ds-bot: group report settle in %s failed: %s', id, error))
+            }
+            break
+          }
         }
         const reason = event.data?.reason
         const rawFailure = reason?.kind === 'error' && !switched ? turnFailure(reason.error) : undefined
@@ -1625,7 +2104,6 @@ export function install(rt) {
             }
           }
         }
-        const held = rt.groupOwners.has(id) ? rt.takeRoomSteps?.(id) ?? '' : ''
         if (switched) {
           rt.dropRoomStepEcho?.(id)
           break
@@ -1640,17 +2118,20 @@ export function install(rt) {
         const premature = cutOff && prematureCutOff(usage, route)
         rt.noteCutOffTurn?.(id, { withoutText: wroteNothing, premature })
         if (cutOff) noteCutOffTurn(id, { session, wroteNothing, ...(premature ? { outputTokens } : {}) })
-        if (failure !== undefined) {
+        if (!suppressed && failure !== undefined) {
           runawayGuards.get(id)?.pendingArgs.clear()
           if (watched) rememberFailure(id, turn, failure, session)
           if (blockBot(id, session, failure) && owner !== undefined && info?.role === 'kickoff') rt.holdKickoffAgain(owner)
           if (groupOwner !== undefined) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'failed', code: failure.code, ...(failure.status ? { status: failure.status } : {}) })
-        } else if (reason?.kind === 'completed' || reason?.kind === 'yielded') {
+        } else if (!suppressed && (reason?.kind === 'completed' || reason?.kind === 'yielded')) {
           clearRunawayGuard(id)
           rt.clearAutoSwitchChain?.(id)
+          rt.clearToolHistoryRecovery?.(id, { turn, respectHandoffTurn: true })
           forgetFailure(id)
           unblockBot(rt.selfOf(id))
-          const rawReply = texts.join('\n\n').trim()
+          // Reasoning markup a gateway inlined comes off before the pass test:
+          // `<think>…</think>[PASS]` is still a pass, never an unblock signal.
+          const rawReply = stripReasoning(texts.join('\n\n').trim())
           const explicitPassOnly = workToolCount === 0 && rawReply !== '' && (/^\s*[[【(（]\s*pass\s*[\]】)）]|^\s*pass\s*[.。!！]?\s*$/i.test(rawReply))
           if (groupOwner !== undefined && info?.resumed === true) rt.blockTasks?.(groupOwner.roomId, groupOwner.botId, { cause: 'restarted' }, since)
           else if (groupOwner !== undefined && !explicitPassOnly) rt.unblockTasks?.(groupOwner.roomId, groupOwner.botId)
@@ -1670,26 +2151,65 @@ export function install(rt) {
         const promisedOnly = !wroteCall && failure === undefined && reason?.kind === 'completed'
           && toolCount === 0 && lastCalled !== true && info?.role === 'room' && !info.resultRef
           && promisesWork(lastText) && !rt.callsRoomMember?.(id, info, lastText)
-        const retry = (wroteCall || promisedOnly) && info?.retried !== true && !(info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))
+        const retry = !suppressed && (wroteCall || promisedOnly) && info?.retried !== true && !(info?.role === 'room' && stoppedRoomTurns.has(info.exchangeId))
+        const carryRoomSteps = retry && localRoom && info?.exchangeId !== undefined
+        const held = rt.groupOwners.has(id) && !carryRoomSteps ? rt.takeRoomSteps?.(id) ?? '' : ''
         entry.retrying = retry
         if (retry) {
+          const retryDeliveryKey = hasCoordClaimOnInfo(info)
+            ? `coord-retry:${info.coordWorkId}:${randomUUID()}`
+            : undefined
           const onRetryFailed = (label, error) => {
             entry.retrying = false
             rt.warn(label, id, error)
+            if (error?.delivered === true) {
+              // The retry message was already enqueued into the agent before a post-enqueue
+              // flush error; retain the active claim and let the queued retry turn settle it.
+              return
+            }
+            if (typeof info?.coordWorkId === 'string' && info.coordWorkId !== '') {
+              try {
+                const work = rt.coordDb?.getWork?.(info.coordWorkId)
+                const claimEvidenceMatches = typeof info.coordClaimToken !== 'string' || info.coordClaimToken === ''
+                  || work?.claimToken === info.coordClaimToken
+                const deliveryEvidenceMatches = typeof info.coordDeliveryKey !== 'string' || info.coordDeliveryKey === ''
+                  || work?.activeDeliveryKey === info.coordDeliveryKey
+                  || (retryDeliveryKey !== undefined && work?.activeDeliveryKey === retryDeliveryKey)
+                const evidenceMatches = claimEvidenceMatches && deliveryEvidenceMatches
+                if (work?.status === 'running' && evidenceMatches) {
+                  rt.coordDb?.settleWork?.({
+                    workId: info.coordWorkId,
+                    outcome: 'failed',
+                    force: true,
+                    error: { code: error?.code ?? 'coordination/retry_dispatch_failed', message: error?.message ?? String(error) },
+                  })
+                  void rt.kickScheduler?.().catch(() => {})
+                } else if (!evidenceMatches) {
+                  // A superseded retry is not the holder of the work's current claim. Its failure
+                  // must never yield or otherwise mutate the newer delivery generation.
+                  return
+                } else if (work && work.status !== 'done' && work.status !== 'failed' && work.status !== 'stopped' && work.claimToken) {
+                  rt.coordDb?.yieldWork?.({
+                    workId: info.coordWorkId,
+                    claimToken: work.claimToken,
+                    expectedRevision: work.claimedRevision,
+                    expectedInboxSeq: work.claimedInboxSeq,
+                  })
+                }
+              } catch {}
+            }
             if (rt.groupOwners.has(id)) {
               void rt.settleRoomReports?.(rt.groupOwners.get(id).roomId).catch(err => rt.warn('ds-bot: group report settle in %s failed: %s', id, err))
             }
           }
           if (promisedOnly) {
-            const opening = stripWrittenCalls(lastText ?? '')
-            if (opening !== '') {
-              rememberStopped(promisedOpenings, info.exchangeId)
-              void rt.roomStepText?.(id, info, opening, !shown)?.catch(() => {})
-            }
+            const opening = carryRoomSteps ? lastRoomParts ?? [] : [stripWrittenCalls(lastText ?? '')].filter(Boolean)
+            if ((carryRoomSteps && shown) || opening.length > 0) rememberStopped(promisedOpenings, info.exchangeId)
+            if (opening.length > 0) void rt.roomStepText?.(id, info, opening, !shown, { local: carryRoomSteps })?.catch(() => {})
             roomWaiters.get(info.exchangeId)?.touch()
-            void retryPromisedWork(id, info).catch(error => onRetryFailed('ds-bot: asking %s to run its promised work failed: %s', error))
+            void retryPromisedWork(id, info, { retryDeliveryKey }).catch(error => onRetryFailed('ds-bot: asking %s to run its promised work failed: %s', error))
           } else {
-            void retryWrittenCall(id, info).catch(error => onRetryFailed('ds-bot: asking %s to run its written tool call failed: %s', error))
+            void retryWrittenCall(id, info, { retryDeliveryKey }).catch(error => onRetryFailed('ds-bot: asking %s to run its written tool call failed: %s', error))
           }
         }
         const replyText = () => {
@@ -1699,16 +2219,46 @@ export function install(rt) {
           return reply
         }
         let echoed = false
+        // The turn's group output split into the step narration still held in the
+        // debounce buffer and the final reply (#2731). The steps publish strictly
+        // before the reply through whichever path settles the turn: a live round
+        // waiter takes them synchronously ahead of resolving, a late turn awaits
+        // their post before the answer goes out.
         const groupReply = () => {
           echoed = true
-          return rt.withRoomSteps?.(id, held, replyText()) ?? replyText()
+          return rt.withRoomSteps?.(id, held, replyText(), { local: localRoom, info, lastTextBlock }) ?? { steps: held, reply: replyText() }
+        }
+        // In-round delivery of the held steps: the waiter is still live here, so the
+        // lines go out as its own step posts — `said`/`posted` count them and they
+        // precede the reply the member's turn publishes next.
+        const postHeldSteps = (steps) => {
+          if (steps === '') return
+          try {
+            void rt.postRoomStep?.(id, info ?? {}, steps)?.catch?.(error => rt.warn('ds-bot: step lines of %s not posted before the reply: %s', id, error?.message ?? error))
+          } catch (error) {
+            rt.warn('ds-bot: step lines of %s not posted before the reply: %s', id, error?.message ?? error)
+          }
         }
         const name = rt.botOf(rt.selfOf(id))?.name ?? 'The other Bot'
+        // Deduplicate per-turn failure notices to the same caller when a `coordWorkId`
+        // turn and a steered legacy work fail together under one `failure.requestId`.
+        const notifiedFailureCallers = new Set()
         const answer = (source, reply) => {
           if (!expectsReply(source) || answersUser(source)) return
           if (rt.closedWorkOf?.(source.exchangeId)?.status === 'cancelled') return
           if (failure !== undefined) {
-            tellSender(id, source, `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`, undefined, { failure })
+            const failureText = `${name} could not answer your message: its model call failed (${failureLine(failure)}). Tell the user if it matters; do not retry right away.`
+            const callerKey = typeof failure.requestId === 'string' && failure.requestId !== '' && typeof source.senderSessionId === 'string'
+              ? `${source.senderSessionId}\u0000${source.senderRoomId ?? ''}\u0000${source.senderPart ?? ''}`
+              : undefined
+            if (callerKey !== undefined && notifiedFailureCallers.has(callerKey)) {
+              if (typeof source.exchangeId === 'string' && source.exchangeId !== '') {
+                rt.closeWork?.(source.exchangeId, name, failureText, { failed: true, error: failure, deliverDirect: true })
+              }
+              return
+            }
+            if (callerKey !== undefined) notifiedFailureCallers.add(callerKey)
+            tellSender(id, source, failureText, undefined, { failure })
           } else if (reply !== '' || reason?.kind === 'aborted') {
             tellSender(id, source, reply !== '' ? reply : `${name} was stopped before it could answer your message.`, undefined, {
               ...(reason?.kind === 'aborted' ? { aborted: true } : { worked: workToolCount > 0 }),
@@ -1761,38 +2311,68 @@ export function install(rt) {
             ...(cancelCause !== undefined ? { cancelCause } : {}),
             ...(failure !== undefined ? { failure } : {}),
             text: replyText(),
-            toolCount,
+            toolCount: toolCount + localSideEffectTools,
             workToolCount,
             uiToolCount,
             info,
             isUserTurn: info === undefined,
             hadUserMessage,
           })
+          if (failure !== undefined && typeof failure.requestId === 'string' && failure.requestId !== ''
+            && info?.coordWorkId !== undefined && typeof info.senderSessionId === 'string') {
+            notifiedFailureCallers.add(`${info.senderSessionId}\u0000${info.senderRoomId ?? ''}\u0000${info.senderPart ?? ''}`)
+          }
         }
 
+        const duration = since === undefined ? undefined : Date.now() - since
         // Route live room waiters / non-coordDb legacy exchanges (never double-deliver coordWorkId turns).
-        if (!retry && info?.role === 'room') {
+        if (!retry && !suppressed && info?.role === 'room') {
           const waiter = roomWaiters.get(info.exchangeId)
-          roomWaiters.delete(info.exchangeId)
           const stopped = stoppedRoomTurns.delete(info.exchangeId)
           if (waiter !== undefined) {
-            if (failure !== undefined) waiter.fail(failure)
-            else {
+            if (failure !== undefined) {
+              roomWaiters.delete(info.exchangeId)
+              waiter.fail(failure)
+            } else {
               waiter.setTurn?.(turn)
-              waiter.resolve(reason?.kind === 'aborted' ? null : state.questions[id] !== undefined || state.views[id] !== undefined ? { answer: true, text: groupReply() } : groupReply())
+              const abortedTurn = reason?.kind === 'aborted'
+              // The waiter must still be registered when the held steps post: `postStep`
+              // reads it to deliver them as in-round step lines instead of falling back
+              // to a slow out-of-round post that would race the reply.
+              const split = abortedTurn ? undefined : groupReply()
+              if (!abortedTurn) postHeldSteps(split.steps)
+              roomWaiters.delete(info.exchangeId)
+              waiter.resolve(abortedTurn ? null : state.questions[id] !== undefined || state.views[id] !== undefined ? { answer: true, text: split.reply } : split.reply)
             }
           } else if (!stopped && reason?.kind !== 'aborted') {
+            roomWaiters.delete(info.exchangeId)
+            rt.finishLateRoomExchange?.(info.exchangeId)
             if (failure !== undefined) void rt.lateRoomFailure?.(id, info, failure)
-            else void rt.lateRoomReply?.(id, info, groupReply(), { shown, toolCount: workToolCount, turn })
+            else {
+              const split = groupReply()
+              void Promise.resolve(rt.lateRoomReply?.(id, info, split.reply, { shown, toolCount: workToolCount, turn, duration, steps: split.steps }))
+                .catch(error => rt.warn('ds-bot: a late reply in %s was lost: %s', id, error))
+            }
           } else {
+            roomWaiters.delete(info.exchangeId)
+            rt.finishLateRoomExchange?.(info.exchangeId)
             rt.clearGroupPresented?.(id)
           }
-        } else if (!retry && speaksInGroup(id, info)) {
+        } else if (!retry && !suppressed && speaksInGroup(id, info)) {
           const inRound = failure !== undefined && info === undefined && rt.failRoomTurn?.(id, failure) === true
           if (failure !== undefined) { if (!inRound) void rt.lateRoomFailure?.(id, info ?? {}, failure) }
-          else if (reason?.kind !== 'aborted') void rt.lateRoomReply?.(id, info ?? {}, groupReply(), { shown, toolCount: workToolCount, turn })
-          else rt.clearGroupPresented?.(id)
-        } else if (!retry && info !== undefined && info.coordWorkId === undefined) {
+          else if (reason?.kind !== 'aborted') {
+            const split = groupReply()
+            void Promise.resolve(rt.lateRoomReply?.(id, info ?? {}, split.reply, { shown, toolCount: workToolCount, turn, duration, steps: split.steps }))
+              .catch(error => rt.warn('ds-bot: a late reply in %s was lost: %s', id, error))
+          }
+          else {
+            rt.clearGroupPresented?.(id)
+            if (reason?.reason?.kind !== 'disposed' && info?.role === 'ask_back' && info.coordWorkId !== undefined) {
+              void rt.abortRoomClarification?.(id, info).catch(error => rt.warn('ds-bot: settling aborted group clarification failed: %s', error))
+            }
+          }
+        } else if (!retry && !suppressed && info !== undefined && info.coordWorkId === undefined) {
           finish(info, replyText())
         }
 
@@ -1844,6 +2424,7 @@ export function install(rt) {
             const waiter = roomWaiters.get(request.info.exchangeId)
             roomWaiters.delete(request.info.exchangeId)
             waiter?.resolve(null)
+            rt.finishLateRoomExchange?.(request.info.exchangeId)
             continue
           }
           if (request.info.role !== 'room' && rt.closedWorkOf?.(request.info.exchangeId)?.status === 'cancelled') continue
@@ -1870,13 +2451,16 @@ export function install(rt) {
           }
         }
         for (const request of activeJoined) {
-          if (failure !== undefined || reason?.kind === 'aborted') {
+          if (!suppressed && (failure !== undefined || reason?.kind === 'aborted')) {
             if (request.info.role === 'room') {
               const waiter = roomWaiters.get(request.info.exchangeId)
               if (failure !== undefined) {
                 roomWaiters.delete(request.info.exchangeId)
                 if (waiter !== undefined) waiter.fail(failure)
-                else void rt.lateRoomFailure?.(id, request.info, failure)
+                else {
+                  rt.finishLateRoomExchange?.(request.info.exchangeId)
+                  void rt.lateRoomFailure?.(id, request.info, failure)
+                }
                 continue
               }
               if (waiter !== undefined) {
@@ -1884,7 +2468,10 @@ export function install(rt) {
                 waiter.resolve(null)
                 continue
               }
-              if (reason?.reason?.kind === 'disposed') continue
+              if (reason?.reason?.kind === 'disposed') {
+                rt.finishLateRoomExchange?.(request.info.exchangeId)
+                continue
+              }
             } else {
               answer(request.info, '')
               continue
@@ -1893,8 +2480,12 @@ export function install(rt) {
           if (request.info.role === 'room' && request.info.roomId !== undefined && !roomWaiters.has(request.info.exchangeId)) {
             if (request.info.askedBy !== undefined) {
               const scope = roomScopeOf(request.info)
-              if (liveWaiterScopes.has(scope) || latestWaiterlessScope.get(scope) !== request.info.exchangeId) continue
+              if (liveWaiterScopes.has(scope) || latestWaiterlessScope.get(scope) !== request.info.exchangeId) {
+                rt.finishLateRoomExchange?.(request.info.exchangeId)
+                continue
+              }
             } else if (liveWaiterRooms.has(request.info.roomId) || latestWaiterlessRoom.get(request.info.roomId) !== request.info.exchangeId) {
+              rt.finishLateRoomExchange?.(request.info.exchangeId)
               continue
             }
           }
@@ -1914,7 +2505,10 @@ export function install(rt) {
             ...(request.info.coordWorkId ? { coordWorkId: request.info.coordWorkId } : {}),
             ...(Number.isInteger(request.info.coordThroughSeq) ? { coordThroughSeq: request.info.coordThroughSeq } : {}),
             deferred: true,
-          })).catch(error => rt.warn('ds-bot: deferred request delivery failed: %s', error))
+          })).catch((error) => {
+            if (request.info.role === 'room' && error?.delivered !== true) rt.finishLateRoomExchange?.(request.info.exchangeId)
+            rt.warn('ds-bot: deferred request delivery failed: %s', error)
+          })
         }
 
         if (!echoed && !retry) rt.dropRoomStepEcho?.(id)
@@ -1997,15 +2591,19 @@ export function install(rt) {
     const entry = live.get(sessionId)
     if (entry !== undefined && entry.turn === undefined && entry.carry === undefined && entry.pending === undefined) live.delete(sessionId)
     latestTurns.delete(sessionId)
+    lastRoomStreamTouch.delete(sessionId)
     stoppedSubagentParents.delete(sessionId)
+    stoppedToolJobSessions.delete(sessionId)
+    if ((rt.runningJobs?.(sessionId)?.length ?? 0) === 0) subagentJobParents.delete(sessionId)
     clearRunawayGuard(sessionId)
   }
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id !== undefined && !rt.isBotSession?.(id) && rt.roomOf?.(id) === undefined) forgetSessionTurn(id)
   })
+  rt.onSessionReleased?.(forgetSessionTurn)
 
   const callSeq = (sessionId, callId) => live.get(sessionId)?.calls?.get(callId)?.seq
 
-  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, stopSubagents, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
+  Object.assign(rt, { live, liveOf, latestTurnOf: id => latestTurns.get(id), hasPendingHandback, roomWaiters, roomProgress, roomInbox, activityView, workView, agentWorkView, roomWorkView, turnsView, steeredView, callDetail, callSeq, doingOf, noteLocalAgentEvent, stopRoomTurn, stopChat, stopAgent, releaseBot, forgetSessionTurn, unblockBots, resumeBot, markSteerCut, clearActivity: id => setActivity(id, undefined), hasSubagents, subagentsForWork, descendantSubagentIds, stopSubagents, suppressToolJobs, stopSessionJobs, adoptLiveTurnMaps, isHiddenBotWorkTurn, checkRunawayBeforeStep, carryRunawayGuard, clearRunawayGuard })
 }

@@ -332,3 +332,238 @@ test('a file block without a usable attachment id passes through unhinted', asyn
   assert.equal(on.streamCalls.length, 0)
 })
 
+function idleOffloadBench(t, { withMaintenance = true, initialStatus = 'idle' } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-img-offload-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const listeners = new Map()
+  const warnings = []
+  const appended = []
+  let flushed = 0
+  let switching = false
+  let checking = false
+  let compacting = false
+  const events = [
+    { seq: 0, type: 'user/message', data: { content: [{ type: 'image', attachment: { attachmentId: 'sha256:img-live' } }] } },
+  ]
+  const session = {
+    id: 's1',
+    get seq() { return events.length },
+    surface: {
+      get nodes() { return events.map((_, idx) => idx) },
+    },
+    eventAt: seq => events[seq],
+    deriveEventMessage: (event) => {
+      if (event?.type !== 'user/message') return undefined
+      const offloaded = appended.some(entry => entry.type === 'image/offload' && entry.data.targets.some(target => target.seq === event.seq))
+      return {
+        content: event.data.content.map(block => (block.type === 'image' && offloaded ? { ...block, offloaded: true } : block)),
+      }
+    },
+    append: (type, data) => {
+      const seq = events.length
+      const record = { seq, type, data }
+      events.push(record)
+      appended.push(record)
+    },
+  }
+  let maintenanceCalls = 0
+  let maintenanceBehavior = null
+  const agent = {
+    id: 's1',
+    session,
+    ...(initialStatus === undefined ? {} : { status: initialStatus }),
+    ...(withMaintenance
+      ? {
+          runMaintenance: async (job) => {
+            maintenanceCalls += 1
+            if (maintenanceBehavior) return maintenanceBehavior(job)
+            const prevStatus = agent.status
+            agent.status = 'maintenance'
+            try {
+              return await job(new AbortController().signal)
+            } finally {
+              agent.status = prevStatus
+            }
+          },
+        }
+      : {}),
+  }
+  const ctx = {
+    on: (name, fn) => {
+      const list = listeners.get(name) ?? []
+      list.push(fn)
+      listeners.set(name, list)
+      return () => {}
+    },
+    effect: f => f(),
+    sessions: {
+      messageProjections: [{ type: 'image/offload' }],
+      flush: async () => {
+        if (bench.flushError) throw bench.flushError
+        flushed += 1
+      },
+    },
+  }
+  const rt = {
+    ctx,
+    config: {},
+    home,
+    warn: (...args) => warnings.push(args),
+    readOnly: () => undefined,
+    isBotSession: id => id === 's1',
+    isSwitchingPart: () => switching,
+    isCheckingContext: () => checking,
+    isCompactingPart: () => compacting,
+  }
+  imagesInstall(rt)
+  const emitIdle = async () => {
+    for (const fn of listeners.get('agent/status') ?? []) fn({ agent, status: 'idle' })
+    await new Promise(resolve => setImmediate(resolve))
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  const bench = {
+    events,
+    session,
+    agent,
+    appended,
+    warnings,
+    flushError: null,
+    get flushed() { return flushed },
+    get maintenanceCalls() { return maintenanceCalls },
+    setSwitching: v => { switching = v },
+    setChecking: v => { checking = v },
+    setCompacting: v => { compacting = v },
+    setMaintenanceBehavior: fn => { maintenanceBehavior = fn },
+    emitIdle,
+  }
+  return bench
+}
+
+test('idle image offload skips failed or aborted turns and offloads after a subsequent stop turn', async (t) => {
+  const bench = idleOffloadBench(t)
+
+  // Failed turn (e.g. 429/503): image must stay live for Retry.
+  bench.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'error', failure: { code: 'RATE_LIMIT' } } } })
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  assert.equal(bench.maintenanceCalls, 0)
+
+  // Aborted turn: image must also stay live.
+  bench.events.push({ seq: 2, type: 'turn/end', data: { reason: { kind: 'aborted' } } })
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  assert.equal(bench.maintenanceCalls, 0)
+
+  // Subsequent successful turn completes -> retained sessionsWithImages allows offload inside runMaintenance.
+  bench.events.push({ seq: 3, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 1)
+  assert.equal(bench.appended.length, 1)
+  assert.deepEqual(bench.appended[0].data.targets, [{ seq: 0, imageIndexes: [0] }])
+  assert.equal(bench.flushed, 1)
+  assert.equal(bench.warnings.length, 0)
+})
+
+test('idle image offload skips while switching, compacting, or non-idle, and serializes inside runMaintenance with inner re-check', async (t) => {
+  const bench = idleOffloadBench(t)
+  bench.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+
+  bench.setSwitching(true)
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  bench.setSwitching(false)
+
+  bench.setCompacting(true)
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  bench.setCompacting(false)
+
+  bench.agent.status = 'running'
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  bench.agent.status = 'idle'
+
+  // Even if compaction begins right as runMaintenance acquires the lock, inner re-check defers cleanly.
+  bench.setMaintenanceBehavior(async (job) => {
+    bench.setCompacting(true)
+    try {
+      return await job(new AbortController().signal)
+    } finally {
+      bench.setCompacting(false)
+    }
+  })
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 1)
+  assert.equal(bench.appended.length, 0)
+
+  // Next idle with clear guards succeeds.
+  bench.setMaintenanceBehavior(null)
+  await bench.emitIdle()
+  assert.equal(bench.maintenanceCalls, 2)
+  assert.equal(bench.appended.length, 1)
+  assert.equal(bench.flushed, 1)
+  assert.equal(bench.warnings.length, 0)
+})
+
+test('idle image offload silently re-arms on busy/cancelled runMaintenance and stays compatible with mocks lacking runMaintenance', async (t) => {
+  const bench = idleOffloadBench(t)
+  bench.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+
+  // Busy before entering callback (matches real DSH runMaintenance synchronous throw).
+  bench.setMaintenanceBehavior(() => {
+    throw new Error('agent "s1" already has active work')
+  })
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  assert.equal(bench.warnings.length, 0, 'busy runMaintenance must not spam warnings')
+
+  // Aborted maintenance signal inside callback also stays silent and re-arms.
+  bench.setMaintenanceBehavior(async (job) => {
+    const ctrl = new AbortController()
+    ctrl.abort()
+    return job(ctrl.signal)
+  })
+  await bench.emitIdle()
+  assert.equal(bench.appended.length, 0)
+  assert.equal(bench.warnings.length, 0, 'aborted runMaintenance must not spam warnings')
+
+  // Unexpected flush failure DOES warn and re-arms for a later retry.
+  bench.setMaintenanceBehavior(null)
+  bench.flushError = new Error('disk full')
+  await bench.emitIdle()
+  assert.equal(bench.warnings.length, 1)
+  bench.flushError = null
+
+  // Lightweight mock without runMaintenance or agent.status still works.
+  const light = idleOffloadBench(t, { withMaintenance: false, initialStatus: undefined })
+  await light.emitIdle()
+  assert.equal(light.appended.length, 1)
+  assert.equal(light.flushed, 1)
+  assert.equal(light.warnings.length, 0)
+})
+
+test('idle image offload skips runMaintenance when no live images exist and defers while context check is active', async (t) => {
+  // Text-only session must never acquire runMaintenance on idle.
+  const textOnly = idleOffloadBench(t)
+  textOnly.events.length = 0
+  textOnly.events.push({ seq: 0, type: 'user/message', data: { content: [{ type: 'text', text: 'hello' }] } })
+  textOnly.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  await textOnly.emitIdle()
+  assert.equal(textOnly.maintenanceCalls, 0, 'text-only session must not contend for runMaintenance')
+  assert.equal(textOnly.appended.length, 0)
+
+  // Live image present, but checkContext is currently active (isCheckingContext=true): defer without acquiring lock.
+  const busy = idleOffloadBench(t)
+  busy.events.push({ seq: 1, type: 'turn/end', data: { reason: { kind: 'stop' } } })
+  busy.setChecking(true)
+  await busy.emitIdle()
+  assert.equal(busy.maintenanceCalls, 0, 'must not acquire runMaintenance while checkContext is running')
+  assert.equal(busy.appended.length, 0)
+
+  // Once checkContext finishes, next idle offloads cleanly.
+  busy.setChecking(false)
+  await busy.emitIdle()
+  assert.equal(busy.maintenanceCalls, 1)
+  assert.equal(busy.appended.length, 1)
+})
+

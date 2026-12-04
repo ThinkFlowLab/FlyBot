@@ -1,5 +1,6 @@
 import { fileChunks } from '../src/shared/file-chunks.js'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -600,9 +601,9 @@ test('stage-file validates inputs, uploads via fileUploads after handoffForegrou
   const failed = await call('send', { sessionId: chief, text: '', files: [fileId] })
   assert.equal(failed.ok, false)
 
-  // Simulate foreground rollover: uploadStream MUST receive the new segment sessionId.
-  rt.mustIsolateHiddenWork = () => true
-  rt.handoffForeground = async () => 's-rolled-over'
+  // Simulate normal foreground part rollover: uploadStream MUST receive the current segment sessionId.
+  rt.botOf(chief).sessionId = 's-rolled-over'
+  rt.chatOwners.set('s-rolled-over', chief)
   const before = sent.length
   const sentOk = await call('send', { sessionId: chief, text: 'check this', files: [fileId] })
   assert.equal(sentOk.ok, true)
@@ -813,6 +814,23 @@ test('cold chatTail recovers latestTurn across a 60-event page split after resta
   assert.equal(row.lastBotAt, undefined)
   assert.equal(row.latestTurn, 2)
   await stop()
+})
+
+test('cold chatTail skips hidden replies whose turn starts on an older page', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const created = (await call('create-bot', { name: 'PreviewBot' })).value
+  const sessionId = rt.chatOf(created.id)
+  rt.state.exchangeTurns[sessionId] = [2]
+  history[sessionId] = [
+    { type: 'turn/start', seq: 1, data: { turn: 1 } },
+    user(2, 'Visible message'),
+    { type: 'turn/start', seq: 3, data: { turn: 2 } },
+    ...Array.from({ length: 65 }, (_, index) => ({ type: 'step/start', seq: index + 4 })),
+    { type: 'assistant/message', seq: 69, time: 69, data: { message: { content: [{ type: 'text', text: 'Hidden reply' }] } } },
+  ]
+  await call('state', {})
+  assert.equal((await waitFor(() => rt.chatTail(sessionId))).preview, 'Visible message')
 })
 
 test('cold chatTail reads latestTurn from sessionController.projections when available', async () => {
@@ -1073,6 +1091,55 @@ test('markdown-image serves workspace images and blocks traversal, unowned sessi
 
   const unowned = await call('markdown-image', { sessionId: 's-other', path: './charts/plot.png' })
   assert.deepEqual([unowned.ok, unowned.error.code], [false, 'bot/not-found'])
+
+  for (const path of [
+    'file://%5C%5Cevil/share/a.png?bad=%ZZ',
+    '//evil/share/a.png?bad=%ZZ',
+    String.raw`\\%5Cevil\share\a.png#bad=%ZZ`,
+  ]) {
+    const unc = await call('markdown-image', { sessionId, path })
+    assert.deepEqual([unc.ok, unc.error.code], [false, 'bot/invalid'])
+  }
+})
+
+test('markdown-image rejects an intermediate symlink inside an authorized workspace', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const workDir = mkdtempSync(join(tmpdir(), 'ds-bot-md-midlink-'))
+  t.after(() => rmSync(workDir, { recursive: true, force: true }))
+  const realDir = join(workDir, 'real')
+  mkdirSync(realDir, { recursive: true })
+  writeFileSync(join(realDir, 'plot.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  symlinkSync(realDir, join(workDir, 'link'), 'dir')
+  rt.state.bots[chief].workDir = workDir
+  const sessionId = (await call('state', {})).value.bots.find(bot => bot.id === chief).sessionId
+  const result = await call('markdown-image', { sessionId, path: './link/plot.png' })
+  assert.deepEqual([result.ok, result.error?.code], [false, 'bot/forbidden'])
+})
+
+test('markdown-image rejects a real FIFO immediately without blocking', async (t) => {
+  if (process.platform === 'win32') {
+    t.skip('POSIX mkfifo unavailable')
+    return
+  }
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const workDir = mkdtempSync(join(tmpdir(), 'ds-bot-md-fifo-'))
+  t.after(() => rmSync(workDir, { recursive: true, force: true }))
+  try {
+    execFileSync('mkfifo', [join(workDir, 'plot.png')])
+  } catch (error) {
+    t.skip(`mkfifo unavailable: ${error.message}`)
+    return
+  }
+  rt.state.bots[chief].workDir = workDir
+  const sessionId = (await call('state', {})).value.bots.find(bot => bot.id === chief).sessionId
+  const started = Date.now()
+  const result = await call('markdown-image', { sessionId, path: './plot.png' })
+  assert.deepEqual([result.ok, result.error?.code], [false, 'bot/not-found'])
+  assert.ok(Date.now() - started < 1000, 'FIFO open blocked the host')
 })
 
 test('markdown-image resolves archived part workspaces, returns rev, allows group author links, and works read-only', async (t) => {
@@ -1211,6 +1278,62 @@ test('markdown-image still opens workspace images from a nonmember Main Bot in a
     const image = await call('markdown-image', { sessionId, botId: chief, path })
     assert.equal(image.value?.bytes, Buffer.from('main workspace').toString('base64'))
   }
+})
+
+test('markdown-image blocks images nested in a private Bot folder inside a shared workspace', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  const shared = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-shared-')))
+  t.after(() => rmSync(shared, { recursive: true, force: true }))
+  const nestedPrivate = join(shared, 'writer-notes')
+  mkdirSync(join(nestedPrivate, 'charts'), { recursive: true })
+  const nestedImage = join(nestedPrivate, 'charts', 'plot.png')
+  writeFileSync(nestedImage, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  writeFileSync(join(shared, 'open.png'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 7]))
+  // The writer is a private Bot whose work folder sits *inside* the group's
+  // shared workspace: containment in the workspace must not make its images
+  // readable for the group.
+  rt.state.bots[writer.id].private = true
+  rt.state.bots[writer.id].workDir = nestedPrivate
+  rt.state.rooms[room.id].workDir = shared
+  const groupId = rt.sessionOfRoom(rt.state.rooms[room.id])
+
+  const relative = await call('markdown-image', { sessionId: groupId, botId: writer.id, path: './writer-notes/charts/plot.png' })
+  assert.deepEqual([relative.ok, relative.error?.code], [false, 'bot/forbidden'])
+  const absolute = await call('markdown-image', { sessionId: groupId, botId: writer.id, path: nestedImage })
+  assert.deepEqual([absolute.ok, absolute.error?.code], [false, 'bot/forbidden'])
+
+  // Ordinary images in the same shared workspace are still served to the group.
+  const open = await call('markdown-image', { sessionId: groupId, botId: chief, path: './open.png' })
+  assert.equal(open.ok, true)
+
+  // The private Bot's own chat reads its own folder, including a nested copy.
+  const writerChat = rt.chatOf(writer.id)
+  const own = await call('markdown-image', { sessionId: writerChat, path: './charts/plot.png' })
+  assert.equal(own.ok, true)
+  assert.equal(Buffer.from(own.value.bytes, 'base64').toString('latin1'), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('latin1'))
+})
+
+test('markdown-image blocks images under sensitive runtime folders even when granted as extra folders', async (t) => {
+  const { call, rt, stop } = start()
+  t.after(stop)
+  const { chief } = await team(call)
+  const root = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-sensitive-')))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const sensitive = join(root, '.ds-bot')
+  mkdirSync(sensitive, { recursive: true })
+  writeFileSync(join(sensitive, 'plot.png'), 'runtime image')
+  const homeKey = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
+  const previousHome = process.env[homeKey]
+  process.env[homeKey] = root
+  t.after(() => {
+    if (previousHome === undefined) delete process.env[homeKey]
+    else process.env[homeKey] = previousHome
+  })
+  rt.state.bots[chief].extraDirs = [sensitive]
+  const image = await call('markdown-image', { sessionId: rt.chatOf(chief), path: join(sensitive, 'plot.png') })
+  assert.deepEqual([image.ok, image.error?.code], [false, 'bot/forbidden'])
 })
 
 test('markdown-image keeps configured extra-folder roots anchored after symlink replacement (#2405)', async (t) => {
@@ -1399,6 +1522,32 @@ test('markdown-image expands home links but limits default artifacts to the Anti
   for (const path of ['~/extra/plot.png', '~\\extra/plot.png']) {
     assert.equal((await call('markdown-image', { sessionId: rt.chatOf(writer.id), path })).value?.bytes, bytes.toString('base64'))
   }
+  // Local desktop calls allow Antigravity artifacts for the Antigravity author (while remote phone stays forbidden in phone.test.js).
+  assert.equal((await call('markdown-image', { sessionId: chatId, path: `~/${cli}` })).value?.bytes, bytes.toString('base64'))
+  assert.equal((await call('markdown-image', { sessionId: rt.chatOf(writer.id), path: join(home, cli) })).error?.code, 'bot/forbidden')
+})
+
+test('markdown-image matches percent-encoded group image paths against attributed replies', async (t) => {
+  const { call, history, rt, stop } = start()
+  t.after(stop)
+  const { writer, room } = await team(call)
+  const extra = await rt.real(mkdtempSync(join(tmpdir(), 'ds-bot-md-space-')))
+  t.after(() => rmSync(extra, { recursive: true, force: true }))
+  const spacedDir = join(extra, 'DS Bot')
+  mkdirSync(spacedDir, { recursive: true })
+  const bytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+  const plot = join(spacedDir, 'plot 1.png')
+  writeFileSync(plot, bytes)
+  rt.state.bots[writer.id].extraDirs = [extra]
+  const sessionId = rt.sessionOfRoom(rt.state.rooms[room.id])
+  history[sessionId] = [
+    relayCall(1, 'round'),
+    relayResult(2, 'round', [{ botId: writer.id, text: `![Chart](<${plot}>)` }]),
+  ]
+  const encoded = plot.replace(/ /g, '%20')
+  const res = await call('markdown-image', { sessionId, path: encoded, botId: writer.id })
+  assert.equal(res.ok, true)
+  assert.equal(res.value?.bytes, bytes.toString('base64'))
 })
 
 test('files larger than the secure message limit download through bounded chunks without a total-size cap', async t => {
@@ -1696,6 +1845,38 @@ test('image and file-download pass throughSeq, skip empty seq=0 parts, and roomI
   const chat = (await call('room-chat', { roomId: room.id })).value
   assert.equal(chat.items[0].sessionId, room.id)
   assert.deepEqual(chat.items[0].fileRefs, [roomFileRef])
+})
+
+test('room-chat preserves the original attachment’s mention offsets on full pages and deltas', async (t) => {
+  const { call, emit, history, stop } = start()
+  t.after(stop)
+  const { chief, writer, room } = await team(call)
+  history[room.id] = [user(1, 'Start here')]
+  const first = (await call('room-chat', { roomId: room.id })).value
+  const file = { attachmentId: 'long-post', name: 'Post.txt' }
+  const post = {
+    seq: 2, time: 100, type: 'user/message', data: {
+      source: {
+        kind: 'bot', role: 'post', senderSessionId: chief, senderName: 'Chief', length: 5000,
+        postMentionRefs: [],
+        wholePostMentionRefs: [{ start: 2048, end: 2055, botId: writer.id }],
+      },
+      content: [
+        { type: 'text', text: '[Group post from Chief]\n[A long message: 5000 characters.]\nOpening…' },
+        { type: 'file', attachment: file },
+      ],
+    },
+  }
+  await emit(room.id, post)
+  history[room.id].push(post)
+  const delta = (await call('room-chat', { roomId: room.id, after: first.tip })).value
+  const snapshot = (await call('room-chat', { roomId: room.id })).value
+  assert.equal(delta.incremental, true)
+  for (const page of [snapshot, delta]) {
+    const item = page.items.find(({ id }) => id === '2')
+    assert.deepEqual(item?.mentionRefs, [])
+    assert.deepEqual(item?.whole, { length: 5000, file, mentionRefs: post.data.source.wholePostMentionRefs })
+  }
 })
 
 test('room-chat emits FileRef-compliant files with name and locator for group presented files and downloads bytes', async (t) => {

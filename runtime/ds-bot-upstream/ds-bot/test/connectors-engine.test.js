@@ -9,6 +9,7 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 const execFileP = promisify(execFile)
@@ -365,6 +366,644 @@ test('refresh is single-flight, rotates the refresh token, and invalid_grant mea
   assert.equal(rt.state.connectorRequests.m1.at(-1).name, 'Notion', 'the card names the service, not its id')
 })
 
+test('disconnecting during an OAuth refresh blocks the stale credential write-back', async (t) => {
+  const home = teamHome({ connectors: { notion: { oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' }, client: { via: 'dcr', clientId: 'dcr-1' } } } })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+
+  let tokenRequested
+  let answerToken
+  const requested = new Promise(resolve => { tokenRequested = resolve })
+  const answer = new Promise(resolve => { answerToken = resolve })
+  const real = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    url = String(url?.url ?? url)
+    if (url.includes('oauth-authorization-server')) return json(AS)
+    if (url === 'https://as.test/token') {
+      tokenRequested()
+      return answer
+    }
+    throw new Error(`unfaked ${url}`)
+  }
+  t.after(() => { globalThis.fetch = real })
+
+  const refreshing = rt.connectorsInternals.refreshConnector('notion')
+  await requested
+  await rt.connectorEndpoint('connector-disconnect', { id: 'notion' })
+  answerToken(json({ access_token: 'AT-STALE', refresh_token: 'RT-STALE', token_type: 'Bearer' }))
+  assert.equal(await refreshing, false, 'the refresh is stale once the connection epoch changed')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), undefined, 'the stale access token is never resurrected')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined, 'disconnect kept the rotated refresh token out too')
+  assert.equal(rt.state.connectors.notion, undefined)
+})
+
+test('a refresh starting in the disconnect gap (new epoch, old credentials) can never write back rotated tokens', async (t) => {
+  // The disconnect's eager epoch advance lands before the credential deletion
+  // runs its asynchronous work. A refresh starting inside that gap reads the
+  // post-bump epoch together with the not-yet-deleted refresh token — without a
+  // terminal epoch advance after the deletion, its write-back would pass the
+  // staleness check and resurrect the dropped credentials.
+  const home = teamHome({ connectors: { notion: { oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' }, client: { via: 'dcr', clientId: 'dcr-1' } } } })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_TOKEN', value: 'AT-1', scope: [] })
+
+  // Isolate the race this test is about. While notion sits in `mounts`, the
+  // secret deletion itself fires secretsChanged → sync → unmount, whose eager
+  // epoch advance would invalidate the gap-read refresh for an unrelated reason
+  // and mask the hole. A connector whose mount bookkeeping is already gone has
+  // no such rescue: only the disconnect's own epoch handling can stop the
+  // write-back. Wait for the start-up mount attempt to settle first, or the
+  // deletion below races it.
+  const settleStart = Date.now()
+  while (!rt.connectorsInternals.mounts.has('notion') && Date.now() - settleStart < 5000) await new Promise(resolve => setTimeout(resolve, 10))
+  rt.connectorsInternals.mounts.delete('notion')
+
+  // Gate the first secret deletion: the disconnect is then provably inside its
+  // credential mutation (eager epoch already advanced, nothing deleted yet).
+  const realEndpoint = rt.secretEndpoint
+  let deletionReached
+  let openGate
+  const atDeletion = new Promise(resolve => { deletionReached = resolve })
+  const gate = new Promise(resolve => { openGate = resolve })
+  rt.secretEndpoint = async (action, body) => {
+    if (action === 'secret-delete' && body?.name === 'CONNECTOR_NOTION_TOKEN') {
+      deletionReached()
+      await gate
+    }
+    return realEndpoint(action, body)
+  }
+  t.after(() => { rt.secretEndpoint = realEndpoint })
+
+  let tokenRequested
+  let answerToken
+  const requested = new Promise(resolve => { tokenRequested = resolve })
+  const answer = new Promise(resolve => { answerToken = resolve })
+  const real = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    url = String(url?.url ?? url)
+    if (url.includes('oauth-authorization-server')) return json(AS)
+    if (url === 'https://as.test/token') {
+      tokenRequested()
+      return answer
+    }
+    throw new Error(`unfaked ${url}`)
+  }
+  t.after(() => { globalThis.fetch = real })
+
+  const disconnecting = rt.connectorEndpoint('connector-disconnect', { id: 'notion' })
+  await atDeletion
+  assert.notEqual(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined, 'the deletion is gated: the refresh token still reads as present')
+  // The refresh starts now — after the eager epoch advance, before the
+  // credentials are gone — so it pairs the new epoch with the old credentials.
+  const refreshing = rt.connectorsInternals.refreshConnector('notion')
+  await requested
+  assert.notEqual(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined, 'the refresh read its token before the deletion proceeded')
+  // The token answer arrives while the deletion finishes: the refresh passes
+  // its in-flight epoch check (the epoch it captured IS the current one — the
+  // gap is exactly that nothing advanced it since), and its write-back queues
+  // behind the deletion mutation. Only a terminal epoch advance inside the
+  // deletion itself can still stop that write-back.
+  openGate()
+  answerToken(json({ access_token: 'AT-STALE', refresh_token: 'RT-STALE', token_type: 'Bearer' }))
+  await disconnecting
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined, 'the disconnect deleted the credentials')
+
+  assert.equal(await refreshing, false, 'the gap-read refresh is stale: its epoch predates the post-deletion epoch')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), undefined, 'the rotated access token is never resurrected')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined, 'the rotated refresh token is never resurrected')
+  assert.equal(rt.state.connectors.notion, undefined)
+})
+
+test('a state persistence failure after writing new tokens still advances the terminal epoch: the queued stale refresh is rejected', async (t) => {
+  // The token paste writes the new credential first and persists the connector
+  // row second. When the persistence throws, the mutation aborts — but the
+  // terminal epoch advance is exactly what invalidates a refresh that started
+  // in the gap (post-eager-bump epoch paired with the pre-mutation credentials)
+  // and queued its write-back behind the mutation. Skipping the advance lets
+  // that write-back pass the staleness check and overwrite the fresh token.
+  const home = teamHome({ connectors: { notion: { oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' }, client: { via: 'dcr', clientId: 'dcr-1' } } } })
+  const ctx = fakeContext()
+  // A working plugin loader keeps the post-paste re-mount on the success path:
+  // a failed mount would bump the epoch in its own cleanup and hide the race.
+  const plugin = { name: 'mcp', apply() {} }
+  ctx.get = name => name === 'loader' ? { import: async () => ({ default: plugin }), unwrapExports: e => e.default } : undefined
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+
+  // Gate the paste mutation's credential write: the paste is then provably
+  // inside its mutation (eager epoch already advanced, new token not yet
+  // written) while the refresh starts.
+  const realEndpoint = rt.secretEndpoint
+  let writeReached
+  let openWrite
+  const atWrite = new Promise(resolve => { writeReached = resolve })
+  const writeGate = new Promise(resolve => { openWrite = resolve })
+  rt.secretEndpoint = async (action, body) => {
+    if (action === 'secret-set' && body?.name === 'CONNECTOR_NOTION_TOKEN') {
+      writeReached()
+      await writeGate
+    }
+    return realEndpoint(action, body)
+  }
+  t.after(() => { rt.secretEndpoint = realEndpoint })
+
+  // The state save fails the first time — the paste's own persistence.
+  const realSave = rt.save
+  let failSave = true
+  rt.save = async (...args) => {
+    if (failSave) throw new Error('disk full')
+    return realSave(...args)
+  }
+  t.after(() => { rt.save = realSave })
+
+  let tokenRequested
+  let answerToken
+  const requested = new Promise(resolve => { tokenRequested = resolve })
+  const answer = new Promise(resolve => { answerToken = resolve })
+  const real = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    url = String(url?.url ?? url)
+    if (url.includes('oauth-authorization-server')) return json(AS)
+    if (url === 'https://as.test/token') {
+      tokenRequested()
+      return answer
+    }
+    return notFound()
+  }
+  t.after(() => { globalThis.fetch = real })
+
+  const pasting = rt.connectorEndpoint('connector-connect', { id: 'notion', token: 'AT-2' })
+  pasting.catch(() => {})
+  await atWrite
+  // The refresh starts now — after the paste's eager epoch advance, before the
+  // new token is written — so it pairs the post-bump epoch with the old
+  // credentials, the gap the terminal advance exists for.
+  const refreshing = rt.connectorsInternals.refreshConnector('notion')
+  await requested
+  answerToken(json({ access_token: 'AT-STALE', refresh_token: 'RT-STALE', token_type: 'Bearer' }))
+  // Let the refresh pass its in-flight epoch check (its captured epoch IS the
+  // current one — the paste's terminal advance has not landed yet) and queue
+  // its write-back behind the paste's mutation.
+  await new Promise(resolve => setImmediate(resolve))
+  openWrite()
+  await assert.rejects(pasting, /disk full/, 'the paste fails in its state persistence, after the new token was written')
+  failSave = false
+
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-2', 'the written token is never rolled back')
+  assert.equal(await refreshing, false, 'the gap-read refresh is stale: the terminal epoch advance landed even though the persistence threw')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-2', 'the stale rotation never overwrites the token the user just pasted')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-1', 'the old refresh token is never overwritten either')
+})
+
+test('forced remount, retry_connector, and mount failure during a rotating OAuth refresh keep the new tokens', async (t) => {
+  const home = teamHome({
+    connectors: {
+      notion: {
+        oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' },
+        client: { via: 'dcr', clientId: 'dcr-1' },
+      },
+    },
+  })
+  const ctx = fakeContext()
+  const plugin = { name: 'mcp', apply() {} }
+  ctx.get = name => name === 'loader' ? { import: async () => ({ default: plugin }), unwrapExports: e => e.default } : undefined
+  let failNextNotionMount = false
+  const mounted = []
+  ctx.plugin = (_given, config) => {
+    const m = { config, disposed: false }
+    mounted.push(m)
+    const shouldFail = config.serverName === 'notion' && failNextNotionMount
+    if (shouldFail) failNextNotionMount = false
+    return {
+      await: async () => { if (shouldFail) throw new Error('transient mcp startup failure') },
+      dispose: () => { m.disposed = true },
+    }
+  }
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_TOKEN', value: 'AT-1', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+  const settleStart = Date.now()
+  while (!rt.connectorsInternals.mounts.has('notion') && Date.now() - settleStart < 5000) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.ok(rt.connectorsInternals.mounts.has('notion'))
+
+  let tokenRequested
+  let answerToken
+  const real = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    url = String(url?.url ?? url)
+    if (url.includes('oauth-authorization-server')) return json(AS)
+    if (url === 'https://as.test/token') {
+      tokenRequested()
+      return answerToken.promise
+    }
+    return notFound()
+  }
+  t.after(() => { globalThis.fetch = real })
+
+  const runRefreshWhile = async (action, nextAccess, nextRefresh) => {
+    const requested = Promise.withResolvers()
+    tokenRequested = () => requested.resolve()
+    answerToken = Promise.withResolvers()
+    const refreshing = rt.connectorsInternals.refreshConnector('notion')
+    await requested.promise
+    await action()
+    answerToken.resolve(json({ access_token: nextAccess, refresh_token: nextRefresh, token_type: 'Bearer' }))
+    assert.equal(await refreshing, true)
+    assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), nextAccess)
+    assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), nextRefresh)
+  }
+
+  // 1. Adding another connector triggers global sync(true) remounting notion.
+  await runRefreshWhile(
+    () => rt.connectorEndpoint('connector-add', { name: 'Other', url: 'https://other.test' }),
+    'AT-2', 'RT-2',
+  )
+  // 2. Bot retry_connector calls restartMount('notion').
+  const retry = rt.teamTools.find(d => d.name === 'retry_connector')
+  await runRefreshWhile(async () => {
+    assert.equal(await retry.execute({ id: 'notion' }, { agent: { id: 'm1' } }), 'Notion reconnected.')
+  }, 'AT-3', 'RT-3')
+  // 3. A failed mountOne cleanup during connector-retry still keeps the rotated tokens
+  //    AND keeps the retryable mount error instead of turning into a zombie ready row.
+  const listConnectors = rt.teamTools.find(d => d.name === 'list_connectors')
+  await runRefreshWhile(async () => {
+    failNextNotionMount = true
+    await rt.connectorEndpoint('connector-retry', { id: 'notion' })
+  }, 'AT-4', 'RT-4')
+  assert.equal(rt.connectorsInternals.mounts.get('notion')?.fiber, undefined, 'failed remount stores a fiberless placeholder')
+  assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'error')
+  assert.match(rt.connectorsInternals.statuses.get('notion')?.error ?? '', /transient mcp startup failure/)
+  const failedRow = rt.connectorsView().connectors.find(c => c.id === 'notion')
+  assert.equal(failedRow.state, 'error', 'Settings keeps showing the retryable error state')
+  assert.match(failedRow.error ?? '', /transient mcp startup failure/)
+  const listedFailed = String(await listConnectors.execute({}, { agent: { id: 'm1' } }))
+  assert.match(listedFailed, /Notion \(notion\)[^\n]*— error/, 'Bots do not misread a fiberless failed mount as connected')
+  // Clicking Try again (connector-retry) recovers using the rotated token.
+  const recovered = await rt.connectorEndpoint('connector-retry', { id: 'notion' })
+  assert.equal(recovered.connectors.find(c => c.id === 'notion').state, 'ready')
+  assert.notEqual(rt.connectorsInternals.mounts.get('notion')?.fiber, undefined)
+  assert.equal(rt.connectorsInternals.upstreamOf('notion')?.headers.Authorization, 'Bearer AT-4')
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Notion \(notion\)[^\n]*— connected/)
+})
+
+test('concurrent OAuth refresh never clears mount-owned error or connecting state and preserves retry recovery', async (t) => {
+  let upstreamHits = 0
+  const upstream = createServer((req, res) => {
+    upstreamHits += 1
+    if (req.headers.authorization === 'Bearer AT-1') {
+      res.writeHead(401, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'expired' }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { auth: req.headers.authorization } }))
+  })
+  const port = await listen(upstream)
+  t.after(() => upstream.close())
+
+  const home = teamHome({
+    connectors: {
+      srv: {
+        custom: { name: 'Srv', url: `http://127.0.0.1:${port}/mcp`, headers: {}, oauth: true },
+        oauth: { authorizationServerUrl: 'https://as.test', resource: `http://127.0.0.1:${port}/mcp`, scope: 's' },
+        client: { via: 'dcr', clientId: 'dcr-1' },
+      },
+    },
+  })
+  const ctx = fakeContext()
+  const plugin = { name: 'mcp', apply() {} }
+  ctx.get = name => name === 'loader' ? { import: async () => ({ default: plugin }), unwrapExports: e => e.default } : undefined
+
+  let mountMode = 'ok'
+  let mountStarted
+  let mountGate
+  const mounted = []
+  ctx.plugin = (_given, config) => {
+    const m = { config, disposed: false }
+    mounted.push(m)
+    const mode = config.serverName === 'srv' ? mountMode : 'ok'
+    if (config.serverName === 'srv' && mode !== 'ok') mountMode = 'ok'
+    return {
+      await: async () => {
+        if (mode === 'fail') throw new Error('mcp client startup refused')
+        if (mode === 'gate') {
+          mountStarted.resolve()
+          await mountGate.promise
+        }
+      },
+      dispose: () => { m.disposed = true },
+    }
+  }
+
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { mountGate?.resolve(); await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_SRV_TOKEN', value: 'AT-1', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_SRV_REFRESH', value: 'RT-1', scope: [] })
+  const settleStart = Date.now()
+  while ((rt.connectorsInternals.gateways.gw === null || !rt.connectorsInternals.mounts.has('srv')) && Date.now() - settleStart < 5000) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const gw = rt.connectorsInternals.gateways.gw
+  assert.ok(gw)
+
+  let tokenRequested
+  let answerToken
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const s = String(url?.url ?? url)
+    if (s.includes('oauth-authorization-server')) return json(AS)
+    if (s === 'https://as.test/token') {
+      tokenRequested.resolve()
+      return answerToken.promise
+    }
+    return realFetch(url, init)
+  }
+  t.after(() => { globalThis.fetch = realFetch })
+
+  const listConnectors = rt.teamTools.find(d => d.name === 'list_connectors')
+  const retryConnector = rt.teamTools.find(d => d.name === 'retry_connector')
+  const srvRow = () => rt.connectorsView().connectors.find(c => c.id === 'srv')
+
+  // 1. Gateway 401 starts OAuth refresh; concurrent restartMount fails mountOne;
+  //    refresh then succeeds and saves rotated tokens without erasing the mount error.
+  tokenRequested = Promise.withResolvers()
+  answerToken = Promise.withResolvers()
+  const gwCall = realFetch(gw.urlFor('srv'), {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${gw.nonce}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'ping', arguments: {} } }),
+  })
+  await tokenRequested.promise
+
+  mountMode = 'fail'
+  const failedBotRetry = await retryConnector.execute({ id: 'srv' }, { agent: { id: 'm1' } })
+  assert.match(failedBotRetry, /Srv did not reconnect\..*mcp client startup refused/)
+  assert.equal(rt.connectorsInternals.mounts.get('srv')?.fiber, undefined)
+
+  answerToken.resolve(json({ access_token: 'AT-2', refresh_token: 'RT-2', expires_in: 3600, token_type: 'Bearer' }))
+  const gwResponse = await gwCall
+  assert.equal(gwResponse.status, 200)
+  assert.equal((await gwResponse.json()).result.auth, 'Bearer AT-2')
+  assert.ok(upstreamHits >= 2)
+  assert.equal(rt.secretValue('CONNECTOR_SRV_TOKEN'), 'AT-2')
+  assert.equal(rt.secretValue('CONNECTOR_SRV_REFRESH'), 'RT-2')
+
+  assert.equal(rt.connectorsInternals.statuses.get('srv')?.state, 'error')
+  assert.equal(srvRow().state, 'error', 'refresh success must not hide Try again on a failed mount')
+  assert.match(srvRow().error ?? '', /mcp client startup refused/)
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Srv \(srv\)[^\n]*— error/)
+
+  // 2. A transient refresh error followed by a successful refresh while still on the
+  //    fiberless placeholder falls back to the mount error rather than reporting ready.
+  tokenRequested = Promise.withResolvers()
+  answerToken = Promise.withResolvers()
+  const failingRefresh = rt.connectorsInternals.refreshConnector('srv')
+  await tokenRequested.promise
+  answerToken.resolve(new Response('upstream error', { status: 503 }))
+  assert.equal(await failingRefresh, false)
+  assert.equal(srvRow().state, 'error')
+
+  tokenRequested = Promise.withResolvers()
+  answerToken = Promise.withResolvers()
+  const nextRefresh = rt.connectorsInternals.refreshConnector('srv')
+  await tokenRequested.promise
+  answerToken.resolve(json({ access_token: 'AT-3', refresh_token: 'RT-3', expires_in: 3600, token_type: 'Bearer' }))
+  assert.equal(await nextRefresh, true)
+  assert.equal(rt.connectorsInternals.statuses.get('srv')?.state, 'error')
+  assert.match(rt.connectorsInternals.statuses.get('srv')?.error ?? '', /mcp client startup refused/)
+  assert.equal(srvRow().state, 'error')
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Srv \(srv\)[^\n]*— error/)
+
+  // Even if statuses is cleared externally, a fiberless placeholder never reports ready/connected.
+  rt.connectorsInternals.statuses.delete('srv')
+  assert.equal(srvRow().state, 'error')
+  assert.match(srvRow().error ?? '', /mcp client startup refused/)
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Srv \(srv\)[^\n]*— error/)
+
+  // 3. Recovery via retry_connector while another refresh completes mid-connecting:
+  //    refresh must not clear connecting status or break queueBotRetry coalescing.
+  const srvMountsBefore = mounted.filter(m => m.config.serverName === 'srv').length
+  mountStarted = Promise.withResolvers()
+  mountGate = Promise.withResolvers()
+  mountMode = 'gate'
+  const firstRecovery = retryConnector.execute({ id: 'srv' }, { agent: { id: 'm1' } })
+  await mountStarted.promise
+  assert.equal(rt.connectorsInternals.statuses.get('srv')?.state, 'connecting')
+
+  tokenRequested = Promise.withResolvers()
+  answerToken = Promise.withResolvers()
+  const midMountRefresh = rt.connectorsInternals.refreshConnector('srv')
+  await tokenRequested.promise
+  answerToken.resolve(json({ access_token: 'AT-4', refresh_token: 'RT-4', expires_in: 3600, token_type: 'Bearer' }))
+  assert.equal(await midMountRefresh, true)
+  assert.equal(rt.connectorsInternals.statuses.get('srv')?.state, 'connecting', 'refresh success must not clear in-flight connecting state')
+  assert.equal(srvRow().state, 'connecting')
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Srv \(srv\)[^\n]*— connecting/)
+
+  // A concurrent Bot retry joins the in-flight connecting mount instead of starting a second mount.
+  const secondRecovery = retryConnector.execute({ id: 'srv' }, { agent: { id: 'm1' } })
+  await new Promise(resolve => setImmediate(resolve))
+  mountGate.resolve()
+  assert.deepEqual(await Promise.all([firstRecovery, secondRecovery]), ['Srv reconnected.', 'Srv reconnected.'])
+  assert.equal(mounted.filter(m => m.config.serverName === 'srv').length, srvMountsBefore + 1)
+  assert.equal(srvRow().state, 'ready')
+  assert.equal(rt.connectorsInternals.upstreamOf('srv')?.headers.Authorization, 'Bearer AT-4')
+  assert.match(String(await listConnectors.execute({}, { agent: { id: 'm1' } })), /Srv \(srv\)[^\n]*— connected/)
+})
+
+test('refresh persistence failures through a gateway 401 record the error and return sign-in guidance instead of 502', async (t) => {
+  const upstream = createServer((_req, res) => {
+    res.writeHead(401, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: 'unauthorized' }))
+  })
+  const port = await listen(upstream)
+  t.after(() => upstream.close())
+
+  const home = teamHome({
+    connectors: {
+      srv: {
+        custom: { name: 'Srv', url: `http://127.0.0.1:${port}/mcp`, headers: {}, oauth: true },
+        oauth: { authorizationServerUrl: 'https://as.test', resource: `http://127.0.0.1:${port}/mcp`, scope: 's' },
+        client: { via: 'dcr', clientId: 'dcr-1' },
+      },
+    },
+  })
+  const ctx = fakeContext()
+  const plugin = { name: 'mcp', apply() {} }
+  ctx.get = name => name === 'loader' ? { import: async () => ({ default: plugin }), unwrapExports: e => e.default } : undefined
+  mounts(ctx)
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_SRV_TOKEN', value: 'AT-1', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_SRV_REFRESH', value: 'RT-1', scope: [] })
+  const settleStart = Date.now()
+  while ((rt.connectorsInternals.gateways.gw === null || !rt.connectorsInternals.mounts.has('srv')) && Date.now() - settleStart < 5000) {
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+  const gw = rt.connectorsInternals.gateways.gw
+  assert.ok(gw)
+
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url, init) => {
+    const s = String(url?.url ?? url)
+    if (s.includes('oauth-authorization-server')) return json(AS)
+    if (s === 'https://as.test/token') return json({ access_token: 'AT-2', refresh_token: 'RT-2', expires_in: 3600, token_type: 'Bearer' })
+    return realFetch(url, init)
+  }
+  t.after(() => { globalThis.fetch = realFetch })
+
+  const callGateway = async (id) => {
+    const response = await realFetch(gw.urlFor('srv'), {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gw.nonce}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'ping', arguments: {} } }),
+    })
+    return { status: response.status, body: await response.json() }
+  }
+
+  // 1. Secret write failure inside mutateConnector is caught by refreshConnector.
+  const realSecretEndpoint = rt.secretEndpoint
+  let failWrite = true
+  rt.secretEndpoint = async (action, body) => {
+    if (failWrite && action === 'secret-set' && body?.name === 'CONNECTOR_SRV_TOKEN') throw new Error('secrets disk full')
+    return realSecretEndpoint(action, body)
+  }
+  t.after(() => { rt.secretEndpoint = realSecretEndpoint })
+
+  const first = await callGateway(1)
+  assert.equal(first.status, 200, 'gateway returns JSON-RPC sign-in guidance, not HTTP 502')
+  assert.equal(first.body.error.code, -32001)
+  assert.match(first.body.error.message, /needs sign-in again/)
+  assert.equal(rt.connectorsInternals.statuses.get('srv')?.state, 'error')
+  assert.match(rt.connectorsInternals.statuses.get('srv')?.error, /secrets disk full/)
+
+  // 2. State save failure after rotated tokens are written is also caught by refreshConnector.
+  failWrite = false
+  const realSave = rt.save
+  rt.save = async (...args) => {
+    if (rt.state.connectors?.srv?.tokenExpiresAt !== undefined) throw new Error('state disk full')
+    return realSave(...args)
+  }
+  t.after(() => { rt.save = realSave })
+
+  const second = await callGateway(2)
+  assert.equal(second.status, 200)
+  assert.equal(second.body.error.code, -32001)
+  assert.equal(rt.connectorsInternals.statuses.get('srv')?.state, 'error')
+  assert.match(rt.connectorsInternals.statuses.get('srv')?.error, /state disk full/)
+  assert.equal(rt.secretValue('CONNECTOR_SRV_TOKEN'), 'AT-2')
+  assert.equal(rt.secretValue('CONNECTOR_SRV_REFRESH'), 'RT-2')
+  const logs = await rt.diagnostics.entries()
+  assert.ok(logs.filter(row => /connector srv token refresh failed/.test(row.text)).length >= 2)
+})
+
+test('disconnecting while refreshConnector awaits saveState reverts writes and does not return true', async (t) => {
+  const home = teamHome({
+    connectors: {
+      notion: {
+        oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' },
+        client: { via: 'dcr', clientId: 'dcr-1' },
+      },
+    },
+  })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_TOKEN', value: 'AT-1', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-1', scope: [] })
+
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    url = String(url?.url ?? url)
+    if (url.includes('oauth-authorization-server')) return json(AS)
+    if (url === 'https://as.test/token') return json({ access_token: 'AT-2', refresh_token: 'RT-2', expires_in: 3600, token_type: 'Bearer' })
+    return notFound()
+  }
+  t.after(() => { globalThis.fetch = realFetch })
+
+  const saveReached = Promise.withResolvers()
+  const releaseSave = Promise.withResolvers()
+  const realSave = rt.save
+  let gateStateSave = true
+  rt.save = async (...args) => {
+    if (gateStateSave && rt.state.connectors?.notion?.tokenExpiresAt !== undefined) {
+      gateStateSave = false
+      saveReached.resolve()
+      await releaseSave.promise
+    }
+    return realSave(...args)
+  }
+  t.after(() => { rt.save = realSave })
+
+  const refreshing = rt.connectorsInternals.refreshConnector('notion')
+  await saveReached.promise
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-2', 'rotated access token was written before saveState')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), 'RT-2', 'rotated refresh token was written before saveState')
+  const disconnecting = rt.connectorEndpoint('connector-disconnect', { id: 'notion' })
+  await new Promise(resolve => setImmediate(resolve))
+  releaseSave.resolve()
+
+  assert.equal(await refreshing, false, 'post-saveState staleness check prevents returning true after disconnect')
+  await disconnecting
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), undefined)
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined)
+  assert.equal(rt.state.connectors.notion, undefined)
+})
+
+test('pasting a static token clears stale OAuth refresh credentials and metadata', async (t) => {
+  const home = teamHome({
+    connectors: {
+      notion: {
+        oauth: { authorizationServerUrl: 'https://as.test', resource: 'https://mcp.test/mcp', scope: 's' },
+        client: { via: 'dcr', clientId: 'dcr-1' },
+      },
+    },
+  })
+  const ctx = fakeContext()
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load(); await rt.loadSecrets()
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_TOKEN', value: 'AT-OLD', scope: [] })
+  await rt.secretEndpoint('secret-set', { name: 'CONNECTOR_NOTION_REFRESH', value: 'RT-OLD', scope: [] })
+
+  let tokenCalls = 0
+  const realFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    url = String(url?.url ?? url)
+    if (url === 'https://as.test/token') {
+      tokenCalls += 1
+      return json({ access_token: 'AT-OLD-ACCOUNT', refresh_token: 'RT-OLD-2', token_type: 'Bearer' })
+    }
+    return notFound()
+  }
+  t.after(() => { globalThis.fetch = realFetch })
+
+  await rt.connectorEndpoint('connector-connect', { id: 'notion', token: 'AT-STATIC' })
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-STATIC')
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_REFRESH'), undefined)
+  assert.equal(rt.state.connectors.notion.oauth, undefined)
+
+  // A subsequent 401 refresh must not reuse the old OAuth account to overwrite the static token.
+  assert.equal(await rt.connectorsInternals.refreshConnector('notion'), false)
+  assert.equal(tokenCalls, 0)
+  assert.equal(rt.secretValue('CONNECTOR_NOTION_TOKEN'), 'AT-STATIC')
+  assert.equal(rt.connectorsInternals.statuses.get('notion')?.state, 'needs-sign-in')
+})
+
 test('refresh uses the client that signed in: cimd, catalog, and legacy inference', async (t) => {
   const seen = []
   let asMeta = AS
@@ -490,6 +1129,272 @@ test('custom connectors get unique ids that never collide with the catalog', asy
   assert.ok(ids.every(id => list.some(m => m.config.serverName === id)))
   assert.throws(() => validateCapabilityName('notion'), /reserved/)
   assert.equal(validateCapabilityName('my-tool'), 'my-tool')
+})
+
+test('an expired remote MCP session remounts only its connector without replaying calls', async (t) => {
+  const plugin = await import('@deepseek-ai/dsh-mcp-client')
+  const home = teamHome()
+  const ctx = fakeContext({ services: { loader: { import: async () => plugin } } })
+  const tools = new Map()
+  const ready = new Map()
+  ctx.plugin = (mounted, config) => {
+    const disposers = []
+    const fiber = { uid: 1 }
+    const child = {
+      root: ctx, fiber, get() {}, logger: ctx.logger, on() {}, inject() {},
+      effect(fn) { disposers.push(fn()) },
+      tools: { register(tool) { tools.set(tool.name, tool); return () => tools.delete(tool.name) } },
+    }
+    const startup = mounted.apply(child, mounted.Config(config))
+    ready.set(config.serverName, startup)
+    return {
+      await: () => startup,
+      async dispose() { fiber.uid = null; for (const dispose of disposers.reverse()) await dispose() },
+    }
+  }
+  const sessions = new Map()
+  const calls = []
+  const expired = []
+  let expireSession
+  let discoverCount = 0
+  const upstream = createServer(async (req, res) => {
+    if (req.method !== 'POST') return res.writeHead(405).end()
+    let raw = ''
+    for await (const chunk of req) raw += chunk
+    const { id, method } = JSON.parse(raw)
+    const connector = req.url
+    const session = req.headers['mcp-session-id']
+    const send = (result, headers) => res.writeHead(200, { 'content-type': 'application/json', ...headers })
+      .end(JSON.stringify({ jsonrpc: '2.0', id, result }))
+    switch (method) {
+      case 'server/discover':
+        discoverCount++
+        return res.writeHead(404).end()
+      case 'initialize': {
+        assert.equal(session, undefined)
+        const count = (sessions.get(connector) ?? 0) + 1
+        sessions.set(connector, count)
+        return send({ protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'Mock MCP', version: '1' } },
+          { 'mcp-session-id': `${connector}-${count}` })
+      }
+      case 'notifications/initialized': return res.writeHead(202).end()
+      case 'tools/list':
+        return send({ tools: [{ name: 'probe', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }] })
+      case 'tools/call':
+        calls.push(session)
+        if (session === expireSession) {
+          if (expired.length === 2) return res.writeHead(404).end('invalid session')
+          expired.push(res)
+          if (expired.length === 2) for (const pending of expired) pending.writeHead(404).end('invalid session')
+          return
+        }
+        return send({ content: [{ type: 'text', text: session }] })
+      default: return res.writeHead(500).end()
+    }
+  })
+  t.after(async () => {
+    await ctx.dispose()
+    upstream.closeAllConnections()
+    await new Promise(resolve => upstream.close(resolve))
+    rmSync(home, { recursive: true, force: true })
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  const rt = createRuntime(ctx, { home, github: false })
+  await rt.load()
+  const url = `http://127.0.0.1:${upstream.address().port}`
+  await rt.connectorEndpoint('connector-add', { name: 'Other', url: url + '/other' })
+  await rt.connectorEndpoint('connector-add', { name: 'Target', url: url + '/target' })
+  const otherMount = rt.connectorsInternals.mounts.get('other')
+  const priorReady = ready.get('target')
+  const probe = (id) => tools.get(`mcp__${id}__probe`).execute({}, { signal: AbortSignal.timeout(2500) })
+  assert.equal((await probe('target')).content[0].text, '/target-1')
+  expireSession = '/target-1'
+  await Promise.all([assert.rejects(probe('target')), assert.rejects(probe('target'))])
+  const deadline = Date.now() + 2500
+  while (ready.get('target') === priorReady && Date.now() < deadline) await delay(10)
+  assert.notEqual(ready.get('target'), priorReady, 'the rejected session should trigger a new mount')
+  await ready.get('target')
+  const gateway = rt.connectorsInternals.gateways.gw
+  const stale = await fetch(gateway.urlFor('target'), {
+    method: 'POST',
+    headers: { ...gateway.headers(), 'content-type': 'application/json', 'mcp-session-id': '/target-1' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'probe' } }),
+  })
+  assert.equal(stale.status, 404)
+  await stale.text()
+  assert.equal((await probe('target')).content[0].text, '/target-2')
+  assert.equal((await probe('other')).content[0].text, '/other-2')
+  assert.equal(rt.connectorsInternals.mounts.get('other'), otherMount)
+  assert.deepEqual([...sessions], [['/other', 2], ['/target', 2]])
+  assert.equal(discoverCount, 4)
+  assert.deepEqual(calls, ['/target-1', '/target-1', '/target-1', '/target-1', '/target-2', '/other-2'])
+})
+
+test('only a Bot with access can retry a connected remote MCP connector', async (t) => {
+  const home = teamHome()
+  const ctx = fakeContext({ services: { loader: { import: async () => ({ name: 'mcp', apply() {} }) } } })
+  const list = mounts(ctx)
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+  await rt.connectorEndpoint('connector-add', { name: 'Other', url: 'https://other.test' })
+  await rt.connectorEndpoint('connector-add', { name: 'Target', url: 'https://target.test', headers: { 'x-test': 'marker' } })
+  const target = list.findLast(m => m.config.serverName === 'target')
+  const other = list.findLast(m => m.config.serverName === 'other')
+  const configBefore = rt.connectorsInternals.upstreamOf('target')
+  const retry = rt.teamTools.find(d => d.name === 'retry_connector')
+  const ask = (id, agentId = 'm1') => retry.execute({ id }, { agent: { id: agentId } })
+  assert.match(await ask('target', 'unknown'), /Only Bots/)
+  assert.match(await ask('github'), /No connector named/)
+  assert.match(await ask('notion'), /needs sign-in/)
+  assert.match(await ask('mail'), /not a remote MCP connector/)
+  const readOnly = rt.readOnly
+  rt.readOnly = () => 'The team is open elsewhere'
+  assert.match(await ask('target'), /open elsewhere/)
+  rt.readOnly = readOnly
+  await rt.connectorEndpoint('connector-set', { id: 'target', offFor: ['m1'] })
+  assert.match(await ask('target'), /turned off for you/)
+  assert.equal(target.disposed, false)
+  await rt.connectorEndpoint('connector-set', { id: 'target', offFor: [] })
+  assert.equal(await ask('target'), 'Target reconnected.')
+  assert.equal(target.disposed, true)
+  assert.equal(other.disposed, false)
+  assert.deepEqual(rt.connectorsInternals.upstreamOf('target'), configBefore)
+})
+
+async function retryBench(t, blockId, { tail = false } = {}) {
+  const home = teamHome()
+  const ctx = fakeContext({ services: { loader: { import: async () => ({ name: 'mcp', apply() {} }) } } })
+  const list = mounts(ctx)
+  const plugin = ctx.plugin
+  const started = Promise.withResolvers()
+  const gate = Promise.withResolvers()
+  let block = false
+  ctx.plugin = (given, config) => {
+    const fiber = plugin(given, config)
+    if (!block || config.serverName !== blockId) return fiber
+    block = false
+    started.resolve()
+    return { ...fiber, await: () => gate.promise }
+  }
+  const rt = createRuntime(ctx, { home, github: false })
+  t.after(async () => { gate.resolve(); await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  await rt.load()
+  await rt.connectorEndpoint('connector-add', { name: 'Other', url: 'https://other.test' })
+  await rt.connectorEndpoint('connector-add', { name: 'Target', url: 'https://target.test' })
+  if (tail) await rt.connectorEndpoint('connector-add', { name: 'Tail', url: 'https://tail.test' })
+  const retry = rt.teamTools.find(d => d.name === 'retry_connector')
+  block = true
+  return { rt, ctx, list, started, gate, ask: id => retry.execute({ id }, { agent: { id: 'm1' } }) }
+}
+
+test('a queued Bot retry refuses to restart a connector after access is revoked', async (t) => {
+  const { rt, list, started, gate, ask } = await retryBench(t, 'other')
+  const target = list.findLast(m => m.config.serverName === 'target')
+  const other = ask('other')
+  await started.promise
+  const queued = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  await rt.connectorEndpoint('connector-set', { id: 'target', offFor: ['m1'] })
+  gate.resolve()
+  await other
+  assert.match(await queued, /turned off for you/)
+  assert.equal(target.disposed, false)
+})
+
+test('a Bot retry refuses to restart a connector if its host becomes read-only while loading secrets', async (t) => {
+  const { rt, list, ask } = await retryBench(t, 'other')
+  const target = list.findLast(m => m.config.serverName === 'target')
+  const loading = Promise.withResolvers()
+  const ready = Promise.withResolvers()
+  t.mock.method(rt, 'loadSecrets', () => { loading.resolve(); return ready.promise })
+  const retry = ask('target')
+  await loading.promise
+  t.mock.method(rt, 'readOnly', () => 'The team is open elsewhere')
+  ready.resolve()
+  assert.match(await retry, /open elsewhere/)
+  assert.equal(target.disposed, false)
+})
+
+test('concurrent and rapid Bot retries share one remount of their connector', async (t) => {
+  const { list, started, gate, ask } = await retryBench(t, 'target')
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+  const first = ask('target')
+  const second = ask('target')
+  await started.promise
+  const replacement = list.findLast(m => m.config.serverName === 'target')
+  const third = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  gate.resolve()
+  assert.deepEqual(await Promise.all([first, second, third]), Array(3).fill('Target reconnected.'))
+  assert.equal(list.filter(m => m.config.serverName === 'target').length, 2)
+  assert.equal(replacement.disposed, false)
+  assert.match(await ask('target'), /just retried/)
+  assert.equal(replacement.disposed, false)
+  t.mock.timers.tick(5001)
+  assert.equal(await ask('target'), 'Target reconnected.')
+  assert.equal(replacement.disposed, true)
+})
+
+test('a queued Bot retry leaves a replacement mount intact', async (t) => {
+  const { rt, list, started, gate, ask } = await retryBench(t, 'other')
+  const count = () => list.filter(m => m.config.serverName === 'target').length
+  const before = count()
+  const refresh = rt.connectorEndpoint('connector-retry', { id: 'other' })
+  await started.promise
+  const queued = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  gate.resolve()
+  await refresh
+  assert.equal(await queued, 'Target reconnected.')
+  assert.equal(count(), before + 1)
+})
+
+test('a fresh Bot retry restarts a failed replacement instead of joining a stale retry', async (t) => {
+  const { rt, ctx, list, started, gate, ask } = await retryBench(t, 'other', { tail: true })
+  const tailStarted = Promise.withResolvers()
+  const tailGate = Promise.withResolvers()
+  t.after(() => tailGate.resolve())
+  const other = ask('other')
+  await started.promise
+  const plugin = ctx.plugin
+  let failTarget = true
+  ctx.plugin = (given, config) => {
+    const fiber = plugin(given, config)
+    if (config.serverName === 'target' && failTarget) {
+      failTarget = false
+      return { ...fiber, async await() { throw new Error('test startup failed once') } }
+    }
+    if (config.serverName === 'tail') {
+      tailStarted.resolve()
+      return { ...fiber, await: () => tailGate.promise }
+    }
+    return fiber
+  }
+  const count = () => list.filter(m => m.config.serverName === 'target').length
+  const before = count()
+  const refresh = rt.connectorEndpoint('connector-retry', { id: 'target' })
+  await new Promise(resolve => setImmediate(resolve))
+  const stale = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  gate.resolve()
+  await tailStarted.promise
+  assert.equal(count(), before + 1)
+  assert.equal(rt.connectorsInternals.statuses.get('target')?.state, 'error')
+  const fresh = ask('target')
+  await new Promise(resolve => setImmediate(resolve))
+  tailGate.resolve()
+  await Promise.all([other, refresh, stale])
+  assert.equal(await fresh, 'Target reconnected.')
+  assert.equal(count(), before + 2)
+})
+
+test('a failed Bot retry does not report success while the old mount is intact', async (t) => {
+  const { rt, list, ask } = await retryBench(t, 'other')
+  const target = list.findLast(m => m.config.serverName === 'target')
+  t.mock.method(rt, 'loadSecrets', async () => { throw new Error('test secrets failed') })
+  assert.equal(await ask('target'), 'Target did not reconnect.')
+  assert.equal(target.disposed, false)
 })
 
 test('import scan returns env names only and never writes the source files', async (t) => {

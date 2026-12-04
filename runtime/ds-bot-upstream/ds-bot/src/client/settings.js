@@ -235,6 +235,19 @@ export function GeneralPage({ roster, actions, run, dsh, openAdvanced = 0 }) {
       advancedOpen ? [
         h(SetRow, { key: 'recall', label: t('Bring up related memory') },
           h(Switch, { label: t('Bring up related memory'), on: prefs.memoryAutoRecall !== false, disabled: readOnly, onChange: memoryAutoRecall => run(actions.setPrefs({ memoryAutoRecall })) })),
+        roster.memoryReviewAvailable === true ? h(SetRow, { key: 'memory-review', label: t('Automatic memory review') },
+          h(Switch, { label: t('Automatic memory review'), on: roster.memoryReview === true, disabled: readOnly, onChange: memoryReview => run(actions.setPrefs({ memoryReview })) })) : null,
+        roster.memoryReviewAvailable === true ? h(SetRow, {
+          key: 'memory-review-model', label: t('Automatic memory review model'), className: 'bt-set-model',
+          hint: t('Automatic memory review sends conversation excerpts and relevant saved memory entries to the selected model provider.'),
+        },
+        h(ModelMenu, {
+          bot: { id: 'memory-review-model', name: t('Automatic memory review model'), model: prefs.memoryReviewModel },
+          roster: { models: (roster.models ?? []).filter(model => !isLocalRoute(model.ref)) },
+          actions, run, wide: true, withEfforts: false, disabled: readOnly,
+          unsetLabel: t('Use Bot model'),
+          onPick: ref => run(actions.setPrefs({ memoryReviewModel: ref })),
+        })) : null,
         ...MEMORY_SIZES.map(({ scope, label, size }) => h(SetRow, { key: scope, label: t(label) },
           h(MemorySize, { label: t(label), value: prefs.memoryLimits?.[scope] ?? size, disabled: readOnly, save: value => run(actions.setPrefs({ memoryLimits: { [scope]: value } })) }))),
         h(SetRow, { key: 'bg', label: t('Background commands after (seconds)') },
@@ -550,6 +563,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
   const [tour, setTour] = useState(() => (!leaving && (!page || page === 'overview' || page === 'general' || page === 'guide') && !id && canAutoStartTour() ? { mode: 'full', nonce: 1 } : null))
   const dialogRef = useRef(null)
   const scrollRef = useRef(null)
+  const pluginsView = useRef(null)
   const tourNonceRef = useRef(1)
   const tourRef = useRef(tour)
   tourRef.current = tour
@@ -1086,6 +1100,7 @@ export function SettingsDialog({ page, id, roster, actions, useUpdate, leaving =
         shown === 'plugins' && !enginePlugins ? h(PluginsPage, {
           roster,
           actions,
+          viewCache: pluginsView,
           Section: SetSection,
           Row: SetRow,
           initialFilter: id === 'browser' ? 'browser' : null,

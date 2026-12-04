@@ -3,7 +3,7 @@
 This directory holds a **byte-identical copy** of selected paths from
 [Fei2411/DS-Bot](https://github.com/Fei2411/DS-Bot), pinned in
 [`../ds-bot-upstream.pin.json`](../ds-bot-upstream.pin.json). The current pin is the release
-**v0.4.3**, commit `5a9dc8d3dc9e2dc22679a97e7028476ace62640c`, ds-bot package `0.4.3`. Its tests
+**v0.4.6**, commit `5af851bb634f97f6db3c12bc08d0bd68204ec292`, ds-bot package `0.4.6`. Its tests
 expect DeepSeek Harness (DSH) `0.2.2-rc.5`.
 
 This file is the only OpenTeamily-authored file in this directory. Every other file is upstream's,

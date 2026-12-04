@@ -373,6 +373,33 @@ test('connection, rate and server failures retry; other codes keep a short line,
   }
 })
 
+test('only a recognized input block offers Start a clean part without retrying the rejected turn', async () => {
+  const code = 'INPUT_CONTENT_BLOCKED'
+  const message = 'data_inspection_failed'
+  const side = cell({
+    code: 'INVALID_REQUEST', message,
+    bot: { failures: { 'chief-part': { turn: 3, code, message } } },
+  })
+  const tree = side.render()
+  assert.match(textOf(tree), /The model service blocked this input\./)
+  const list = side.buttons(tree)
+  assert.deepEqual(labels(list), ['Start a clean part'])
+  assert.equal(list[0].primary, true)
+  list[0].node.props.onClick()
+  await tick()
+  assert.deepEqual(side.calls, [['newPart', 'chief', 'chief-part']])
+
+  for (const other of ['INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED']) {
+    const rejected = cell({ code: other, message })
+    assert.deepEqual(labels(rejected.buttons(rejected.render())), ['Retry'])
+  }
+  const readOnlyPart = cell({ code, bot: { sessionId: 'current', parts: ['chief-part', 'current'] } })
+  assert.deepEqual(labels(readOnlyPart.buttons(readOnlyPart.render())), [])
+  const unsupported = cell({ code })
+  delete unsupported.actions.newPart
+  assert.deepEqual(labels(unsupported.buttons(unsupported.render())), [])
+})
+
 test('CONTEXT_WINDOW_EXCEEDED offers Start a new part as primary recovery action, handles busy/error state, and localizes in Chinese', async () => {
   const side = cell({ code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Prompt is too long' })
   const tree = side.render()
@@ -569,7 +596,7 @@ test('in a Chinese interface every repair card state reads in Chinese, outside T
     return shown(node.props?.children)
   }
   try {
-    const codes = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'TRANSPORT', 'TIMEOUT', 'RATE_LIMIT', 'SERVER', 'NO_ADAPTER', 'INTERRUPTED', 'CONTEXT_WINDOW_EXCEEDED', 'MODEL_SWITCH_COMPACTION_FAILED', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'OTHER']
+    const codes = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'TRANSPORT', 'TIMEOUT', 'RATE_LIMIT', 'SERVER', 'NO_ADAPTER', 'INTERRUPTED', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED', 'MODEL_SWITCH_COMPACTION_FAILED', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'OTHER']
     const account = { status: 'credential-stored', links: { topUpUrl: 'https://platform.example/top_up' }, attempt: null }
     for (const code of codes) {
       for (const blocked of [undefined, { code, status: 401, requestId: 'req-1', provider: 'deepseek-official', at: 1 }]) {

@@ -153,6 +153,7 @@ export function useDshSettingsBridge(registry = defaultSlots, extraProps = {}) {
   const surfaceMode = extraProps.surfaceMode ?? 'bot'
   const localeVersion = extraProps.localeVersion ?? 0
   const onRestoredSession = extraProps.onRestoredSession
+  const onOpenClassicSession = extraProps.onOpenClassicSession
   const onStartPresetCreator = extraProps.onStartPresetCreator
 
   return useMemo(() => {
@@ -201,13 +202,13 @@ export function useDshSettingsBridge(registry = defaultSlots, extraProps = {}) {
             }
             return fallback
           }
-          const merged = { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onStartPresetCreator }
+          const merged = { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onOpenClassicSession, onStartPresetCreator }
           return renderSlotComponent(match, merged, `${name}:${only}`, match.meta?.sync !== true)
         }
         if (list.length === 0) return fallback
         return list.map((entry, idx) => h('span', { key: entry.id ?? idx, className: 'dsb-slot-item' },
-          renderSlotComponent(entry, { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onStartPresetCreator }, `${name}:${entry.id ?? idx}`, entry.meta?.sync !== true)))
+          renderSlotComponent(entry, { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onOpenClassicSession, onStartPresetCreator }, `${name}:${entry.id ?? idx}`, entry.meta?.sync !== true)))
       },
     }
-  }, [sectionEntries, iconEntries, itemEntries, actionEntries, plugins, runtime, readOnly, surfaceMode, localeVersion, onRestoredSession, onStartPresetCreator])
+  }, [sectionEntries, iconEntries, itemEntries, actionEntries, plugins, runtime, readOnly, surfaceMode, localeVersion, onRestoredSession, onOpenClassicSession, onStartPresetCreator])
 }

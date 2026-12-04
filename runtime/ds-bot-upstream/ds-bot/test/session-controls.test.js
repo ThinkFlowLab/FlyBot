@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -1149,4 +1149,48 @@ test('session-command-run validates session ownership, slash syntax, and read-on
   assert.equal(roCmd.body.error.code, 'bot/read-only')
   assert.equal(ro.uploadedFiles.length, 0)
   assert.equal(ro.resolveAgentCalls.length, 0)
+})
+
+test('session-files scans both primary working folder and extra project folders for Bot @mentions', async (t) => {
+  const primaryDir = mkdtempSync(join(tmpdir(), 'ds-bot-sf-primary-'))
+  const extraDir = mkdtempSync(join(tmpdir(), 'ds-bot-sf-extra-'))
+  mkdirSync(join(primaryDir, 'src'), { recursive: true })
+  mkdirSync(join(extraDir, 'api'), { recursive: true })
+  writeFileSync(join(primaryDir, 'src', 'index.js'), 'export {}\n')
+  writeFileSync(join(extraDir, 'api', 'server.ts'), 'export {}\n')
+  const realExtra = realpathSync.native(extraDir).split('\\').join('/')
+  t.after(() => {
+    rmSync(primaryDir, { recursive: true, force: true })
+    rmSync(extraDir, { recursive: true, force: true })
+  })
+
+  const h = makeHarness()
+  t.after(h.stop)
+  await h.rt.load()
+  h.rt.state.bots.m1.workDir = primaryDir
+  h.rt.state.bots.m1.extraDirs = [extraDir]
+  await h.rt.save()
+
+  const allRes = await h.call('session-files', { sessionId: 'm1', query: '' })
+  assert.equal(allRes.body.ok, true)
+  const paths = allRes.body.value.files.map(entry => entry.path)
+  assert.ok(paths.includes('src/index.js'), `primary file included (got ${JSON.stringify(paths)})`)
+  assert.ok(paths.includes(`${realExtra}/api/server.ts`), `extra project file included as full path (got ${JSON.stringify(paths)})`)
+
+  const filtered = await h.call('session-files', { sessionId: 'm1', query: 'server.ts' })
+  assert.equal(filtered.body.ok, true)
+  assert.deepEqual(filtered.body.value.files, [{ path: `${realExtra}/api/server.ts`, kind: 'file' }])
+
+  // Non-empty query fairness: >200 matching files in primary folder must never starve extra roots.
+  for (let i = 0; i < 210; i += 1) {
+    writeFileSync(join(primaryDir, 'src', `index-${String(i).padStart(3, '0')}.js`), '')
+  }
+  writeFileSync(join(extraDir, 'api', 'index.ts'), 'export {}\n')
+  const fair = await h.call('session-files', { sessionId: 'm1', query: 'index' })
+  assert.equal(fair.body.ok, true)
+  assert.equal(fair.body.value.files.length, 200)
+  assert.ok(
+    fair.body.value.files.some(entry => entry.path === `${realExtra}/api/index.ts`),
+    'extra project match survives even when primary has >200 matches',
+  )
 })

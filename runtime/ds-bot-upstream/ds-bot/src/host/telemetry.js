@@ -239,7 +239,7 @@ function defaultState(now = Date.now()) {
     firstSeenDay: day,
     lastPingDay: null,
     daily: { day, turns: 0, features: [] },
-    sentErrors: { day, counts: {} },
+    sentErrors: { day, countsByDay: { [day]: {} } },
     recentSent: [],
   }
 }
@@ -259,9 +259,19 @@ function readInitialState(filePath, now) {
           features: Array.isArray(parsed.daily.features) ? parsed.daily.features.filter(f => KNOWN_FEATURES.has(f)) : [],
         }
       : { day, turns: 0, features: [] }
-    const sentErrors = parsed.sentErrors && parsed.sentErrors.day === day && parsed.sentErrors.counts && typeof parsed.sentErrors.counts === 'object'
-      ? { day, counts: { ...parsed.sentErrors.counts } }
-      : { day, counts: {} }
+    const countsByDay = {}
+    if (parsed.sentErrors && typeof parsed.sentErrors === 'object') {
+      if (parsed.sentErrors.countsByDay && typeof parsed.sentErrors.countsByDay === 'object') {
+        for (const [countDay, counts] of Object.entries(parsed.sentErrors.countsByDay)) {
+          if (/^\d{4}-\d{2}-\d{2}$/.test(countDay) && counts && typeof counts === 'object' && !Array.isArray(counts)) countsByDay[countDay] = { ...counts }
+        }
+      }
+      if (parsed.sentErrors.day === day && parsed.sentErrors.counts && typeof parsed.sentErrors.counts === 'object' && !Array.isArray(parsed.sentErrors.counts)) {
+        countsByDay[day] = { ...countsByDay[day], ...parsed.sentErrors.counts }
+      }
+    }
+    if (!countsByDay[day]) countsByDay[day] = {}
+    const sentErrors = { day, countsByDay }
     const noticeAccepted = parsed.noticeAccepted === true
     return {
       version: 1,
@@ -297,6 +307,13 @@ export function install(rt) {
   let pingInFlight = false
   let startTimer = null
   let periodicTimer = null
+  let usageEpoch = 0
+  let errorsEpoch = 0
+  const inFlight = new Set()
+  const activeRevocations = { daily: new Set(), error: new Set() }
+  const intentSeq = { notice: 0, usage: 0, errors: 0, dshSessionLog: 0, dshFeedbackTelemetry: 0 }
+  const errorReservations = new Set()
+  let settingsQueue = Promise.resolve()
 
   const hasTestOverride = typeof config.telemetryFetch === 'function' || typeof config.telemetryUrl === 'string'
   const envReason = () => {
@@ -322,7 +339,13 @@ export function install(rt) {
       changed = true
     }
     if (data.sentErrors.day !== day) {
-      data.sentErrors = { day, counts: {} }
+      const keep = new Set([day])
+      for (const reservation of errorReservations) keep.add(reservation.slice(0, 10))
+      const countsByDay = {}
+      for (const countDay of keep) {
+        countsByDay[countDay] = { ...data.sentErrors.countsByDay?.[countDay] }
+      }
+      data.sentErrors = { day, countsByDay }
       changed = true
     }
     return changed
@@ -382,6 +405,31 @@ export function install(rt) {
     return false
   }
 
+  const roomHasSession = (room, sessionId) => {
+    if (!room || typeof room !== 'object') return false
+    if (room.id === sessionId || room.sessionId === sessionId) return true
+    if (Array.isArray(room.parts) && room.parts.some(part => part?.sessionId === sessionId)) return true
+    for (const value of Object.values(room.sessions ?? {})) {
+      if (value === sessionId) return true
+    }
+    for (const segments of Object.values(room.segments ?? {})) {
+      if (Array.isArray(segments) && segments.some(seg => seg?.sessionId === sessionId)) return true
+    }
+    return false
+  }
+
+  const isPrivateRoom = (key, room) => {
+    if (!room || typeof room !== 'object') return false
+    const roomId = typeof room.id === 'string' && room.id !== '' ? room.id : key
+    if (typeof roomId === 'string' && rt.isPrivate?.(roomId) === true) return true
+    const members = Array.isArray(room.members) ? room.members : []
+    return members.some((id) => {
+      if (rt.isPrivate?.(id) === true) return true
+      const bot = rt.state?.bots?.[id]
+      return bot?.private === true
+    })
+  }
+
   const isDirectlyPrivate = (sessionId) => {
     const owner = rt.selfOf?.(sessionId)
     if (owner !== undefined && rt.isPrivate?.(owner)) return true
@@ -391,6 +439,10 @@ export function install(rt) {
     for (const archive of rt.state?.privateArchives ?? []) {
       if (archive?.id === sessionId) return true
       if (Array.isArray(archive?.sessionIds) && archive.sessionIds.includes(sessionId)) return true
+    }
+    for (const [key, room] of Object.entries(rt.state?.rooms ?? {})) {
+      if (!isPrivateRoom(key, room)) continue
+      if (key === sessionId || roomHasSession(room, sessionId)) return true
     }
     return false
   }
@@ -612,47 +664,115 @@ export function install(rt) {
     }
   }
 
+  const isPrivateWhere = (where) => {
+    if (typeof where !== 'string' || where === '') return false
+    for (const [key, room] of Object.entries(rt.state?.rooms ?? {})) {
+      if (!isPrivateRoom(key, room)) continue
+      for (const term of [key, room.id, room.name]) {
+        if (typeof term !== 'string' || term === '') continue
+        if (where === term || where.includes(`"${term}"`)) return true
+      }
+    }
+    for (const archive of rt.state?.privateArchives ?? []) {
+      for (const term of [archive?.id, archive?.name]) {
+        if (typeof term !== 'string' || term === '') continue
+        if (where === term || where.includes(`"${term}"`)) return true
+      }
+      if (typeof archive?.archivePath === 'string' && archive.archivePath !== '' && where.includes(archive.archivePath)) {
+        return true
+      }
+    }
+    for (const bot of Object.values(rt.state?.bots ?? {})) {
+      if (bot?.private !== true && rt.isPrivate?.(bot?.id) !== true) continue
+      for (const term of [bot?.id, bot?.name]) {
+        if (typeof term !== 'string' || term === '') continue
+        if (where === term || where.includes(`"${term}"`)) return true
+      }
+    }
+    return false
+  }
+
+  const payloadConsented = payload => (payload?.type === 'error' ? data.errors : data.usage)
+  const payloadType = payload => (payload?.type === 'error' ? 'error' : 'daily')
+  const epochFor = type => (type === 'error' ? errorsEpoch : usageEpoch)
+  const revocationChannel = type => (type === 'error' ? 'errors' : 'usage')
+  const hasPendingRevocation = (type) => {
+    const currentSeq = intentSeq[revocationChannel(type)]
+    const currentNoticeSeq = intentSeq.notice
+    for (const entry of activeRevocations[type]) {
+      if (entry.seq >= currentSeq) return true
+      if (entry.noticeSeq !== undefined && entry.noticeSeq >= currentNoticeSeq) return true
+    }
+    return false
+  }
+  const cancelInFlight = (type) => {
+    if (type === undefined || type === 'daily') usageEpoch += 1
+    if (type === undefined || type === 'error') errorsEpoch += 1
+    for (const active of inFlight) {
+      if (type === undefined || active.type === type) active.controller.abort()
+    }
+  }
+  const beginRevocation = (type, seq, noticeSeq) => {
+    const token = { seq, noticeSeq }
+    activeRevocations[type].add(token)
+    cancelInFlight(type)
+    return token
+  }
+  const endRevocation = (type, token) => {
+    if (token !== undefined) activeRevocations[type].delete(token)
+  }
+
   const sendPayload = async (payload) => {
-    if (isDisabled() || typeof fetchFn !== 'function' || stopped) return false
+    const type = payloadType(payload)
+    const epoch = epochFor(type)
+    const allowed = () => epochFor(type) === epoch && !hasPendingRevocation(type)
+      && !stopped && !isDisabled() && isNoticeCurrent() && payloadConsented(payload)
+    if (!allowed() || typeof fetchFn !== 'function') return false
     const controller = new AbortController()
+    const active = { controller, type }
+    inFlight.add(active)
     const timer = setTimeout(() => controller.abort(), SEND_TIMEOUT_MS)
     timer.unref?.()
     try {
+      if (!allowed()) return false
       const response = await fetchFn(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(payload),
         signal: controller.signal,
       })
-      if (!response?.ok) return false
-      data.recentSent.push({ sentAt: new Date(nowFn()).toISOString(), payload })
-      if (data.recentSent.length > RECENT_MAX) data.recentSent = data.recentSent.slice(-RECENT_MAX)
-      await persist()
+      if (!response?.ok || !allowed()) return false
       return true
     } catch {
       return false
     } finally {
+      inFlight.delete(active)
       clearTimeout(timer)
     }
   }
 
   const maybeSendDaily = async () => {
     if (pingInFlight || stopped || isDisabled() || rt.readOnly?.() !== undefined) return false
-    if (!isNoticeCurrent() || !data.usage) return false
+    if (!isNoticeCurrent() || !data.usage || hasPendingRevocation('daily')) return false
     const now = nowFn()
     rotateIfNeeded(now)
     const day = utcDay(now)
     if (data.lastPingDay === day) return false
+    const epoch = usageEpoch
     pingInFlight = true
     try {
       const payload = await buildDailyPayload(now)
-      if (stopped || isDisabled() || rt.readOnly?.() !== undefined || !isNoticeCurrent() || !data.usage) return false
+      if (usageEpoch !== epoch || hasPendingRevocation('daily') || stopped || isDisabled() || rt.readOnly?.() !== undefined || !isNoticeCurrent() || !data.usage) return false
       const ok = await sendPayload(payload)
-      if (ok) {
+      if (ok && usageEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.usage) {
+        // Network success is confirmed before any accounting changes, then the visible
+        // payload and the day's fingerprint move together in one in-memory commit.
+        data.recentSent.push({ sentAt: new Date(nowFn()).toISOString(), payload })
+        if (data.recentSent.length > RECENT_MAX) data.recentSent = data.recentSent.slice(-RECENT_MAX)
         data.lastPingDay = day
         await persist()
       }
-      return ok
+      return ok && data.lastPingDay === day
     } finally {
       pingInFlight = false
     }
@@ -660,9 +780,10 @@ export function install(rt) {
 
   const noteError = async ({ source = 'host', errorName, code, where, stack, bot, botId, sessionId } = {}) => {
     if (stopped || isDisabled() || rt.readOnly?.() !== undefined) return false
-    if (!isNoticeCurrent() || !data.errors) return false
+    if (!isNoticeCurrent() || !data.errors || hasPendingRevocation('error')) return false
     if (isPrivateBotRef(botId) || isPrivateBotRef(bot)) return false
     if (sessionId && isPrivateSession(sessionId)) return false
+    if (isPrivateWhere(where)) return false
 
     const safeSource = ERROR_SOURCES.has(source) ? source : 'host'
     const rawName = normalizeErrorName(errorName)
@@ -674,15 +795,14 @@ export function install(rt) {
     const now = nowFn()
     rotateIfNeeded(now)
     const day = utcDay(now)
-    const counts = data.sentErrors.counts
-    const already = counts[fp] ?? 0
-    if (already === 0 && Object.keys(counts).length >= MAX_ERRORS_PER_DAY) return false
-    counts[fp] = Math.min(already + 1, 1000)
-    // Send once per unique fingerprint per UTC day.
-    if (already > 0) {
-      void persist()
-      return false
-    }
+    const countsByDay = data.sentErrors.countsByDay
+    const counts = countsByDay[day] ?? (countsByDay[day] = {})
+    if ((counts[fp] ?? 0) > 0) return false
+    const reservation = `${day}:${fp}`
+    if (errorReservations.has(reservation)) return false
+    const reservedToday = [...errorReservations].filter(key => key.startsWith(`${day}:`)).length
+    if (Object.keys(counts).length + reservedToday >= MAX_ERRORS_PER_DAY) return false
+    errorReservations.add(reservation)
     const rawArch = arch()
     const payload = {
       schema_v: 1,
@@ -702,10 +822,22 @@ export function install(rt) {
       fingerprint: fp,
       count: 1,
     }
-    const ok = await sendPayload(payload)
-    if (!ok) delete counts[fp]
-    else await persist()
-    return ok
+    const epoch = errorsEpoch
+    try {
+      const ok = await sendPayload(payload)
+      if (ok && errorsEpoch === epoch && !stopped && !isDisabled() && isNoticeCurrent() && data.errors) {
+        rotateIfNeeded(nowFn())
+        data.recentSent.push({ sentAt: new Date(nowFn()).toISOString(), payload })
+        if (data.recentSent.length > RECENT_MAX) data.recentSent = data.recentSent.slice(-RECENT_MAX)
+        const confirmed = data.sentErrors.countsByDay[day] ?? (data.sentErrors.countsByDay[day] = {})
+        confirmed[fp] = Math.min((confirmed[fp] ?? 0) + 1, 1000)
+        await persist()
+        return true
+      }
+      return false
+    } finally {
+      errorReservations.delete(reservation)
+    }
   }
 
   const settingsService = () => (typeof ctx.get === 'function' ? ctx.get('settings') : ctx.settings)
@@ -732,6 +864,11 @@ export function install(rt) {
     const sl = readSessionLogDescriptor()
     const expectedRevision = Number.isInteger(sl?.desc?.revision) ? sl.desc.revision : undefined
     await settings.mutate('session-log-deepseek', ops, expectedRevision)
+  }
+  const queuedSyncDshSessionLog = (ops) => {
+    const run = settingsQueue.then(() => syncDshSessionLog(ops))
+    settingsQueue = run.catch(() => {})
+    return run
   }
 
   const status = () => {
@@ -760,41 +897,93 @@ export function install(rt) {
   }
 
   const update = async (patch = {}) => {
-    const wasCurrent = isNoticeCurrent()
-    const wasUsage = data.usage
-    const sessionLogOps = []
-    let nextDshSessionLog = data.dshSessionLog
-    if (patch.resetDshSessionLog === true) {
-      nextDshSessionLog = false
-      sessionLogOps.push({ op: 'set', path: ['enabled'], value: false })
-    } else if (typeof patch.dshSessionLog === 'boolean') {
-      nextDshSessionLog = patch.dshSessionLog
-      sessionLogOps.push({ op: 'set', path: ['enabled'], value: nextDshSessionLog })
+    // Toggle intent is sequence-stamped synchronously, before the first await. If a
+    // newer intent arrives while engine settings or I/O are in flight, the older
+    // update may finish its cancellation work but must never commit its stale value.
+    const wasPendingRevokedDaily = hasPendingRevocation('daily')
+    const intent = {}
+    const touch = (channel) => { intent[channel] = ++intentSeq[channel] }
+    if (typeof patch.noticeAccepted === 'boolean') touch('notice')
+    if (typeof patch.usage === 'boolean') touch('usage')
+    if (typeof patch.errors === 'boolean') touch('errors')
+    if (patch.resetDshSessionLog === true || typeof patch.dshSessionLog === 'boolean') touch('dshSessionLog')
+    if (typeof patch.dshFeedbackTelemetry === 'boolean') touch('dshFeedbackTelemetry')
+    // Withdrawing consent (turning the notice off) invalidates every in-flight
+    // opt-in under that consent, not only the channels this patch mentions. A
+    // stalled pre-withdrawal `errors: true`, `dshSessionLog: true`, or
+    // `dshFeedbackTelemetry: true` must never commit after the user has withdrawn
+    // consent and merely re-acknowledged the notice. A pure notice acknowledgement
+    // (`noticeAccepted: true` alone) stays isolated to `notice`, so it still cannot
+    // cancel an in-flight opt-out.
+    if (patch.noticeAccepted === false) {
+      if (intent.usage === undefined) touch('usage')
+      if (intent.errors === undefined) touch('errors')
+      if (intent.dshSessionLog === undefined) touch('dshSessionLog')
+      if (intent.dshFeedbackTelemetry === undefined) touch('dshFeedbackTelemetry')
     }
-    if (sessionLogOps.length > 0) {
-      await syncDshSessionLog(sessionLogOps)
-    }
-    if (typeof patch.noticeAccepted === 'boolean') {
-      data.noticeAccepted = patch.noticeAccepted
-      data.noticeVersion = NOTICE_VERSION
-      // On first-time consent, each switch requires explicit opt-in; never silently
-      // enable usage statistics when the user only toggles error reports.
-      if (!wasCurrent && patch.noticeAccepted === true) {
-        if (typeof patch.usage !== 'boolean') data.usage = false
-        if (typeof patch.errors !== 'boolean') data.errors = false
+    const fresh = channel => intent[channel] === undefined || intentSeq[channel] === intent[channel]
+
+    const arrivedCurrent = isNoticeCurrent()
+    const arrivedUsage = data.usage
+    const arrivedErrors = data.errors
+    const revokeAll = patch.noticeAccepted === false && arrivedCurrent
+    const revokeUsage = revokeAll || (patch.usage === false && arrivedUsage)
+    const revokeErrors = revokeAll || (patch.errors === false && arrivedErrors)
+    const noticeRevokeSeq = revokeAll ? intent.notice : undefined
+    const usageRevocation = revokeUsage ? beginRevocation('daily', intent.usage, noticeRevokeSeq) : undefined
+    const errorsRevocation = revokeErrors ? beginRevocation('error', intent.errors, noticeRevokeSeq) : undefined
+    try {
+      const sessionLogOps = []
+      let nextDshSessionLog = data.dshSessionLog
+      if (patch.resetDshSessionLog === true) {
+        nextDshSessionLog = false
+        sessionLogOps.push({ op: 'set', path: ['enabled'], value: false })
+      } else if (typeof patch.dshSessionLog === 'boolean') {
+        nextDshSessionLog = patch.dshSessionLog
+        sessionLogOps.push({ op: 'set', path: ['enabled'], value: nextDshSessionLog })
       }
+      if (sessionLogOps.length > 0) {
+        await queuedSyncDshSessionLog(sessionLogOps)
+      }
+
+      const wasCurrent = isNoticeCurrent()
+      const wasUsage = data.usage
+      const wasErrors = data.errors
+      if (typeof patch.noticeAccepted === 'boolean' && fresh('notice')) {
+        data.noticeAccepted = patch.noticeAccepted
+        data.noticeVersion = NOTICE_VERSION
+        // On first-time consent, each switch requires explicit opt-in; never silently
+        // enable usage statistics when the user only toggles error reports.
+        if (!wasCurrent && patch.noticeAccepted === true) {
+          if (typeof patch.usage !== 'boolean' && fresh('usage')) data.usage = false
+          if (typeof patch.errors !== 'boolean' && fresh('errors')) data.errors = false
+        }
+      }
+      // Even if a later notice-only acknowledgement superseded `notice` while this
+      // withdrawal waited on DSH settings I/O, withdrawing consent still turns off
+      // usage and error reporting unless a newer explicit toggle superseded them.
+      if (patch.noticeAccepted === false) {
+        if (typeof patch.usage !== 'boolean' && fresh('usage')) data.usage = false
+        if (typeof patch.errors !== 'boolean' && fresh('errors')) data.errors = false
+      }
+      if (typeof patch.usage === 'boolean' && fresh('usage')) data.usage = patch.usage
+      if (typeof patch.errors === 'boolean' && fresh('errors')) data.errors = patch.errors
+      if (sessionLogOps.length > 0 && fresh('dshSessionLog')) data.dshSessionLog = nextDshSessionLog
+      if (typeof patch.dshFeedbackTelemetry === 'boolean' && fresh('dshFeedbackTelemetry')) {
+        data.dshFeedbackTelemetry = patch.dshFeedbackTelemetry
+      }
+      if ((wasCurrent && !isNoticeCurrent()) || (wasUsage && !data.usage)) cancelInFlight('daily')
+      if ((wasCurrent && !isNoticeCurrent()) || (wasErrors && !data.errors)) cancelInFlight('error')
+      if (isDisabled() && inFlight.size > 0) cancelInFlight()
+      await persist()
+      if (isNoticeCurrent() && data.usage && !hasPendingRevocation('daily') && (!wasCurrent || !wasUsage || wasPendingRevokedDaily)) {
+        void maybeSendDaily()
+      }
+      return status()
+    } finally {
+      endRevocation('daily', usageRevocation)
+      endRevocation('error', errorsRevocation)
     }
-    if (typeof patch.usage === 'boolean') data.usage = patch.usage
-    if (typeof patch.errors === 'boolean') data.errors = patch.errors
-    if (sessionLogOps.length > 0) data.dshSessionLog = nextDshSessionLog
-    if (typeof patch.dshFeedbackTelemetry === 'boolean') {
-      data.dshFeedbackTelemetry = patch.dshFeedbackTelemetry
-    }
-    await persist()
-    if (isNoticeCurrent() && data.usage && (!wasCurrent || !wasUsage)) {
-      void maybeSendDaily()
-    }
-    return status()
   }
 
   const resetId = async () => {
@@ -821,6 +1010,7 @@ export function install(rt) {
 
   ctx.effect?.(() => () => {
     stopped = true
+    cancelInFlight()
     if (startTimer !== null) clearTimeout(startTimer)
     if (periodicTimer !== null) clearInterval(periodicTimer)
     return saving

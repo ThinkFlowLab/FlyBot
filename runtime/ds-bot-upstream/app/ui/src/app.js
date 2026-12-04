@@ -1,4 +1,4 @@
-import { Component, createElement as h, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Component, createElement as h, Fragment, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { maskOf } from '../../../ds-bot/src/client/characters.js'
 import { sendsOnEnter } from '../../../ds-bot/src/client/enter-key.js'
@@ -11,11 +11,11 @@ import { PendingLearning } from '../../../ds-bot/src/client/learning-card.js'
 import { lookOf } from '../../../ds-bot/src/client/mark.js'
 import { DeepSeekSignIn } from '../../../ds-bot/src/client/model-menu.js'
 import { useLinger } from '../../../ds-bot/src/client/motion.js'
-import { Overlays } from '../../../ds-bot/src/client/overlays.js'
+import { coversConversation, Overlays } from '../../../ds-bot/src/client/overlays.js'
 import { ReloadConfirmHost } from '../../../ds-bot/src/client/reload-recovery.js'
-import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { ESCAPE_PRIORITY, useEscape, useInert } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { BotReturn, TeamSidebar, YouAvatar } from '../../../ds-bot/src/client/sidebar.js'
-import { installStyles } from '../../../ds-bot/src/client/styles.js'
+import { installStyles } from '../../../ds-bot/src/client/style-install.js'
 import { MENTION_ORIGIN } from '../../../ds-bot/src/client/text.js'
 import { allThemes, effectsOf, flatWidthOf, layoutOf, themeCss, themesOf, widthOf } from '../../../ds-bot/src/client/themes.js'
 import { appearanceCss, onSafeAppearance, pictureUrl, safeAppearance, watchSafeAppearance } from '../../../ds-bot/src/client/appearance.js'
@@ -25,9 +25,11 @@ import { paintMode } from './mode.js'
 import { Chat } from './chat.js'
 import { AgentEmptyHero, ClassicHeader, ClassicSidebar } from './classic-sidebar.js'
 import { useDshSettingsBridge } from './engine-settings-bridge.js'
+import { ChatErrorBoundary } from './error-boundary.js'
 import { getAppLocale } from './locale.js'
 import { pluginRuntime, usePluginPage } from './plugin-runtime.js'
-import { WorkspacePaneBody, buildWorkspacePluginMenuItems, buildWorkspaceTabs } from './right-panel.js'
+import { buildWorkspacePluginMenuItems, buildWorkspaceTabs } from './right-panel-tabs.js'
+import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
 import { ShortcutsDialog, matchGlobalShortcut, resolveActiveModal, setLiveShortcutContext } from './shortcuts.js'
 import { SidebarFooterActions, SidebarMainPanel, SidebarSlotRows, useSidebarPanel } from './sidebar-slots.js'
 import { SHORTCUT_BY_ID, isCommandAvailable, isShortcutRecording, shortcutsStore, visibleClassicSessions, visibleSidebarTargets } from '../../../ds-bot/src/client/shortcuts-model.js'
@@ -35,6 +37,11 @@ import { RIGHT_PANE_TAB_SLOT, ShellOverlayHost, slots, useSlotEntries } from './
 export { ShellOverlayHost }
 import { createTeam } from './team.js'
 import { conversationTitleOf, useWindowTitle } from './window-title.js'
+
+const LazyWorkspacePaneBody = createRetryableLazy(
+  createChunkLoader(() => import('./right-panel.js'), /\/right-panel(?:-[^/?#]+)?\.js(?:$|[?#])/i),
+  mod => mod.WorkspacePaneBody,
+)
 
 const NARROW_MEDIA_QUERY = '(max-width: 768px)'
 
@@ -100,44 +107,80 @@ const CLASSIC_BROWSER_OWNER = 'classic'
 
 // The team's theme, accent and appearance. The window owns fonts, sizes, window material
 // and light or dark here; in DSH those are DSH's settings (docs/plans/2026-11-21-appearance.md).
+// Reuses one persistent `<style>` element and diffs every body attribute/custom property
+// so roster ticks and chat switches with unchanged theme settings cause 0 style recalcs.
 function useTheme(prefs, chat, actions, registryVersion) {
   const [loaded, setLoaded] = useState(0)
   const [safe, setSafe] = useState(safeAppearance)
+  const styleRef = useRef(null)
+  const lastCssRef = useRef(null)
+  const lastBodyRef = useRef(null)
+
   useEffect(() => onSafeAppearance((on) => {
     setSafe(on)
     if (on) actions.notice?.(t('Safe appearance: the background and your stylesheet are off in this window. Turn them back on in Settings → Appearance.'))
   }), [])
   useEffect(() => watchSafeAppearance(), [])
+
   useEffect(() => {
-    const appearance = readAppearance(prefs?.appearance)
-    const theme = themesOf(prefs)[prefs?.theme] ?? allThemes().deepseek
+    if (typeof document === 'undefined' || !document.head) return undefined
     const style = document.createElement('style')
-    style.textContent = themeCss(theme, prefs?.accent) + '\n' + appearanceCss({
-      appearance: prefs?.appearance, theme, background: chat?.background, fonts: true, safe,
-      pictureUrl: id => pictureUrl(id, call, () => setLoaded(count => count + 1)),
-    })
+    if (style.dataset) style.dataset.dsBot = 'theme'
+    else style.setAttribute?.('data-ds-bot', 'theme')
     document.head.append(style)
-    const effectiveBackground = safe ? undefined : (chat?.background ?? appearance.background)
-    document.body.dataset.btMaterial = (appearance.material === false || Boolean(effectiveBackground)) ? 'off' : 'on'
-    if (prefs?.motion) document.body.dataset.btMotion = prefs.motion
-    else delete document.body.dataset.btMotion
-    document.body.dataset.btEffects = effectsOf(prefs)
-    document.body.dataset.btLayout = layoutOf(prefs)
+    styleRef.current = style
+    lastCssRef.current = null
+    lastBodyRef.current = null
     if (typeof navigator !== 'undefined') {
       const osAgent = navigator.platform || navigator.userAgent || ''
       if (/\bwin/iu.test(osAgent)) document.body.dataset.btOs = 'windows'
       else if (/\bmac/iu.test(osAgent)) document.body.dataset.btOs = 'macos'
     }
-    document.body.style.setProperty('--bt-msg-w', String(widthOf(prefs) / 100))
-    document.body.style.setProperty('--bt-flat-w', String(flatWidthOf(prefs) / 100))
     return () => {
       delete document.body.dataset.btMaterial
+      delete document.body.dataset.btMotion
       delete document.body.dataset.btEffects
       delete document.body.dataset.btLayout
       document.body.style.removeProperty('--bt-msg-w')
       document.body.style.removeProperty('--bt-flat-w')
       style.remove()
+      if (styleRef.current === style) styleRef.current = null
+      lastCssRef.current = null
+      lastBodyRef.current = null
     }
+  }, [])
+
+  useEffect(() => {
+    const style = styleRef.current
+    if (!style) return
+    const appearance = readAppearance(prefs?.appearance)
+    const theme = themesOf(prefs)[prefs?.theme] ?? allThemes().deepseek
+    const css = themeCss(theme, prefs?.accent) + '\n' + appearanceCss({
+      appearance: prefs?.appearance, theme, background: chat?.background, fonts: true, safe,
+      pictureUrl: id => pictureUrl(id, call, () => setLoaded(count => count + 1)),
+    })
+    if (css !== lastCssRef.current) {
+      style.textContent = css
+      lastCssRef.current = css
+    }
+    const effectiveBackground = safe ? undefined : (chat?.background ?? appearance.background)
+    const nextMaterial = (appearance.material === false || Boolean(effectiveBackground)) ? 'off' : 'on'
+    const nextMotion = prefs?.motion || ''
+    const nextEffects = effectsOf(prefs)
+    const nextLayout = layoutOf(prefs)
+    const nextMsgW = String(widthOf(prefs) / 100)
+    const nextFlatW = String(flatWidthOf(prefs) / 100)
+    const prev = lastBodyRef.current
+    if (!prev || prev.material !== nextMaterial) document.body.dataset.btMaterial = nextMaterial
+    if (!prev || prev.motion !== nextMotion) {
+      if (nextMotion) document.body.dataset.btMotion = nextMotion
+      else delete document.body.dataset.btMotion
+    }
+    if (!prev || prev.effects !== nextEffects) document.body.dataset.btEffects = nextEffects
+    if (!prev || prev.layout !== nextLayout) document.body.dataset.btLayout = nextLayout
+    if (!prev || prev.msgW !== nextMsgW) document.body.style.setProperty('--bt-msg-w', nextMsgW)
+    if (!prev || prev.flatW !== nextFlatW) document.body.style.setProperty('--bt-flat-w', nextFlatW)
+    lastBodyRef.current = { material: nextMaterial, motion: nextMotion, effects: nextEffects, layout: nextLayout, msgW: nextMsgW, flatW: nextFlatW }
   }, [prefs, chat?.background, safe, loaded, registryVersion])
   const mode = readAppearance(prefs?.appearance).mode
   useEffect(() => paintMode(mode), [mode])
@@ -145,7 +188,8 @@ function useTheme(prefs, chat, actions, registryVersion) {
 
 // Bot mentions in rendered replies (`.bt-bubble a[href="https://bot.mention.invalid/<id>"]`)
 // wear each Bot's accent color and silhouette/avatar mark, matching plugin mode without DSH selectors.
-// Reuses one `<style>` element and skips DOM writes when no Bot look changed.
+// Reuses one `<style>` element, deduplicates shape mask data URIs into `:root` custom properties
+// (shrinking CSSOM size ~15x on large teams), and skips DOM writes when no Bot look changed.
 function useMentions(bots, registryVersion) {
   const styleRef = useRef(null)
   const lastSigRef = useRef(null)
@@ -172,15 +216,31 @@ function useMentions(bots, registryVersion) {
     const sig = `${registryVersion}|${list.map(b => `${b?.id ?? ''}:${b?.color ?? ''}:${b?.avatar?.shape ?? ''}:${b?.avatar?.color ?? ''}:${b?.avatar?.image ?? ''}`).join(';')}`
     if (sig === lastSigRef.current) return
     lastSigRef.current = sig
-    const css = list.map((bot) => {
-      if (!bot?.id) return ''
+    const shapeVars = new Map()
+    const rules = []
+    for (const bot of list) {
+      if (!bot?.id) continue
       const anchor = `.bt-bubble a[href="${MENTION_ORIGIN}${bot.id}"]`
       const look = lookOf(bot)
-      const mark = look.image
-        ? `${anchor}::before{background:center/cover url("${look.image}");-webkit-mask:none;mask:none;border-radius:50%}`
-        : `${anchor}::before{background:${paintCss(look.color)};-webkit-mask-image:${maskOf(look.shape)};mask-image:${maskOf(look.shape)}}`
-      return `${anchor}{color:${inkText(look.color)}}${mark}`
-    }).filter(Boolean).join('\n')
+      let mark
+      if (look.image) {
+        mark = `${anchor}::before{background:center/cover url("${look.image}");-webkit-mask:none;mask:none;border-radius:50%}`
+      } else {
+        const mask = maskOf(look.shape)
+        let varName = shapeVars.get(mask)
+        if (!varName) {
+          varName = `--bt-mm-${shapeVars.size}`
+          shapeVars.set(mask, varName)
+        }
+        mark = `${anchor}::before{background:${paintCss(look.color)};-webkit-mask-image:var(${varName});mask-image:var(${varName})}`
+      }
+      rules.push(`${anchor}{color:${inkText(look.color)}}${mark}`)
+    }
+    const defs = []
+    for (const [mask, varName] of shapeVars) {
+      defs.push(`${varName}:${mask}`)
+    }
+    const css = (defs.length > 0 ? `:root{${defs.join(';')}}\n` : '') + rules.join('\n')
     if (css !== lastCssRef.current) {
       style.textContent = css
       lastCssRef.current = css
@@ -258,11 +318,15 @@ function ConnectionBanner({ useConnection, onReconnect }) {
     : null)
 }
 
-export function App() {
-  const team = useMemo(createTeam, [])
-  useEffect(() => team.start(), [team])
+export function App({ initialTeam } = {}) {
+  const team = useMemo(() => initialTeam?.team ?? createTeam(), [initialTeam])
+  useEffect(() => {
+    const prestartedStop = initialTeam?.takeStop?.() ?? null
+    if (prestartedStop) return prestartedStop
+    return team.start()
+  }, [team, initialTeam])
   const { hooks, actions } = team
-  const views = { ...hooks, actions }
+  const views = useMemo(() => ({ ...hooks, actions }), [hooks, actions])
   const sidebarPref = hooks.useLayout(state => state.pref)
   const sidebarWidth = hooks.useLayout(state => state.width)
   const surfaceMode = hooks.useSurface(state => state.mode)
@@ -271,6 +335,9 @@ export function App() {
   const settingsOpen = hooks.useUi(state => Boolean(state.settings))
   const paletteOpen = hooks.useUi(state => Boolean(state.palette))
   const panelOpen = hooks.useUi(state => Boolean(state.details))
+  const conversationCovered = hooks.useUi(coversConversation)
+  const mainRef = useRef(null)
+  useInert(mainRef, conversationCovered)
   const rightPanel = hooks.useUi(state => state.rightPanel)
   const readOnly = hooks.useRoster(value => Boolean(value.readOnly))
   const rosterReady = hooks.useRoster(value => Boolean(value.ready))
@@ -298,6 +365,7 @@ export function App() {
     surfaceMode,
     localeVersion,
     onRestoredSession: () => actions.refreshClassicSessions?.(),
+    onOpenClassicSession: actions.openAgentSession,
     onStartPresetCreator: () => actions.startPresetCreator?.(),
   })
   const isNarrow = useNarrowViewport()
@@ -748,6 +816,7 @@ export function App() {
     const agentId = value.agentOf?.[shown]
     return agentId ? value.agentsById?.[agentId] : undefined
   })
+  usePluginPage('classic-chat', inClassicMode || Boolean(shownAgent), pluginRuntime)
   const shownSessionTitle = hooks.useSessions((list) => {
     if (!shown) return ''
     const row = list.byId?.[shown]
@@ -797,16 +866,17 @@ export function App() {
     onSelect: tabId => actions.setRightPanelTab(tabId),
     onCloseTab: tabId => actions.closeWorkspaceTab(tabId),
     render: (_activeTabId, visible) => h(Contain, { onError: closeWorkspace },
-      h(WorkspacePaneBody, {
-        sessionId: shown,
-        panel: rightPanel,
-        team,
-        registry: slots,
-        readOnly,
-        visible,
-        terminalFocusNonce,
-        onConsumeTerminalFocus: consumeTerminalFocus,
-      })),
+      h(Suspense, { fallback: null },
+        h(LazyWorkspacePaneBody, {
+          sessionId: shown,
+          panel: rightPanel,
+          team,
+          registry: slots,
+          readOnly,
+          visible,
+          terminalFocusNonce,
+          onConsumeTerminalFocus: consumeTerminalFocus,
+        }))),
   }), [workspaceTabs, workspacePluginMenuItems, rightPanel, inClassicMode, browserEnabled, actions, closeWorkspace, shown, team, readOnly, terminalFocusNonce, consumeTerminalFocus])
   const dialogCaps = capabilitiesOf({ browser: browserEnabled }, surfaceMode)
   // Key the conversation by stable Bot/room id so segment rollovers and initial roster
@@ -870,7 +940,7 @@ export function App() {
       renderFooterActions: wide => h(SidebarFooterActions, { wide }),
     }),
   // The unified right panel makes room by giving `[data-bt-center]` a right margin.
-  h('main', { className: 'dsb-main', 'data-bt-center': '', 'data-classic': shownAgent ? '' : undefined },
+  h('main', { ref: mainRef, className: 'dsb-main', 'data-bt-center': '', 'data-classic': shownAgent ? '' : undefined, 'aria-hidden': conversationCovered || undefined },
     h('div', { className: 'dsb-band' }),
     h(ConnectionBanner, { useConnection: hooks.useConnection, onReconnect: actions.reconnectFeed }),
     isNarrow && !drawerOpen ? h('button', {
@@ -878,37 +948,40 @@ export function App() {
       type: 'button', className: 'dsb-mobile-menu', 'aria-label': t('Expand sidebar'), 'aria-expanded': false,
       onClick: openDrawer,
     }, h(SidebarIcon)) : null,
-    sidebarPanel ? h(SidebarMainPanel, { entry: sidebarPanel, onClose: closeSidebarPanel }) : null,
+    sidebarPanel ? h(ChatErrorBoundary, { name: 'sidebar-panel', resetKey: sidebarPanel.key, variant: 'pane', actions },
+      h(SidebarMainPanel, { entry: sidebarPanel, onClose: closeSidebarPanel })) : null,
     h('div', { className: 'dsb-conversation-seat', hidden: sidebarPanelOpen },
     shown ? h(Fragment, { key: chatKey },
       h('div', { className: shownAgent ? 'dsb-head dsb-head-classic' : 'dsb-head' },
-        shownAgent
-          ? h(ClassicHeader, {
-            sessionId: shown,
-            agent: shownAgent,
-            useSessions: hooks.useSessions,
-            useSessionStatus: hooks.useSessionStatus,
-            useUi: hooks.useUi,
-            actions,
-            readOnly,
-            sidebarWide: isNarrow ? drawerOpen : !classicHidden,
-          })
-          : h(HeaderPill, { ...views, sessionId: shown, useSession: team.sessionHook(shown), PendingLearning, dockOwnsForegroundApprovals: !viewingSubagent })),
-      h(Chat, { key: chatKey, sessionId: shown, team, classic: Boolean(shownAgent), onViewingSubagentChange: setViewingSubagent }))
+        h(ChatErrorBoundary, { name: 'header', resetKey: `${surfaceMode}:${chatKey ?? ''}`, variant: 'compact', actions },
+          shownAgent
+            ? h(ClassicHeader, {
+              sessionId: shown,
+              agent: shownAgent,
+              useSessions: hooks.useSessions,
+              useSessionStatus: hooks.useSessionStatus,
+              useUi: hooks.useUi,
+              actions,
+              readOnly,
+              sidebarWide: isNarrow ? drawerOpen : !classicHidden,
+            })
+            : h(HeaderPill, { ...views, sessionId: shown, useSession: team.sessionHook(shown), PendingLearning, dockOwnsForegroundApprovals: !viewingSubagent }))),
+      h(ChatErrorBoundary, { name: 'chat', resetKey: `${surfaceMode}:${chatKey ?? ''}`, variant: 'pane', actions },
+        h(Chat, { key: chatKey, sessionId: shown, team, classic: Boolean(shownAgent), onViewingSubagentChange: setViewingSubagent })))
       : (inClassicMode
         ? h('div', { className: 'dsb-classic-none' }, h(AgentEmptyHero, { actions, readOnly, noSession: true }))
         : (rosterReady ? h('div', { className: 'bt-empty' }, t('Setting up your Main Bot…')) : null)))),
   h(Contain, { onError: closeOverlays },
     h(Overlays, { ...views, useFrame: useOwnFrame, useSidebarPref: useOwnSidebarPref, workspace, dsh: dshBridge }),
     h(DeepSeekSignIn, views),
-    h(ShortcutsDialog, {
+    shortcutsOpen ? h(ShortcutsDialog, {
       open: shortcutsOpen,
       enterToSend: sendsOnEnter(prefs),
       classic: inClassicMode,
       ...dialogCaps,
       onCustomize: () => actions.openSettings('shortcuts'),
       onClose: actions.closeShortcuts,
-    }),
+    }) : null,
     h(ShellOverlayHost, { registry: slots, views })),
   h(ReloadConfirmHost),
   h(ErrorToast, views))

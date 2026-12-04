@@ -100,7 +100,7 @@ runInNewContext(bundle.outputFiles[0].text, {
   module, exports: module.exports,
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: tree => tree } : {}),
 })
-const { ModelMenu, EffortBar, MODEL_CSS, effortCache } = module.exports
+const { ModelMenu, ModelGroupList, EffortBar, MODEL_CSS, effortCache } = module.exports
 
 const nodes = (tree, match) => (!tree || typeof tree !== 'object' ? [] : [...(match(tree) ? [tree] : []), ...(tree.children ?? []).flatMap(child => nodes(child, match))])
 const settle = () => new Promise(done => setImmediate(done))
@@ -130,6 +130,39 @@ test('the Settings default picker labels the inherited usable model without chan
   const explicit = render([model], { bot: { id: 'new-bots', model: 'gone/model' } })
   assert.deepEqual(text(explicit, 'bt-model-name'), ['model'])
   assert.deepEqual(text(explicit, 'bt-model-default'), [])
+})
+
+test('an API model picker keeps the unset choice separate and marks keys that need setup', () => {
+  const api = { ref: 'api/review', provider: 'api', name: 'Review', needsKey: true }
+  const local = { ref: 'local-codex-cli/default', provider: 'local-codex-cli', name: 'CLI default' }
+  const picks = []
+  const element = ModelMenu({
+    bot: { id: 'review-model', name: 'Automatic memory review model', model: api.ref },
+    roster: { models: [api, local] }, actions: {}, withEfforts: false, unsetLabel: 'Use Bot model', onPick: ref => picks.push(ref),
+  })
+  const view = mount(element.type, element.props)
+  const [trigger] = nodes(view.tree, n => n.props.className === 'bt-model-trigger')
+  trigger.props.ref.current = { getBoundingClientRect: () => ({ left: 280, right: 420, width: 140, top: 300, bottom: 332 }) }
+  trigger.props.onClick()
+
+  const [fallback] = nodes(view.tree, n => n.props.role === 'menuitemradio')
+  assert.equal(fallback.children[0].children[0], 'Use Bot model')
+  assert.equal(fallback.props['aria-checked'], false)
+  const [rows] = nodes(view.tree, n => n.type.name === 'ModelRows')
+  assert.deepEqual(Array.from(rows.props.roster.models, model => model.ref), [api.ref])
+  const groups = ModelGroupList({
+    groups: [['API', [api]]], current: api.ref, currentId: 'api', onPick: rows.props.onPick, manual: {},
+  })
+  const [hint] = nodes(groups[0], n => n.props.className === 'bt-menu-hint')
+  assert.equal(hint.children[0], 'Needs an API key')
+  nodes(groups[0], n => n.props.role === 'menuitemradio')[0].props.onClick()
+  fallback.props.onClick()
+  assert.deepEqual(picks, [api.ref, null])
+
+  view.rerender({ ...element.props, bot: { ...element.props.bot, model: undefined }, roster: { models: [] } })
+  nodes(view.tree, n => n.props.className === 'bt-model-trigger')[0].props.onClick()
+  assert.equal(nodes(view.tree, n => n.props.role === 'menuitemradio')[0].props['aria-checked'], true)
+  view.unmount()
 })
 
 test('a wide picker hides a squeezed provider rather than showing a stub', () => {
@@ -484,9 +517,9 @@ test('the popup can open before models load, then focus a model row from search'
 test('wide select triggers fill stacked drawer and form fields while keeping settings controls capped', () => {
   assert.match(MODEL_CSS, /\.bt-model-trigger\[data-wide\]\{[^}]*max-width:min\(340px,100%\)/)
   assert.match(MODEL_CSS, /:is\(\.bt-drawer-model,\.bt-field\)\s+\.bt-model-trigger\[data-wide\]\{width:100%;max-width:100%\}/)
-  assert.match(MODEL_CSS, /\.bt-model-effort\{padding:10px 0 6px\}/)
-  assert.match(MODEL_CSS, /\.bt-model-effort \.bt-effort-bar\{padding:0\}/)
-  assert.match(MODEL_CSS, /\.bt-effort-track:focus-visible\{outline:2px solid var\(--bt-accent\);outline-offset:-2px\}/)
+  assert.match(MODEL_CSS, /\.bt-model-effort\{padding:2px 0 3px\}/)
+  assert.match(MODEL_CSS, /\.bt-model-effort \.bt-effort-bar\{padding:4px 12px 5px\}/)
+  assert.match(MODEL_CSS, /\.bt-effort-track:focus-visible\{outline:2px solid var\(--bt-accent\);outline-offset:2px\}/)
 })
 
 test('reopening the model picker clears stale effortCache entries (empty and non-empty) and requeries efforts', async () => {

@@ -517,7 +517,7 @@ function TerminalPane({
 /**
  * Interactive local terminal tabs bound to the active Bot/room workspace folder.
  */
-function ShellPickerMenu({ open, triggerRef, shells, onSelect, onClose }) {
+function ShellPickerMenu({ open, triggerRef, shells, roots = [], activeRoot = '', onSelect, onSelectRoot, onClose }) {
   const [shown, leaving] = useLinger(open, 120)
   const menuRef = useRef(null)
   const [place, setPlace] = useState({ left: 8, top: 44, maxHeight: 320, openUp: false })
@@ -552,6 +552,9 @@ function ShellPickerMenu({ open, triggerRef, shells, onSelect, onClose }) {
     }
   }, [open, onClose, triggerRef])
 
+  const multiRoots = Array.isArray(roots) && roots.length > 1
+  const itemCount = shells.length + (multiRoots ? roots.length + 1 : 0)
+
   useLayoutEffect(() => {
     if (!shown) return
     const margin = 8
@@ -560,8 +563,8 @@ function ShellPickerMenu({ open, triggerRef, shells, onSelect, onClose }) {
     const bottom = typeof window !== 'undefined' ? viewBottom() : 768
     const anchor = triggerRef.current?.getBoundingClientRect?.()
     const box = menuRef.current?.getBoundingClientRect?.()
-    const menuWidth = box?.width > 0 ? box.width : 180
-    const menuHeight = box?.height > 0 ? box.height : Math.min(260, Math.max(44, shells.length * 32 + 12))
+    const menuWidth = box?.width > 0 ? box.width : 204
+    const menuHeight = box?.height > 0 ? box.height : Math.min(320, Math.max(44, itemCount * 32 + 16))
     if (!anchor) {
       const top = Math.max(margin, Math.min(44, bottom - margin - 80))
       const maxHeight = Math.max(80, Math.floor(bottom - top - margin))
@@ -581,18 +584,33 @@ function ShellPickerMenu({ open, triggerRef, shells, onSelect, onClose }) {
       const top = Math.max(margin, Math.round(anchor.top - gap - renderedH))
       setPlace({ left, top, maxHeight, openUp: true })
     }
-  }, [shown, shells.length, tick, triggerRef])
+  }, [shown, itemCount, tick, triggerRef])
 
-  if (!shown || shells.length === 0) return null
+  if (!shown || (shells.length === 0 && !multiRoots)) return null
 
   const node = h('div', {
     ref: menuRef,
     className: place.openUp ? 'bt-menu bt-menu-up dsb-term-shell-menu' : 'bt-menu dsb-term-shell-menu',
     role: 'menu',
-    'aria-label': t('Select shell'),
+    'aria-label': multiRoots ? t('New terminal options') : t('Select shell'),
     'data-leaving': leaving ? '' : undefined,
     style: { left: place.left, top: place.top, maxHeight: place.maxHeight },
   },
+  multiRoots ? h('div', { className: 'bt-model-group', role: 'presentation' }, t('Folders')) : null,
+  multiRoots ? roots.map(entry => h('button', {
+    key: `root:${entry.path}`,
+    type: 'button',
+    role: 'menuitem',
+    className: 'bt-menu-item',
+    title: entry.path,
+    onClick: () => { onSelectRoot?.(entry.path) },
+  },
+  h('span', { className: 'dsb-term-shell-name' }, entry.name),
+  entry.path === activeRoot || (!activeRoot && entry.primary)
+    ? h('span', { className: 'dsb-term-shell-badge' }, t('Current'))
+    : null)) : null,
+  multiRoots && shells.length > 0 ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
+  multiRoots && shells.length > 0 ? h('div', { className: 'bt-model-group', role: 'presentation' }, t('Select shell')) : null,
   shells.map(shell => h('button', {
     key: shell.id,
     type: 'button',
@@ -612,6 +630,8 @@ export function WorkspaceTerminal({
   sessionId,
   feed,
   readOnly = false,
+  roots = [],
+  activeRoot = '',
   autoOpenNonce = 0,
   onConsumeAutoOpenNonce = null,
   active: paneVisible = true,
@@ -930,7 +950,7 @@ export function WorkspaceTerminal({
     onConsumeFocusNonceRef.current?.(pending)
   }, [])
 
-  const openNew = useCallback(async ({ focus = false, shell } = {}) => {
+  const openNew = useCallback(async ({ focus = false, shell, root } = {}) => {
     if (readOnly) return
     openedOnceRef.current = true
     setOpening(true)
@@ -938,7 +958,14 @@ export function WorkspaceTerminal({
     setShellMenuOpen(false)
     try {
       const { cols, rows } = estimateTerminalDimensions(stageRef.current ?? rootRef.current, readXtermTheme().fontSize)
-      const payload = { sessionId, cols, rows, ...(typeof shell === 'string' && shell ? { shell } : {}) }
+      const targetRoot = typeof root === 'string' && root ? root : activeRoot
+      const payload = {
+        sessionId,
+        cols,
+        rows,
+        ...(targetRoot ? { root: targetRoot } : {}),
+        ...(typeof shell === 'string' && shell ? { shell } : {}),
+      }
       const created = await call('terminal-open', payload)
       if (!mountedRef.current || closedIdsRef.current.has(created.id)) {
         if (closedIdsRef.current.has(created.id)) void call('terminal-close', { id: created.id }).catch(() => {})
@@ -981,7 +1008,7 @@ export function WorkspaceTerminal({
     } finally {
       if (mountedRef.current) setOpening(false)
     }
-  }, [sessionId, readOnly])
+  }, [sessionId, readOnly, activeRoot])
   openNewRef.current = openNew
 
   // Load existing live terminals once on mount. The same positional sync repairs every
@@ -1235,23 +1262,26 @@ export function WorkspaceTerminal({
           title: t('New terminal'),
           onClick: () => { void openNew({ focus: true }) },
         }, h(PlusIcon)),
-        !readOnly && shells.length > 0 ? h('div', { className: 'dsb-term-shell-wrap' },
+        !readOnly && (shells.length > 0 || roots.length > 1) ? h('div', { className: 'dsb-term-shell-wrap' },
           h('button', {
             ref: shellBtnRef,
             type: 'button',
             className: 'dsb-term-act-ico dsb-term-shell-btn',
             disabled: opening,
-            'aria-label': t('Select shell'),
+            'aria-label': roots.length > 1 ? t('New terminal options') : t('Select shell'),
             'aria-haspopup': 'menu',
             'aria-expanded': shellMenuOpen,
-            title: t('Select shell'),
+            title: roots.length > 1 ? t('New terminal options') : t('Select shell'),
             onClick: () => setShellMenuOpen(prev => !prev),
           }, h(ChevronDownIcon)),
           h(ShellPickerMenu, {
             open: shellMenuOpen,
             triggerRef: shellBtnRef,
             shells,
+            roots,
+            activeRoot,
             onSelect: (shellId) => { void openNew({ focus: true, shell: shellId }) },
+            onSelectRoot: (rootPath) => { void openNew({ focus: true, root: rootPath }) },
             onClose: () => setShellMenuOpen(false),
           })) : null)),
     error ? h('div', { className: 'dsb-rp-error', role: 'alert' }, h('p', null, error)) : null,

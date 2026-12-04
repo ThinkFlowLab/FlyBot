@@ -1,4 +1,4 @@
-import { createElement as h, useMemo, useRef } from 'react'
+import { createElement as h, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { CloseIcon } from '../../../ds-bot/src/client/icons.js'
@@ -14,7 +14,15 @@ import {
   shortcutsForHost,
   shortcutsStore,
 } from '../../../ds-bot/src/client/shortcuts-model.js'
-import { useShortcutOverrides } from '../../../ds-bot/src/client/shortcuts-page.js'
+
+function useShortcutOverrides(store = shortcutsStore) {
+  const [overrides, setOverrides] = useState(() => store.getSnapshot())
+  useEffect(() => {
+    setOverrides(store.getSnapshot())
+    return store.subscribe(() => setOverrides(store.getSnapshot()))
+  }, [store])
+  return overrides
+}
 
 export { isMacPlatform }
 

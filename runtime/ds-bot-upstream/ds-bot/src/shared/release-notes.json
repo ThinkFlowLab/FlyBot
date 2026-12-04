@@ -1,5 +1,69 @@
 [
   {
+    "version": "0.4.6",
+    "date": "2026-12-03",
+    "notes": {
+      "zh": {
+        "intro": "大幅优化桌面端启动、切聊天与宿主内存占用，新增 Bot/群多项目文件夹、本地 Agent 配额按需查看、经典会话追踪与自动记忆复盘设置，并集中加固委派协作、上下文换段与安全隐私边界。",
+        "items": [
+          "桌面端提速与宿主低内存：全面优化桌面端冷启动、代码分包、渲染与切聊响应速度；宿主自动卸载空闲会话显著降低长驻内存占用",
+          "多项目文件夹支持：单个 Bot 与群聊支持配置多个项目文件夹协同工作",
+          "本地 Agent 配额按需查看：在「设置 → 本地 Agent」支持按需查看与手动刷新配额（首接 Antigravity，带缓存不后台轮询）",
+          "经典会话追踪与归档预览：新增经典会话多标签、提示词追踪、子代理切换与底部统计，归档设置新增不活跃经典会话候选预览",
+          "自动记忆复盘与内置技能目录：支持为自动记忆复盘单独选择模型或关闭，并新增可选启用的内置验证技能目录",
+          "群协作、委派与上下文可靠性加固：群详情新增只读委派状态与等待起始时间；修复 429 限流或同级暂停导致的委派卡住、孤立 tool_use 400 报错、群回复泄漏思考标签与内容拦截后的干净换段恢复",
+          "安全、隐私与桌面运行时加固：全面收紧宿主、外部 API、密钥与符号链接边界，拦截隐私 Bot 经 IM 发起的隐私审批，加固微信 SSRF、本地 MCP 防 DNS 重绑定与桌面代理桥接",
+          "IM、连接器与本地 CLI 体验优化：长 IM 目标菜单支持滚动搜索；新增 Slack 瞬时 5xx/限流自动重试；修复 Telegram 链接参数、IMAP 纯 HTML 邮件正文、Codex 代理绕过与 MCP 重试重复弹提问卡，以及 macOS 设置遮罩与 Windows 插件标题栏细节"
+        ]
+      },
+      "en": {
+        "intro": "Faster desktop startup, rendering, and lower host memory usage, plus multi-project folders for Bots and groups, on-demand local agent quota probing, Classic session trace inspection, automatic memory review controls, and major delegation, compaction, and security hardening.",
+        "items": [
+          "Faster Desktop & Lower Host Memory: optimized cold startup, bundle splitting, rendering, and chat switching, while automatically unloading idle team sessions in the host pool to cut memory footprint",
+          "Multiple Project Folders: Bots and group chats can now be configured with multiple project folders at once",
+          "On-Demand Local Agent Quotas: inspect and manually refresh local CLI agent quotas under Settings → Local agents (starting with Antigravity) with TTL caching and zero background polling",
+          "Classic Session Trace & Archive Preview: added Classic session tabs, prompt trace inspection, subagent selector, footer stats, and an off-by-default preview of inactive Classic sessions in Archived settings",
+          "Memory Review Controls & Built-in Catalog Skills: configure a dedicated model or disable automatic memory review, and enable optional built-in Catalog skills for verified work",
+          "Delegation, Compaction & Recovery Reliability: added read-only group delegation status and wait start timestamps; fixed delegation stalls under 429/paused siblings, orphan tool_use 400 recovery, reasoning-tag leaks in group replies, and clean-part recovery after content blocks",
+          "Security, Privacy & Desktop Runtime Hardening: tightened host, External API, secret, and symlink guards; blocked Private Bot privacy approvals over IM; hardened Weixin SSRF, loopback MCP DNS-rebinding protection, GIT_CONFIG_* isolation, and desktop proxy-bridge framing",
+          "IM, Connectors & Local CLI Polish: scrollable searchable IM target menus, Slack transient 5xx/rate-limit retries, Telegram link query and IMAP HTML mail fixes, Codex proxy bypass and MCP ask_user deduplication, plus macOS Settings scrim and Windows plugin caption fixes"
+        ]
+      }
+    }
+  },
+  {
+    "version": "0.4.5",
+    "date": "2026-12-01",
+    "notes": {
+      "zh": {
+        "intro": "重点修复多项稳定性问题（会话损坏恢复、聊天卡片整窗白屏、多 Bot 并发卡死与升级安全），简化单 Bot 并发与异步协调架构，升级结构化历史档案，并全面优化启动速度、本地 CLI 与桌面界面细节。",
+        "items": [
+          "精简异步协作架构：下线同 Bot 后台任务与运行中「转到后台」（桌面端、插件版与手机端同步收敛，已有历史记录升级后只读归档保留）；Bot 忙碌时直接排队或插话，跨 Bot 委派、群聊协作与耗时命令后台运行保持不变，底层升级为水平触发对账与瞬时失败重试",
+          "核心稳定性与崩溃修复：防止取消任务或迟到结果写坏会话并扩展损坏会话自动修复（含旧版受影响会话）；为聊天卡片、消息与浮层加上逐层错误隔离彻底杜绝整窗白屏；解决群里同时 @ 多个 Bot 共享服务商卡死与重启死循环",
+          "升级安全与同机锁保护：应用内插件更新改为事务化回滚避免取消或失败导致插件消失；加固 Windows 静默更新自动恢复与 macOS Mach-O UUID；同机接管团队锁前校验原进程身份，避免主进程短暂卡顿时被只读副窗误抢锁",
+          "结构化历史档案升级：read_own_chat 与会话索引升级为多维检索档案，支持按工具调用、文件历史、报错反查、按段翻页与超长消息续读，同时保持换段无感",
+          "启动、运行时与缓存性能全面提速：消除启动期同步磁盘 I/O 并引入 SQLite WAL 检查点、用量增量扫描、异步主日志、外部 API 异步审计、归档会话内存释放与更稳的 Prompt Cache 复用",
+          "本地 CLI Agent 体验增强：面向工具数受限的 ACP 客户端新增渐进式 MCP 工具披露；加固 ACP 模型发现与思考强度保留；修复 Claude Code 等待工具调用超时、Codex 群聊工具与 MCP 刷新，并补齐 Windows Antigravity 与 Grok CLI 登录态识别",
+          "桌面端界面与体验打磨：macOS 应用菜单恢复标准「退出（⌘Q）」；统一三栏顶部 52px 视觉基线与标签溢出；聊天内直接展示交付图片并修复多处本地 Markdown 图片显示；用量与服务商页换用官方品牌图标，修复设置切页闪白、改名后 @ 关联、底部自动跟随与关闭预览后恢复收起侧栏",
+          "连接器、IM 与安全加固：修复 Bot 误自称 lead 的身份上下文问题；加固 OAuth 刷新竞争、远程 MCP 会话失效恢复、遥测与诊断凭证脱敏、IM 文件/图片投递与 Windows 短路径兼容"
+        ]
+      },
+      "en": {
+        "intro": "Major stability and architecture cleanup release: retires per-Bot background tasks in favor of cleaner queueing and multi-Bot delegation, fixes session corruption, white screens, multi-Bot hangs, and update safety, and brings a structured history archive plus startup/runtime speedups.",
+        "items": [
+          "Simplified Async & Concurrency Model: retired per-Bot background task sessions and foreground-to-background switching across desktop, plugin, and mobile (legacy records remain archived read-only); busy Bots now simply queue or steer while multi-Bot delegation, group collaboration, and long-running shell jobs stay intact, backed by a level-triggered reconciler and hardened transient failure retries",
+          "Critical Stability Fixes: prevented out-of-turn tool/result writes from corrupting sessions and expanded automated session repair (including legacy affected sessions); isolated chat cards, posts, and docks behind granular ErrorBoundaries to stop white screens; resolved multi-Bot shared-provider hangs and restart resume loops",
+          "Update Safety & Same-Host Lock Guard: transactional plugin update rollback so cancelled/failed updates never remove DS Bot; hardened Windows update auto-recovery and unique macOS Mach-O UUIDs; same-host process identity checks before reclaiming state.lock",
+          "Structured Multi-Mode History Archive: upgraded read_own_chat and chat-index with structured filters, tool/file history, error lookup, part pagination, and long-message continuation",
+          "Startup, Runtime & Cache Performance: eliminated synchronous startup disk I/O, added SQLite WAL checkpoints, incremental usage scanning, async main.log, async external API audit I/O, archived Session cleanup, and stronger Prompt Cache affinity",
+          "Local CLI Agent Improvements: progressive MCP tool disclosure for schema-capped ACP clients, hardened ACP model/effort discovery, Claude Code pending-tool turn liveness, Codex MCP refresh & group progress, plus Windows Antigravity and Grok CLI sign-in detection",
+          "Desktop UI & macOS Polish: restored standard macOS Quit (⌘Q) menu item, aligned three-column 52px top chrome, rendered delivered & local Markdown images reliably everywhere, switched to official vendor logos, and fixed settings white flash, tail-follow, and sidebar restore after previews",
+          "Connectors, IM & Security Hardening: fixed Bots introducing themselves as \"lead\", hardened OAuth refresh epochs, remote MCP session recovery, diagnostics credential redaction, IM file/image delivery, and Windows short-path handling"
+        ]
+      }
+    }
+  },
+  {
     "version": "0.4.3",
     "date": "2026-11-29",
     "notes": {

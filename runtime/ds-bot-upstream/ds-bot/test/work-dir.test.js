@@ -153,11 +153,11 @@ async function start({ services = {}, workspaces = [], llm, team: saved = TEAM, 
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
-const until = async (check) => {
-  const end = Date.now() + 2000
+const until = async (check, ms = 10_000) => {
+  const end = Date.now() + ms
   while (!check()) {
-    if (Date.now() > end) throw new Error('until: the condition did not hold within 2 s')
-    await settle()
+    if (Date.now() > end) throw new Error(`until: the condition did not hold within ${ms} ms`)
+    await new Promise(resolve => setTimeout(resolve, 25))
   }
 }
 const textOf = message => message.content.map(block => block.text ?? '').join('\n')
@@ -2132,19 +2132,27 @@ test('a private Bot works in its own folder only', async (t) => {
   assert.equal(state().bots.b.private, undefined)
 })
 
-test('a Bot on a local agent has no extra folders', async (t) => {
+test('a Bot on a local agent keeps extra folders in its prompt without DSH sandbox auto-approval', async (t) => {
   const { services } = approvalServices('rejected')
   const team = await start({ services })
   t.after(team.stop)
   await team.call('update-bot', { id: 'b', extraDirs: [team.project] })
-  rt.engineOfBot = bot => (bot?.id === 'b' ? 'codex' : 'model')
-  // The CLI changes files itself, so nothing is approved on its behalf and the prompt is silent.
-  assert.equal(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'b' } }), '')
+  rt.engineOfBot = bot => (bot?.id === 'b' ? 'local-codex-cli' : 'model')
+  rt.localAgentCapability = bot => (bot?.id === 'b' ? { isLocalAgent: true, engineKind: 'codex' } : { isLocalAgent: false, engineKind: null })
+  // The CLI receives extra folders in its prompt, while DSH escalation auto-approval stays off for local agents.
+  const promptText = team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'b' } })
+  assert.match(promptText, /^## Your extra folders\n/)
+  assert.match(promptText, new RegExp(team.project.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  assert.match(promptText, /local agent CLI applies its own file permissions/)
   assert.equal(await writeCall(team, 'b', { args: { file_path: join(team.project, 'x.md'), content: 'x' } }), 'rejected')
+  // Claude Code bots note native `--add-dir` forwarding.
+  rt.localAgentCapability = bot => (bot?.id === 'b' ? { isLocalAgent: true, engineKind: 'claude' } : { isLocalAgent: false, engineKind: null })
+  assert.match(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'b' } }), /--add-dir/)
   await team.call('update-room', { id: 'r1', extraDirs: [team.project] })
-  assert.equal(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'gb' } }), '')
+  assert.match(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'gb' } }), /^## Your extra folders\n/)
   assert.equal(await groupAsks(() => writeCall(team, 'gb', { args: { file_path: join(team.project, 'x.md'), content: 'x' } })), 'rejected')
-  assert.equal((await team.call('update-bot', { id: 'b', extraDirs: [team.project] })).error?.message, 'Writer runs on a local agent, which keeps its own file permissions, so it has no extra folders')
+  assert.equal((await team.call('update-bot', { id: 'b', extraDirs: [team.project] })).ok, true)
+  assert.deepEqual(team.state().bots.b.extraDirs, [team.project])
   assert.equal((await team.call('update-bot', { id: 'b', extraDirs: [] })).ok, true)
   assert.equal(team.state().bots.b.extraDirs, undefined)
 })

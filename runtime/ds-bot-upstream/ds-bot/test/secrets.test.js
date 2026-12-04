@@ -10,7 +10,7 @@ import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import { createRuntime } from '../index.js'
 import { install as installDiagnostics } from '../src/host/diagnostics.js'
 import { inject as hostInject, name as hostName } from '../src/host/entry.js'
-import { canUse, encodeUrlComponent, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME } from '../src/host/secrets.js'
+import { canUse, encodeUrlComponent, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME, secretKeyReferenced } from '../src/host/secrets.js'
 import { install as installStore } from '../src/host/store.js'
 import { fakeContext } from './fake-ctx.js'
 
@@ -23,6 +23,16 @@ test('names are normalized, then checked', () => {
   assert.equal(normalizeName('$env:DSH_SECRET_X1'), 'X1')
   assert.ok(SECRET_NAME.test('GITHUB_TOKEN'))
   for (const bad of ['', '1ABC', '_X', 'A'.repeat(65), 'A B', 'Ä']) assert.ok(!SECRET_NAME.test(bad), bad)
+})
+
+test('secret variable references stay case-sensitive by default and fold for PowerShell or Windows', () => {
+  const key = 'DSH_SECRET_API_KEY'
+  assert.equal(secretKeyReferenced('echo $DSH_SECRET_API_KEY', key), true)
+  assert.equal(secretKeyReferenced('echo $env:dsh_secret_api_key', key), false)
+  assert.equal(secretKeyReferenced('echo $env:dsh_secret_api_key', key, { caseInsensitive: true }), true)
+  assert.equal(secretKeyReferenced('echo %dsh_secret_api_key%', key, { caseInsensitive: true }), true)
+  assert.equal(secretKeyReferenced('echo %dsh_secret_api_key%', key), false)
+  assert.equal(secretKeyReferenced('echo xDSH_SECRET_API_KEY', key, { caseInsensitive: true }), false)
 })
 
 test('scope is every Bot or a list', () => {
@@ -183,7 +193,7 @@ test('a card saves a key the Bot never sees, and the shell gets it', async (t) =
 
   // Every Bot (own chat or group Session) gets the variable; other Sessions do not.
   assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('g-b2'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('g-b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.deepEqual(bench.env('not-a-bot'), {})
   const live = bench.contributors.filter(entry => entry.live)
   assert.equal(live.length, 1)
@@ -199,6 +209,32 @@ test('a card saves a key the Bot never sees, and the shell gets it', async (t) =
   assert.ok(!listed.text.includes(value))
 })
 
+test('shell commands receive only the secret variables they explicitly reference', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const one = fresh()
+  const two = fresh()
+  await bench.call('secret-set', { name: 'ONE_KEY', value: one, scope: 'all' })
+  await bench.call('secret-set', { name: 'TWO_KEY', value: two, scope: 'all' })
+
+  assert.deepEqual(bench.env('b2', 'ls'), {})
+  assert.deepEqual(bench.env('b2', 'npm install'), {})
+  for (const command of [
+    'echo $DSH_SECRET_ONE_KEY',
+    'echo ${DSH_SECRET_ONE_KEY}',
+    'echo %DSH_SECRET_ONE_KEY%',
+    'echo $env:DSH_SECRET_ONE_KEY',
+    'echo DSH_SECRET_ONE_KEY',
+    'echo pre$DSH_SECRET_ONE_KEY-post',
+  ]) {
+    assert.deepEqual(bench.env('b2', command), { DSH_SECRET_ONE_KEY: one }, command)
+  }
+  assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_ONE_KEY $DSH_SECRET_TWO_KEY'), {
+    DSH_SECRET_ONE_KEY: one,
+    DSH_SECRET_TWO_KEY: two,
+  })
+})
+
 test('a Bot outside the scope gets an allow card, and allowing resolves it', async (t) => {
   const bench = start()
   t.after(bench.stop)
@@ -206,7 +242,7 @@ test('a Bot outside the scope gets an allow card, and allowing resolves it', asy
   await bench.tool('request_secret', { name: 'DEMO_TOKEN', purpose: '测试' }, 'b2')
   let [request] = (await bench.view()).secretRequests.b2
   assert.equal((await bench.call('secret-set', { requestId: request.id, value, scope: 'bot' })).value.scope.join(), 'b2')
-  assert.deepEqual(bench.env('c3'), {})
+  assert.deepEqual(bench.env('c3', 'echo $DSH_SECRET_DEMO_TOKEN'), {})
   assert.deepEqual(rt.secretEnvForSession('g-b2'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.deepEqual(rt.secretEnvForSession('c3'), {})
   assert.deepEqual(rt.secretEnvForSession('not-a-bot'), {})
@@ -222,7 +258,7 @@ test('a Bot outside the scope gets an allow card, and allowing resolves it', asy
   const allowed = await bench.call('secret-allow', { requestId: request.id })
   assert.deepEqual(allowed.value.scope, ['b2', 'c3'])
   assert.equal((await bench.view()).secretRequests.c3[0].status, 'allowed')
-  assert.deepEqual(bench.env('c3'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('c3', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.match(bench.delivered.at(-1).text, /^\[Secret card\]\nThe user let you use DEMO_TOKEN\./)
 
   // Settings: narrow the scope, which turns a new card back into an allow card.
@@ -239,7 +275,7 @@ test('a Bot outside the scope gets an allow card, and allowing resolves it', asy
   // Replacing the value keeps the scope; the old value is no longer injected.
   const next = fresh()
   await bench.call('secret-set', { name: 'demo_token', value: next })
-  assert.deepEqual(bench.env('c3'), { DSH_SECRET_DEMO_TOKEN: next })
+  assert.deepEqual(bench.env('c3', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: next })
   assert.equal((await bench.view()).secrets[0].scope, 'all')
 
   // Deleting turns a waiting allow card into a fill card and drops the variable.
@@ -528,9 +564,9 @@ test('a restarted host resolves its team Sessions and their keys before the firs
   t.after(bench.stop)
   // apply() has just returned: no endpoint or tool has run yet, but a restored
   // Session's first shell call already resolves its Bot and its variables.
-  assert.deepEqual(bench.env('b2'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('g-b2'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('elsewhere'), {})
+  assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('g-b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('elsewhere', 'echo $DSH_SECRET_DEMO_TOKEN'), {})
 })
 
 test('a secrets file that cannot be read blocks every write instead of being overwritten', async (t) => {
@@ -658,7 +694,7 @@ test('real Cordis ShellEnvRegistry resolves secrets after restart and reload acr
     rmSync(dshHome, { recursive: true, force: true })
   })
 
-  const collect = agent => ctx.shellEnv.collect({ agent, arguments: { command: 'env' } })
+  const collect = agent => ctx.shellEnv.collect({ agent, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_CODER_KEY' } })
   const checkAll = () => {
     assert.equal(collect({ session: { header: { id: 'main' } } }).DSH_SECRET_API_KEY, apiKey)
     assert.equal(collect({ session: { header: { id: 'main' } } }).DSH_SECRET_CODER_KEY, undefined)
@@ -725,7 +761,7 @@ test('read-only host with secrets loaded before store.load does not touch files 
   assert.equal(statSync(secPath).mode & 0o777, modeBefore)
 
   // Calling collect before explicit rt.load() must load state & resolve secrets without modifying secrets.json mode.
-  const first = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: {} })
+  const first = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_NEW_KEY' } })
   assert.equal(first.DSH_SECRET_API_KEY, v1)
   await rt.load()
   assert.equal(statSync(secPath).mode & 0o777, modeBefore)
@@ -741,10 +777,10 @@ test('read-only host with secrets loaded before store.load does not touch files 
       { name: 'NEW_KEY', value: extra, purpose: 'n', scope: 'all', requestedBy: null, createdAt: 2, updatedAt: 2 },
     ],
   }))
-  const second = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: {} })
+  const second = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_NEW_KEY' } })
   assert.equal(second.DSH_SECRET_API_KEY, v2)
   await new Promise(resolve => setImmediate(resolve))
-  const third = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: {} })
+  const third = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_NEW_KEY' } })
   assert.equal(third.DSH_SECRET_NEW_KEY, extra)
 
   // Corrupt secrets file under read-only must not create .broken-* files on disk.

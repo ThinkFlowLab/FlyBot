@@ -29,9 +29,9 @@ function open(home) {
   ctx.workspaceRegistry = { get: () => undefined, list: () => [] }
   const register = ctx.connection.fetch.register
   ctx.connection.fetch.register = (route) => { ctx.route = route; return register(route) }
-  apply(ctx, { home, github: false })
+  const rt = apply(ctx, { home, github: false })
   const call = async (endpoint, payload) => (await (await ctx.route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))).json())
-  return { ctx, call }
+  return { ctx, rt, call }
 }
 
 async function until(read, check) {
@@ -79,6 +79,8 @@ test('a phone pairs with the QR code and calls the same endpoints as the window'
   assert.deepEqual(state.value.bots.map(bot => bot.name), ['Chief'])
   const refused = await link.client.rpc('bot', { endpoint: 'phone-pair', payload: {} })
   assert.equal(refused.error.code, 'bot/refused')
+  const quota = await link.client.rpc('bot', { endpoint: 'local-agent-quota', payload: { route: 'local-antigravity' } })
+  assert.equal(quota.error.code, 'bot/refused')
 
   const listed = (await desk.call('state', {})).value.phone
   assert.equal(listed.pairing, null)
@@ -102,6 +104,16 @@ test('a phone pairs with the QR code and calls the same endpoints as the window'
 
   await desk.call('phone-set', { on: false })
   assert.equal((await desk.call('state', {})).value.phone.status, 'off')
+})
+
+test('local agent quota is readable in a read-only computer window', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-phone-quota-'))
+  const { ctx, rt, call } = open(home)
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  rt.readOnly = () => 'The team is open elsewhere'
+  const quota = await call('local-agent-quota', { route: 'local-claude-code', refresh: true })
+  assert.equal(quota.ok, true)
+  assert.equal(quota.value.status, 'unsupported')
 })
 
 test('a browser pairs with its own code and is listed by authenticated kind', async (t) => {
@@ -224,7 +236,7 @@ test('the host enforces a default-deny browser allowlist across every channel ro
     'secret-encrypt', 'secret-decrypt', 'secret-unlock', 'secret-store',
     'provider-models', 'provider-save', 'provider-detail', 'provider-add', 'provider-key', 'provider-remove',
     'im-add', 'im-update', 'im-remove', 'im-pair', 'im-unpair', 'im-chat', 'im-retry', 'im-login-start', 'im-login-wait',
-    'local-agents', 'local-agent-models', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove',
+    'local-agents', 'local-agent-models', 'local-agent-quota', 'local-agent-refresh', 'local-agent-add', 'local-agent-update', 'local-agent-remove',
     'mail-account-add', 'mail-account-remove', 'mail-rule-set', 'mail-send-answer', 'mail-sign-in-code',
     ...computerRoutes,
     'future-unlisted-endpoint',
@@ -241,6 +253,9 @@ test('the host enforces a default-deny browser allowlist across every channel ro
   assert.deepEqual(remoteAccessError({ deviceId: 'x', kind: 'browser' }, 'api-token-create'), { code: 'bot/refused', message: 'External API settings and tokens are managed on the computer', details: {} })
   assert.equal(remoteAccessError({ deviceId: 'x', kind: 'phone' }, 'connector-add'), undefined)
   assert.equal(remoteAccessError({ deviceId: 'x', kind: 'phone' }, 'session-page').code, 'bot/refused')
+  assert.equal(remoteAccessError({ deviceId: 'x', kind: 'phone' }, 'local-agent-quota').code, 'bot/refused')
+  assert.equal(remoteAccessError({ deviceId: 'x', kind: 'browser' }, 'local-agent-quota').code, 'bot/refused')
+  assert.equal(COMPUTER_ONLY_ENDPOINTS.has('local-agent-quota'), true)
   assert.equal(remoteAccessError({ deviceId: 'x', kind: 'phone' }, 'folder-pick').message, 'Folders are chosen in a window on the computer')
   assert.equal(remoteAccessError({ deviceId: 'x', kind: 'phone' }, 'computer-open-settings').code, 'bot/refused')
   assert.equal(remoteAccessError({ deviceId: 'x', kind: 'phone' }, 'computer-shot').code, 'bot/refused')

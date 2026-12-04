@@ -259,6 +259,10 @@ export class SlotErrorBoundary extends Component {
   }
 }
 
+function SlotFallback({ render }) {
+  return render()
+}
+
 export function SlotOutlet({ registry = slots, name, slotKey, resetKey, props, fallback }) {
   const subscribe = useCallback(listener => registry.subscribe(name, listener), [registry, name])
   const getSnapshot = useCallback(() => (
@@ -281,7 +285,11 @@ export function SlotOutlet({ registry = slots, name, slotKey, resetKey, props, f
       },
     }, h(Registered, props))
   }
-  return typeof fallback === 'function' ? fallback() : (fallback ?? null)
+  if (fallback === undefined || fallback === null) return null
+  return h(SlotErrorBoundary, {
+    slotName: `${name}:${slotKey ?? 'default'}`,
+    resetKey: resetKey ?? slotKey,
+  }, typeof fallback === 'function' ? h(SlotFallback, { render: fallback }) : fallback)
 }
 
 function SlotComponent({ entry, owner }) {

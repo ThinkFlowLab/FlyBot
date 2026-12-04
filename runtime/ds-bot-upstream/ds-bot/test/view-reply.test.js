@@ -235,11 +235,11 @@ test('someone else’s home paths are redacted from the public preview and manua
   t.after(stop)
   const args = await prepareIssue({
     title: 'Could not open /Users/Shared/Documents/notes.txt from /Users/Shared.',
-    what: 'Reload fails in /home/user/work/project (/home/user)',
+    what: 'Reload fails in /home/user/work/project (/home/user) and file://localhost/Users/Shared/notes.txt',
     diagnostics: 'Windows failed in C:\\Users\\John Smith\\AppData\\x.log\nProfile: C:\\Users\\Jane Doe',
   })
   assert.equal(args.title, 'Could not open ~/Documents/notes.txt from ~.')
-  assert.match(args.view.children[1].text, /Reload fails in ~\/work\/project \(~\)/)
+  assert.match(args.view.children[1].text, /Reload fails in ~\/work\/project \(~\) and ~\/notes\.txt/)
   assert.match(args.view.children[1].text, /Windows failed in ~\/AppData\\x\.log\nProfile: ~\n/)
   assert.equal((await show('writer-now', args)).concluded, true)
   const { id, view } = (await team()).views['writer-now']
@@ -248,7 +248,7 @@ test('someone else’s home paths are redacted from the public preview and manua
   })
   const url = new URL(reply.value.issueReportResult.match(/https:\/\/\S+/)[0])
   assert.equal(url.searchParams.get('title'), args.title)
-  assert.equal(url.searchParams.get('what'), 'Reload fails in ~/work/project (~)')
+  assert.equal(url.searchParams.get('what'), 'Reload fails in ~/work/project (~) and ~/notes.txt')
   assert.match(url.searchParams.get('diagnostics'), /Windows failed in ~\/AppData\\x\.log\nProfile: ~$/)
 })
 

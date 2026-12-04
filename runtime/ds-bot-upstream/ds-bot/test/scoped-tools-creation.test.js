@@ -1,4 +1,5 @@
 import { Context } from '@deepseek-ai/cordis'
+import { SystemPointerRequest as CuaSystemPointerRequest } from '@deepseek-ai/dsh-cua/protocol'
 import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deepseek-ai/dsh-agent-loop-testkit'
@@ -7,10 +8,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { z } from 'zod'
 import { createRuntime } from '../index.js'
 import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TASK_HIDDEN_TEAM_TOOLS, TEAM_TOOLS } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
 import { BUILTIN_PACKS } from '../src/host/builtin-packs.js'
+import { LoopbackMcp } from '../src/host/local-agents/mcp.js'
 
 // tools.js keeps the DSH names a Bot Session never serves in one place; the
 // assemble must add none of them.
@@ -908,6 +911,88 @@ test('the real DSH loop normalizes connector parameters after tool assembly', as
   assert.deepEqual(seen.tools.find(tool => tool.name === 'mcp__drupal__entity_list').parameters.properties.sort_order, { type: 'string', enum: ['ASC', 'DESC'] })
 })
 
+test('the real DSH loop strips recursive $ref/$defs from cua, Notion MCP, and built-in tool schemas before llm/stream (#2657)', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state', {})
+  const root = new Context()
+  t.after(() => root.fiber.dispose())
+  await mountAgentLoopTestDependencies(root)
+  let seen
+  class Adapter extends LlmAdapter {
+    async resolveModel(provider, id) { return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 100000 } } }
+    async *stream(options) { seen = options; yield { type: 'finish', reason: { kind: 'stop' } } }
+  }
+  root.llm.registerAdapter(['schema-test'], new Adapter())
+  const listener = host.ctx.listeners.get('llm/stream').find(fn => /plainConnectorSchemas/.test(String(fn)))
+  root.on('llm/stream', listener)
+  host.ctx.llm.stream = options => root.llm.stream(options)
+
+  const cuaParameters = { ...z.record(z.string(), z.json()).parse(z.toJSONSchema(CuaSystemPointerRequest)), type: 'object' }
+  const notionParameters = {
+    type: 'object',
+    $defs: {
+      Filter: {
+        type: 'object',
+        properties: {
+          property: { type: 'string' },
+          and: { type: 'array', items: { $ref: '#/$defs/Filter' } },
+        },
+      },
+    },
+    properties: {
+      data_source_id: { type: 'string' },
+      filter: { $ref: '#/$defs/Filter' },
+    },
+    required: ['data_source_id'],
+  }
+  const plainReadParameters = { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] }
+  root.tools.register({
+    name: 'cua', description: 'Computer Use', parameters: cuaParameters,
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '',
+  })
+  root.tools.register({
+    name: 'mcp__notion__notion-query-data-sources', description: 'Query Notion', parameters: notionParameters,
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '',
+  })
+  root.tools.register({
+    name: 'read_plain_probe', description: 'Plain probe', parameters: plainReadParameters,
+    output: { schema: { type: 'string' }, render: () => [] }, execute: async () => '',
+  })
+  for (const tool of rt.teamTools) {
+    if (!tool?.name || tool.name === 'show_view') continue
+    root.tools.register({
+      name: tool.name,
+      description: tool.description ?? tool.name,
+      parameters: tool.parameters ?? { type: 'object', properties: {} },
+      output: { schema: { type: 'string' }, render: () => [] },
+      execute: async () => '',
+    })
+  }
+  await mountAgentLoopTestHarness(root)
+  const agent = await root.agentLoop.create(SessionId('schema-cua-session'), { provider: 'schema-test', model: 'gemini-4' })
+  const idle = new Promise(resolve => {
+    const off = root.on('agent/status', ({ agent: subject, status }) => { if (subject === agent && status === 'idle') { off(); resolve() } })
+  })
+  agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] }))
+  await idle
+
+  assert.ok(seen?.tools?.length > 0, 'tools reached llm/stream')
+  for (const tool of seen.tools) {
+    const serialized = JSON.stringify(tool.parameters)
+    assert.equal(serialized.includes('"$ref"'), false, `${tool.name} has no $ref`)
+    assert.equal(serialized.includes('"$defs"'), false, `${tool.name} has no $defs`)
+    assert.equal(serialized.includes('"definitions"'), false, `${tool.name} has no definitions`)
+  }
+  const cua = seen.tools.find(tool => tool.name === 'cua')
+  assert.equal(cua.parameters.oneOf.length, cuaParameters.oneOf.length, 'cua keeps every operation branch')
+  const setValue = cua.parameters.oneOf.find(branch => branch.properties?.method?.const === 'setValue')
+  assert.ok(Array.isArray(setValue.properties.params.properties.value.anyOf), 'cua setValue.value inlines z.json()')
+  const notion = seen.tools.find(tool => tool.name === 'mcp__notion__notion-query-data-sources')
+  assert.equal(notion.parameters.type, 'object')
+  assert.deepEqual(notion.parameters.properties.filter, {})
+})
+
 test('reapplying a connector mask keeps tools that the current scope already hides', async (t) => {
   const host = start()
   t.after(host.stop)
@@ -922,6 +1007,47 @@ test('reapplying a connector mask keeps tools that the current scope already hid
   rt.connectorOffFor = () => []
   rt.reapplyToolMasks()
   assert.equal(host.restricted.some(entry => entry.sessionId === 'a' && entry.deny.includes(name)), false)
+})
+
+test('a POST-only Codex Main Bot can update its first group without refreshing the catalog', async (t) => {
+  const team = structuredClone(TEAM)
+  team.rooms = {}
+  team.bots.a.model = 'local-codex-cli/default'
+  const host = start(team)
+  t.after(host.stop)
+  await host.call('state', {})
+  await host.agentCreated('a')
+
+  const agent = host.agentOf('a')
+  const mcp = new LoopbackMcp(() => host.ctx.tools.schemas(agent), async ({ name, arguments: args, callId }) => {
+    const scoped = host.scoped.find(entry => entry.sessionId === agent.id && entry.name === name)
+    assert.ok(scoped, `${name} is no longer registered for this Session`)
+    return { text: await scoped.tool.execute(args, { agent, name, callId }) }
+  })
+  await mcp.listen()
+  t.after(() => mcp.close())
+  const post = (method, params) => fetch(mcp.url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${mcp.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+  })
+  host.emit('a', 'turn/start', { turn: 1 })
+  const listed = await post('tools/list')
+  const catalog = (await listed.json()).result.tools.map(tool => tool.name)
+  const call = async (name, args) => {
+    assert.ok(catalog.includes(name), `${name} is missing from Codex's cached tools/list`)
+    const response = await post('tools/call', { name, arguments: args })
+    const result = JSON.parse((await response.text()).trim().slice('data: '.length)).result
+    assert.equal(result.isError, false)
+    return result.content[0].text
+  }
+  assert.match(await call('create_group', { name: 'Launch', members: ['Writer'] }), /Created group "Launch"/)
+  host.emit('a', 'turn/end', { turn: 1 })
+  host.emit('a', 'turn/start', { turn: 2 })
+  await call('update_group', { group: 'Launch', notice: 'Notice V2' })
+  assert.equal(Object.values(rt.state.rooms)[0].notice, 'Notice V2')
+  for (const name of [...GROUP_ONLY_TOOLS, 'delete_group']) assert.ok(catalog.includes(name), name)
+  host.emit('a', 'turn/end', { turn: 2 })
 })
 
 test('role and context tool pruning adapts across groupless/group, Main/Worker, packs, and task transitions', async (t) => {

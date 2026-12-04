@@ -140,3 +140,21 @@ test('a Bot whose greeting is still held gets no notice before its model pick', 
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.equal(sent.length, 0)
 })
+
+test('a role label over 24 characters is refused with its limit, and nothing changes', async (t) => {
+  const { tool, state, stop } = start()
+  t.after(stop)
+  const tools = rt.teamTools
+  for (const name of ['create_bot', 'update_bot']) {
+    assert.match(tools.find(d => d.name === name).parameters.properties.role.description, /at most 24 characters/)
+    assert.doesNotMatch(tools.find(d => d.name === name).parameters.properties.role.description, /two-to-four/i)
+  }
+  const long = 'Independent Code Reviewer & QA'
+  assert.equal(await tool('update_bot', { bot: 'Writer', role: long, instructions: 'Review every PR' }, 'm1'), `Could not update the Bot: the role label "${long}" is 30 characters long; a role label is at most 24. Nothing was changed.`)
+  assert.equal(state().bots.b2.role, '写作')
+  assert.equal(state().bots.b2.instructions, '')
+  assert.equal(await tool('create_bot', { name: 'Reviewer', role: long, instructions: 'Review every PR' }, 'm1'), `Could not create the Bot: the role label "${long}" is 30 characters long; a role label is at most 24.`)
+  assert.equal(Object.values(state().bots).some(bot => bot.name === 'Reviewer'), false)
+  assert.equal(await tool('update_bot', { bot: 'Writer', role: `  ${'x'.repeat(24)}  ` }, 'm1'), 'Updated Writer.')
+  assert.equal(state().bots.b2.role, 'x'.repeat(24))
+})

@@ -63,6 +63,40 @@ async function launchBrowser() {
   }
 }
 
+test('settings tab content starts fully opaque with or without reduced motion (#2618)', async (t) => {
+  let browser
+  try {
+    browser = await launchBrowser()
+  } catch (error) {
+    if (!process.env.CI && /not found|doesn't exist|not installed/i.test(error.message)) {
+      t.skip('Chromium or Chrome is required for the settings layout regression')
+      return
+    }
+    throw error
+  }
+  try {
+    for (const reducedMotion of ['no-preference', 'reduce']) {
+      const page = await browser.newPage({ reducedMotion })
+      try {
+        await page.setContent(`<style>${botOwnCss(SHELL_CSS)}</style><div class="bt-settings-main"></div>`)
+        const opacity = await page.locator('.bt-settings-main').evaluate(root =>
+          ['up', 'in', 'out'].map(move => {
+            root.innerHTML = `<div class="bt-settings-head"><h2>Plugins</h2></div>
+              <div class="bt-settings-page" data-move="${move}"><section>Plugin list</section></div>`
+            return [...root.querySelectorAll('h2, section')].map(element => {
+              for (const animation of element.getAnimations()) {
+                animation.pause()
+                animation.currentTime = 0
+              }
+              return getComputedStyle(element).opacity
+            })
+          }))
+        assert.deepEqual(opacity, [['1', '1'], ['1', '1'], ['1', '1']], reducedMotion)
+      } finally { await page.close() }
+    }
+  } finally { await browser.close() }
+})
+
 test('DS Bot preference rows keep one divider each and empty items vanish (#1815)', async (t) => {
   let browser
   try {

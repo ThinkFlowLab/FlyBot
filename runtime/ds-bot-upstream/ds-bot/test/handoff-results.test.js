@@ -133,9 +133,16 @@ const textBlock = content => [{ type: 'text', text: content }]
 const assistantText = text => ({ message: { content: textBlock(text) } })
 const textOf = content => content.map(block => block.text ?? '').join('\n')
 const callsOf = (agents, id) => agents.get(id)?.calls ?? []
-const settled = async (check) => {
-  for (let count = 0; count < 200 && !check(); count += 1) await delay(5)
+const settled = async (check, { timeoutMs = 15_000, signal, label = 'settled condition' } = {}) => {
+  const startedAt = Date.now()
+  while (!check()) {
+    if (Date.now() - startedAt >= timeoutMs) {
+      throw new Error(`settled timed out waiting for ${label} after ${timeoutMs}ms`)
+    }
+    await delay(5, undefined, { signal })
+  }
 }
+const waitOptions = (t, label) => ({ signal: t.signal, label })
 
 // Each Session takes up the newest message it was sent as its next turn.
 function turnTaker(agents, emit) {
@@ -196,7 +203,7 @@ const worksIn = async ({ rt }) => {
 const keptIn = home => (existsSync(join(home, 'handoff-results')) ? readdirSync(join(home, 'handoff-results')) : [])
 
 // Chief asks Writer, which hands part of it on to Tester, which answers.
-async function handedOn({ start }, review) {
+async function handedOn({ start, t }, review) {
   const first = await start(seed())
   const { agents, emit, tool } = first
   const turns = turnTaker(agents, emit)
@@ -208,7 +215,7 @@ async function handedOn({ start }, review) {
   turns.end('b', 'handed it on')
   turns.take('c')
   turns.end('c', review)
-  await settled(() => callsOf(agents, 'b').length === 2)
+  await settled(() => callsOf(agents, 'b').length === 2, waitOptions(t, 'Writer to receive Tester result'))
   return { first, agents, result: callsOf(agents, 'b')[1][1] }
 }
 
@@ -216,7 +223,7 @@ const LONG = '审查意见。'.repeat(1000)
 
 test('a result longer than 2,000 characters survives a restart before the Bot that asked for it answers', async (t) => {
   const { home, start } = bench(t)
-  const { first, result } = await handedOn({ start }, LONG)
+  const { first, result } = await handedOn({ start, t }, LONG)
   // The whole result is in a file of its own, and the team file names it.
   const works = await worksIn(first)
   const [work] = Object.values(works)
@@ -232,7 +239,7 @@ test('a result longer than 2,000 characters survives a restart before the Bot th
   const again = turnTaker(second.agents, second.emit)
   again.open('b', result)
   again.end('b', 'fixed both')
-  await settled(() => callsOf(second.agents, 'a').length === 1)
+  await settled(() => callsOf(second.agents, 'a').length === 1, waitOptions(t, 'Chief to receive Writer answer after restart'))
   const answer = textOf(callsOf(second.agents, 'a')[0][1].content)
   assert.ok(answer.includes(LONG), 'the whole result goes up')
   assert.ok(!answer.includes('the rest was not kept'))
@@ -240,7 +247,7 @@ test('a result longer than 2,000 characters survives a restart before the Bot th
 
 test('a short result stays in the team file, and no file of its own is made', async (t) => {
   const { home, start } = bench(t)
-  const { first } = await handedOn({ start }, 'two things to fix')
+  const { first } = await handedOn({ start, t }, 'two things to fix')
   const works = await worksIn(first)
   const [work] = Object.values(works)
   assert.equal(work.results[0].text, 'two things to fix')
@@ -264,7 +271,7 @@ test('a result inside a result survives a restart too', async (t) => {
   turns.end('c', 'handed it on')
   turns.take('d')
   turns.end('d', LONG)
-  await settled(() => callsOf(agents, 'c').length === 2)
+  await settled(() => callsOf(agents, 'c').length === 2, waitOptions(t, 'Tester to receive Editor result'))
   const fromEditor = callsOf(agents, 'c')[1][1]
   const works = await worksIn(first)
   const [testerId, tester] = Object.entries(works).find(([, work]) => work.to === 'c')
@@ -287,7 +294,7 @@ test('a result inside a result survives a restart too', async (t) => {
   const again = turnTaker(second.agents, second.emit)
   again.open('c', fromEditor)
   again.end('c', 'the review is done')
-  await settled(() => callsOf(second.agents, 'b').length === 1)
+  await settled(() => callsOf(second.agents, 'b').length === 1, waitOptions(t, 'Writer to receive nested review'))
   const toWriter = callsOf(second.agents, 'b')[0][1]
   assert.ok(textOf(toWriter.content).includes(LONG), 'the result inside the result goes up')
   // The old copy goes only after the replacement state has been saved.
@@ -298,7 +305,7 @@ test('a result inside a result survives a restart too', async (t) => {
   const last = turnTaker(second.agents, second.emit)
   last.open('b', toWriter)
   last.end('b', 'all done')
-  await settled(() => callsOf(second.agents, 'a').length === 1)
+  await settled(() => callsOf(second.agents, 'a').length === 1, waitOptions(t, 'Chief to receive Writer answer after restart'))
   const toChief = textOf(callsOf(second.agents, 'a')[0][1].content)
   assert.ok(toChief.includes(LONG), 'the result inside the result is still there')
   assert.ok(toChief.includes('the review is done'))
@@ -308,14 +315,14 @@ test('a result inside a result survives a restart too', async (t) => {
 
 test('a result whose file is gone is reported, not passed on as if it were whole', async (t) => {
   const { home, start } = bench(t)
-  const { first, result } = await handedOn({ start }, LONG)
+  const { first, result } = await handedOn({ start, t }, LONG)
   rmSync(join(home, 'handoff-results'), { recursive: true, force: true })
   await first.stop()
   const second = await start()
   const again = turnTaker(second.agents, second.emit)
   again.open('b', result)
   again.end('b', 'fixed both')
-  await settled(() => callsOf(second.agents, 'a').length === 1)
+  await settled(() => callsOf(second.agents, 'a').length === 1, waitOptions(t, 'Chief to receive Writer answer after restart'))
   const answer = textOf(callsOf(second.agents, 'a')[0][1].content)
   assert.ok(answer.includes(LONG.slice(0, 2000)))
   assert.ok(!answer.includes(LONG))
@@ -324,7 +331,7 @@ test('a result whose file is gone is reported, not passed on as if it were whole
 
 test('a result file that was cut short is reported as well', async (t) => {
   const { home, start } = bench(t)
-  const { first, result } = await handedOn({ start }, LONG)
+  const { first, result } = await handedOn({ start, t }, LONG)
   const works = await worksIn(first)
   const [work] = Object.values(works)
   writeFileSync(join(home, 'handoff-results', `${work.results[0].id}.txt`), LONG.slice(0, 100), 'utf8')
@@ -333,7 +340,7 @@ test('a result file that was cut short is reported as well', async (t) => {
   const again = turnTaker(second.agents, second.emit)
   again.open('b', result)
   again.end('b', 'fixed both')
-  await settled(() => callsOf(second.agents, 'a').length === 1)
+  await settled(() => callsOf(second.agents, 'a').length === 1, waitOptions(t, 'Chief to receive Writer answer after restart'))
   const answer = textOf(callsOf(second.agents, 'a')[0][1].content)
   assert.ok(!answer.includes(LONG))
   assert.match(answer, /\[cut; 5000 characters in all, the rest was not kept\]/)
@@ -343,7 +350,7 @@ test('a result that could not be written is not claimed, and is reported after a
   const { home, start } = bench(t)
   // A file where the folder of the results should be: the write cannot succeed.
   writeFileSync(join(home, 'handoff-results'), 'not a folder', 'utf8')
-  const { first, result } = await handedOn({ start }, LONG)
+  const { first, result } = await handedOn({ start, t }, LONG)
   const works = await worksIn(first)
   const [work] = Object.values(works)
   assert.equal(work.results[0].length, LONG.length)
@@ -353,7 +360,7 @@ test('a result that could not be written is not claimed, and is reported after a
   const again = turnTaker(second.agents, second.emit)
   again.open('b', result)
   again.end('b', 'fixed both')
-  await settled(() => callsOf(second.agents, 'a').length === 1)
+  await settled(() => callsOf(second.agents, 'a').length === 1, waitOptions(t, 'Chief to receive Writer answer after restart'))
   const answer = textOf(callsOf(second.agents, 'a')[0][1].content)
   assert.ok(!answer.includes(LONG))
   assert.match(answer, /\[cut; 5000 characters in all, the rest was not kept\]/)
@@ -362,14 +369,16 @@ test('a result that could not be written is not claimed, and is reported after a
 test('closing or dropping work keeps durable result files in coordination.sqlite across restart', async (t) => {
   const { home } = bench(t)
   const db1 = openCoordinationDb({ home })
-  t.after(() => { try { db1.close() } catch {} })
-  const rt = { home, coordDb: db1, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
-  installHandoffs(rt)
-  rt.openWork('parent', { from: 'a', to: 'b' })
-  rt.openWork('child', { from: 'b', to: 'c', parent: 'parent' })
-  rt.closeWork('child', 'Tester', LONG)
-  assert.deepEqual(keptIn(home), ['child.txt'])
-  db1.close()
+  try {
+    const rt = { home, coordDb: db1, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
+    installHandoffs(rt)
+    rt.openWork('parent', { from: 'a', to: 'b' })
+    rt.openWork('child', { from: 'b', to: 'c', parent: 'parent' })
+    rt.closeWork('child', 'Tester', LONG)
+    assert.deepEqual(keptIn(home), ['child.txt'])
+  } finally {
+    db1.close()
+  }
 
   const db2 = openCoordinationDb({ home })
   const restarted = { home, coordDb: db2, state: {}, botOf: () => undefined, readOnly: () => undefined, warn() {}, save: async () => {} }
@@ -418,7 +427,7 @@ test('a team saved before the result was kept whole still answers, and says what
     source: { kind: SOURCE_KIND, role: 'reply', exchangeId: 'x9', senderSessionId: 'c', senderName: 'Tester', work: 'w1', replyTo: 'w2' },
   })
   turns.end('b', 'fixed both')
-  await settled(() => callsOf(first.agents, 'a').length === 1)
+  await settled(() => callsOf(first.agents, 'a').length === 1, waitOptions(t, 'Chief to receive Writer answer'))
   const answer = textOf(callsOf(first.agents, 'a')[0][1].content)
   assert.match(answer, /Tester:\nx{2000}\n\[cut; 5000 characters in all, the rest was not kept\]/)
 })
@@ -451,7 +460,7 @@ test('a subagent a Bot delegated to hands its result into the work the turn answ
   emit('b', 'user/message', { content: textBlock('Background subagent sub1 finished.\nIts closing message:\nreviewed: three findings'), source: { kind: 'subagent-settled', form: 'notice', summary: 'Background subagent sub1 finished.', senderSessionId: 'sub1' } })
   emit('b', 'assistant/message', assistantText('all reviewed'))
   emit('b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
-  await settled(() => callsOf(agents, 'a').length === 1)
+  await settled(() => callsOf(agents, 'a').length === 1, waitOptions(t, 'Chief to receive settled work answer'))
   const answer = textOf(callsOf(agents, 'a')[0][1].content)
   assert.ok(answer.includes('all reviewed'), `own reply goes up: ${answer}`)
   assert.ok(answer.includes('subagent deep review'), `result is named: ${answer}`)
@@ -484,12 +493,12 @@ test('a subagent that ends after its wait was given up still hands over its clos
 
   // The user gives up the wait for the run.
   assert.equal((await call('abandon-work', { id: 'r1' })).ok, true)
-  await settled(() => callsOf(agents, 'b').length === before + 1)
+  await settled(() => callsOf(agents, 'b').length === before + 1, waitOptions(t, 'Writer to receive wait abandonment notice'))
   assert.match(textOf(callsOf(agents, 'b').at(-1)[1].content), /^\[Waiting given up · subagent deep review did not hand back this work/)
 
   // The run finishes after that: its closing text arrives, marked late.
   emitScoped('b', 'subagent/end', { runId: 'r1', provider: 'spawn', id: 'sub1', local: true, stopReason: 'completed', lastAssistantMessage: textBlock('reviewed: three findings') })
-  await settled(() => callsOf(agents, 'b').length === before + 2)
+  await settled(() => callsOf(agents, 'b').length === before + 2, waitOptions(t, 'Writer to receive late subagent result'))
   const late = callsOf(agents, 'b').at(-1)[1]
   const body = textOf(late.content)
   assert.match(body, /^\[Work completed by subagent deep review[^\n]*\]\n\[Late answer: the user had already given up waiting for this work/)
@@ -538,7 +547,7 @@ for (const stopReason of ['aborted', 'error']) test(`a subagent ending with ${st
   emit('b', 'user/message', { content: textBlock('Background subagent sub1 was stopped before it finished.'), source: { kind: 'subagent-settled', form: 'notice', summary: 'Background subagent sub1 was stopped before it finished.', senderSessionId: 'sub1' } })
   emit('b', 'assistant/message', assistantText('the review was stopped'))
   emit('b', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
-  await settled(() => callsOf(agents, 'a').length === 1)
+  await settled(() => callsOf(agents, 'a').length === 1, waitOptions(t, 'Chief to receive settled work answer'))
   const answer = textOf(callsOf(agents, 'a')[0][1].content)
   assert.ok(answer.includes(`ended (${stopReason}) before it finished`), `the stop is in the result: ${answer}`)
   assert.ok(answer.includes('two of three findings'), `partial output stays: ${answer}`)
@@ -579,7 +588,7 @@ test('parallel delegations get each call\'s own description for its child', asyn
   emit('b', 'user/message', { content: textBlock('Background subagent sub1 finished.\nIts closing message:\nthree findings'), source: { kind: 'subagent-settled', form: 'notice', summary: 'Background subagent sub1 finished.', senderSessionId: 'sub1' } })
   emit('b', 'assistant/message', assistantText('all back'))
   emit('b', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
-  await settled(() => callsOf(agents, 'a').length === 1)
+  await settled(() => callsOf(agents, 'a').length === 1, waitOptions(t, 'Chief to receive settled work answer'))
   const answer = textOf(callsOf(agents, 'a')[0][1].content)
   assert.ok(answer.includes('subagent draft summary:\na summary'), `first child's own name: ${answer}`)
   assert.ok(answer.includes('subagent deep review:\nthree findings'), `second child's own name: ${answer}`)
@@ -618,7 +627,7 @@ test('a continued subagent hands up each run\'s own result', async (t) => {
   emit('b', 'user/message', { content: textBlock('Background subagent sub1 finished.\nIts closing message:\nSCHEDULE: Monday'), source: { kind: 'subagent-settled', form: 'notice', summary: 'Background subagent sub1 finished.', senderSessionId: 'sub1' } })
   emit('b', 'assistant/message', assistantText('all back'))
   emit('b', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
-  await settled(() => callsOf(agents, 'a').length === 1)
+  await settled(() => callsOf(agents, 'a').length === 1, waitOptions(t, 'Chief to receive settled work answer'))
   const answer = textOf(callsOf(agents, 'a')[0][1].content)
   assert.ok(answer.includes('COST: 42'), `the first run's result goes up: ${answer}`)
   assert.ok(answer.includes('SCHEDULE: Monday'), `the second run's result goes up: ${answer}`)

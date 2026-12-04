@@ -6,7 +6,10 @@ import { t } from '../../../ds-bot/src/client/i18n.js'
 import { createChunkLoader, createRetryableLazy, reloadWindowSafely } from './retryable-lazy.js'
 
 const LazySettingsDialog = createRetryableLazy(
-  createChunkLoader(() => import('../../../ds-bot/src/client/settings.js'), /\/settings(?:-[^/?#]+)?\.js(?:$|[?#])/i),
+  createChunkLoader(
+    () => import('../../../ds-bot/src/client/settings.js'),
+    /\/settings(?:-[^/?#]+)?\.js(?:$|[?#])/i,
+  ),
   mod => mod.SettingsDialog,
 )
 

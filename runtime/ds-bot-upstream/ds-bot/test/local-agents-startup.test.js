@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
@@ -54,6 +55,68 @@ test('OpenCode provider and detected local OpenCode CLI coexist (#1390)', async 
   await setImmediate()
   assert.ok(llm.listProviders().some(p => p.id === 'opencode'))
   assert.ok(llm.listProviders().some(p => p.id === 'local-opencode'))
+})
+
+test('local agent quota is manual, cached and single-flight, even for refresh', async (t) => {
+  const { rt } = await localHost(t)
+  const route = 'local-antigravity'
+  let calls = 0
+  ENGINES[route].quota = {
+    ...ENGINES[route].quota,
+    async probe() {
+      calls += 1
+      await delay(10)
+      return { status: 'ok', groups: [] }
+    },
+  }
+  let now = 10_000
+  install(rt, {
+    probeVersion: async () => ({ ok: true, version: 'agy 1.5.20' }),
+    probeSignIn: async () => null,
+    now: () => now,
+  })
+  const quota = (body = {}) => rt.localAgentsEndpoint('local-agent-quota', { route, ...body })
+  const agents = await rt.localAgentsEndpoint('local-agents', {})
+  assert.equal(agents.detected.find(agent => agent.route === route).supportsQuota, true)
+  assert.equal(calls, 0)
+  assert.equal((await quota({ route: 'local-claude-code' })).status, 'unsupported')
+  assert.equal((await quota({ route: 'local-antigravity@work' })).status, 'unsupported')
+  assert.equal(calls, 0)
+
+  const [first, joined] = await Promise.all([quota(), quota({ refresh: true })])
+  assert.deepEqual(first, { status: 'ok', fetchedAt: now, groups: [], unsupportedReason: null, error: null })
+  assert.deepEqual(joined, first)
+  assert.equal(calls, 1)
+  now += 1000
+  assert.deepEqual(await quota(), first)
+  const [refresh, whileRefreshing] = await Promise.all([quota({ refresh: true }), quota()])
+  assert.equal(refresh.fetchedAt, now)
+  assert.deepEqual(whileRefreshing, refresh)
+  assert.equal(calls, 2)
+  now += 61_000
+  assert.equal((await quota()).fetchedAt, now)
+  assert.equal(calls, 3)
+})
+
+test('quota does not run /usage on an older CLI', async (t) => {
+  const { rt } = await localHost(t)
+  const route = 'local-antigravity'
+  ENGINES[route].quota = {
+    ...ENGINES[route].quota,
+    probe: t.mock.fn(),
+  }
+  let version = 'agy 1.5.20'
+  install(rt, {
+    probeVersion: async () => ({ ok: true, version }),
+    probeSignIn: async () => null,
+  })
+  const agents = await rt.localAgentsEndpoint('local-agents', {})
+  assert.equal(agents.detected.find(agent => agent.route === route).supportsQuota, true)
+  version = 'agy 1.5.19'
+  const view = await rt.localAgentsEndpoint('local-agent-quota', { route })
+  assert.equal(view.status, 'unsupported')
+  assert.equal(view.unsupportedReason, 'version')
+  assert.equal(ENGINES[route].quota.probe.mock.callCount(), 0)
 })
 
 test('replace skips a newly taken custom route and retains its own routes (#1390)', async (t) => {

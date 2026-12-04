@@ -23,8 +23,15 @@ async function fakeSlack() {
       if (answer === undefined && method === 'apps.connections.open') answer = { result: { ok: true, url: wss.url } }
       if (typeof answer === 'function') answer = answer(params)
       if (answer === undefined) answer = { result: { ok: true, ts: '1700.1' } }
+      // A `raw` answer plays an edge proxy or an outage: any status, any body,
+      // HTML or empty instead of the JSON Slack's API itself would return.
+      if (answer.raw !== undefined) {
+        res.writeHead(answer.status ?? 200, { 'content-type': 'text/html', ...answer.headers })
+        res.end(answer.raw)
+        return
+      }
       if (answer.error) {
-        res.writeHead(200, { 'content-type': 'application/json' })
+        res.writeHead(200, { 'content-type': 'application/json', ...answer.headers })
         res.end(JSON.stringify({ ok: false, error: answer.error }))
         return
       }
@@ -45,6 +52,7 @@ async function fakeSlack() {
   await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
   return {
     api: `http://127.0.0.1:${http.address().port}`,
+    wsUrl: wss.url,
     calls, replies, packets, acks,
     sockets: wss.sockets,
     push: (ws, packet) => ws.send(JSON.stringify(packet)),
@@ -431,4 +439,186 @@ test('a one-line fenced snippet does not turn the text after it into code', asyn
     assert.ok(body.length <= 3000, `section text is ${body.length} characters`)
     assert.ok(!body.split('\n').some(line => line.trim() === '```'), 'no section carries a fence line the text never opened')
   }
+})
+
+// -------------------------------------------------------- transient failures
+// An outage at Slack or an edge proxy used to kill the connection for good:
+// `apps.connections.open` failures were read from the error string alone, so a
+// bare `HTTP 502` was marked permanent, no reconnect was ever scheduled, and the
+// send queue dropped its retries the same way. These tests pin the contract:
+// transient HTTP statuses and Slack's transient error codes retry and recover,
+// while genuine verdicts like invalid_auth stay permanent.
+
+// apps.connections.open answers `failure` once, then hands out the socket URL.
+const flakyOpen = (fake, failure) => {
+  let opened = 0
+  fake.replies['apps.connections.open'] = () => {
+    opened += 1
+    if (opened === 1) return failure
+    return { result: { ok: true, url: fake.wsUrl } }
+  }
+  return () => opened
+}
+
+test('a 502 HTML page from apps.connections.open is retried and the socket recovers', async (t) => {
+  const fake = await fakeSlack()
+  const opened = flakyOpen(fake, { status: 502, raw: '<html><body>Bad Gateway</body></html>' })
+  const statuses = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  assert.ok(ws !== undefined, 'the socket connects after the transient 502')
+  await until(() => opened() >= 2)
+  assert.ok(opened() >= 2, 'apps.connections.open was retried')
+  await until(() => statuses.some(status => status.state === 'ready'))
+  assert.ok(statuses.some(status => status.state === 'error'), 'the outage was reported while it lasted')
+})
+
+test('a 429 with Retry-After from apps.connections.open is retried and recovers', async (t) => {
+  const fake = await fakeSlack()
+  const opened = flakyOpen(fake, { status: 429, raw: '{"ok":false,"error":"ratelimited"}', headers: { 'retry-after': '1', 'content-type': 'application/json' } })
+  const statuses = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  assert.ok(ws !== undefined, 'the socket connects after the rate limit')
+  assert.ok(opened() >= 2, 'apps.connections.open was retried')
+  await until(() => statuses.some(status => status.state === 'ready'))
+})
+
+test('transient Slack error codes from apps.connections.open are retried and recover', async () => {
+  for (const code of ['ratelimited', 'service_unavailable', 'request_timeout', 'fatal_error', 'internal_error']) {
+    const fake = await fakeSlack()
+    const opened = flakyOpen(fake, { error: code })
+    const statuses = []
+    const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+    try {
+      const ws = await until(() => fake.sockets[0])
+      assert.ok(ws !== undefined, `the socket connects after ${code}`)
+      assert.ok(opened() >= 2, `apps.connections.open was retried after ${code}`)
+      await until(() => statuses.some(status => status.state === 'ready'))
+    } finally {
+      handle.stop()
+      await fake.close()
+    }
+  }
+})
+
+test('invalid_auth from apps.connections.open stays permanent and never reconnects', async (t) => {
+  const fake = await fakeSlack()
+  let opened = 0
+  fake.replies['apps.connections.open'] = () => { opened += 1; return { error: 'invalid_auth' } }
+  const statuses = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => statuses.some(status => status.state === 'error'))
+  // A wrongly retryable verdict would fire the first backoff after 250 ms.
+  await new Promise(done => setTimeout(done, 600))
+  assert.equal(opened, 1, 'apps.connections.open is not retried for a permanent failure')
+  assert.equal(fake.sockets.length, 0, 'no socket is opened')
+})
+
+test('a WebSocket constructor that throws once is retried like any transient failure', async (t) => {
+  const fake = await fakeSlack()
+  let constructions = 0
+  class FlakySocket extends globalThis.WebSocket {
+    constructor(url) {
+      constructions += 1
+      if (constructions === 1) throw new Error('fixture: constructor refused')
+      super(url)
+    }
+  }
+  const environment = { ...env(fake), WebSocket: FlakySocket }
+  const statuses = []
+  const handle = slack.connect(FIELDS, environment, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  assert.ok(ws !== undefined, 'the socket connects once the constructor stops throwing')
+  assert.ok(constructions >= 2, 'the constructor was retried')
+  assert.ok(statuses.some(status => status.state === 'error' && /could not open a socket/.test(status.error ?? '')), 'the throw was reported')
+  await until(() => statuses.some(status => status.state === 'ready'))
+})
+
+// Runs `act` against one faked API failure and hands back the error it throws.
+const captureFailure = async (fake, method, answer, act) => {
+  fake.replies[method] = answer
+  try {
+    await act()
+    return undefined
+  } catch (error) {
+    return error
+  } finally {
+    delete fake.replies[method]
+  }
+}
+
+test('transient send and edit failures are retryable, genuine ones stay permanent', async (t) => {
+  const fake = await fakeSlack()
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  const send = () => handle.send({ key: 'D1', kind: 'direct' }, { text: 'hello' })
+  const edit = () => handle.edit({ key: 'D1', kind: 'direct' }, '9.9', { text: 'done' })
+  const acts = [['chat.postMessage', send], ['chat.update', edit]]
+  for (const [label, answer] of [
+    ['a 502 HTML page', { status: 502, raw: '<html><body>Bad Gateway</body></html>' }],
+    ['a 503 empty body', { status: 503, raw: '' }],
+    ['a 408 timeout', { status: 408, raw: '' }],
+    ['a ratelimited error', { error: 'ratelimited' }],
+    ['a service_unavailable error', { error: 'service_unavailable' }],
+    ['a request_timeout error', { error: 'request_timeout' }],
+    ['an internal_error', { error: 'internal_error' }],
+  ]) {
+    for (const [method, act] of acts) {
+      const error = await captureFailure(fake, method, answer, act)
+      assert.ok(error instanceof Error, `${label} on ${method} throws`)
+      assert.equal(error.permanent, false, `${label} on ${method} is retryable`)
+      if (answer.status === 408) {
+        // failClass in im/index.js reads any 4xx status except 429 as permanent
+        // on its own, so a retryable 408 must not carry one.
+        assert.equal(error.status, undefined, 'a retryable 408 carries no status failClass would read as permanent')
+      } else if (typeof answer.status === 'number') {
+        assert.equal(error.status, answer.status, `${label} on ${method} keeps its status`)
+      }
+    }
+  }
+  for (const [label, answer] of [
+    ['channel_not_found', { error: 'channel_not_found' }],
+    ['invalid_auth', { error: 'invalid_auth' }],
+    ['not_in_channel', { error: 'not_in_channel' }],
+    ['an HTTP 404', { status: 404, raw: 'not found' }],
+  ]) {
+    for (const [method, act] of acts) {
+      const error = await captureFailure(fake, method, answer, act)
+      assert.ok(error instanceof Error, `${label} on ${method} throws`)
+      assert.equal(error.permanent, true, `${label} on ${method} is permanent`)
+    }
+  }
+})
+
+test('a 429 keeps its Retry-After hint and stays retryable', async (t) => {
+  const fake = await fakeSlack()
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  const error = await captureFailure(fake, 'chat.postMessage',
+    { status: 429, raw: '{"ok":false,"error":"ratelimited"}', headers: { 'retry-after': '2', 'content-type': 'application/json' } },
+    () => handle.send({ key: 'D1', kind: 'direct' }, { text: 'hello' }))
+  assert.ok(error instanceof Error, 'the send throws')
+  assert.equal(error.permanent, false, 'a 429 is retryable')
+  assert.equal(error.retryAfter, 2, 'the Retry-After hint survives in seconds')
+  assert.equal(error.status, 429, 'the status is kept')
+})
+
+test('a rate limit without a Retry-After header is still retryable', async (t) => {
+  const fake = await fakeSlack()
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  const error = await captureFailure(fake, 'chat.update',
+    { status: 429, raw: '' },
+    () => handle.edit({ key: 'D1', kind: 'direct' }, '9.9', { text: 'done' }))
+  assert.ok(error instanceof Error, 'the edit throws')
+  assert.equal(error.permanent, false, 'a bare 429 is retryable')
+  assert.equal(error.retryAfter, undefined, 'no hint without the header')
 })

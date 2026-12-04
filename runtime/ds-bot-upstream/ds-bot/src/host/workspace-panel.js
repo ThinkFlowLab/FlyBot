@@ -666,6 +666,26 @@ export function install(rt) {
   }
   const searcher = createWorkspaceSearcher({ withinRoot, isProtectedData })
 
+  const sameRootPath = (a, b) => (process.platform === 'win32'
+    ? String(a).toLowerCase() === String(b).toLowerCase()
+    : a === b)
+
+  const resolveSessionScope = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId === '') return { botId: undefined, roomId: undefined }
+    const room = rt.roomOf(sessionId)
+    if (room !== undefined) return { botId: undefined, roomId: room.id }
+    // Check room-scoped owners before `selfOf` so non-live group/task sessions keep `roomId`.
+    const owner = rt.groupOwners?.get(sessionId) ?? rt.taskOwners?.get(sessionId) ?? rt.pastOwners?.get(sessionId)
+    if (owner?.roomId !== undefined || owner?.botId !== undefined) {
+      return { botId: owner.botId ?? rt.selfOf?.(sessionId), roomId: owner.roomId }
+    }
+    const selfBotId = rt.selfOf?.(sessionId)
+    if (selfBotId !== undefined) return { botId: selfBotId, roomId: undefined }
+    const bot = rt.botOf(sessionId)
+    if (bot !== undefined) return { botId: bot.id, roomId: undefined }
+    return { botId: undefined, roomId: undefined }
+  }
+
   const resolveWorkspaceRoot = async (sessionId) => {
     await rt.load()
     let raw
@@ -674,23 +694,9 @@ export function install(rt) {
       const live = ctx.sessions?.get?.(sessionId)
       if (live !== undefined) raw = rt.sessionFolder?.(live)
       if (raw === undefined) {
-        const room = rt.roomOf(sessionId)
-        if (room !== undefined) {
-          raw = rt.workDirOf({ roomId: room.id }) ?? rt.teamFolder()
-        } else {
-          // Check room-scoped owners before `selfOf` so non-live group/task sessions keep `roomId`.
-          const owner = rt.groupOwners?.get(sessionId) ?? rt.taskOwners?.get(sessionId) ?? rt.pastOwners?.get(sessionId)
-          if (owner?.roomId !== undefined || owner?.botId !== undefined) {
-            raw = rt.workDirOf({ roomId: owner.roomId, botId: owner.botId ?? rt.selfOf?.(sessionId) }) ?? rt.teamFolder()
-          } else {
-            const selfBotId = rt.selfOf?.(sessionId)
-            if (selfBotId !== undefined) {
-              raw = rt.workDirOf({ botId: selfBotId }) ?? rt.teamFolder()
-            } else {
-              const bot = rt.botOf(sessionId)
-              if (bot !== undefined) raw = rt.workDirOf({ botId: bot.id }) ?? rt.teamFolder()
-            }
-          }
+        const { botId, roomId } = resolveSessionScope(sessionId)
+        if (roomId !== undefined || botId !== undefined) {
+          raw = rt.workDirOf({ roomId, botId }) ?? rt.teamFolder()
         }
       }
     }
@@ -701,29 +707,123 @@ export function install(rt) {
     return realRoot
   }
 
-  const resolveSafeTarget = async (realRoot, inputPath = '') => {
+  const resolveExtraWorkspaceRoots = async (sessionId, seen = new Set()) => {
+    await rt.load()
+    const extras = []
+    const { botId, roomId } = resolveSessionScope(sessionId)
+    const rawExtras = typeof rt.extraDirsOf === 'function' && (botId !== undefined || roomId !== undefined)
+      ? rt.extraDirsOf({ botId, roomId })
+      : []
+    for (const dir of rawExtras) {
+      if (typeof dir !== 'string' || dir.trim() === '') continue
+      const realDir = await rt.real(dir)
+      const key = rootKeyOf(realDir)
+      if (seen.has(key)) continue
+      if (await isProtectedData(realDir)) continue
+      if (!(await rt.isFolder(realDir))) continue
+      seen.add(key)
+      extras.push({ path: realDir, name: basename(realDir) || realDir, primary: false })
+    }
+    return extras
+  }
+
+  // All valid workspace roots for a session: primary working folder first, followed by
+  // each existing, non-protected extra folder configured on the Bot or group.
+  // When `allowMissingPrimary` is true, a moved/deleted primary folder does not hide
+  // surviving extra folders.
+  const resolveWorkspaceRoots = async (sessionId, { allowMissingPrimary = false } = {}) => {
+    let primaryRoot = null
+    try {
+      primaryRoot = await resolveWorkspaceRoot(sessionId)
+    } catch (error) {
+      if (!allowMissingPrimary || error?.code !== 'bot/not-found') throw error
+    }
+    const roots = primaryRoot !== null
+      ? [{ path: primaryRoot, name: basename(primaryRoot) || primaryRoot, primary: true }]
+      : []
+    const seen = new Set(primaryRoot !== null ? [rootKeyOf(primaryRoot)] : [])
+    const extras = await resolveExtraWorkspaceRoots(sessionId, seen)
+    return [...roots, ...extras]
+  }
+
+  // Resolves the active root for a workspace request: honors an explicit `requestedRoot`
+  // only when it belongs to this session's allowed roots, and falls back to the deepest
+  // matching root when `targetPath` is an absolute path inside an extra folder.
+  // Surviving extra folders remain reachable by explicit root or absolute path even if
+  // the primary folder was moved or deleted, while unqualified relative requests stay
+  // tied to the primary folder.
+  const resolveSelectedRoot = async (sessionId, requestedRoot = '', targetPath = '') => {
+    let primaryRoot = null
+    let primaryError = null
+    try {
+      primaryRoot = await resolveWorkspaceRoot(sessionId)
+    } catch (error) {
+      if (error?.code !== 'bot/not-found') throw error
+      primaryError = error
+    }
+    const seen = new Set(primaryRoot !== null ? [rootKeyOf(primaryRoot)] : [])
+    const extraRoots = await resolveExtraWorkspaceRoots(sessionId, seen)
+    const roots = primaryRoot !== null
+      ? [{ path: primaryRoot, name: basename(primaryRoot) || primaryRoot, primary: true }, ...extraRoots]
+      : extraRoots
+
+    const wanted = typeof requestedRoot === 'string' ? requestedRoot.trim() : ''
+    if (wanted !== '') {
+      const realWanted = await rt.real(wanted)
+      const matched = roots.find(entry => sameRootPath(entry.path, realWanted))
+      if (!matched) throw refused('Workspace folder is not allowed for this session')
+      return { root: matched.path, roots }
+    }
+    const rawTarget = typeof targetPath === 'string' ? targetPath : ''
+    if (rawTarget !== '' && !rawTarget.includes('\0') && isAbsolute(rawTarget)) {
+      const candidate = resolve(rawTarget)
+      let realTarget
+      try {
+        realTarget = await realpath(candidate)
+      } catch {
+        realTarget = await (rt.realBeyond ? rt.realBeyond(candidate) : rt.real(candidate))
+      }
+      const byDepth = [...roots].sort((a, b) => b.path.length - a.path.length)
+      const containing = byDepth.find(entry => withinRoot(realTarget, entry.path))
+      if (containing) return { root: containing.path, roots }
+    }
+    if (primaryRoot === null) {
+      primaryError.extraRoots = extraRoots
+      throw primaryError
+    }
+    return { root: primaryRoot, roots }
+  }
+
+  const withinAllowedRoots = (target, allowedRoots) => allowedRoots.some(root => withinRoot(target, root))
+
+  const resolveSafeTarget = async (realRoot, inputPath = '', allowedRoots = [realRoot]) => {
     const raw = typeof inputPath === 'string' ? inputPath : ''
     if (raw.includes('\0')) throw invalid('Invalid file path')
-    const candidate = raw === '' ? realRoot : (isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw))
+    const absInput = isAbsolute(raw)
+    const candidate = raw === '' ? realRoot : (absInput ? resolve(raw) : resolve(realRoot, raw))
+    if (!absInput && !withinRoot(candidate, realRoot)) {
+      throw refused('Path is outside the active workspace')
+    }
     let realTarget
     try {
       realTarget = await realpath(candidate)
     } catch {
       const beyond = await (rt.realBeyond ? rt.realBeyond(candidate) : rt.real(candidate))
-      if (!withinRoot(beyond, realRoot) || await isProtectedData(beyond)) {
+      if (!withinAllowedRoots(beyond, allowedRoots) || await isProtectedData(beyond)) {
         throw refused('Path is outside the active workspace')
       }
       throw notFound('File or folder not found')
     }
-    if (!withinRoot(realTarget, realRoot) || await isProtectedData(realTarget)) {
+    if (!withinAllowedRoots(realTarget, allowedRoots) || await isProtectedData(realTarget)) {
       throw refused('Path is outside the active workspace')
     }
     return realTarget
   }
 
-  // One listing row for a folder entry, or undefined when the entry is gone, escapes the
-  // workspace, is protected data, is neither a file nor a folder, or is a folder symlink.
-  const listEntry = async (realRoot, dirPath, entry) => {
+  // One listing row for a folder entry, or undefined when the entry is gone, escapes all
+  // allowed workspace roots, is protected data, is neither a file nor a folder, or is a
+  // folder symlink.
+  const listEntry = async (realRoot, dirPath, entry, allowedRoots = [realRoot]) => {
     const full = join(dirPath, entry.name)
     let realEntry
     try {
@@ -731,7 +831,7 @@ export function install(rt) {
     } catch {
       return undefined
     }
-    if (!withinRoot(realEntry, realRoot) || await isProtectedData(realEntry)) return undefined
+    if (!withinAllowedRoots(realEntry, allowedRoots) || await isProtectedData(realEntry)) return undefined
     let info
     try {
       info = await stat(realEntry)
@@ -1117,32 +1217,41 @@ export function install(rt) {
     if (name === 'unwatch') return unwatchWorkspace(body)
     if (name === 'search' && body.cancel === true) return searcher.cancel(body.searchId)
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+    const requestedRoot = typeof body.root === 'string' ? body.root.trim() : ''
+    const targetHint = (name === 'read' || name === 'open') && typeof body.path === 'string' ? body.path : ''
     let realRoot
+    let roots
     try {
-      realRoot = await resolveWorkspaceRoot(sessionId)
+      ({ root: realRoot, roots } = await resolveSelectedRoot(sessionId, requestedRoot, targetHint))
     } catch (error) {
-      if (name === 'list' && (body.path ?? '') === '' && error?.code === 'bot/not-found') {
+      if (name === 'list' && (body.path ?? '') === '' && requestedRoot === '' && error?.code === 'bot/not-found') {
         const fallback = rt.teamFolder() ?? resolve(rt.defaultTeamFolder())
-        return { root: fallback, rootName: basename(fallback) || fallback, path: '', entries: [], truncated: false, missing: true }
+        const fallbackName = basename(fallback) || fallback
+        const extraRoots = Array.isArray(error.extraRoots) ? error.extraRoots : []
+        return { root: fallback, rootName: fallbackName, roots: [{ path: fallback, name: fallbackName, primary: true }, ...extraRoots], path: '', entries: [], truncated: false, missing: true }
       }
       throw error
     }
 
     if (typeof body.expectedRoot === 'string' && body.expectedRoot !== '') {
       const expected = await rt.real(body.expectedRoot)
-      const sameRoot = process.platform === 'win32'
-        ? expected.toLowerCase() === realRoot.toLowerCase()
-        : expected === realRoot
-      if (!sameRoot) {
+      if (!sameRootPath(expected, realRoot)) {
         throw Object.assign(new Error('Workspace folder changed'), { code: 'bot/stale' })
       }
     }
 
+    const allowedRoots = roots.map(entry => entry.path)
+
     if (name === 'list') {
-      const dirPath = await resolveSafeTarget(realRoot, body.path ?? '')
+      const dirPath = await resolveSafeTarget(realRoot, body.path ?? '', [realRoot])
       const dirInfo = await stat(dirPath)
       if (!dirInfo.isDirectory()) throw invalid('Path is not a folder')
       const includeHidden = body.includeHidden === true
+      const rawOffset = body.offset === undefined ? 0 : Number(body.offset)
+      if (!Number.isInteger(rawOffset) || rawOffset < 0) throw invalid('offset must be a non-negative integer')
+      const rawLimit = body.limit === undefined ? MAX_LIST_ENTRIES : Number(body.limit)
+      if (!Number.isInteger(rawLimit) || rawLimit < 1) throw invalid('limit must be a positive integer')
+      const pageLimit = Math.min(rawLimit, MAX_LIST_ENTRIES)
       const rawEntries = await readdir(dirPath, { withFileTypes: true })
       const visible = includeHidden
         ? rawEntries
@@ -1153,25 +1262,26 @@ export function install(rt) {
       const inspector = async () => {
         while (next < visible.length) {
           const at = next++
-          inspected[at] = await listEntry(realRoot, dirPath, visible[at])
+          inspected[at] = await listEntry(realRoot, dirPath, visible[at], allowedRoots)
         }
       }
       await Promise.all(Array.from({ length: Math.min(PARALLEL_LIST_INSPECTS, visible.length) }, inspector))
       const items = inspected.filter(item => item !== undefined)
-      let truncated = false
       items.sort((a, b) => {
         if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
         return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
       })
-      if (items.length > MAX_LIST_ENTRIES) {
-        items.length = MAX_LIST_ENTRIES
-        truncated = true
-      }
+      const total = items.length
+      const page = items.slice(rawOffset, rawOffset + pageLimit)
+      const truncated = rawOffset + page.length < total
       return {
         root: realRoot,
         rootName: basename(realRoot) || realRoot,
+        roots,
         path: toPosixRel(realRoot, dirPath),
-        entries: items,
+        entries: page,
+        offset: rawOffset,
+        total,
         truncated,
       }
     }
@@ -1198,63 +1308,70 @@ export function install(rt) {
         throw invalid(`Unsupported workspace open action: ${String(body.action)}`)
       }
       const action = body.action === 'open' ? 'open' : 'reveal'
-      const target = await resolveSafeTarget(realRoot, body.path ?? '')
+      const target = await resolveSafeTarget(realRoot, body.path ?? '', allowedRoots)
+      const targetRoot = withinRoot(target, realRoot)
+        ? realRoot
+        : (allowedRoots.find(r => withinRoot(target, r)) ?? realRoot)
       const info = await stat(target)
       const isDirectory = info.isDirectory()
       if (!isDirectory && !info.isFile()) throw invalid('Path is neither a file nor a folder')
       if (typeof rt.openWorkspacePath === 'function') {
-        await rt.openWorkspacePath({ target, root: realRoot, action, isDirectory })
+        await rt.openWorkspacePath({ target, root: targetRoot, action, isDirectory })
       } else {
         await openOsPath(target, action, isDirectory)
       }
-      return { ok: true, action, path: toPosixRel(realRoot, target) }
+      return { ok: true, action, path: toPosixRel(targetRoot, target) }
     }
 
     if (name === 'read') {
       if (typeof body.path !== 'string' || body.path === '') throw invalid('A file path is required')
-      const target = await resolveSafeTarget(realRoot, body.path)
+      const target = await resolveSafeTarget(realRoot, body.path, allowedRoots)
+      const targetRoot = withinRoot(target, realRoot)
+        ? realRoot
+        : (allowedRoots.find(r => withinRoot(target, r)) ?? realRoot)
       const info = await stat(target)
-      const fileName = basename(target) || basename(realRoot) || realRoot
-      const relPath = toPosixRel(realRoot, target)
-      if (info.isDirectory()) return { kind: 'dir', name: fileName, path: relPath, root: realRoot }
+      const fileName = basename(target) || basename(targetRoot) || targetRoot
+      const relPath = toPosixRel(targetRoot, target)
+      const withRoot = payload => ({ ...payload, root: targetRoot })
+      if (info.isDirectory()) return withRoot({ kind: 'dir', name: fileName, path: relPath })
       if (!info.isFile()) throw invalid('Path is not a file')
       const ext = extname(fileName).toLowerCase()
 
       if (ext === '.pdf') {
         if (info.size > MAX_BINARY_BYTES) {
-          return { kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES }
+          return withRoot({ kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES })
         }
         const { bytes, truncated } = await readBoundedBytes(target, MAX_BINARY_BYTES)
-        if (truncated) return { kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES }
-        return { kind: 'pdf', name: fileName, path: relPath, size: bytes.length, mime: 'application/pdf', base64: bytes.toString('base64') }
+        if (truncated) return withRoot({ kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES })
+        return withRoot({ kind: 'pdf', name: fileName, path: relPath, size: bytes.length, mime: 'application/pdf', base64: bytes.toString('base64') })
       }
 
       if (IMAGE_MIMES.has(ext) && ext !== '.svg') {
         if (info.size > MAX_BINARY_BYTES) {
-          return { kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES }
+          return withRoot({ kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES })
         }
         const { bytes, truncated } = await readBoundedBytes(target, MAX_BINARY_BYTES)
-        if (truncated) return { kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES }
-        return { kind: 'image', name: fileName, path: relPath, size: bytes.length, mime: IMAGE_MIMES.get(ext), base64: bytes.toString('base64') }
+        if (truncated) return withRoot({ kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES })
+        return withRoot({ kind: 'image', name: fileName, path: relPath, size: bytes.length, mime: IMAGE_MIMES.get(ext), base64: bytes.toString('base64') })
       }
 
       if (OFFICE_EXTS.has(ext)) {
         if (info.size > MAX_OFFICE_INPUT_BYTES) {
-          return { kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_OFFICE_INPUT_BYTES }
+          return withRoot({ kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_OFFICE_INPUT_BYTES })
         }
         if (XLSX_EXTS.has(ext) && body.format !== 'pdf') {
           try {
             const { bytes, truncated } = await readBoundedBytes(target, MAX_OFFICE_INPUT_BYTES)
             if (!truncated) {
               const parsed = await parseXlsxBuffer(bytes)
-              return {
+              return withRoot({
                 kind: 'spreadsheet',
                 ext,
                 name: fileName,
                 path: relPath,
                 size: info.size,
                 ...parsed,
-              }
+              })
             }
           } catch {
             // Fall through to LibreOffice PDF conversion for encrypted or non-standard workbooks.
@@ -1264,7 +1381,7 @@ export function install(rt) {
           const convertFn = typeof rt.convertOfficeToPdf === 'function' ? rt.convertOfficeToPdf : convertOfficeToPdf
           const converted = await convertFn(target, ext, signal)
           if (converted.status === 'ok') {
-            return {
+            return withRoot({
               kind: 'pdf',
               convertedFrom: ext,
               name: fileName,
@@ -1272,40 +1389,40 @@ export function install(rt) {
               size: info.size,
               mime: 'application/pdf',
               base64: converted.bytes.toString('base64'),
-            }
+            })
           }
           if (converted.status === 'too-large') {
-            return { kind: 'too-large', convertedFrom: ext, name: fileName, path: relPath, size: converted.size, maxBytes: converted.maxBytes }
+            return withRoot({ kind: 'too-large', convertedFrom: ext, name: fileName, path: relPath, size: converted.size, maxBytes: converted.maxBytes })
           }
           const reason = converted.reason ?? classifyOfficeError(converted.error)
-          return { kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, reason, ...(converted.error ? { error: converted.error } : {}) }
+          return withRoot({ kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, reason, ...(converted.error ? { error: converted.error } : {}) })
         } catch (error) {
           if (error?.code === 'bot/aborted') throw error
           const reason = classifyOfficeError(error)
-          return { kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, reason, error: error?.message ?? String(error) }
+          return withRoot({ kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, reason, error: error?.message ?? String(error) })
         }
       }
 
       const { bytes, truncated } = await readBoundedBytes(target, MAX_TEXT_BYTES)
       if (hasNullByte(bytes)) {
-        return { kind: 'binary', name: fileName, path: relPath, size: info.size, ext }
+        return withRoot({ kind: 'binary', name: fileName, path: relPath, size: info.size, ext })
       }
       const text = bytes.toString('utf8')
       if (ext === '.svg') {
         const base64 = info.size <= MAX_BINARY_BYTES && !truncated ? bytes.toString('base64') : null
-        return { kind: 'svg', name: fileName, path: relPath, size: info.size, text, truncated, base64, mime: 'image/svg+xml' }
+        return withRoot({ kind: 'svg', name: fileName, path: relPath, size: info.size, text, truncated, base64, mime: 'image/svg+xml' })
       }
       if (MARKDOWN_EXTS.has(ext)) {
-        return { kind: 'markdown', name: fileName, path: relPath, size: info.size, text, truncated }
+        return withRoot({ kind: 'markdown', name: fileName, path: relPath, size: info.size, text, truncated })
       }
       if (HTML_EXTS.has(ext)) {
-        return { kind: 'html', name: fileName, path: relPath, size: info.size, text, truncated }
+        return withRoot({ kind: 'html', name: fileName, path: relPath, size: info.size, text, truncated })
       }
       if (TABLE_DELIMITERS.has(ext)) {
-        return { kind: 'table', name: fileName, path: relPath, size: info.size, delimiter: TABLE_DELIMITERS.get(ext), text, truncated }
+        return withRoot({ kind: 'table', name: fileName, path: relPath, size: info.size, delimiter: TABLE_DELIMITERS.get(ext), text, truncated })
       }
       const language = CODE_LANGUAGES.get(ext) ?? (fileName.toLowerCase() === 'dockerfile' ? 'dockerfile' : fileName.toLowerCase() === 'makefile' ? 'makefile' : null)
-      return {
+      return withRoot({
         kind: language ? 'code' : 'text',
         language: language ?? 'text',
         name: fileName,
@@ -1313,37 +1430,51 @@ export function install(rt) {
         size: info.size,
         text,
         truncated,
-      }
+      })
     }
 
     throw notFound(`Unknown endpoint workspace-${name}`)
   }
 
   // Main-process-only canonical path resolver for desktop "Open in app" and native drag-out.
-  // Reuses `resolveWorkspaceRoot` (`sessionFolder` / `working_directory` moves / task & group dirs)
-  // + `resolveSafeTarget` + `isProtectedData` so the Host remains the single source of truth.
-  // Never registered on `/api/bot` (`channel.js`), phone links, remote relays, or HTTP API tokens.
+  // Reuses `resolveWorkspaceRoots` (`sessionFolder` / `working_directory` moves / task & group dirs
+  // / extra folders) + `resolveSafeTarget` + `isProtectedData` so the Host remains the single
+  // source of truth. Never registered on `/api/bot` (`channel.js`), phone links, remote relays,
+  // or HTTP API tokens.
   async function resolveWorkspaceTarget(body = {}) {
     if (disposed) throw refused('Host is shutting down')
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
-    const realRoot = await resolveWorkspaceRoot(sessionId)
+    const rawPath = typeof body.path === 'string' ? body.path : ''
+    const requestedRoot = typeof body.root === 'string' ? body.root.trim() : ''
+    let realRoot
+    let roots
+    if (requestedRoot !== '') {
+      ({ root: realRoot, roots } = await resolveSelectedRoot(sessionId, requestedRoot, rawPath))
+    } else if (typeof body.expectedRoot === 'string' && body.expectedRoot.trim() !== '') {
+      roots = await resolveWorkspaceRoots(sessionId, { allowMissingPrimary: true })
+      const expected = await rt.real(body.expectedRoot)
+      const matched = roots.find(entry => sameRootPath(entry.path, expected))
+      if (!matched) {
+        throw Object.assign(new Error('Workspace folder changed'), { code: 'bot/stale' })
+      }
+      realRoot = matched.path
+    } else {
+      ({ root: realRoot, roots } = await resolveSelectedRoot(sessionId, '', rawPath))
+    }
     if (typeof body.expectedRoot === 'string' && body.expectedRoot !== '') {
       const expected = await rt.real(body.expectedRoot)
-      const sameRoot = process.platform === 'win32'
-        ? expected.toLowerCase() === realRoot.toLowerCase()
-        : expected === realRoot
-      if (!sameRoot) {
+      if (!sameRootPath(expected, realRoot)) {
         throw Object.assign(new Error('Workspace folder changed'), { code: 'bot/stale' })
       }
     }
-    const rawPath = typeof body.path === 'string' ? body.path : ''
-    const target = await resolveSafeTarget(realRoot, rawPath)
+    const allowedRoots = roots.map(entry => entry.path)
+    const target = await resolveSafeTarget(realRoot, rawPath, allowedRoots)
     const info = await stat(target)
     const isDirectory = info.isDirectory()
     if (!isDirectory && !info.isFile()) throw invalid('Path is neither a file nor a folder')
     let dir
     if (typeof body.dirPath === 'string' && body.dirPath !== '') {
-      const dirTarget = await resolveSafeTarget(realRoot, body.dirPath)
+      const dirTarget = await resolveSafeTarget(realRoot, body.dirPath, allowedRoots)
       const dirInfo = await stat(dirTarget)
       if (!dirInfo.isDirectory()) throw invalid('Directory path is not a folder')
       dir = dirTarget
@@ -1480,7 +1611,8 @@ export function install(rt) {
     const spawnDone = new Promise((done) => { releaseSpawn = done })
     inFlightSpawns.add(spawnDone)
     try {
-      const cwd = await resolveWorkspaceRoot(body.sessionId)
+      const requestedRoot = typeof body.root === 'string' ? body.root.trim() : ''
+      const { root: cwd } = await resolveSelectedRoot(body.sessionId, requestedRoot)
       if (disposed) throw refused('Host is shutting down')
       if (signal?.aborted) throw Object.assign(new Error('Terminal launch cancelled'), { code: 'bot/aborted' })
       const cols = clampDim(body.cols, 80, 20, 400)
@@ -1785,5 +1917,6 @@ export function install(rt) {
   rt.terminalEndpoint = terminalEndpoint
   rt.terminalDispose = terminalDispose
   rt.resolveWorkspaceRoot = resolveWorkspaceRoot
+  rt.resolveWorkspaceRoots = resolveWorkspaceRoots
   rt.isProtectedData = isProtectedData
 }

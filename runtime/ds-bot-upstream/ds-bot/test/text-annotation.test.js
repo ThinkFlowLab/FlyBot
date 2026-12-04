@@ -97,13 +97,14 @@ const settle = async t => {
   t.mock.timers.tick(0)
 }
 
-test('an annotation becomes one Markdown message with a multiline quote', () => {
+test('an annotation stays outside the multiline Markdown quote', () => {
   assert.equal(quoteMarkdown('First\r\nSecond\rThird'), '> First\n> Second\n> Third')
-  assert.equal(annotatedMessage('First\nSecond', '  Explain this.\nWith two lines.  '), '> First\n> Second\n> \n> Explain this.\n> With two lines.')
+  assert.equal(annotatedMessage('First\nSecond', '  Explain this.\nWith two lines.  '), '> First\n> Second\n\nExplain this.\nWith two lines.')
+  assert.equal(annotatedMessage('A quote', ' Note '), '> A quote\n\nNote')
   assert.equal(annotatedMessage('A quote', ' \n '), '> A quote')
 })
 
-test('composer insertion keeps the annotation inside the host quote', () => {
+test('composer insertion keeps the annotation outside the host quote', () => {
   const inserted = []
   const actions = {
     insertQuote: text => { inserted.push(['quote', text]); return true },
@@ -111,11 +112,48 @@ test('composer insertion keeps the annotation inside the host quote', () => {
     insertText: (text, span) => { inserted.push(['text', text, span]); return true },
   }
   assert.equal(insertAnnotation(actions, 'A quote', ' Note'), true)
-  assert.deepEqual(inserted, [['quote', 'A quote\n\nNote']])
+  assert.deepEqual(inserted, [['quote', 'A quote'], ['text', '\n\nNote\n\n', { draftRev: 3 }]])
   inserted.length = 0
   assert.equal(insertAnnotation(actions, 'A quote', ' \n'), true)
   assert.deepEqual(inserted, [['quote', 'A quote']])
+  inserted.length = 0
   actions.insertQuote = () => false
+  assert.equal(insertAnnotation(actions, 'A quote', 'Note'), false)
+  assert.deepEqual(inserted, [])
+})
+
+test('the note does not run into existing text after the host composer caret', () => {
+  let draft = 'BeforeAfter'
+  let caret = 'Before'.length
+  const insertText = (content, at) => {
+    draft = draft.slice(0, at.start) + content + draft.slice(at.end)
+    caret = at.start + content.length
+    return true
+  }
+  const captureInsertion = () => ({ start: caret, end: caret, draftRev: 1 })
+  const actions = {
+    insertQuote: text => insertText(`\n\n${quoteMarkdown(text)}`, captureInsertion()),
+    insertText,
+    captureInsertion,
+  }
+  assert.equal(insertAnnotation(actions, 'Excerpt', 'Note'), true)
+  assert.equal(draft, 'Before\n\n> Excerpt\n\nNote\n\nAfter')
+})
+
+test('an unsuccessful host note insertion returns false', () => {
+  const actions = { insertQuote: () => true, captureInsertion: () => ({}), insertText: () => false }
+  assert.equal(insertAnnotation(actions, 'A quote', 'Note'), false)
+})
+
+test('the desktop adapter receives separate quote and note values in one insertion', () => {
+  const inserted = []
+  const actions = {
+    insertAnnotation: (...args) => { inserted.push(args); return true },
+    insertQuote: () => assert.fail('desktop insertion must be atomic'),
+  }
+  assert.equal(insertAnnotation(actions, 'First\nSecond', ' Note\nMore '), true)
+  assert.deepEqual(inserted, [['First\nSecond', 'Note\nMore']])
+  actions.insertAnnotation = () => false
   assert.equal(insertAnnotation(actions, 'A quote', 'Note'), false)
 })
 
@@ -159,9 +197,9 @@ test('adding from a Bot selection sends quote and annotation to the current comp
   assert.equal(event.stopped, 1)
   assert.equal(findAll(app.render(), 'section')[0].props['data-leaving'], true)
   await settle(t)
-  assert.deepEqual(app.inserted, [['quote', 'The selected text\n\nExplain this']])
+  assert.deepEqual(app.inserted, [['quote', 'The selected text'], ['text', '\n\nExplain this\n\n', { draftRev: 2 }]])
   assert.deepEqual(app.sent, [])
-  assert.deepEqual(app.calls, { clear: 1, dismiss: 1 })
+  assert.deepEqual(app.calls, { clear: 0, dismiss: 1 }, 'Add must not clear the composer caret')
 })
 
 test('Ctrl+Enter sends the annotated quote to a group through the existing send action', async t => {
@@ -169,7 +207,7 @@ test('Ctrl+Enter sends the annotated quote to a group through the existing send 
   findAll(app.openEditor(), 'textarea')[0].props.onChange({ target: { value: 'Check this part' } })
   findAll(app.render(), 'textarea')[0].props.onKeyDown(key({ ctrlKey: true }))
   await drain()
-  assert.deepEqual(app.sent, [['room', '> The selected text\n> \n> Check this part']])
+  assert.deepEqual(app.sent, [['room', '> The selected text\n\nCheck this part']])
   assert.deepEqual(app.inserted, [])
   assert.equal(app.calls.clear, 1)
   assert.equal(app.calls.dismiss, 0)

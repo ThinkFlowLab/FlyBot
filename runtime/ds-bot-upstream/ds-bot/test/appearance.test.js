@@ -178,6 +178,33 @@ test('a change refused after a wait leaves a save that landed during the wait', 
   assert.equal(prefs.defaultBotModel, undefined)
 })
 
+test('usageModelColors persists known inks and hex overrides, rejects invalid entries, and clears cleanly', async (t) => {
+  const { call } = team(t)
+  const saved = await call('set-prefs', { usageModelColors: { 'deepseek/deepseek-chat': 'rose', 'custom/gpt-5': '#12ab34' } })
+  assert.equal(saved.ok, true)
+  assert.deepEqual((await call('state', {})).value.prefs.usageModelColors, {
+    'deepseek/deepseek-chat': 'rose',
+    'custom/gpt-5': '#12ab34',
+  })
+  // Refused values leave existing entries untouched.
+  assert.equal((await call('set-prefs', { usageModelColors: { 'deepseek/deepseek-chat': 'not-a-color' } })).ok, false)
+  assert.equal((await call('set-prefs', { usageModelColors: { constructor: 'rose' } })).ok, false)
+  assert.equal((await call('set-prefs', { usageModelColors: ['rose'] })).ok, false)
+  assert.deepEqual((await call('state', {})).value.prefs.usageModelColors, {
+    'deepseek/deepseek-chat': 'rose',
+    'custom/gpt-5': '#12ab34',
+  })
+  // Single-key clear and full reset.
+  assert.equal((await call('set-prefs', { usageModelColors: { 'custom/gpt-5': null } })).ok, true)
+  assert.deepEqual((await call('state', {})).value.prefs.usageModelColors, { 'deepseek/deepseek-chat': 'rose' })
+  // Entry-count cap blocks unbounded payloads.
+  const oversized = Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`m/model-${i}`, 'rose']))
+  assert.equal((await call('set-prefs', { usageModelColors: oversized })).ok, false)
+  assert.deepEqual((await call('state', {})).value.prefs.usageModelColors, { 'deepseek/deepseek-chat': 'rose' })
+  assert.equal((await call('set-prefs', { usageModelColors: null })).ok, true)
+  assert.equal((await call('state', {})).value.prefs.usageModelColors, undefined)
+})
+
 test('a background picture is checked, kept once and read back by its id', async (t) => {
   const { home, call } = team(t)
   const first = (await call('background-add', { image: PNG })).value

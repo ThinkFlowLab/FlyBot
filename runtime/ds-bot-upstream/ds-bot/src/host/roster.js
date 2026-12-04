@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import { agentAvatar } from '../client/agent-routes.js'
 import { cleanAvatarImage } from './avatar.js'
-import { ROOM_MAX_MEMBERS, ROOM_MODES, ROOM_NAME_MAX, ROOM_NOTICE_MAX, ROOM_TODO_MAX, ROOM_TODO_TEXT_MAX, SECTION_COLORS, SECTION_NAME_MAX } from './constants.js'
+import { ROOM_MAX_MEMBERS, ROOM_MODES, ROOM_NAME_MAX, ROOM_NOTICE_MAX, ROOM_TODO_MAX, ROOM_TODO_TEXT_MAX, ROLE_MAX, SECTION_COLORS, SECTION_NAME_MAX } from './constants.js'
 import { currentColor, isColor, normalize, unquote } from './text.js'
 import { nameProblem } from '../shared/mentions.js'
 
@@ -191,6 +191,7 @@ export function install(rt) {
     const id = value.trim()
     return id === '' ? null : id
   }
+  const standardPreset = { id: 'standard', name: 'Standard' }
   async function agentPresetRows({ fit = false } = {}) {
     const presets = ctx.get?.('agentPresets')
     if (presets === undefined) return []
@@ -202,10 +203,12 @@ export function install(rt) {
         ...(typeof row.description === 'string' && row.description !== '' ? { description: row.description } : {}),
         ...(row.broken === undefined ? {} : { broken: String(row.broken) }),
       }))
-    if (!fit) return rows
+    return fit ? fitPresetRows(rows, presetFits) : rows
+  }
+  function fitPresetRows(rows, check) {
     return Promise.all(rows.map(async (row) => {
       if (row.broken !== undefined) return row
-      const checked = await presetFits(row.id)
+      const checked = await check(row.id)
       return checked.fits ? row : { ...row, broken: checked.reason }
     }))
   }
@@ -239,43 +242,169 @@ export function install(rt) {
       }
     }
   }
-  // What a Bot's Sessions run, resolved once for every path: its own pick, the standard
-  // default when DSH serves it, or the profile's default when it does not. `undefined`
-  // when DSH decides (no roster, or a default that cannot be checked): the baseline.
-  // `usable: false` carries the user-facing reason a part must not be made on it.
-  async function effectivePreset(wanted) {
-    if (wanted !== undefined && wanted !== null) {
-      const row = (await agentPresetRows()).find(entry => entry.id === wanted)
-      if (row === undefined) return { id: wanted, usable: false, problem: `The agent preset "${wanted}" is not available in this DeepSeek Harness. Pick another preset in the Bot's settings.` }
-      if (row.broken !== undefined) return { id: wanted, usable: false, problem: `The agent preset "${wanted}" cannot run: ${row.broken}. Pick another preset in the Bot's settings.` }
-      const fit = await presetFits(wanted)
-      return fit.fits
-        ? { id: wanted, usable: true }
-        : { id: wanted, usable: false, problem: `The agent preset "${wanted}" cannot be used for a Bot: ${fit.reason}. Pick another preset in the Bot's settings.` }
+  async function presetUsability(id, rows, check = presetFits) {
+    const row = rows.find(entry => entry.id === id)
+    if (row === undefined) return {
+      id, usable: false, missing: true,
+      reason: 'it is not available in this DeepSeek Harness',
+      problem: `The agent preset "${id}" is not available in this DeepSeek Harness. Pick another preset in the Bot's settings.`,
     }
-    const standard = (await agentPresetRows()).find(row => row.id === 'standard' && row.broken === undefined)
-    if (standard !== undefined) {
-      const fit = await presetFits('standard')
-      if (fit.fits) return { id: 'standard', usable: true }
+    if (row.broken !== undefined) return {
+      id, usable: false, broken: true,
+      reason: row.broken,
+      problem: `The agent preset "${id}" cannot run: ${row.broken}. Pick another preset in the Bot's settings.`,
     }
-    // No usable standard: DSH composes its own default for a Session that names none.
-    // Name that one and check it like any other pick, so a default that replaces the
-    // Bot's prompt is refused instead of starting a Bot without its identity. A DSH
-    // without the probe keeps the baseline behavior.
-    const fallback = ctx.get?.('agentPresets')?.defaultId
-    if (typeof fallback !== 'string' || fallback === '') return undefined
-    const fit = await presetFits(fallback)
-    if (fit.unverified === true) return undefined
+    const fit = await check(id)
     return fit.fits
-      ? { id: fallback, usable: true }
-      : { id: fallback, usable: false, problem: `The default agent preset "${fallback}" cannot be used for a Bot: ${fit.reason}. Choose a preset for the Bot in its settings.` }
+      ? { id, usable: true, unverified: fit.unverified === true }
+      : {
+        id, usable: false,
+        reason: fit.reason,
+        problem: `The agent preset "${id}" cannot be used for a Bot: ${fit.reason}. Pick another preset in the Bot's settings.`,
+      }
   }
+
+  // The built-in PTC composition is the one Bot Sessions avoid when a native-tool
+  // preset is available. Current registries can prove it from the public composition
+  // inventory; older ones cannot, so the shipped id shape is the conservative fallback.
+  async function ptcPresetIds(rows) {
+    const presets = ctx.get?.('agentPresets')
+    if (typeof presets?.compositionInventory === 'function') {
+      try {
+        const inventory = await presets.compositionInventory()
+        return new Set((Array.isArray(inventory) ? inventory : [])
+          .filter(entry => (entry?.rows ?? []).some(row => row?.enabled !== false
+            && (row?.moduleName === '@deepseek-ai/dsh-tool-executor-ptc' || row?.entryId === 'tool-executor-ptc')))
+          .map(entry => entry.id))
+      } catch {
+        // The id-shape fallback below still keeps the deterministic order.
+      }
+    }
+    return new Set(rows.map(row => row.id).filter(id => /(?:^|[-_])ptc(?:[-_]|$)/i.test(id)))
+  }
+
+  async function resolveDefaultPreset(rows, check) {
+    const usabilityChecks = new Map()
+    const checkUsable = (id) => {
+      if (!usabilityChecks.has(id)) usabilityChecks.set(id, presetUsability(id, rows, check))
+      return usabilityChecks.get(id)
+    }
+
+    const standard = await checkUsable(standardPreset.id)
+    if (standard.usable === true) return { effective: { id: standard.id, usable: true } }
+    const fallbackReason = standard.missing === true
+      ? 'Standard is not available in this DeepSeek Harness'
+      : standard.reason
+
+    const defaultId = ctx.get?.('agentPresets')?.defaultId
+    const registryDefault = typeof defaultId === 'string' && defaultId !== '' ? await checkUsable(defaultId) : undefined
+    if (registryDefault?.usable === true && registryDefault.unverified !== true) {
+      return { effective: { id: registryDefault.id, usable: true }, fallbackReason }
+    }
+
+    if (typeof defaultId !== 'string' || defaultId === '') return { fallbackReason }
+
+    // A missing or broken default cannot be left to DSH: it would resolve the same
+    // bad id again. In that failure mode a registered row is better than nothing even
+    // when an old DSH cannot run the compatibility probe.
+    const unverifiedCanFallback = registryDefault?.missing === true || registryDefault?.broken === true
+    const usable = []
+    for (const row of rows) {
+      const candidate = await checkUsable(row.id)
+      if (candidate.usable === true && (candidate.unverified !== true || unverifiedCanFallback)) usable.push(candidate)
+    }
+    if (usable.length > 0) {
+      const ptc = await ptcPresetIds(rows)
+      const fallback = usable.find(candidate => !ptc.has(candidate.id)) ?? usable[0]
+      return { effective: { id: fallback.id, usable: true }, fallbackReason }
+    }
+    if (registryDefault !== undefined && registryDefault.missing !== true && registryDefault.broken !== true && registryDefault.unverified !== true) {
+      return {
+        effective: {
+          ...registryDefault,
+          problem: `The default agent preset "${registryDefault.id}" cannot be used for a Bot: ${registryDefault.reason}. Choose a preset for the Bot in its settings.`,
+        },
+        fallbackReason,
+      }
+    }
+    return { fallbackReason }
+  }
+
+  async function agentPresetCatalog() {
+    const rows = await agentPresetRows()
+    const probes = new Map()
+    const check = (id) => {
+      if (!probes.has(id)) probes.set(id, presetFits(id))
+      return probes.get(id)
+    }
+    const [presets, { effective, fallbackReason }] = await Promise.all([
+      fitPresetRows(rows, check),
+      resolveDefaultPreset(rows, check),
+    ])
+    return {
+      presets,
+      dsBotDefault: {
+        ...standardPreset,
+        effective: effective === undefined ? null : {
+          ...effective,
+          name: rows.find(row => row.id === effective.id)?.name ?? (effective.id === standardPreset.id ? standardPreset.name : effective.id),
+        },
+        ...(fallbackReason === undefined ? {} : { fallbackReason }),
+      },
+    }
+  }
+
+  const PRESET_FALLBACK_WARNING_LIMIT = 200
+  const warnedPresetFallbacks = new Map()
+  function notePresetFallback(configured, fallback) {
+    if (configured === undefined) return
+    const targetId = fallback ?? 'dsh-default'
+    if (warnedPresetFallbacks.get(configured.id) === targetId) return
+    warnedPresetFallbacks.delete(configured.id)
+    warnedPresetFallbacks.set(configured.id, targetId)
+    if (warnedPresetFallbacks.size > PRESET_FALLBACK_WARNING_LIMIT) {
+      warnedPresetFallbacks.delete(warnedPresetFallbacks.keys().next().value)
+    }
+    const target = fallback === undefined ? 'leave the choice to DeepSeek Harness' : `use "${fallback}" instead`
+    rt.warn('ds-bot: the configured agent preset "%s" cannot run a Bot here (%s); new Sessions %s. Pick another preset in the Bot\'s settings.', configured.id, configured.reason, target)
+  }
+
+  // What a Bot's Sessions run, resolved once for every path: its own pick when that
+  // still exists and fits, the standard default when DSH serves it, the registry's own
+  // default, then the first usable composition (preferring one outside PTC). A stale
+  // saved pick never names a missing preset again: without any usable row the choice is
+  // left to DSH instead. `usable: false` is kept for strict user picks, not for this
+  // fail-safe resolution.
+  async function effectivePreset(wanted) {
+    const rows = await agentPresetRows()
+    const probes = new Map()
+    const check = (id) => {
+      if (!probes.has(id)) probes.set(id, presetFits(id))
+      return probes.get(id)
+    }
+    const configured = typeof wanted === 'string' && wanted !== '' ? await presetUsability(wanted, rows, check) : undefined
+    if (configured?.usable === true) {
+      warnedPresetFallbacks.delete(configured.id)
+      return { id: configured.id, usable: true }
+    }
+
+    const { effective } = await resolveDefaultPreset(rows, check)
+    if (effective?.usable === true) {
+      notePresetFallback(configured, effective.id)
+      return effective
+    }
+    if (effective !== undefined) return effective
+    notePresetFallback(configured, undefined)
+    return undefined
+  }
+
   // A pick must be in the roster, usable, and keep the Bot's own prompt: one that is
-  // gone, broken or incompatible is a visible error, never a silent fall back.
+  // gone, broken or incompatible is a visible error when the user chooses it, never a
+  // silent fall back. The fail-safe fallback above is only for a pick already saved.
   async function checkedPreset(id) {
-    const effective = await effectivePreset(id)
-    if (effective === undefined || !effective.usable) {
-      throw new Error(effective?.problem ?? `The agent preset "${id}" is not available in this DeepSeek Harness. Pick another preset in the Bot's settings.`)
+    const effective = await presetUsability(id, await agentPresetRows())
+    if (!effective.usable) {
+      throw new Error(effective.problem)
     }
     return effective.id
   }
@@ -289,14 +418,45 @@ export function install(rt) {
     if (!effective.usable) throw new Error(effective.problem)
     return { agentPreset: effective.id }
   }
-  // What a Bot's parts should run, resolved by the same rule as a new Session, so a
-  // cleared pick follows the same default creation does. `usable` is false when the
-  // preset is gone, broken, or incompatible, so a part is never made on it.
+  // What a Bot's live parts are expected to run. An explicit pick resolves strictly
+  // here, without the fail-safe fallback that creation, cold resume and fork use: a
+  // saved pick that later goes missing or breaks must never be replaced for the
+  // conversations already running it — only the user's own choice (a new pick, or a
+  // clear that follows the same default creation does) moves a part on. `usable` is
+  // false when the pick is gone, broken, or incompatible, so a part is never made on it.
   async function botPresetOf(bot) {
     if (rt.isLocalAgentRef?.(bot?.model ?? bot?.appliedModel) === true) return undefined
-    const effective = await effectivePreset(typeof bot?.agentPreset === 'string' && bot.agentPreset !== '' ? bot.agentPreset : undefined)
-    if (effective?.usable === true && bot?.id !== undefined) clearPresetWarnings(bot.id, effective.id)
-    return effective === undefined ? undefined : { id: effective.id, usable: effective.usable }
+    const wanted = typeof bot?.agentPreset === 'string' && bot.agentPreset !== '' ? bot.agentPreset : undefined
+    const resolved = wanted !== undefined
+      ? await presetUsability(wanted, await agentPresetRows())
+      : await effectivePreset(undefined)
+    if (resolved?.usable === true && bot?.id !== undefined) clearPresetWarnings(bot.id)
+    return resolved === undefined ? undefined : { id: resolved.id, usable: resolved.usable }
+  }
+
+  // The fail-safe preset a dormant team Session may resume or fork with when the
+  // preset recorded in its log no longer composes. The owning Bot's current rule
+  // decides the target; the room relay and ownerless earlier parts use the default
+  // rule. Non-team Sessions keep DSH's strict resolution.
+  async function resolveOwnedPreset(sessionId, presetId, { reason } = {}) {
+    if (!rt.isTeamSession?.(sessionId)) return undefined
+    const botId = rt.selfOf?.(sessionId)
+    const bot = botId === undefined ? undefined : rt.botOf(botId)
+    // A local agent CLI keeps the Bot's saved DSH preset for when it switches back to a
+    // model, but never applies it: the Session carrying the CLI is composed with the
+    // default, exactly as `createSession` passes no configured pick for one.
+    const local = rt.isLocalAgentRef?.(bot?.model ?? bot?.appliedModel) === true
+    const wanted = !local && bot !== undefined && typeof bot.agentPreset === 'string' && bot.agentPreset !== '' ? bot.agentPreset : undefined
+    const effective = await effectivePreset(wanted)
+    if (effective?.usable !== true || effective.id === presetId) return undefined
+    const defaultId = ctx.get?.('agentPresets')?.defaultId
+    const configuredId = typeof presetId === 'string' && presetId !== ''
+      ? presetId
+      : (typeof defaultId === 'string' && defaultId !== '' ? defaultId : undefined)
+    if (configuredId !== undefined && configuredId !== wanted) {
+      notePresetFallback({ id: configuredId, reason: reason ?? 'it is not available in this DeepSeek Harness' }, effective.id)
+    }
+    return effective.id
   }
   // A pick that cannot make a part is reported once, in the log and through DSH's
   // Session error channel, so the user learns why the Bot keeps its old preset.
@@ -338,9 +498,11 @@ export function install(rt) {
     if (dir !== undefined && !usable) rt.warn('ds-bot: the working folder %s is gone; %s starts in the team workspace', dir, title)
     const known = usable ? await ctx.workspaceRegistry.resolveByPath(dir) : undefined
     const place = known !== undefined ? { workspaceId: known.id } : usable ? { cwd: dir } : { workspaceId: await ensureWorkspace() }
-    const { sessionId } = await ctx.sessionController.create({ ...place, ...preset })
-    const agent = await rt.resolveAgent(sessionId)
-    await ctx.sessionTitle.rename(agent.session, title)
+    const { sessionId } = await (rt.createManagedSession ?? ctx.sessionController.create.bind(ctx.sessionController))({ ...place, ...preset })
+    await (rt.withSessionLease ?? ((_id, fn) => fn()))(sessionId, async () => {
+      const agent = await rt.resolveAgent(sessionId)
+      await ctx.sessionTitle.rename(agent.session, title)
+    })
     return sessionId
   }
 
@@ -439,37 +601,55 @@ export function install(rt) {
     return holdName('bot', cleanName, () => buildBot(cleanName, options))
   }
 
-  async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, agentPreset, extraDirs, copyOf, pickModel = false, section, sectionId }) {
+  async function buildBot(cleanName, { role = '', instructions = '', color, brief = '', createdBy, main = false, avatar, model, effort, workDir, agentPreset, extraDirs, copyOf, pickModel = false, section, sectionId, fallbackModels }) {
     // A chosen preset is checked before the Session is made, so an unknown or broken
     // one leaves no half-made Bot behind.
     const presetId = cleanPreset(agentPreset) ?? undefined
-    // The model is fixed at creation, so a later change of the DSH default leaves it alone.
-    const modelRef = model ? await rt.resolveModel(model) : pickModel ? undefined : await rt.defaultBotModel()
-    const cleanAvatarValue = cleanAvatar(avatar, { engine: model ? rt.localAgentBadge?.(modelRef) : undefined })
-    // A thinking level needs a model to resolve against; with none it would be dropped
-    // silently, so the create fails before a Session is made.
-    if (effort && modelRef === undefined) throw new Error('Pick a model before choosing a thinking level')
-    // An explicit level wins; an explicit Default (null) picks the model's own
-    // level; an untouched pick inherits the profile default's level.
-    const effortId = modelRef === undefined ? undefined
-      : effort === null || effort === '' ? undefined
-      : (await rt.resolveEffort(modelRef, effort)) ?? await rt.defaultEffort(modelRef)
-    const dir = workDir === undefined || workDir === null ? undefined : await rt.cleanWorkDir(workDir)
-    const clash = dir === undefined ? undefined : await rt.privateClash(dir)
-    if (clash) throw new Error(`${dir} is in or around the folder of ${clash.name}, a private Bot, so ${cleanName} cannot work there`)
-    const extras = extraDirs === undefined ? [] : await rt.cleanExtraDirs(extraDirs)
-    for (const path of extras) {
-      const found = await rt.privateClash(path)
-      if (found) throw new Error(`${path} is in or around the folder of ${found.name}, a private Bot, so ${cleanName} cannot work there`)
+    async function cleanFolders() {
+      const dir = workDir === undefined || workDir === null ? undefined : await rt.cleanWorkDir(workDir)
+      const extras = extraDirs === undefined ? [] : await rt.cleanExtraDirs(extraDirs)
+      return { dir, extras }
+    }
+    const { dir, extras } = await cleanFolders()
+    const preparePrivacy = () => rt.checkPrivacyChange({ name: cleanName }, { flag: false, moving: true, workDir: dir, extraDirs: extras, defer: true })
+    ;(await preparePrivacy())()
+    async function prepareFolderRecheck() {
+      const checked = await cleanFolders()
+      if (checked.dir !== dir || checked.extras.length !== extras.length || extras.some((path, i) => path !== checked.extras[i])) {
+        throw new Error(`The working folders for ${cleanName} changed while creating the Bot. Try again.`)
+      }
+      return preparePrivacy()
     }
     if (!main && (section !== undefined || sectionId !== undefined)) resolveSectionInput({ section, sectionId }, { allowCreate: false })
-    const id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: presetId })
+
+    let id
     try {
+      if (!model && fallbackModels !== undefined) {
+        const served = new Set((await rt.catalog()).filter(entry => entry.needsKey !== true && rt.isLocalAgentRef?.(entry.ref) !== true).map(entry => entry.ref))
+        model = fallbackModels.find(ref => ref && served.has(ref))
+      }
+      const modelScope = { cwd: dir, prepareListingCheck: prepareFolderRecheck }
+      // The model is fixed at creation, so a later change of the DSH default leaves it alone.
+      const modelRef = model ? await rt.resolveModel(model, modelScope) : pickModel ? undefined : await rt.defaultBotModel()
+      const cleanAvatarValue = cleanAvatar(avatar, { engine: model ? rt.localAgentBadge?.(modelRef) : undefined })
+      // A thinking level needs a model to resolve against; with none it would be dropped
+      // silently, so the create fails before a Session is made.
+      if (effort && modelRef === undefined) throw new Error('Pick a model before choosing a thinking level')
+      // An explicit level wins; an explicit Default (null) picks the model's own
+      // level; an untouched pick inherits the profile default's level.
+      const effortId = modelRef === undefined ? undefined
+        : effort === null || effort === '' ? undefined
+        : (await rt.resolveEffort(modelRef, effort, modelScope)) ?? await rt.defaultEffort(modelRef, modelScope)
+      const sessionPresetId = presetId !== undefined && rt.isLocalAgentRef?.(modelRef) !== true
+        ? await checkedPreset(presetId)
+        : presetId
+      id = await createSession(cleanName, { dir, bot: { model: modelRef }, agentPreset: sessionPresetId })
+      ;(await prepareFolderRecheck())()
       const resolvedSecId = !main ? resolveSectionInput({ section, sectionId }) : undefined
       state.bots[id] = {
         id,
         name: cleanName,
-        role: String(role).trim().slice(0, 24),
+        role: String(role).trim().slice(0, ROLE_MAX),
         // A color is only stored when the user picks one; otherwise the id picks it.
         ...(isColor(currentColor(color)) ? { color: currentColor(color) } : {}),
         ...(cleanAvatarValue ? { avatar: cleanAvatarValue } : {}),
@@ -505,7 +685,9 @@ export function install(rt) {
       const bot = state.bots[id]
       const greeting = { text, from: createdBy ?? null, ...(main ? { main: true } : {}) }
       // The Bot is saved by now; a failure here must not archive it in the catch below.
-      const scopeTools = () => rt.resolveAgent(id)
+      const scopeTools = () => (rt.resolveLiveAgent !== undefined
+        ? rt.resolveLiveAgent(id).then(agent => { if (agent !== undefined) rt.hideBotUnusedTools?.(agent) })
+        : rt.resolveAgent(id))
         .catch(error => rt.warn('ds-bot: scoped tools for %s not applied: %s', cleanName, error))
       if (modelRef === undefined) {
         bot.kickoff = greeting
@@ -529,6 +711,11 @@ export function install(rt) {
         .catch(error => rt.warn('ds-bot: greeting for %s not sent: %s', cleanName, error))
       return bot
     } catch (error) {
+      if (id === undefined) {
+        // Model errors can include the probed folder's catalog.
+        ;(await prepareFolderRecheck())()
+        throw error
+      }
       // The Bot's Session was already made: archive it instead of leaving an orphan.
       delete state.bots[id]
       state.mainBotIds = state.mainBotIds.filter(other => other !== id)
@@ -610,7 +797,7 @@ export function install(rt) {
     const bot = rt.botOf(botId)
     const greeting = bot?.kickoff
     if (greeting === undefined || greeting.afterUser) return
-    if (greeting.main && (bot.blocked !== undefined || !rt.isUsable(bot.model))) greeting.afterUser = true
+    if (greeting.main && (bot.blocked != null || !rt.isUsable(bot.model))) greeting.afterUser = true
     else delete bot.kickoff
     void rt.save().catch(() => {})
   }
@@ -662,9 +849,13 @@ export function install(rt) {
     })
   }
 
-  async function updateBot(id, patch, actorId, fromSessionId) {
+  async function updateBot(id, patch, actorId, fromSessionId, assertApiAccess) {
     const bot = liveBot(id)
     if (bot === undefined) throw new Error('Unknown Bot')
+    const checkAccess = () => {
+      if (actorId === API_ACTOR) assertApiAccess()
+      else rt.checkBotSettingsAccess?.(bot, actorId)
+    }
     if (patch.permission !== undefined && actorId !== undefined) throw new Error('Only the user can change approval and sandbox settings')
     if (patch.autoApprove !== undefined) throw new Error('Choose the review permission mode instead of autoApprove')
     if (patch.browserGrants !== undefined && actorId !== undefined) {
@@ -678,6 +869,7 @@ export function install(rt) {
     if (patch.agentPreset !== undefined && actorId !== undefined) {
       throw new Error(`Only the user can choose the agent preset of ${bot.name}`)
     }
+    checkAccess()
     // Checked first, so a pick that is gone or broken leaves everything else unchanged.
     const presetPick = cleanPreset(patch.agentPreset)
     const presetBefore = bot.agentPreset
@@ -694,18 +886,37 @@ export function install(rt) {
     const workDir = moving ? await rt.cleanWorkDir(patch.workDir ?? '') : undefined
     const extraDirs = patch.extraDirs === undefined ? undefined : await rt.cleanExtraDirs(patch.extraDirs ?? [])
     const flag = patch.private === undefined ? undefined : patch.private === true
-    await rt.checkPrivacyChange(bot, { flag, moving, workDir, extraDirs })
+    const checkPrivacy = defer => rt.checkPrivacyChange(bot, { flag, moving, workDir, extraDirs, defer })
+    await checkPrivacy()
+    async function prepareLookupAccess() {
+      const verifyPrivacy = moving ? await checkPrivacy(true) : undefined
+      return () => {
+        verifyPrivacy?.()
+        checkAccess()
+      }
+    }
+    async function checkLookup(lookup) {
+      try {
+        return await lookup()
+      } catch (error) {
+        // A failed probe can include models or levels the folder now keeps private.
+        ;(await prepareLookupAccess())()
+        throw error
+      }
+    }
+    const folderScope = { cwd: moving ? workDir ?? rt.teamFolder?.() : bot.workDir }
+    const modelScope = moving ? folderScope
+      : await rt.sessionModelScope?.(rt.chatOf(id), folderScope, patch.model || bot.model || bot.appliedModel) ?? folderScope
+    const lookupScope = { ...modelScope, prepareListingCheck: prepareLookupAccess }
     const modelRef = patch.model === undefined ? undefined
       : patch.model === null || patch.model === '' ? null
-      : await rt.resolveModel(patch.model)
+      : await checkLookup(() => rt.resolveModel(patch.model, lookupScope))
     // What a Bot runs on changes only from its settings, after the user confirmed: every
     // conversation of the Bot starts a new part for it. A Bot without a model runs on the
     // one it last ran on, and one that never ran runs on DS Bot's models.
     const engineBefore = rt.engineOf === undefined ? undefined : rt.engineOfBot(bot) ?? 'model'
     if (modelRef === null && engineBefore !== undefined && engineBefore !== 'model') throw new Error(`${bot.name} runs on a local agent and keeps a model of it`)
     const engineChanged = !!modelRef && engineBefore !== undefined && rt.engineOf(modelRef) !== engineBefore
-    const toLocalAgent = engineChanged ? rt.engineOf(modelRef) !== 'model' : rt.onLocalAgent(bot)
-    if (toLocalAgent && extraDirs?.length > 0) throw new Error(`${bot.name} runs on a local agent, which keeps its own file permissions, so it has no extra folders`)
     if (engineChanged && actorId !== undefined) throw new Error(`Only the user can change what ${bot.name} runs on, in the Bot's settings`)
     if (engineChanged && patch.changeEngine !== true) throw new Error(`Changing what ${bot.name} runs on needs a confirmation in the Bot's settings`)
     const avatar = cleanAvatar(patch.avatar, {
@@ -722,26 +933,61 @@ export function install(rt) {
       if (patch.effort === null || patch.effort === '') effortId = null
       else {
         if (effortRef === undefined) throw new Error('Pick a model before choosing a thinking level')
-        effortId = await rt.resolveEffort(effortRef, patch.effort)
+        effortId = await checkLookup(() => rt.resolveEffort(effortRef, patch.effort, lookupScope))
       }
     }
-    if (!liveBot(id)) throw new Error('Unknown Bot')
-    if (patch.name !== undefined) {
-      const next = String(patch.name).trim().slice(0, 40)
-      const clash = rt.findBot(next)
-      const pending = isHeld('bot', next) && normalize(next) !== normalize(bot.name)
-      if (next === '' || (clash && clash.id !== id) || pending) throw new Error(`Name ${next} is not available`)
+    const nextName = patch.name === undefined ? undefined : String(patch.name).trim().slice(0, 40)
+    function checkName() {
+      if (nextName === undefined) return
+      const clash = rt.findBot(nextName)
+      const pending = isHeld('bot', nextName) && normalize(nextName) !== normalize(bot.name)
+      if (nextName === '' || (clash && clash.id !== id) || pending) throw new Error(`Name ${nextName} is not available`)
       // A name saved before the rule stays usable until it changes.
-      const problem = next === bot.name ? undefined : nameProblem(next)
+      const problem = nextName === bot.name ? undefined : nameProblem(nextName)
       if (problem !== undefined) throw new Error(problem)
-      bot.name = next
-      const agent = await rt.resolveAgent(rt.chatOf(id))
-      await ctx.sessionTitle.rename(agent.session, next)
-      await followMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))
+    }
+    checkName()
+    let renamedSession
+    let permission
+    let permissionRestarts
+    try {
+      if (nextName !== undefined) {
+        const agent = await rt.resolveAgent(rt.chatOf(id))
+        await ctx.sessionTitle.rename(agent.session, nextName)
+        renamedSession = agent.session
+      }
+      permission = patch.permission === undefined ? undefined : await rt.prepareBotPermission(bot, patch.permission)
+      do {
+        if (permission !== undefined) await permission.refresh()
+        const verifyPrivacy = moving || extraDirs !== undefined || flag !== undefined ? await checkPrivacy(true) : undefined
+        if (liveBot(id) !== bot) throw new Error('Unknown Bot')
+        checkAccess()
+        checkName()
+        if ((patch.section !== undefined || patch.sectionId !== undefined) && id !== state.mainBotIds[0]) {
+          resolveSectionInput({ section: patch.section, sectionId: patch.sectionId }, { allowCreate: false })
+        }
+        verifyPrivacy?.()
+        permissionRestarts = permission?.apply()
+      } while (permission !== undefined && permissionRestarts === undefined)
+    } catch (error) {
+      if (renamedSession !== undefined && liveBot(id)) {
+        try {
+          await ctx.sessionTitle.rename(renamedSession, bot.name)
+        } catch (restoreError) {
+          rt.warn('ds-bot: title for %s not restored: %s', bot.name, restoreError)
+        }
+      }
+      throw error
+    } finally {
+      permission?.dispose()
+    }
+    if (nextName !== undefined) {
+      if (nextName !== bot.name) bot.mentionNames = [...(bot.mentionNames ?? []), { name: bot.name, until: Date.now() }]
+      bot.name = nextName
     }
     const roleBefore = bot.role
     const instructionsBefore = bot.instructions
-    if (patch.role !== undefined) bot.role = String(patch.role).trim().slice(0, 24)
+    if (patch.role !== undefined) bot.role = String(patch.role).trim().slice(0, ROLE_MAX)
     if (patch.instructions !== undefined) bot.instructions = String(patch.instructions).trim()
     let modelChanged = false
     if (patch.color !== undefined) {
@@ -759,14 +1005,11 @@ export function install(rt) {
       else bot.model = modelRef
       modelChanged = true
     }
-    // Extra folders cannot apply on a local agent, so a move there drops them.
-    if (engineChanged && toLocalAgent) delete bot.extraDirs
     if (patch.effort !== undefined) {
       if (effortId === null) delete bot.effort
       else bot.effort = effortId
       modelChanged = true
     }
-    if (patch.permission !== undefined) await rt.setPermission(bot, patch.permission)
     if (browserGrants !== undefined) {
       if (browserGrants === null) delete bot.browserGrants
       else bot.browserGrants = browserGrants
@@ -804,7 +1047,10 @@ export function install(rt) {
       if (extraDirs.length === 0) delete bot.extraDirs
       else bot.extraDirs = extraDirs
     }
+    const renamedRooms = nextName === undefined ? [] : [...updateMemberNames(Object.values(state.rooms).filter(room => room.members.includes(id)))]
     await rt.save()
+    if (permissionRestarts !== undefined) await permissionRestarts
+    for (const room of renamedRooms) await retitleRoom(room)
     // The system prompt reads the live profile every turn, but a Session with
     // several rounds behind it follows the old kickoff's pull until a message
     // lands; notify the Bot's chat so the next turn honors the new profile.
@@ -822,12 +1068,14 @@ export function install(rt) {
       void rt.deliver({ toId: bot.id, text: notes.join('\n'), role: 'update' })
         .catch(error => rt.warn('ds-bot: profile update for %s not delivered: %s', bot.name, error?.message ?? error))
     }
-    if (modelChanged) await rt.applyModel(bot, { force: true })
+    // A workspace-only model belongs on the new part, not on a Session that
+    // cannot run it in its old workspace.
+    if (modelChanged) await rt.applyModel(bot, { force: true, modelScope, movingFolder: moved })
     if (engineChanged) void rt.followEngine(bot.id)
     if (moved) void rt.followFolder({ botId: bot.id })
     // A new model lifted what blocked the Bot; a new thinking level alone fixes nothing.
     // releaseKickoff itself leaves when the Bot still lacks a model or holds no greeting.
-    if (modelChanged && bot.blocked === undefined) await releaseKickoff(bot)
+    if (modelChanged && bot.blocked == null) await releaseKickoff(bot)
     // A Session keeps the preset it was made with, so a new pick moves the Bot's own
     // chat and each of its group Sessions on to a fresh part at their next idle moment;
     // the earlier parts stay readable and input that arrives meanwhile moves along.
@@ -961,14 +1209,18 @@ export function install(rt) {
   }
 
   // Groups without a chosen name are named after their members, so they follow renames.
-  async function followMemberNames(rooms = Object.values(state.rooms)) {
+  function* updateMemberNames(rooms) {
     for (const room of rooms) {
       if (room.named) continue
       const next = autoRoomName(room.members)
       if (next === room.name) continue
       room.name = next
-      await retitleRoom(room)
+      yield room
     }
+  }
+
+  async function followMemberNames(rooms) {
+    for (const room of updateMemberNames(rooms)) await retitleRoom(room)
   }
 
   function checkMembers(members) {
@@ -1024,7 +1276,8 @@ export function install(rt) {
       // A new Session starts on DSH's default, which may be a model no longer served.
       await rt.selectRoomSession(id)
       // The Session was resolved before the group owned it, so its relay tool lands now.
-      await rt.resolveAgent(id)
+      const roomAgent = await (rt.resolveLiveAgent ?? rt.resolveAgent)(id)
+      if (roomAgent !== undefined) rt.hideBotUnusedTools?.(roomAgent)
       if (name !== title) await retitleRoom(room)
       return room
     } catch (error) {
@@ -1091,14 +1344,13 @@ export function install(rt) {
     const moving = patch.workDir !== undefined
     const workDir = moving ? await rt.cleanWorkDir(patch.workDir ?? '') : undefined
     const extraDirs = patch.extraDirs === undefined ? undefined : await rt.cleanExtraDirs(patch.extraDirs ?? [])
-    for (const path of [...(workDir === undefined ? [] : [workDir]), ...(extraDirs ?? [])]) {
-      const clash = await rt.privateClash(path)
-      if (clash) throw new Error(`${path} is in or around the folder of ${clash.name}, a private Bot, so a group cannot work there`)
-    }
-    // No await from here until every change is written.
+    const paths = [...(workDir === undefined ? [] : [workDir]), ...(extraDirs ?? [])]
+    const checkFolders = paths.length > 0 ? await rt.prepareRoomFolderCheck(paths) : undefined
     const room = rt.roomOf(id)
     if (room === undefined) throw new Error('Unknown group chat')
     const { members, admin, name, notice, permission } = planRoomChange(room, patch, actorId)
+    // The privacy check and the room write must run in the same turn.
+    checkFolders?.()
 
     const changes = []
     const names = ids => ids.map(member => liveBot(member)?.name).filter(Boolean).join(', ')
@@ -1172,28 +1424,32 @@ export function install(rt) {
       }
     }
     if (!room.named) room.name = autoRoomName(room.members)
-    // The preset is written before its first await; the members' Sessions follow it.
-    if (permission !== undefined && await rt.setRoomPermission(room, permission)) {
-      changes.push(permission ? `every member now works with the ${permission} permissions here` : 'every member uses its own permissions again')
-    }
-    if (room.name !== before) {
-      changes.push(`renamed it "${room.name}"`)
-      await retitleRoom(room)
-    }
+    const title = room.name !== before ? room.name : undefined
+    let sectionChange
     if (patch.section !== undefined || patch.sectionId !== undefined) {
       const nextSecId = resolveSectionInput({ section: patch.section, sectionId: patch.sectionId })
       if ((nextSecId ?? undefined) !== room.sectionId) {
         if (nextSecId === null || nextSecId === undefined) {
           delete room.sectionId
-          changes.push('removed it from its sidebar section')
+          sectionChange = 'removed it from its sidebar section'
         } else {
           room.sectionId = nextSecId
           const secName = (state.sections ?? []).find(sec => sec.id === nextSecId)?.name ?? nextSecId
-          changes.push(`moved it to section "${secName}"`)
+          sectionChange = `moved it to section "${secName}"`
         }
       }
     }
-    await rt.save()
+    // The preset is written before its first await; the members' Sessions follow it.
+    const settingPermission = permission === undefined ? undefined : rt.setRoomPermission(room, permission)
+    const [changedPermission] = await Promise.all([settingPermission, rt.save()])
+    if (changedPermission) {
+      changes.push(permission ? `every member now works with the ${permission} permissions here` : 'every member uses its own permissions again')
+    }
+    if (title !== undefined) {
+      changes.push(`renamed it "${title}"`)
+      await retitleRoom(room)
+    }
+    if (sectionChange !== undefined) changes.push(sectionChange)
     if (coordStopPromise !== undefined) await coordStopPromise.catch(() => {})
     if (noteCleanups.length > 0) await Promise.allSettled(noteCleanups)
     for (const member of removed) {
@@ -1227,29 +1483,35 @@ export function install(rt) {
     const partIds = (room.parts ?? []).map(segment => segment?.sessionId).filter(Boolean)
     if (partIds.length > 0) noteCleanups.push(rt.deleteSegmentNotes?.(partIds))
     const roomSessions = new Set([rt.sessionOfRoom(room), ...partIds].filter(Boolean))
-    for (const sid of roomSessions) {
-      delete state.switching[sid]
-      delete state.questions[sid]
-      if (state.views !== undefined) delete state.views[sid]
-      if (state.closedCards !== undefined) delete state.closedCards[sid]
-      if (state.closedCardSeqs !== undefined) delete state.closedCardSeqs[sid]
-      delete state.exchangeTurns[sid]
-      rt.forgetSessionParts?.(sid)
-      rt.forgetSessionTurn?.(sid)
-      rt.forgetHeldSteps?.(sid)
-      rt.forgetSessionModel?.(sid)
+    const releaseRetains = [...roomSessions].map(sid => rt.retainLocalAgentSession?.(sid))
+    try {
+      for (const sid of roomSessions) {
+        delete state.switching[sid]
+        delete state.questions[sid]
+        if (state.views !== undefined) delete state.views[sid]
+        if (state.closedCards !== undefined) delete state.closedCards[sid]
+        if (state.closedCardSeqs !== undefined) delete state.closedCardSeqs[sid]
+        delete state.exchangeTurns[sid]
+        rt.forgetSessionParts?.(sid, { keepLocalAgentBinding: true })
+        rt.forgetSessionTurn?.(sid)
+        rt.forgetHeldSteps?.(sid)
+        rt.forgetSessionModel?.(sid)
+      }
+      delete state.rooms[id]
+      rt.roomInbox.delete(id)
+      rt.dropGroupLines(id)
+      await archived
+      await Promise.allSettled(noteCleanups)
+      const failed = await saveForDelete()
+      // Armed scheduled tasks refuse a plain archive and would keep delivering into
+      // the deleted group; the session-stop that stopActivity runs removes them.
+      await ctx.workspaceRegistry.archiveSession(rt.sessionOfRoom(room), { stopActivity: true })
+        .catch(error => rt.warn('ds-bot: group chat %s not archived: %s', room.name, error))
+      for (const sid of roomSessions) rt.releaseSession?.(sid, { reason: 'room-deleted' })
+      if (failed !== undefined) throw failed
+    } finally {
+      for (const release of releaseRetains) release?.()
     }
-    delete state.rooms[id]
-    rt.roomInbox.delete(id)
-    rt.dropGroupLines(id)
-    await archived
-    await Promise.allSettled(noteCleanups)
-    const failed = await saveForDelete()
-    // Armed scheduled tasks refuse a plain archive and would keep delivering into
-    // the deleted group; the session-stop that stopActivity runs removes them.
-    await ctx.workspaceRegistry.archiveSession(rt.sessionOfRoom(room), { stopActivity: true })
-      .catch(error => rt.warn('ds-bot: group chat %s not archived: %s', room.name, error))
-    if (failed !== undefined) throw failed
   }
 
   // The shared to-do list of a group lives on the room, so every member reads the same
@@ -1379,68 +1641,76 @@ export function install(rt) {
         archiving: true,
       } : undefined
       await rt.releaseBot(id, [...parts, ...rt.groupSessionsOf(id)])
-      if (closedArchive !== undefined) state.privateArchives = [...(state.privateArchives ?? []).filter(entry => entry.id !== id), closedArchive]
-      delete state.bots[id]
-      rt.forgetBotRequests?.(id)
-      rt.dropBotLedgers?.(id)
-      const noteCleanups = [rt.deleteSegmentNotes?.([...parts])]
-      // The shared capability list is the user's and keeps its items; only a
-      // still-unapproved local MCP this Bot alone asked for leaves with it.
-      const orphanCleanup = rt.dropOrphanCapabilities?.(bot)
-      if (orphanCleanup !== undefined) noteCleanups.push(orphanCleanup)
-      for (const part of parts) {
-        delete state.questions[part]
-        if (state.views !== undefined) delete state.views[part]
-        if (state.closedCards !== undefined) delete state.closedCards[part]
-        if (state.closedCardSeqs !== undefined) delete state.closedCardSeqs[part]
-        delete state.exchangeTurns[part]
-        delete state.switching[part]
-        rt.forgetSessionChanges?.(part)
-        rt.forgetSessionParts?.(part)
-        rt.forgetSessionTurn?.(part)
-        rt.forgetHeldSteps?.(part)
-        rt.forgetSessionModel?.(part)
-      }
-      const touched = []
-      for (const room of Object.values(state.rooms)) {
-        if (!room.members.includes(id)) {
-          if (room.sessions?.[id] !== undefined || room.segments?.[id] !== undefined) noteCleanups.push(rt.dropGroupSession(room, id))
-          continue
+      const releaseRetains = bot.private === true
+        ? []
+        : [...parts].map(part => rt.retainLocalAgentSession?.(part))
+      try {
+        if (closedArchive !== undefined) state.privateArchives = [...(state.privateArchives ?? []).filter(entry => entry.id !== id), closedArchive]
+        delete state.bots[id]
+        rt.forgetBotRequests?.(id)
+        rt.dropBotLedgers?.(id)
+        const noteCleanups = [rt.deleteSegmentNotes?.([...parts])]
+        // The shared capability list is the user's and keeps its items; only a
+        // still-unapproved local MCP this Bot alone asked for leaves with it.
+        const orphanCleanup = rt.dropOrphanCapabilities?.(bot)
+        if (orphanCleanup !== undefined) noteCleanups.push(orphanCleanup)
+        for (const part of parts) {
+          delete state.questions[part]
+          if (state.views !== undefined) delete state.views[part]
+          if (state.closedCards !== undefined) delete state.closedCards[part]
+          if (state.closedCardSeqs !== undefined) delete state.closedCardSeqs[part]
+          delete state.exchangeTurns[part]
+          delete state.switching[part]
+          rt.forgetSessionChanges?.(part)
+          rt.forgetSessionParts?.(part, { keepLocalAgentBinding: bot.private !== true })
+          rt.forgetSessionTurn?.(part)
+          rt.forgetHeldSteps?.(part)
+          rt.forgetSessionModel?.(part)
         }
-        const wasAdmin = room.admin === id
-        room.members = room.members.filter(member => member !== id)
-        if (wasAdmin) {
-          room.admin = null
-          rt.goalAdminCleared?.(room, 'the admin was deleted')
+        const touched = []
+        for (const room of Object.values(state.rooms)) {
+          if (!room.members.includes(id)) {
+            if (room.sessions?.[id] !== undefined || room.segments?.[id] !== undefined) noteCleanups.push(rt.dropGroupSession(room, id))
+            continue
+          }
+          const wasAdmin = room.admin === id
+          room.members = room.members.filter(member => member !== id)
+          if (wasAdmin) {
+            room.admin = null
+            rt.goalAdminCleared?.(room, 'the admin was deleted')
+          }
+          rt.goalMemberRemoved?.(room, id)
+          rt.cancelMemberTasks?.(room, id, 'Bot was deleted')
+          rt.forgetSessionChanges?.(room.sessions?.[id])
+          for (const segment of room.segments?.[id] ?? []) rt.forgetSessionChanges?.(segment.sessionId)
+          noteCleanups.push(rt.dropGroupSession(room, id))
+          touched.push(room)
         }
-        rt.goalMemberRemoved?.(room, id)
-        rt.cancelMemberTasks?.(room, id, 'Bot was deleted')
-        rt.forgetSessionChanges?.(room.sessions?.[id])
-        for (const segment of room.segments?.[id] ?? []) rt.forgetSessionChanges?.(segment.sessionId)
-        noteCleanups.push(rt.dropGroupSession(room, id))
-        touched.push(room)
+        await Promise.allSettled(noteCleanups)
+        await rt.forgetBotRoomReports?.(id, touched)
+          .catch(error => rt.warn('ds-bot: cleaning group reports for deleted Bot %s failed: %s', bot.name, error))
+        await followMemberNames(touched)
+        await rt.forgetBotSecrets(id)
+        const archivePath = await archived
+        if (closedArchive !== undefined) {
+          // No path means nothing was moved: a memory that stayed in place is a region already.
+          if (archivePath !== undefined) closedArchive.archivePath = archivePath
+          delete closedArchive.archiving
+        }
+        const failed = await saveForDelete()
+        for (const room of touched) await rt.selectRoomSession?.(rt.sessionOfRoom(room), room)
+        // Same as deleteRoom: stopActivity removes the Session's armed scheduled tasks.
+        // Past parts are archived too: a part move can leave tasks on the old Session,
+        // which otherwise stays armed and invisible. Already-archived ids are a no-op.
+        for (const part of parts) {
+          await ctx.workspaceRegistry.archiveSession(part, { stopActivity: true })
+            .catch(error => rt.warn('ds-bot: Bot %s not archived: %s', bot.name, error))
+          rt.releaseSession?.(part, { reason: 'bot-deleted' })
+        }
+        if (failed !== undefined) throw failed
+      } finally {
+        for (const release of releaseRetains) release?.()
       }
-      await Promise.allSettled(noteCleanups)
-      await rt.forgetBotRoomReports?.(id, touched)
-        .catch(error => rt.warn('ds-bot: cleaning group reports for deleted Bot %s failed: %s', bot.name, error))
-      await followMemberNames(touched)
-      await rt.forgetBotSecrets(id)
-      const archivePath = await archived
-      if (closedArchive !== undefined) {
-        // No path means nothing was moved: a memory that stayed in place is a region already.
-        if (archivePath !== undefined) closedArchive.archivePath = archivePath
-        delete closedArchive.archiving
-      }
-      const failed = await saveForDelete()
-      for (const room of touched) await rt.selectRoomSession?.(rt.sessionOfRoom(room), room)
-      // Same as deleteRoom: stopActivity removes the Session's armed scheduled tasks.
-      // Past parts are archived too: a part move can leave tasks on the old Session,
-      // which otherwise stays armed and invisible. Already-archived ids are a no-op.
-      for (const part of parts) {
-        await ctx.workspaceRegistry.archiveSession(part, { stopActivity: true })
-          .catch(error => rt.warn('ds-bot: Bot %s not archived: %s', bot.name, error))
-      }
-      if (failed !== undefined) throw failed
     } finally {
       deleting.delete(id)
     }
@@ -1478,10 +1748,11 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
+    agentPresetCatalog,
     // Reverse install order (side before BTW) matches the old delete wrappers.
     onBotDelete: hook => { botDeleteHooks.unshift(hook) },
     ensureWorkspace, keepTeamFolder, createSession, createBot, duplicateBot, updateBot, setFlags,
-    agentPresetRows, agentPresetFits: presetFits, botPresetOf, presetProblem,
+    agentPresetRows, agentPresetFits: presetFits, botPresetOf, resolveOwnedPreset, presetProblem,
     saveSection, reorderSections, deleteSection,
     roomBusy, autoRoomName, retitleRoom, createRoom, updateRoom, deleteRoom,
     addRoomTodo, setRoomTodoDone, removeRoomTodo, clearDoneRoomTodos,

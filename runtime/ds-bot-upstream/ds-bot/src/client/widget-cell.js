@@ -1,5 +1,4 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
-import { MarkdownText } from './dsh-primitives.js'
 import { CellEmpty } from './cell-empty.js'
 import { ChevronDownIcon } from './icons.js'
 import { t } from './i18n.js'
@@ -9,21 +8,13 @@ import { useDockHold } from './card-hold.js'
 import { SettledHandoff } from './handoff-card.js'
 import { SettledComputerHandoff } from './computer.js'
 import { heldCardKey } from './sources.js'
-import { WidgetCard, ViewUi, DEEP_VIEW_CSS, WidgetView as CoreWidgetView, ViewMenuList as CoreViewMenuList } from 'deep-view/react'
+import { DEEP_VIEW_CSS } from 'deep-view/react'
 import { asText, checkShownView, choiceValue, inputDefault, resolve, viewInputs, viewScope } from 'deep-view/core'
+import { wrapCellBoundary } from './error-boundary.js'
+import { ViewCard, ViewMenuList, WidgetView } from './view-card.js'
 
-// The core components draw with the host's labels: the submit keeps ds-bot's
-// wording, the rest resolve through ds-bot's dictionary.
-const viewT = (key, params) => (key === 'Send' ? t('Send to Bot') : t(key, params))
-const VIEW_UI = { t: viewT, Markdown: MarkdownText }
-const Card = props => h(ViewUi.Provider, { value: VIEW_UI }, h(WidgetCard, props))
-// The show_view card, for the other request cards (connector, mail) to draw on.
-export const ViewCard = Card
-const withUi = Component => props => h(ViewUi.Provider, { value: VIEW_UI }, h(Component, props))
-
-// Direct renders (tests, history) still see ds-bot's labels.
-export const WidgetView = withUi(CoreWidgetView)
-export const ViewMenuList = withUi(CoreViewMenuList)
+const Card = ViewCard
+export { ViewCard, ViewMenuList, WidgetView }
 
 function walkView(node, visit) {
   if (node === null || typeof node !== 'object') return
@@ -194,9 +185,10 @@ export function PendingView({ sessionId, view, actions, inline, bare = false }) 
     hold()
     busyRef.current = true
     setBusy(true)
-    void Promise.resolve().then(make).then(() => { if (settle) setAnswered(view.id) }, () => {
+    void Promise.resolve().then(make).then(() => { if (settle) setAnswered(view.id) }, (failure) => {
       onFail?.()
       setAnswered(null)
+      actions?.reportError?.(failure, 'view')
     }).finally(() => {
       busyRef.current = false
       setBusy(false)
@@ -284,12 +276,19 @@ export function WidgetDock({ sessionId, useRoster, useCards, useHeldCards, actio
   }, [sessionId, view?.id, visible])
   if (!visible) {
     if (view === undefined && exiting) {
-      return h('div', { className: 'bt-q-dock', 'data-leaving': '' },
-        h(Card, { key: exiting.id, title: exiting.title ?? '', view: exiting.view, busy: true, raised: true }))
+      return wrapCellBoundary(
+        h('div', { className: 'bt-q-dock', 'data-leaving': '' },
+          h(Card, { key: exiting.id, title: exiting.title ?? '', view: exiting.view, busy: true, raised: true })),
+        { name: 'show_view', resetKey: `${sessionId}:${exiting.id}:leaving`, raised: true, actions },
+      )
     }
     return null
   }
-  return h(PendingView, { key: JSON.stringify([sessionId, view.id]), sessionId, view, actions, inline: false })
+  const key = JSON.stringify([sessionId, view.id])
+  return wrapCellBoundary(
+    h(PendingView, { key, sessionId, view, actions, inline: false }),
+    { name: 'show_view', resetKey: key, raised: true, actions },
+  )
 }
 
 // An answered view rides on the reply message itself: the settled card, read-only.

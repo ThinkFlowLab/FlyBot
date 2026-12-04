@@ -3,6 +3,10 @@
 // platform's per-message limit without breaking inside a code fence when it can help it.
 
 const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+const INLINE_LINK = /\[([^\]]*)\]\(([^)\s]+)\)/g
+const LINK_MARKER = '\x01'
+const LINK_ESCAPE = LINK_MARKER.repeat(2)
+const LINK_RESTORE = new RegExp(`${LINK_MARKER}(?:${LINK_MARKER}|(\\d+)${LINK_MARKER})`, 'g')
 
 // Inline Markdown inside one line or block: `code`, **bold**, _italic_, ~~strike~~,
 // [label](url). Code spans are pulled out first so markers inside them stay literal.
@@ -15,14 +19,27 @@ function withCodeSpans(line, renderCode, renderInline) {
   return renderInline(kept).replace(/\u0000(\d+)\u0000/g, (_all, index) => spans[Number(index)])
 }
 
+// Keep link destinations out of the emphasis matches without changing their labels.
+function withLinkDestinations(line, render) {
+  const destinations = []
+  const keep = value => {
+    destinations.push(value.replaceAll(LINK_ESCAPE, LINK_MARKER))
+    return `${LINK_MARKER}${destinations.length - 1}${LINK_MARKER}`
+  }
+  // Double literal markers first so the restore pass can tell them from URL indices.
+  return render(line.replaceAll(LINK_MARKER, LINK_ESCAPE), keep)
+    .replace(LINK_RESTORE, (_token, index) => index === undefined ? LINK_MARKER : destinations[Number(index)])
+}
+
 function inlineHtml(line) {
-  return withCodeSpans(line, code => `<code>${escapeHtml(code)}</code>`, kept => escapeHtml(kept)
-    .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, url) => `<a href="${escapeHtml(url)}">${label}</a>`)
-    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
-    .replace(/__([^_]+)__/g, '<b>$1</b>')
-    .replace(/\*([^*]+)\*/g, '<i>$1</i>')
-    .replace(/\b_([^_]+)_\b/g, '<i>$1</i>')
-    .replace(/~~([^~]+)~~/g, '<s>$1</s>'))
+  return withCodeSpans(line, code => `<code>${escapeHtml(code)}</code>`, kept =>
+    withLinkDestinations(kept, (marked, keep) => escapeHtml(marked)
+      .replace(INLINE_LINK, (_all, label, escapedUrl) => `<a href="${keep(escapedUrl.replace(/"/g, '&quot;'))}">${label}</a>`)
+      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+      .replace(/__([^_]+)__/g, '<b>$1</b>')
+      .replace(/\*([^*]+)\*/g, '<i>$1</i>')
+      .replace(/\b_([^_]+)_\b/g, '<i>$1</i>')
+      .replace(/~~([^~]+)~~/g, '<s>$1</s>')))
 }
 
 function boldInlineHtml(line) {
@@ -57,17 +74,16 @@ function boldInlineHtml(line) {
 }
 
 function stripInlineFormatting(line) {
-  return line
-    .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, url) => (label === url ? label : `${label} (${url})`))
+  return withLinkDestinations(line, (marked, keep) => marked
+    .replace(INLINE_LINK, (_all, label, url) => (label === url ? keep(url) : `${label} (${keep(url)})`))
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
     .replace(/\*([^*]+)\*/g, '$1')
     .replace(/\b_([^_]+)_\b/g, '$1')
-    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1'))
 }
 
-const inlinePlain = line => stripInlineFormatting(line.replace(/`([^`]+)`/g, '$1'))
-const inlineTablePlain = line => withCodeSpans(line, code => code, stripInlineFormatting)
+const inlinePlain = line => withCodeSpans(line, code => code, stripInlineFormatting)
 
 // One Markdown document as blocks: fenced code stays a block of its own so chunking
 // can keep it whole; the rest splits on blank lines.
@@ -144,7 +160,7 @@ function telegramLines(lines, formatBefore, limit) {
     const value = row?.[index] ?? ''
     return {
       html: '• ' + boldInlineHtml(label) + (value ? ' ' + inlineHtml(value) : ''),
-      text: '• ' + inlineTablePlain(label) + (value ? ' ' + inlineTablePlain(value) : ''),
+      text: '• ' + inlinePlain(label) + (value ? ' ' + inlinePlain(value) : ''),
     }
   })
   for (let at = 0; at < lines.length; at += 1) {

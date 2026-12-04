@@ -6,9 +6,9 @@ import { PencilIcon, ChevronRightIcon } from './icons.js'
 import { lookOf, BotMark } from './mark.js'
 import { ModelMenu, modelOf } from './model-menu.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
-import { presetHint, presetUpdate } from './agent-preset.js'
+import { presetHint, presetState, presetUpdate } from './agent-preset.js'
 import { RunModeCard } from './agent-cards.js'
-import { ExtraFolders, FolderMenu } from './folder-menu.js'
+import { WorkingFolders } from './folder-menu.js'
 import { BotSchedules } from './schedules.js'
 import { BotCapabilitiesCard } from './capability-settings.js'
 import { BotComputerCard } from './computer.js'
@@ -220,7 +220,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   const [editing, setEditing] = useState(false)
   const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120)
   const [confirming, setConfirming] = useState(false)
-  const { presets, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
   const [savingPreset, setSavingPreset] = useState(false)
   const closeEditor = useCallback(() => setEditing(false), [])
   useEffect(() => {
@@ -268,17 +268,27 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
         h(ModelMenu, { bot, roster, actions, run, disabled: readOnly }))),
     !bot.engine ? h(Card, { title: t('Agent preset') },
       h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Agent preset')), h('span', { className: 'bt-set-hint' }, presetHint(bot, presets, presetError))),
+        h('span', { className: 'bt-set-copy' },
+          h('span', { className: 'bt-bs-label' }, t('Agent preset')),
+          h('span', {
+            className: 'bt-set-hint',
+            'data-error': (presetError || presetState(bot.agentPreset, presets, dsBotDefault).error) || undefined,
+            role: (presetError || presetState(bot.agentPreset, presets, dsBotDefault).error) ? 'alert' : undefined,
+          }, presetHint(bot, presets, presetError, dsBotDefault))),
         h(AgentPresetMenu, {
-          value: bot.agentPreset, presets, error: presetError, onRefresh: refreshPresets,
+          value: bot.agentPreset, presets, dsBotDefault, error: presetError, onRefresh: refreshPresets,
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
     h(Card, { title: t('Working folder') },
-      h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
-        h(FolderMenu, { value: bot.workDir, actions, run, disabled: readOnly, onPick: workDir => save({ workDir }) })),
-      // A private Bot works in its own folder only; a local agent keeps its own file permissions.
-      bot.private === true || bot.engine !== undefined ? null : h(ExtraFolders, { value: bot.extraDirs, actions, run, disabled: readOnly, onSave: extraDirs => save({ extraDirs }) })),
+      h(WorkingFolders, {
+        workDir: bot.workDir,
+        extraDirs: bot.extraDirs,
+        multiple: bot.private !== true,
+        actions,
+        run,
+        disabled: readOnly,
+        onChange: patch => save(patch),
+      })),
     h(ApprovalSettings, { target: bot, roster, Card }),
     h(Card, { title: t('Privacy') },
       h(SwitchRow, {

@@ -1,8 +1,9 @@
-import { createElement as h, Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createElement as h, Fragment, memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { ChatRows, Shimmer } from '../../../ds-bot/src/client/cells.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { ArrowDownIcon } from '../../../ds-bot/src/client/icons.js'
+import { useRosterPick } from '../../../ds-bot/src/client/memo.js'
 import { findMessageRow, highlightMessage, messageJumpStep } from '../../../ds-bot/src/client/message-jump.js'
 import { reducedMotion } from '../../../ds-bot/src/client/motion.js'
 import { pageBefore, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
@@ -14,6 +15,7 @@ import { UserMessageText } from './user-text.js'
 
 // The chat follows its end while the user is this close to it.
 const FOLLOW_PX = 80
+const scrollEnd = node => Math.max(0, node.scrollHeight - node.clientHeight)
 const EMPTY_OBJ = {}
 const EMPTY_WORK = { bots: {}, approvals: [] }
 const EMPTY_SESSIONS = { ids: [], byId: {} }
@@ -56,7 +58,8 @@ const itemIdKey = item => (item?.id !== undefined && item?.id !== null
   ? `${item.sessionId ?? ''}:${item.id}`
   : null)
 
-const sameItem = (a, b) => (a.id !== undefined && b.id !== undefined
+// Identity match for merging incremental room pages (`itemsEqual` compares rendered content).
+const sameRoomItemIdentity = (a, b) => (a.id !== undefined && b.id !== undefined
   ? a.id === b.id && (a.sessionId ?? null) === (b.sessionId ?? null) && a.kind === b.kind && (a.time ?? null) === (b.time ?? null)
   : a.kind === b.kind && (a.sessionId ?? null) === (b.sessionId ?? null) && a.time === b.time && a.text === b.text)
 
@@ -79,6 +82,7 @@ export function adaptRoomItem(item) {
       name: item.name,
       color: item.color,
       text: item.text,
+      ...(item.mentionRefs === undefined ? {} : { mentionRefs: item.mentionRefs }),
       time: item.time,
       ...(Number.isFinite(item.duration) ? { duration: item.duration } : {}),
       ...(item.changes ? { changes: item.changes } : {}),
@@ -86,7 +90,11 @@ export function adaptRoomItem(item) {
         && (item.claims.inProgress === true || (Array.isArray(item.claims.missingFiles) && item.claims.missingFiles.length > 0))
         ? { claims: item.claims } : {}),
       ...(Array.isArray(item.files) && item.files.length > 0 ? { presented: item.files } : {}),
-      ...(item.whole?.file ? { file: item.whole.file, length: item.whole.length } : {}),
+      ...(item.whole?.file ? {
+        file: item.whole.file,
+        length: item.whole.length,
+        ...(item.whole.mentionRefs === undefined ? {} : { wholePostMentionRefs: item.whole.mentionRefs }),
+      } : {}),
     }
   }
   if (item.kind === 'event') {
@@ -140,7 +148,7 @@ function valuesEqual(a, b, seen) {
   return true
 }
 
-const itemsEqual = (a, b) => a === b || (sameItem(a, b) && valuesEqual(a, b))
+const itemsEqual = (a, b) => a === b || (sameRoomItemIdentity(a, b) && valuesEqual(a, b))
 
 // Appends incremental room delta items while preserving exact object references of
 // unchanged existing rows so memoized `ChatRows` entries skip re-rendering.
@@ -195,12 +203,19 @@ export function mergeLatestPage(currentItems, currentCursor, nextItems, nextCurs
   let cut = -1
   for (const next of stableNext) {
     for (let i = currentItems.length - 1; i >= 0; i -= 1) {
-      if (sameItem(currentItems[i], next)) { cut = i; break }
+      if (sameRoomItemIdentity(currentItems[i], next)) { cut = i; break }
     }
     if (cut !== -1) break
   }
-  if (cut > 0) return { items: [...currentItems.slice(0, cut), ...stableNext], cursor: currentCursor }
-  if (cut === 0) return { items: stableNext, cursor: nextCursor }
+  if (cut > 0) {
+    const merged = [...currentItems.slice(0, cut), ...stableNext]
+    const identical = merged.length === currentItems.length && merged.every((item, idx) => item === currentItems[idx])
+    return { items: identical ? currentItems : merged, cursor: currentCursor }
+  }
+  if (cut === 0) {
+    const identical = stableNext.length === currentItems.length && stableNext.every((item, idx) => item === currentItems[idx])
+    return { items: identical ? currentItems : stableNext, cursor: nextCursor }
+  }
   if (nextCursor && nextCursor.beforeSeq === undefined && Number.isInteger(nextCursor.part)) {
     return { items: [...currentItems, ...stableNext], cursor: currentCursor }
   }
@@ -211,10 +226,64 @@ const userItemKey = item => (item.id !== undefined
   ? `id:${item.sessionId ?? ''}:${item.id}`
   : `t:${item.sessionId ?? ''}:${item.time ?? ''}:${item.text}`)
 
+const MAX_ROOM_CHAT_CACHE = 8
+const MAX_CACHED_ROOM_ITEMS = 250
+const ROOM_TAIL_MOUNT_SIZE = 16
+const ROOM_TAIL_HYDRATE_BATCH = 16
+const ROOM_TAIL_MOUNT_THRESHOLD = 24
+const feedRoomChatCaches = new WeakMap()
+
+function getRoomChatCache(feed, fallbackRef) {
+  if (feed && typeof feed === 'object') {
+    let cache = feedRoomChatCaches.get(feed)
+    if (!cache) {
+      cache = new Map()
+      feedRoomChatCaches.set(feed, cache)
+    }
+    return cache
+  }
+  if (!fallbackRef || !(fallbackRef.current instanceof Map)) {
+    const map = new Map()
+    if (fallbackRef) fallbackRef.current = map
+    return map
+  }
+  return fallbackRef.current
+}
+
+function readCachedRoomChat(cache, roomId) {
+  if (!cache || !roomId || !cache.has(roomId)) return null
+  const entry = cache.get(roomId)
+  cache.delete(roomId)
+  cache.set(roomId, entry)
+  return entry
+}
+
+function writeCachedRoomChat(cache, roomId, entry) {
+  if (!cache || !roomId || !Array.isArray(entry?.view?.items) || entry.view.items.length === 0) return
+  if (entry.view.items.length > MAX_CACHED_ROOM_ITEMS) {
+    cache.delete(roomId)
+    return
+  }
+  if (cache.has(roomId)) cache.delete(roomId)
+  cache.set(roomId, entry)
+  if (cache.size > MAX_ROOM_CHAT_CACHE) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+}
+
 // Group chat: pages from `room-chat`, incrementally appended when the live feed announces room activity.
 function useRoomChat(roomId, part, feed, keep, onUserMatch) {
   const active = roomId !== undefined
-  const [view, setView] = useState({ sessionId: null, partSessionId: null, items: [], cursor: null, loading: active, failed: false })
+  const localCacheRef = useRef(null)
+  const feedRef = useRef(feed)
+  feedRef.current = feed
+  const [view, setView] = useState(() => {
+    const cached = active ? readCachedRoomChat(getRoomChatCache(feed, localCacheRef), roomId) : null
+    return cached ? cached.view : { sessionId: null, partSessionId: null, items: [], cursor: null, loading: active, failed: false }
+  })
+  const viewRef = useRef(view)
+  viewRef.current = view
   const ready = useRef(false)
   const busy = useRef(false)
   const reloadQueued = useRef(false)
@@ -241,7 +310,7 @@ function useRoomChat(roomId, part, feed, keep, onUserMatch) {
     const myGen = gen.current
     busy.current = true
     if (cursor === undefined && !refresh) ready.current = false
-    if (!refresh) setView(current => ({ ...current, loading: true, failed: false }))
+    if (!refresh) setView(current => (current.loading && !current.failed ? current : { ...current, loading: true, failed: false }))
     try {
       const after = cursor === undefined && incremental ? tipRef.current : null
       const page = await call('room-chat', {
@@ -264,13 +333,14 @@ function useRoomChat(roomId, part, feed, keep, onUserMatch) {
           ) {
             const nextItems = mergeIncrementalItems(current.items, pageItems)
             if (nextItems === current.items && !current.loading && !current.failed) return current
-            return { ...current, items: nextItems, loading: false, failed: false }
+            return { ...current, items: nextItems, loading: false, failed: false, refreshFailed: false }
           }
           if (refresh && current.sessionId === pageSessionId && current.items.length > 0) {
             const merged = mergeLatestPage(current.items, current.cursor, pageItems, page.cursor)
-            return { ...current, partSessionId: pagePartSessionId, items: merged.items, cursor: merged.cursor, loading: false, failed: false }
+            if (merged.items === current.items && merged.cursor === current.cursor && current.partSessionId === pagePartSessionId && !current.loading && !current.failed) return current
+            return { ...current, partSessionId: pagePartSessionId, items: merged.items, cursor: merged.cursor, loading: false, failed: false, refreshFailed: false }
           }
-          return { sessionId: pageSessionId, partSessionId: pagePartSessionId, items: pageItems, cursor: page.cursor, loading: false, failed: false }
+          return { sessionId: pageSessionId, partSessionId: pagePartSessionId, items: pageItems, cursor: page.cursor, loading: false, failed: false, refreshFailed: false }
         })
         const initial = !hasLoaded.current
         hasLoaded.current = true
@@ -294,7 +364,9 @@ function useRoomChat(roomId, part, feed, keep, onUserMatch) {
     } catch {
       if (gen.current !== myGen) return
       ready.current = cursor !== undefined || refresh || ready.current
-      if (!refresh) setView(current => ({ ...current, loading: false, failed: true }))
+      if (!refresh || !hasLoaded.current) {
+        setView(current => ({ ...current, loading: false, failed: true, ...(refresh ? { refreshFailed: true } : {}) }))
+      }
     } finally {
       if (gen.current === myGen) {
         busy.current = false
@@ -322,13 +394,26 @@ function useRoomChat(roomId, part, feed, keep, onUserMatch) {
     reloadQueued.current = false
     reloadFullQueued.current = false
     earlierQueued.current = null
-    tipRef.current = null
-    ready.current = false
+    const cache = getRoomChatCache(feedRef.current, localCacheRef)
+    const cached = active ? readCachedRoomChat(cache, roomId) : null
+    tipRef.current = cached ? cached.tip : null
+    ready.current = Boolean(cached)
     hasLoaded.current = false
     knownUserIds.current.clear()
-    setView({ sessionId: null, partSessionId: null, items: [], cursor: null, loading: active, failed: false })
-    if (active) void loadRef.current(undefined)
+    if (cached) {
+      setView(cached.view)
+      void loadRef.current(undefined, undefined, true, { incremental: false })
+    } else {
+      setView({ sessionId: null, partSessionId: null, items: [], cursor: null, loading: active, failed: false })
+      if (active) void loadRef.current(undefined)
+    }
     return () => {
+      if (active && viewRef.current.sessionId === roomId && viewRef.current.items.length > 0 && !viewRef.current.failed) {
+        writeCachedRoomChat(cache, roomId, {
+          view: { ...viewRef.current, loading: false, failed: false },
+          tip: tipRef.current,
+        })
+      }
       if (gen.current === myGen) gen.current += 1
       busy.current = false
       reloadQueued.current = false
@@ -377,6 +462,14 @@ const PendingUserRows = memo(function PendingUserRows({ items, sessionId, classi
       meta))))
 })
 
+const TRANSCRIPT_ROSTER_FIELDS = [
+  'bots', 'byId', 'rooms', 'roomsById', 'agentOf', 'prefs', 'workspace',
+  'api', 'apiVia', 'imVia',
+  'exchangeTurns', 'questions', 'views', 'closedCards', 'secrets', 'secretRequests',
+  'connectors', 'connectorRequests', 'mailRequests', 'learning', 'learningSettled',
+  'btwCards', 'browser', 'computer', 'readOnly', 'ready',
+]
+
 // Scrollable conversation transcript that owns the live streaming subscription
 // (`useSessionFollow` for DM / Classic / Subagent sessions and `useRoomChat` for group chats).
 export const Transcript = memo(function Transcript({
@@ -391,6 +484,7 @@ export const Transcript = memo(function Transcript({
   isRoom,
   isAgent,
   isClassic,
+  classicData,
   name,
   readOnly,
   pending,
@@ -408,7 +502,7 @@ export const Transcript = memo(function Transcript({
   feed,
   registry,
 }) {
-  const roster = hooks.useRoster(value => value)
+  const roster = useRosterPick(hooks.useRoster, TRANSCRIPT_ROSTER_FIELDS)
   const useSessions = hooks.useSessions ?? NO_SESSIONS_HOOK
   const useWork = hooks.useWork ?? NO_WORK_HOOK
   const useHeldCards = hooks.useHeldCards ?? NO_OBJ_HOOK
@@ -427,12 +521,22 @@ export const Transcript = memo(function Transcript({
   const follow = useRef(true)
   const userBrokeFollowRef = useRef(false)
   const lastScrollTopRef = useRef(0)
+  const lastScrollEndRef = useRef(0)
   const touchStartYRef = useRef(null)
   const smoothScrollRef = useRef(null)
   const [following, setFollowing] = useState(true)
   const keep = useRef(null)
   const jumpProgress = useRef(null)
   const stopJumpCentering = useRef()
+
+  const pinTail = useCallback((node, end = scrollEnd(node)) => {
+    lastScrollEndRef.current = end
+    if (Math.abs(end - node.scrollTop) > 1) {
+      smoothScrollRef.current = null
+      node.scrollTop = end
+    }
+    lastScrollTopRef.current = node.scrollTop
+  }, [])
 
   const isInsideNestedScrollable = (target, root) => {
     let el = target
@@ -454,6 +558,7 @@ export const Transcript = memo(function Transcript({
     return false
   }
 
+  const deferHeadRef = useRef(false)
   const breakFollow = useCallback((target) => {
     const node = scrollerRef.current
     if (!node || (node.scrollHeight ?? 0) <= (node.clientHeight ?? 0) + 1) return
@@ -461,6 +566,9 @@ export const Transcript = memo(function Transcript({
     smoothScrollRef.current = null
     userBrokeFollowRef.current = true
     lastScrollTopRef.current = node.scrollTop ?? 0
+    if (deferHeadRef.current && keep.current === null) {
+      keep.current = node.scrollHeight - node.scrollTop
+    }
     if (follow.current) follow.current = false
     setFollowing(prev => (prev ? false : prev))
   }, [scrollerRef])
@@ -504,21 +612,46 @@ export const Transcript = memo(function Transcript({
     readOnly,
     readOnlyUpdatedAt: readOnly ? viewedUpdatedAt : undefined,
     onUserMessage: viewingSubagent ? undefined : onSessionUser,
+    onClassicStats: viewingSubagent ? undefined : classicData?.onStats,
     keep,
   })
+  useEffect(() => {
+    if (!viewingSubagent) classicData?.setCursor(dmChat.log.cursor)
+  }, [classicData, viewingSubagent, dmChat.log.cursor])
 
   const dmWriting = !isRoom && dmChat.log.writing !== null
   useEffect(() => {
     onWritingChange?.(dmWriting)
   }, [dmWriting, onWritingChange])
 
-  // While a DM reply streams text through `api/bot/session`, mark it live so the activity row yields.
-  const dmWritingText = !isRoom && writingBlocks(dmChat.log).some(block => block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '')
+  // While a DM reply streams text through `api/bot/session`, mark it live with its
+  // cumulative text length so `ActivityIndicator` yields immediately and recovers
+  // cleanly when streaming resumes after a subagent wait pause.
+  const dmWritingBlocks = isRoom ? [] : writingBlocks(dmChat.log)
+  let dmWritingTextLen = 0
+  for (const block of dmWritingBlocks) {
+    if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim() !== '') {
+      dmWritingTextLen += block.text.length
+    }
+  }
+  const dmWritingText = dmWritingTextLen > 0
+  const dmLiveReplyRef = useRef({ active: false, sessionId: null, actions: null })
   useEffect(() => {
-    if (isRoom || !activeSessionId || typeof actions.noteLive !== 'function') return undefined
-    actions.noteLive(activeSessionId, 'session-reply', dmWritingText ? { text: true } : null)
-    return () => actions.noteLive(activeSessionId, 'session-reply', null)
-  }, [isRoom, activeSessionId, dmWritingText, actions])
+    const prev = dmLiveReplyRef.current
+    const nextActive = !isRoom && Boolean(activeSessionId) && typeof actions.noteLive === 'function' && dmWritingText
+    if (prev.active && (!nextActive || prev.sessionId !== activeSessionId || prev.actions !== actions)) {
+      prev.actions?.noteLive?.(prev.sessionId, 'session-reply', null)
+    }
+    if (nextActive) {
+      actions.noteLive(activeSessionId, 'session-reply', { text: true, len: dmWritingTextLen })
+    }
+    dmLiveReplyRef.current = { active: nextActive, sessionId: activeSessionId, actions }
+  }, [isRoom, activeSessionId, dmWritingText, dmWritingTextLen, actions])
+  useEffect(() => () => {
+    const prev = dmLiveReplyRef.current
+    if (prev.active) prev.actions?.noteLive?.(prev.sessionId, 'session-reply', null)
+    dmLiveReplyRef.current = { active: false, sessionId: null, actions: null }
+  }, [])
 
   const question = roster.questions?.[activeSessionId] ?? roster.questions?.[sessionId]
   const running = sessionRunning || dmWriting
@@ -526,31 +659,60 @@ export const Transcript = memo(function Transcript({
   const contentRevision = isRoom ? roomChat.view.items : dmChat.log.revision
   useLayoutEffect(() => {
     const node = scrollerRef.current
-    if (!node) return
-    if (messageJump) return
+    if (!node || messageJump || stopJumpCentering.current) return
     if (keep.current !== null) {
       node.scrollTop = node.scrollHeight - keep.current
+      lastScrollEndRef.current = scrollEnd(node)
+      lastScrollTopRef.current = node.scrollTop
       keep.current = null
-    } else if (follow.current) node.scrollTop = node.scrollHeight
+    } else if (follow.current) pinTail(node)
     if (!follow.current && !userBrokeFollowRef.current && node.scrollHeight - node.scrollTop - node.clientHeight < FOLLOW_PX) {
       follow.current = true
       setFollowing(true)
     }
-  }, [contentRevision, pending, running, question, scrollerRef, messageJump])
+  }, [viewedSessionId, contentRevision, pending, running, question, scrollerRef, messageJump, pinTail])
+
+  useLayoutEffect(() => {
+    const node = scrollerRef.current
+    if (!node || messageJump || typeof ResizeObserver !== 'function') return undefined
+    const column = node.querySelector?.(':scope > .dsb-column')
+    if (!column) return undefined
+    const observer = new ResizeObserver(() => {
+      if (keep.current !== null || stopJumpCentering.current) return
+      const end = scrollEnd(node)
+      if (follow.current) {
+        if (end !== lastScrollEndRef.current) pinTail(node, end)
+      } else if (end === 0) {
+        pinTail(node, end)
+        userBrokeFollowRef.current = false
+        follow.current = true
+        setFollowing(true)
+      }
+    })
+    observer.observe(column)
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [messageJump, scrollerRef, pinTail])
 
   const onScroll = () => {
     const node = scrollerRef.current
-    if (!node || messageJump) return
+    if (!node || messageJump || stopJumpCentering.current) return
     const top = node.scrollTop ?? 0
     const delta = top - lastScrollTopRef.current
+    const end = scrollEnd(node)
+    const grew = end > lastScrollEndRef.current
     lastScrollTopRef.current = top
-    const dist = node.scrollHeight - top - node.clientHeight
-    // Once the user intentionally scrolled upward, do NOT snap back on small trackpad
-    // ticks near the bottom (e.g. deltaY -4 -> dist 4); only re-engage follow when
-    // scrolling downward back to the bottom (dist <= 1).
-    const atBottom = userBrokeFollowRef.current
+    lastScrollEndRef.current = end
+    const dist = end - top
+    // A queued scroll event can run before ResizeObserver exposes the new tail.
+    if (follow.current && keep.current === null && grew && delta >= 0 && dist > 1) {
+      pinTail(node, end)
+      return
+    }
+    // With a scroll range, a reader who scrolled away must travel back down to rejoin the tail.
+    const atBottom = (end === 0 && keep.current === null) || (userBrokeFollowRef.current
       ? (dist <= 1 && delta > 0)
-      : dist < FOLLOW_PX
+      : dist < FOLLOW_PX)
     if (atBottom) {
       smoothScrollRef.current = null
       userBrokeFollowRef.current = false
@@ -602,12 +764,14 @@ export const Transcript = memo(function Transcript({
     setFollowing(true)
     const node = scrollerRef.current
     if (!node) return
+    const end = scrollEnd(node)
+    lastScrollEndRef.current = end
     if (typeof node.scrollTo === 'function' && !reducedMotion()) {
       smoothScrollRef.current = { lastTop: node.scrollTop, until: Date.now() + 1500 }
-      node.scrollTo({ top: node.scrollHeight, behavior: 'smooth' })
+      node.scrollTo({ top: end, behavior: 'smooth' })
     } else {
       smoothScrollRef.current = null
-      node.scrollTop = node.scrollHeight
+      pinTail(node, end)
     }
   }
 
@@ -696,9 +860,25 @@ export const Transcript = memo(function Transcript({
     return () => observer.disconnect()
   }, [messageJump, canAutoLoadEarlier, following, isRoom, roomChat.view.cursor, dmChat.hasMore, scrollerRef])
 
+  const syncScrollAfterHydration = useCallback(() => {
+    const node = scrollerRef.current
+    if (!node || messageJump || stopJumpCentering.current) return
+    if (keep.current !== null) {
+      node.scrollTop = node.scrollHeight - keep.current
+      lastScrollEndRef.current = scrollEnd(node)
+      lastScrollTopRef.current = node.scrollTop
+      keep.current = null
+    } else if (follow.current) {
+      pinTail(node)
+    }
+  }, [scrollerRef, messageJump, pinTail])
+  const onDmDeferState = useCallback((deferring) => {
+    deferHeadRef.current = deferring
+  }, [])
+
   const earlier = isRoom
     ? (roomChat.view.loading && roomChat.view.sessionId !== null ? h(Shimmer, null, t('Loading earlier messages…'))
-      : roomChat.view.failed ? h('button', { type: 'button', className: 'bt-soft', onClick: () => roomChat.load(roomChat.view.cursor ?? undefined, scrollerRef.current) }, t('Couldn’t load earlier messages · Retry'))
+      : roomChat.view.failed ? h('button', { type: 'button', className: 'bt-soft', onClick: () => roomChat.load(roomChat.view.refreshFailed ? undefined : (roomChat.view.cursor ?? undefined), scrollerRef.current) }, t('Couldn’t load earlier messages · Retry'))
         : roomChat.view.cursor ? h('button', { type: 'button', className: 'bt-soft', onClick: () => roomChat.load(roomChat.view.cursor, scrollerRef.current) }, t('Load earlier')) : null)
     : (dmChat.paging ? h(Shimmer, null, t('Loading earlier messages…'))
       : dmChat.pageFailed ? h('button', { type: 'button', className: 'bt-soft', onClick: () => dmChat.loadEarlier(scrollerRef.current) }, t('Couldn’t load earlier messages · Retry'))
@@ -737,9 +917,11 @@ export const Transcript = memo(function Transcript({
     () => (Array.isArray(roster?.bots) ? mentionableBots(roster, activeSessionId) : []),
     [roster, activeSessionId],
   )
-  const renderRoomUserText = useCallback(({ text, fullText, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
+  const renderRoomUserText = useCallback(({ text, fullText, time, mentionRefs, revealedSecrets, onToggleSecret }) => h(UserMessageText, {
     text,
     fullText,
+    time,
+    mentionRefs,
     bots: roomMentionBots,
     revealedSecrets,
     onToggleSecret,
@@ -759,6 +941,57 @@ export const Transcript = memo(function Transcript({
     && dmChat.log.writing === null
     && !hasAgentMessages
   const heroCwd = dmChat.log?.header?.cwd || roster.workspace || ''
+
+  const [roomTailWindow, setRoomTailWindow] = useState({ roomId: null, count: ROOM_TAIL_MOUNT_SIZE })
+  const roomTotal = isRoom ? roomChat.view.items.length : 0
+  const rawRoomMounted = roomTailWindow.roomId === room?.id ? roomTailWindow.count : ROOM_TAIL_MOUNT_SIZE
+  const forceRoomFull = Boolean(messageJump) || !following
+  const roomHydrated = forceRoomFull || rawRoomMounted === Infinity || (roomTotal > 0 && roomTotal <= ROOM_TAIL_MOUNT_THRESHOLD)
+  const roomMounted = roomHydrated ? Infinity : rawRoomMounted
+  const deferRoomHead = isRoom
+    && !roomHydrated
+    && roomTotal > ROOM_TAIL_MOUNT_THRESHOLD
+    && roomMounted < roomTotal
+    && typeof requestAnimationFrame === 'function'
+    && globalThis.IS_REACT_ACT_ENVIRONMENT !== true
+  if (isRoom) deferHeadRef.current = deferRoomHead
+  useLayoutEffect(() => {
+    if (isRoom) syncScrollAfterHydration()
+  }, [isRoom, roomMounted, deferRoomHead, syncScrollAfterHydration])
+  useEffect(() => {
+    if (isRoom && roomHydrated && rawRoomMounted !== Infinity) {
+      setRoomTailWindow({ roomId: room?.id ?? null, count: Infinity })
+      return undefined
+    }
+    if (!deferRoomHead) return undefined
+    let cancelled = false
+    let idleId = null
+    let timerId = setTimeout(() => {
+      timerId = null
+      if (cancelled) return
+      const step = () => {
+        if (cancelled) return
+        startTransition(() => {
+          setRoomTailWindow((prev) => {
+            const base = prev.roomId === room?.id ? prev.count : ROOM_TAIL_MOUNT_SIZE
+            const next = base + ROOM_TAIL_HYDRATE_BATCH
+            return { roomId: room?.id ?? null, count: next >= roomTotal ? Infinity : next }
+          })
+        })
+      }
+      if (typeof requestIdleCallback === 'function') idleId = requestIdleCallback(step, { timeout: 600 })
+      else step()
+    }, 60)
+    return () => {
+      cancelled = true
+      if (timerId !== null) clearTimeout(timerId)
+      if (idleId !== null && typeof cancelIdleCallback === 'function') cancelIdleCallback(idleId)
+    }
+  }, [isRoom, deferRoomHead, roomHydrated, rawRoomMounted, room?.id, roomMounted, roomTotal])
+  const visibleRoomItems = useMemo(
+    () => (deferRoomHead ? roomChat.view.items.slice(-roomMounted) : roomChat.view.items),
+    [deferRoomHead, roomChat.view.items, roomMounted],
+  )
 
   return h(Fragment, null,
     viewingSubagent ? h(SubagentLineageBar, {
@@ -789,7 +1022,7 @@ export const Transcript = memo(function Transcript({
         h('div', { className: 'dsb-flow', 'data-bt-flow': '', role: 'feed', 'aria-label': name, 'aria-busy': busy },
           !isRoom && dmChat.historyReloaded ? h('div', { key: 'history-reloaded', className: 'bt-time-sep', role: 'separator' }, t('Conversation history was reloaded')) : null,
           isRoom
-            ? h(MemoChatRows, { items: roomChat.view.items, sessionId, roster, actions, useUi: hooks.useUi, clock: true, renderUserAttachments: renderRoomUserAttachments, renderUserText: renderRoomUserText })
+            ? h(MemoChatRows, { items: visibleRoomItems, sessionId, roster, actions, useUi: hooks.useUi, clock: true, renderUserAttachments: renderRoomUserAttachments, renderUserText: renderRoomUserText })
             : h(SessionTranscript, {
               log: dmChat.log,
               sessionId: viewedSessionId,
@@ -816,6 +1049,9 @@ export const Transcript = memo(function Transcript({
               hasMore: dmChat.hasMore,
               quietSeq: dmChat.quietSeq,
               reloadEpoch: dmChat.reloadEpoch,
+              forceFullMount: Boolean(messageJump) || !following,
+              onDeferState: onDmDeferState,
+              onTailHydrated: syncScrollAfterHydration,
               registry,
             }),
           !viewingSubagent ? h(PendingUserRows, { items: transcriptPending, sessionId: activeSessionId, classic: isClassic, reconnecting: feedDisconnected }) : null,

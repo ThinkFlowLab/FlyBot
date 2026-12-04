@@ -16,15 +16,118 @@ function displayOf(row) {
 // The default choice: no explicit preset, so the host's own rule stands.
 export const DEFAULT_PRESET = null
 
-// What the default is, by the profile's directory: the standard preset when the
-// profile serves it, else the default DeepSeek Harness picks for new tasks. A
-// directory that has not loaded yet promises neither.
-export function defaultPreset(presets) {
-  if (presets === null || presets === undefined) return { name: t('Default'), description: undefined }
-  const standard = normalizePresets(presets).some(entry => entry.id === 'standard' && entry.broken === undefined)
-  return standard
-    ? { name: t('Default (Standard)'), description: t('The standard agent preset') }
-    : { name: t('Default (DSH default)'), description: t('The default for new tasks in DeepSeek Harness.') }
+// Normalize the host's dsBotDefault metadata (optional for older hosts).
+export function normalizeDefault(value) {
+  if (value === null || value === undefined || typeof value !== 'object') return null
+  const id = typeof value.id === 'string' && value.id !== '' ? value.id : 'standard'
+  const name = typeof value.name === 'string' && value.name !== '' ? value.name : id
+  const raw = value.effective
+  let effective = null
+  if (raw !== null && raw !== undefined && typeof raw === 'object' && typeof raw.id === 'string' && raw.id !== '') {
+    effective = {
+      id: raw.id,
+      name: typeof raw.name === 'string' && raw.name !== '' ? raw.name : raw.id,
+      usable: raw.usable === true,
+      problem: typeof raw.problem === 'string' && raw.problem !== '' ? raw.problem : undefined,
+    }
+  }
+  const fallbackReason = typeof value.fallbackReason === 'string' && value.fallbackReason !== '' ? value.fallbackReason : undefined
+  return { id, name, effective, fallbackReason }
+}
+
+function resolveDefaultArg(presets, dsBotDefault) {
+  if (dsBotDefault !== undefined) return normalizeDefault(dsBotDefault)
+  if (presets !== null && presets !== undefined && !Array.isArray(presets) && typeof presets === 'object') {
+    return normalizeDefault(presets.dsBotDefault)
+  }
+  return null
+}
+
+function defaultLabelName(meta) {
+  if (meta && (meta.id !== 'standard' || meta.name !== 'Standard')) return meta.name
+  return t('Standard')
+}
+
+function effectiveDisplayName(effective, list) {
+  const entry = list.find(row => row.id === effective.id)
+  if (entry !== undefined) return displayOf(entry).name
+  if (effective.id === 'standard' && effective.name === 'Standard') return presetText('presetStandardName') ?? t('Standard')
+  return effective.name
+}
+
+const DEFAULT_PROBLEM_RE = /^The (?:default )?agent preset "(.+)" cannot (?:be used for a Bot|run): (.+?)\. (?:Choose a preset for the Bot in its settings|Pick another preset in the Bot's settings)\.$/
+
+function cleanReason(text) {
+  return hostText(text).replace(/[.。]+$/, '')
+}
+
+function defaultProblem(effective, list) {
+  if (!effective.problem) return t('The default agent preset cannot be used for a Bot. Pick another one.')
+  const match = DEFAULT_PROBLEM_RE.exec(effective.problem)
+  if (match) {
+    return t('The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.', {
+      name: effectiveDisplayName(effective, list),
+      reason: cleanReason(match[2]),
+    })
+  }
+  return hostText(effective.problem)
+}
+
+// What the default is, by the host's dsBotDefault metadata (or the profile's
+// directory on older hosts): DS Bot's own Standard default, or the real fallback
+// when Standard cannot start. A directory that has not loaded yet promises neither.
+export function defaultPreset(presets, dsBotDefault) {
+  if (presets === null || presets === undefined) {
+    return { name: t('Default'), description: undefined, fallback: false, error: false }
+  }
+  const list = normalizePresets(presets)
+  const meta = resolveDefaultArg(presets, dsBotDefault)
+  const name = t('DS Bot default ({name})', { name: defaultLabelName(meta) })
+  if (meta !== null) {
+    const { effective, fallbackReason } = meta
+    if (effective !== null) {
+      if (!effective.usable) {
+        return {
+          name,
+          description: defaultProblem(effective, list),
+          fallback: false,
+          error: true,
+        }
+      }
+      if (effective.id === meta.id) {
+        return { name, description: t('The standard agent preset'), fallback: false, error: false }
+      }
+      const effectiveName = effectiveDisplayName(effective, list)
+      return {
+        name,
+        description: fallbackReason
+          ? t('Using {name} because Standard is unavailable ({reason}).', { name: effectiveName, reason: cleanReason(fallbackReason) })
+          : t('Using {name} because Standard is unavailable.', { name: effectiveName }),
+        fallback: true,
+        error: false,
+      }
+    }
+    return {
+      name,
+      description: fallbackReason
+        ? t('Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.', { reason: cleanReason(fallbackReason) })
+        : t('Standard is unavailable; DeepSeek Harness will choose the preset.'),
+      fallback: true,
+      error: false,
+    }
+  }
+  const standard = list.find(entry => entry.id === 'standard')
+  if (standard !== undefined && standard.broken === undefined) {
+    return { name, description: t('The standard agent preset'), fallback: false, error: false }
+  }
+  // Older hosts omit dsBotDefault, so the client cannot know whether DSH will
+  // pick a usable fallback or reject it; keep the generic copy from dev.
+  return {
+    name: t('Default (DSH default)'),
+    description: t('The default for new tasks in DeepSeek Harness.'),
+    fallback: false,
+    error: false,
+  }
 }
 
 // A preset the profile cannot start: the reason it gives, or none at all.
@@ -51,23 +154,26 @@ export function normalizePresets(value) {
 // missing marker for one the profile no longer serves. A missing preset is never
 // swapped for another one on its own, and a directory that has not loaded yet says
 // nothing about it.
-export function presetState(saved, presets) {
+export function presetState(saved, presets, dsBotDefault) {
   const id = typeof saved === 'string' && saved !== '' ? saved : DEFAULT_PRESET
-  if (id === DEFAULT_PRESET) return { id: null, name: defaultPreset(presets).name, missing: false, broken: undefined, pending: false }
-  if (presets === null || presets === undefined) return { id, name: id, missing: false, broken: undefined, pending: true }
+  if (id === DEFAULT_PRESET) {
+    const info = defaultPreset(presets, dsBotDefault)
+    return { id: null, name: info.name, description: info.description, missing: false, broken: undefined, pending: false, error: info.error }
+  }
+  if (presets === null || presets === undefined) return { id, name: id, missing: false, broken: undefined, pending: true, error: false }
   const found = normalizePresets(presets).find(entry => entry.id === id)
-  if (found === undefined) return { id, name: t('Missing preset'), missing: true, broken: undefined, pending: false }
-  return { id, ...displayOf(found), missing: false, broken: found.broken, pending: false }
+  if (found === undefined) return { id, name: t('Missing preset'), missing: true, broken: undefined, pending: false, error: false }
+  return { id, ...displayOf(found), missing: false, broken: found.broken, pending: false, error: false }
 }
 
 // The rows the picker shows: the default first, then every preset the profile
 // serves. A broken preset stays in the list, disabled, with its reason; a saved
 // preset the profile no longer serves stays visible as missing.
-export function presetRows(saved, presets) {
+export function presetRows(saved, presets, dsBotDefault) {
   const list = normalizePresets(presets)
-  const state = presetState(saved, presets === null || presets === undefined ? null : list)
-  const fallback = defaultPreset(presets)
-  const rows = [{ id: null, name: fallback.name, description: fallback.description, broken: undefined, disabled: false, missing: false }]
+  const state = presetState(saved, presets === null || presets === undefined ? null : list, dsBotDefault)
+  const fallback = defaultPreset(presets, dsBotDefault)
+  const rows = [{ id: null, name: fallback.name, description: fallback.description, broken: undefined, disabled: false, missing: false, error: fallback.error }]
   for (const entry of list) {
     const broken = entry.broken !== undefined
     const display = displayOf(entry)
@@ -77,9 +183,10 @@ export function presetRows(saved, presets) {
       description: broken ? (entry.broken !== '' ? hostText(entry.broken) : t('This preset cannot start.')) : display.description,
       disabled: broken,
       missing: false,
+      error: false,
     })
   }
-  if (state.missing) rows.push({ id: state.id, name: t('Missing preset'), description: state.id, broken: undefined, disabled: true, missing: true })
+  if (state.missing) rows.push({ id: state.id, name: t('Missing preset'), description: state.id, broken: undefined, disabled: true, missing: true, error: false })
   return rows
 }
 
@@ -95,30 +202,32 @@ export function presetUpdate(id, saved) {
 // What the Bot's Agent preset row says: a preset the profile no longer serves and
 // one it cannot start both say so, a directory that could not be read says so, and
 // a running Session keeps its own preset until the next conversation segment.
-export function presetHint(bot, presets, error) {
+export function presetHint(bot, presets, error, dsBotDefault) {
   if (error) return t('The preset list could not be loaded.')
   if (presets === null || presets === undefined) return t('Loading…')
-  const state = presetState(bot.agentPreset, presets)
+  const state = presetState(bot.agentPreset, presets, dsBotDefault)
   if (state.missing) return t('This preset is not in the profile anymore. Pick another one.')
   if (state.broken !== undefined) return state.broken === ''
     ? t('This preset cannot start. Pick another one.')
     : t('This preset cannot start ({reason}). Pick another one.', { reason: hostText(state.broken) })
-  if (state.id === null) return defaultPreset(presets).description
+  if (state.id === null) return defaultPreset(presets, dsBotDefault).description
   return t('Applies from the next conversation segment.')
 }
 
-// The directory reader: it asks the host and brings back the directory, or the
-// failure that came with it. One reader per view; an answer that comes after a
-// newer one is dropped, so an old request never overwrites a newer result.
+// The directory reader: it asks the host and brings back the directory plus the
+// host's dsBotDefault metadata, or the failure that came with it. One reader per
+// view; an answer that comes after a newer one is dropped, so an old request never
+// overwrites a newer result.
 export function createReader(ask) {
   let ticket = 0
   return async () => {
     const current = ++ticket
     let answer
     try {
-      answer = { presets: normalizePresets(await ask()), error: '' }
+      const raw = await ask()
+      answer = { presets: normalizePresets(raw), dsBotDefault: normalizeDefault(raw?.dsBotDefault), error: '' }
     } catch (failure) {
-      answer = { presets: null, error: failure?.message ?? String(failure) }
+      answer = { presets: null, dsBotDefault: null, error: failure?.message ?? String(failure) }
     }
     return current === ticket ? answer : undefined
   }

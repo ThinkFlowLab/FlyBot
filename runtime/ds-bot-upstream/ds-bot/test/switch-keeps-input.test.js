@@ -35,7 +35,7 @@ const INACTIVE = 'cannot get required service "sessions" in inactive context'
 
 // `fail.create`/`fail.resolve`/`fail.flush`: true fails with the inactive-context
 // error; an Error value fails with it, so an ordinary error is testable too.
-async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM } = {}) {
+async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM, modelInfo = {} } = {}) {
   const root = reuse === undefined
     ? realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-switch-')))
     : join(reuse, '..', '..')
@@ -111,7 +111,7 @@ async function start({ fail = {}, services = {}, home: reuse, state: seed = TEAM
     return agents.get(sessionId)
   }
   Object.assign(ctx, {
-    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => modelInfo },
     workspaceRegistry: {
       get: () => undefined,
       list: () => [{ id: 'w1', path: team }],
@@ -480,6 +480,10 @@ test('a state write that fails as a switch ends is warned about, not left unhand
 // shape a route whose real window is smaller than configured leaves behind. The part
 // moves on the way an overflow moves it, without a note at the same size (#1104).
 const cutOffServices = { ...services, tokenMeter: { measure: () => ({ totalTokens: 129_000 }) } }
+// Explicitly declare a 256k window so 129k sits below the steward's check line —
+// matching the #1104/#1461 scenario of a route whose real window (~128k) is smaller
+// than its declared window (whereas undeclared models now conservatively default to 128k).
+const cutOffModelInfo = { context: { contextWindow: 256_000 } }
 const GROUP_TEAM = {
   ...TEAM,
   rooms: { r1: { id: 'r1', name: 'Ops', members: ['a', 'b'], mode: 'admin', admin: 'a', named: true, sessions: { b: 'gb' }, log: [], seq: 0, seen: {} } },
@@ -494,7 +498,7 @@ const finished = (host, sessionId, turn) => {
 }
 
 test('a Bot cut off at the output limit with nothing written moves on to a fresh part', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 16384 } })
@@ -524,7 +528,7 @@ test('a Bot cut off at the output limit with nothing written moves on to a fresh
 })
 
 test('a turn that finished in between resets the count, so one cut-off does not move the part', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   const idle = () => host.ctx.emit('agent/status', { agent, status: 'idle' })
@@ -542,7 +546,7 @@ test('a turn that finished in between resets the count, so one cut-off does not 
 })
 
 test('a cut-off turn that wrote text does not move the part without usage to tell it apart', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   const idle = () => host.ctx.emit('agent/status', { agent, status: 'idle' })
@@ -570,7 +574,7 @@ const shortCutOff = (host, turn, usage) => {
 }
 
 test('a short answer cut off twice in a row makes room like an overflow', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 16384 } })
@@ -593,7 +597,7 @@ test('a short answer cut off twice in a row makes room like an overflow', async 
 })
 
 test('a cut-off at the model output limit is not a window cut, so the part stays', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 16384 } })
@@ -608,7 +612,7 @@ test('a cut-off at the model output limit is not a window cut, so the part stays
 })
 
 test('a group conversation cut off with nothing written moves on too', async (t) => {
-  const host = await start({ services: cutOffServices, state: GROUP_TEAM })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo, state: GROUP_TEAM })
   t.after(host.stop)
   const agent = host.agentOf('gb')
   const idle = () => host.ctx.emit('agent/status', { agent, status: 'idle' })
@@ -625,7 +629,7 @@ test('a group conversation cut off with nothing written moves on too', async (t)
 })
 
 test('stream-only usage on assistant/message also detects premature window cut-offs', async (t) => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'step-5', maxTokens: 16384 } })
@@ -646,7 +650,7 @@ test('stream-only usage on assistant/message also detects premature window cut-o
 
 
 test('a configured small output limit is an ordinary cutoff, including reasoning-only output', async t => {
-  const host = await start({ services: cutOffServices })
+  const host = await start({ services: cutOffServices, modelInfo: cutOffModelInfo })
   t.after(host.stop)
   const agent = host.agentOf('b')
   agent.session.requestHeader = () => ({ config: { provider: 'gateway', model: 'small-budget', maxTokens: 1024 } })
@@ -659,4 +663,179 @@ test('a configured small output limit is an ordinary cutoff, including reasoning
   }
   assert.equal(host.state().bots.b.sessionId, 'b')
   assert.deepEqual(host.created, [])
+})
+
+test('part switch releases the old Session only after archiveSession succeeds and keeps durable history', async (t) => {
+  // 1. When archiveSession fails, the old segment is NOT released even though job.moved is true.
+  const failing = await start({
+    services: cutOffServices,
+    state: {
+      ...TEAM,
+      closedCards: { b: { 'c-1': { ok: true } } },
+      exchangeTurns: { b: [1] },
+    },
+  })
+  t.after(failing.stop)
+  const releasedFail = []
+  rt.onSessionReleased((id, info) => releasedFail.push({ id, reason: info.reason }))
+  failing.ctx.workspaceRegistry.archiveSession = async () => { throw new Error('archive unavailable') }
+  const failAgent = failing.agentOf('b')
+  for (const turn of [1, 2]) {
+    cutOff(failing, 'b', turn)
+    failing.ctx.emit('agent/status', { agent: failAgent, status: 'idle' })
+    await settle()
+  }
+  await until(() => failing.state().bots.b.sessionId === 's1')
+  await until(() => failing.warnings.some(msg => msg.includes('earlier part b not archived')))
+  assert.deepEqual(releasedFail, [], 'failed archiveSession must not release the earlier part')
+
+  // 2. When archiveSession succeeds, the old segment IS released while segments/closedCards/exchangeTurns stay intact.
+  const ok = await start({
+    services: cutOffServices,
+    state: {
+      ...TEAM,
+      closedCards: { b: { 'c-1': { ok: true } } },
+      exchangeTurns: { b: [1] },
+    },
+  })
+  t.after(ok.stop)
+  const releasedOk = []
+  rt.onSessionReleased((id, info) => releasedOk.push({ id, reason: info.reason }))
+  const okAgent = ok.agentOf('b')
+  for (const turn of [1, 2]) {
+    cutOff(ok, 'b', turn)
+    ok.ctx.emit('agent/status', { agent: okAgent, status: 'idle' })
+    await settle()
+  }
+  await until(() => ok.state().bots.b.sessionId === 's1')
+  await until(() => ok.archived.length > 0)
+  await settle()
+  assert.deepEqual(releasedOk, [{ id: 'b', reason: 'part-switched' }])
+  assert.equal(ok.state().bots.b.segments[0].sessionId, 'b')
+  assert.deepEqual(ok.state().closedCards.b, { 'c-1': { ok: true } })
+  assert.deepEqual(ok.state().exchangeTurns.b, [1])
+})
+
+test('archiving a Classic chat closes its live CLI handle without deleting the saved CLI thread binding', async (t) => {
+  const host = await start({
+    services: cutOffServices,
+    state: { ...TEAM },
+  })
+  t.after(host.stop)
+
+  const closed = []
+  const forgotten = []
+  let finishClose
+  const closeGate = new Promise(resolve => { finishClose = resolve })
+  rt.closeLocalAgentSession = async (sessionId, reason) => {
+    closed.push({ sessionId, reason })
+    if (sessionId === 'classic-cli') await closeGate
+  }
+  rt.forgetLocalAgentSession = (sessionId) => {
+    forgotten.push(sessionId)
+    return true
+  }
+
+  // 1. Restorable archive of a Classic chat closes the CLI process (tracked in release barrier)
+  //    without calling forgetLocalAgentSession so CLI thread continuity survives restore.
+  host.ctx.emit('workspace/session-archived', { sessionId: 'classic-cli' })
+  assert.deepEqual(closed, [{ sessionId: 'classic-cli', reason: 'session archived' }])
+  assert.deepEqual(forgotten, [], 'archiving a Classic chat must not delete its saved CLI thread binding')
+
+  let unarchiveSettled = false
+  const unarchiveListeners = host.ctx.listeners.get('workspace/session-unarchiving') ?? []
+  const pUnarchive = Promise.all(unarchiveListeners.map(fn => fn({ sessionId: 'classic-cli' }))).then(() => {
+    unarchiveSettled = true
+  })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(unarchiveSettled, false, 'workspace/session-unarchiving must wait for closeLocalAgentSession to finish')
+  finishClose()
+  await pUnarchive
+  assert.equal(unarchiveSettled, true)
+
+  // 2. Permanent retirement (part-switched / task-archived) deletes the binding as well.
+  rt.releaseSession('retired-part', { reason: 'part-switched' })
+  await rt.awaitSessionRelease('retired-part')
+  assert.deepEqual(forgotten, ['retired-part'])
+})
+
+test('CLI thread bindings survive archive, deleteBot, deleteRoom, and background pruneLocalAgentSessions until restored', async (t) => {
+  const archivedIds = []
+  const host = await start({
+    services: cutOffServices,
+    state: {
+      ...TEAM,
+      bots: {
+        b: { id: 'b', name: 'Chief', role: 'Boss', sessionId: 'b', createdAt: 1, segments: [] },
+        pub: { id: 'pub', name: 'Writer', role: 'Write', sessionId: 'pub', createdAt: 2, segments: [] },
+        priv: { id: 'priv', name: 'Secret', role: 'Private', sessionId: 'priv', private: true, createdAt: 3, segments: [] },
+      },
+      rooms: {
+        r1: { id: 'r1', name: 'Ops', sessionId: 'r1', members: ['b', 'pub'], sessions: { b: 'r1-b', pub: 'r1-pub' }, segments: {}, createdAt: 4 },
+      },
+      agents: {
+        a1: { id: 'a1', name: 'Classic', sessions: ['active-classic', 'classic-arch'], createdAt: 5 },
+      },
+      mainBotIds: ['b'],
+      localAgents: {
+        sessions: {
+          b: { route: 'local-codex', threadId: 'thr-b' },
+          pub: { route: 'local-codex', threadId: 'thr-pub' },
+          priv: { route: 'local-codex', threadId: 'thr-priv' },
+          r1: { route: 'local-codex', threadId: 'thr-r1' },
+          'classic-arch': { route: 'local-codex', threadId: 'thr-classic-arch' },
+          'active-classic': { route: 'local-codex', threadId: 'thr-active-classic' },
+          'orphan-gone': { route: 'local-codex', threadId: 'thr-orphan' },
+        },
+      },
+    },
+  })
+  t.after(host.stop)
+  Object.defineProperty(host.ctx.workspaceRegistry, 'archivedSessionIds', {
+    get: () => archivedIds,
+    configurable: true,
+  })
+  host.ctx.workspaceRegistry.archiveSession = async (id) => {
+    if (!archivedIds.includes(id)) archivedIds.push(id)
+    host.ctx.emit('workspace/session-archived', { sessionId: id })
+  }
+  host.ctx.workspaceRegistry.unarchiveSession = async (id) => {
+    const listeners = host.ctx.listeners.get('workspace/session-unarchiving') ?? []
+    for (const fn of listeners) await fn({ sessionId: id })
+    const idx = archivedIds.indexOf(id)
+    if (idx >= 0) archivedIds.splice(idx, 1)
+  }
+
+  // 1. Archive a Classic chat via the real archiveAgentSession flow, delete a non-private Bot,
+  //    delete a private Bot, and delete a group room.
+  await rt.archiveAgentSession('a1', 'classic-arch')
+  await rt.deleteRoom('r1')
+  await rt.deleteBot('pub')
+  await rt.deleteBot('priv')
+
+  // Immediately after delete/archive (which already ran archiveBotMemory/archiveRoomMemory -> pruneSnapshots):
+  // private Bot & orphan-gone bindings are gone, while restorable chats survived!
+  assert.equal(host.state().localAgents.sessions.priv, undefined, 'private deleted Bot must drop its CLI binding')
+  assert.equal(host.state().localAgents.sessions['orphan-gone'], undefined, 'orphan binding was pruned by background cleanup')
+  assert.deepEqual(host.state().localAgents.sessions.pub, { route: 'local-codex', threadId: 'thr-pub' })
+  assert.deepEqual(host.state().localAgents.sessions.r1, { route: 'local-codex', threadId: 'thr-r1' })
+  assert.deepEqual(host.state().localAgents.sessions['classic-arch'], { route: 'local-codex', threadId: 'thr-classic-arch' })
+
+  // 2. Run explicit background pruneLocalAgentSessions with a newly orphaned entry alongside restorable archives.
+  rt.state.localAgents.sessions['orphan-after'] = { route: 'local-codex', threadId: 'thr-orphan-after' }
+  const pruned = rt.pruneLocalAgentSessions(new Set(['b']))
+  assert.equal(pruned, 1, 'only orphan-after should be pruned')
+  assert.equal(host.state().localAgents.sessions['orphan-after'], undefined)
+  assert.deepEqual(host.state().localAgents.sessions.b, { route: 'local-codex', threadId: 'thr-b' })
+  assert.deepEqual(host.state().localAgents.sessions['active-classic'], { route: 'local-codex', threadId: 'thr-active-classic' })
+  assert.deepEqual(host.state().localAgents.sessions['classic-arch'], { route: 'local-codex', threadId: 'thr-classic-arch' })
+  assert.deepEqual(host.state().localAgents.sessions.pub, { route: 'local-codex', threadId: 'thr-pub' })
+  assert.deepEqual(host.state().localAgents.sessions.r1, { route: 'local-codex', threadId: 'thr-r1' })
+
+  // 3. Restore each archived session via Classic restore endpoint and confirm CLI thread bindings remain intact.
+  for (const [sid, threadId] of [['classic-arch', 'thr-classic-arch'], ['pub', 'thr-pub'], ['r1', 'thr-r1']]) {
+    const res = await rt.engineEndpoint('archived-unarchive', { sessionId: sid, adopt: true })
+    assert.equal(res.restored, true)
+    assert.deepEqual(host.state().localAgents.sessions[sid], { route: 'local-codex', threadId })
+  }
 })

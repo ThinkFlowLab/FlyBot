@@ -1,17 +1,18 @@
 import { createElement as h, startTransition, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { colorOf, MAIN_LOOK } from './characters.js'
-import { GRADIENTS, paintCss } from './inks.js'
+import { GRADIENTS, INKS, isHex, paintCss } from './inks.js'
 import { BotAvatar, BotMark, RoomAvatar } from './mark.js'
 import { FishLogo } from './dsh-primitives.js'
-import { CalendarIcon, ChatsIcon, ChevronLeftIcon, ChevronRightIcon } from './icons.js'
+import { CalendarIcon, ChatsIcon, ChevronLeftIcon, ChevronRightIcon, PaletteIcon } from './icons.js'
 import { reducedMotion, useGlide } from './motion.js'
 import { dateLocale, language, t } from './i18n.js'
-import { ProviderLogo, matchProviderId } from './provider-logos.js'
+import { PROVIDER_LOGO_CSS, ProviderLogo, matchProviderId } from './provider-logos.js'
 import { ownedPopups } from './popup-ownership.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { SelectMenu } from './select-menu.js'
 import { DAY_MS, HOUR, HOUR_MS, MODEL, OWNER, RANGES, compact, dayKey, hourMs, mondayOf, percent, spanRange, summarize, tokensOf } from './usage-data.js'
 import { memo } from './memo.js'
+import { DelayedLoading } from './delayed-loading.js'
 
 // Usage page: the host's ledger as hourly rows, summed here by hour, day, week, or
 // month, over a preset range or days picked on a calendar. The overview stacks the
@@ -122,13 +123,16 @@ function useTween(value, rangeKey) {
 
 const glyphBox = (size, icon) => h('span', { className: 'bt-us-glyph', style: { width: size, height: size } }, h(icon))
 function ModelGlyph({ name, model, provider, providerName, paint, size }) {
-  const providerId = matchProviderId({ provider, providerName, model, name })
-  const logo = providerId ? h(ProviderLogo, { provider, providerName, model, name, size: Math.round(size * 0.58) }) : null
+  const providerId = matchProviderId({ provider, providerName, model, name, prefer: 'model' })
+  const logo = providerId ? h(ProviderLogo, { provider, providerName, model, name, prefer: 'model', size: Math.round(size * 0.62) }) : null
+  const style = logo
+    ? { width: size, height: size, background: 'var(--bt-hover)', color: 'var(--bt-ink)', boxShadow: 'inset 0 0 0 .5px var(--bt-line-2)' }
+    : { width: size, height: size, fontSize: Math.round(size * 0.42), background: `color-mix(in srgb, ${paint} 20%, var(--bt-card))`, color: `color-mix(in srgb, ${paint} 72%, var(--bt-ink))` }
   return h('span', {
     className: 'bt-us-model',
     'data-provider': providerId ?? undefined,
     'aria-hidden': true,
-    style: { width: size, height: size, fontSize: Math.round(size * 0.42), background: `color-mix(in srgb, ${paint} 20%, var(--bt-card))`, color: `color-mix(in srgb, ${paint} 72%, var(--bt-ink))` },
+    style,
   }, logo ?? (name.match(/[\p{L}\p{N}]/u)?.[0] ?? '?').toUpperCase())
 }
 
@@ -269,11 +273,44 @@ export function Chart({ range, columns, series, tipSeries, by, onBy, onPick }) {
       }, h('i', { className: 'bt-us-dot', style: { background: entry.fill } }), entry.name))) : null)
 }
 
-function Row({ kind, glyph, name, sub, sum, whole, fill, index, onClick }) {
+const capitalize = name => name.slice(0, 1).toUpperCase() + name.slice(1)
+
+function ModelColorSwatches({ value, defaultInk, onPick }) {
+  const customHex = isHex(value) ? value : null
+  const pickerHex = customHex ?? (INKS[value]?.[0] ?? INKS[defaultInk]?.[0] ?? INKS.deepseek[0])
+  return h('div', { className: 'bt-us-swatches', role: 'group', 'aria-label': t('Model colors') },
+    h('button', {
+      type: 'button',
+      className: 'bt-swatch bt-swatch-default bt-us-swatch',
+      title: t('Default'),
+      'aria-label': t('Default'),
+      'aria-pressed': !value,
+      onClick: () => onPick(null),
+    }),
+    MODEL_INKS.map(ink => h('button', {
+      key: ink,
+      type: 'button',
+      className: 'bt-swatch bt-us-swatch',
+      title: t(capitalize(ink)),
+      'aria-label': t(capitalize(ink)),
+      'aria-pressed': value === ink,
+      style: { background: `var(--bt-ink-${ink})` },
+      onClick: () => onPick(ink),
+    })),
+    h('label', { className: 'bt-swatch bt-swatch-custom bt-us-swatch', title: t('Custom color'), 'data-on': Boolean(customHex) },
+      h('input', {
+        type: 'color',
+        value: pickerHex,
+        'aria-label': t('Custom color'),
+        onChange: event => onPick(event.target.value, { debounce: true }),
+      })))
+}
+
+function Row({ kind, glyph, name, sub, sum, whole, fill, index, onClick, extra }) {
   const width = whole > 0 ? Math.max(sum.total > 0 ? 2 : 0, (sum.total / whole) * 100) : 0
   return h(onClick ? 'button' : 'div', {
-    className: 'bt-us-row', 'data-kind': kind, style: { '--i': index },
-    title: t('{tokens} tokens · {calls} calls', { tokens: full(sum.total), calls: full(sum.calls) }),
+    className: extra ? 'bt-us-row bt-us-row-edit' : 'bt-us-row', 'data-kind': kind, style: { '--i': index },
+    title: extra ? undefined : t('{tokens} tokens · {calls} calls', { tokens: full(sum.total), calls: full(sum.calls) }),
     ...(onClick ? { type: 'button', onClick } : {}),
   },
   glyph ? h('span', { className: 'bt-us-row-glyph' }, glyph) : null,
@@ -281,13 +318,16 @@ function Row({ kind, glyph, name, sub, sum, whole, fill, index, onClick }) {
     h('span', { className: 'bt-us-row-line' },
       h('span', { className: 'bt-us-row-name' }, name),
       sub ? h('span', { className: 'bt-us-row-sub' }, sub) : null),
-    h('span', { className: 'bt-us-track' }, h('span', { style: { width: `${width}%`, background: fill } }))),
+    h('span', { className: 'bt-us-track' }, h('span', { style: { width: `${width}%`, background: fill } })),
+    extra ?? null),
   h('span', { className: 'bt-us-row-num' }, h('b', null, compact(sum.total)), h('small', null, `${percent(sum.total, whole)}%`)))
 }
 
-function ListCard({ title, count, index, children }) {
+function ListCard({ title, count, aside, index, children }) {
   return h('section', { className: 'bt-us-card', style: { '--i': index } },
-    h('div', { className: 'bt-us-card-head' }, h('h3', null, title, count === undefined ? null : h('span', null, count))),
+    h('div', { className: 'bt-us-card-head' },
+      h('h3', null, title, count === undefined ? null : h('span', null, count)),
+      aside ?? null),
     h('div', { className: 'bt-us-rows' }, children))
 }
 
@@ -504,7 +544,7 @@ const Heat = memo(function Heat({ view, ownerAt, modelAt, paint, index }) {
 }, undefined, 'Heat')
 
 function Skeleton() {
-  return h('div', { className: 'bt-us', 'aria-busy': true },
+  return h(DelayedLoading, null,
     h('div', { className: 'bt-us-skel', style: { height: 32, width: 320, borderRadius: 999 } }),
     h('div', { className: 'bt-us-sheet bt-us-skel-sheet' },
       h('div', { className: 'bt-us-skel', style: { height: 94 } }),
@@ -526,8 +566,108 @@ export function UsagePage({ roster, actions, focusId }) {
   const [span, setSpan] = useState(null)
   const [picking, setPicking] = useState(false)
   const [by, setBy] = useState('bot')
+  const [editingColors, setEditingColors] = useState(false)
+  const [colorRev, setColorRev] = useState(0)
+  const colorPending = useRef({ reset: false, patch: new Map() })
+  const colorInFlight = useRef(null)
+  const colorConfirmed = useRef(null)
+  const colorTimer = useRef(null)
+  const unmounted = useRef(false)
+  const actionsRef = useRef(actions)
+  actionsRef.current = actions
   const tabs = useRef(null)
   const focus = focusOf(focusId)
+  const readOnly = Boolean(roster?.readOnly)
+  const canEditColors = !readOnly && typeof actions?.setPrefs === 'function'
+  const showColorEditor = editingColors && canEditColors
+  useEscape(() => setEditingColors(false), showColorEditor, { priority: ESCAPE_PRIORITY.MENU })
+  useEffect(() => {
+    setEditingColors(false)
+  }, [focusId])
+  const savedModelColors = roster?.prefs?.usageModelColors
+  const prevSavedColors = useRef(savedModelColors)
+  if (prevSavedColors.current !== savedModelColors) {
+    prevSavedColors.current = savedModelColors
+    colorConfirmed.current = null
+  }
+  const hasPendingColors = () => colorPending.current.reset || colorPending.current.patch.size > 0
+  const flushModelColors = () => {
+    if (colorTimer.current) {
+      clearTimeout(colorTimer.current)
+      colorTimer.current = null
+    }
+    if (colorInFlight.current || !hasPendingColors()) return
+    const setPrefsFn = actionsRef.current?.setPrefs
+    if (typeof setPrefsFn !== 'function') return
+    const job = { reset: colorPending.current.reset, patch: new Map(colorPending.current.patch) }
+    colorPending.current = { reset: false, patch: new Map() }
+    colorInFlight.current = job
+    const run = async () => {
+      if (job.reset) await setPrefsFn({ usageModelColors: null })
+      if (job.patch.size > 0) await setPrefsFn({ usageModelColors: Object.fromEntries(job.patch) })
+    }
+    void run().then(() => {
+      const prev = colorConfirmed.current ?? { reset: false, patch: new Map() }
+      const next = job.reset ? { reset: true, patch: new Map() } : { reset: prev.reset, patch: new Map(prev.patch) }
+      for (const [k, v] of job.patch) next.patch.set(k, v)
+      colorConfirmed.current = next
+    }, (failure) => {
+      if (!unmounted.current) setError(failure?.message ?? String(failure))
+    }).finally(() => {
+      colorInFlight.current = null
+      if (!unmounted.current) setColorRev(n => n + 1)
+      if (!colorTimer.current && hasPendingColors()) flushModelColors()
+    })
+  }
+  useEffect(() => {
+    unmounted.current = false
+    return () => {
+      unmounted.current = true
+      if (colorTimer.current || hasPendingColors()) flushModelColors()
+    }
+  }, [])
+  const modelColors = useMemo(() => {
+    const out = Object.create(null)
+    if (savedModelColors && typeof savedModelColors === 'object' && !Array.isArray(savedModelColors)) {
+      for (const [k, v] of Object.entries(savedModelColors)) out[k] = v
+    }
+    const apply = (overlay) => {
+      if (!overlay) return
+      if (overlay.reset) {
+        for (const k of Object.keys(out)) delete out[k]
+      }
+      for (const [k, v] of overlay.patch) {
+        if (v === null) delete out[k]
+        else out[k] = v
+      }
+    }
+    apply(colorConfirmed.current)
+    apply(colorInFlight.current)
+    apply(colorPending.current)
+    return out
+  }, [savedModelColors, colorRev])
+  const setModelColor = (modelKey, color, { debounce = false } = {}) => {
+    if (!canEditColors) return
+    const next = color || null
+    colorPending.current.patch.set(modelKey, next)
+    setColorRev(n => n + 1)
+    if (colorTimer.current) {
+      clearTimeout(colorTimer.current)
+      colorTimer.current = null
+    }
+    if (debounce) colorTimer.current = setTimeout(flushModelColors, 160)
+    else flushModelColors()
+  }
+  const resetModelColors = () => {
+    if (!canEditColors) return
+    if (colorTimer.current) {
+      clearTimeout(colorTimer.current)
+      colorTimer.current = null
+    }
+    colorPending.current = { reset: true, patch: new Map() }
+    setColorRev(n => n + 1)
+    flushModelColors()
+  }
   useEffect(() => {
     let stopped = false
     let timer
@@ -571,17 +711,24 @@ export function UsagePage({ roster, actions, focusId }) {
   const shaped = useMemo(() => {
     if (!view) return null
     const faces = view.owners.map(owner => ownerFace(owner, roster))
-    // A model keeps its color in every range: colors go by all-time tokens.
+    // A model keeps its color in every range: colors go by all-time tokens unless customized.
     const lifetime = new Map()
     for (const row of view.rows) lifetime.set(row[MODEL], (lifetime.get(row[MODEL]) ?? 0) + tokensOf(row))
-    const modelPaint = new Map([...lifetime].sort((a, b) => b[1] - a[1]).map(([model], rank) => [model, `var(--bt-ink-${MODEL_INKS[rank % MODEL_INKS.length]})`]))
+    const autoInk = new Map([...lifetime].sort((a, b) => b[1] - a[1]).map(([model], rank) => [model, MODEL_INKS[rank % MODEL_INKS.length]]))
     const models = view.models.map((model, at) => {
       const name = model.name || model.model || t('Unknown model')
-      const paint = modelPaint.get(at) ?? 'var(--bt-us-rest)'
+      const defaultInk = autoInk.get(at) ?? MODEL_INKS[at % MODEL_INKS.length]
+      const custom = modelColors[model.key]
+      const paint = isHex(custom) ? custom
+        : custom && Object.hasOwn(INKS, custom) ? `var(--bt-ink-${custom})`
+        : autoInk.has(at) ? `var(--bt-ink-${defaultInk})` : 'var(--bt-us-rest)'
       return {
         kind: 'model',
+        key: model.key,
         name,
         sub: model.providerName ?? model.provider,
+        defaultInk,
+        custom: custom && (isHex(custom) || Object.hasOwn(INKS, custom)) ? custom : null,
         paint,
         glyph: size => h(ModelGlyph, { name, model: model.model, provider: model.provider, providerName: model.providerName, paint, size }),
       }
@@ -639,13 +786,14 @@ export function UsagePage({ roster, actions, focusId }) {
       return { key: bucket.key, tick: tickOf(range, bucket), title: titleOf(range, bucket), total: bucket.sum.total, parts, tip }
     })
     return { faces, models, ownerAt, modelAt, face, keep, all, part, series, tipSeries, fillOf, columns, ranked, isBot, activeDays, oldest }
-  }, [view, rangeId, span, by, focusId, roster])
+  }, [view, rangeId, span, by, focusId, roster, modelColors])
   // A Bot or model opens at the top of its page, and so does the way back.
   const root = useRef(null)
   useEffect(() => { root.current?.closest('.bt-settings-scroll')?.scrollTo?.({ top: 0 }) }, [focusId])
 
   if (!view) {
-    return error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error) : h(Skeleton)
+    return error ? h('div', { className: 'bt-error', role: 'alert', style: { padding: 0 } }, error)
+      : h('div', { className: 'bt-us', 'aria-busy': true }, h(Skeleton))
   }
   if (view.rows.length === 0) {
     return h('div', { className: 'bt-us', 'data-tour': 'usage-tabs' },
@@ -683,8 +831,26 @@ export function UsagePage({ roster, actions, focusId }) {
   const modelRow = ([at, sum], index) => h(Row, {
     key: `m${at}`, kind: 'model', glyph: models[at].glyph(32), name: models[at].name, sub: models[at].sub, sum, whole, index,
     fill: face ? soften(face.paint, 0.8) : fillOf.get(`m${at}`) ?? soften(models[at].paint),
-    onClick: () => pick({ kind: 'model', key: view.models[at].key }),
+    onClick: showColorEditor ? undefined : () => pick({ kind: 'model', key: view.models[at].key }),
+    extra: showColorEditor ? h(ModelColorSwatches, {
+      value: models[at].custom,
+      defaultInk: models[at].defaultInk,
+      onPick: (color, opts) => setModelColor(view.models[at].key, color, opts),
+    }) : null,
   })
+  const hasCustomModelColors = Object.keys(modelColors).length > 0
+  const modelCardAside = count => (canEditColors && count > 0 ? h('div', { className: 'bt-us-card-tools' },
+    showColorEditor && hasCustomModelColors
+      ? h('button', { type: 'button', className: 'bt-us-card-reset', onClick: resetModelColors }, t('Reset'))
+      : null,
+    h('button', {
+      type: 'button',
+      className: 'bt-us-card-btn',
+      title: t('Model colors'),
+      'aria-label': t('Model colors'),
+      'aria-pressed': showColorEditor,
+      onClick: () => setEditingColors(open => !open),
+    }, h(PaletteIcon))) : null)
   const nothing = h('div', { className: 'bt-us-none' }, t('Nothing in this range.'))
 
   let body
@@ -722,7 +888,7 @@ export function UsagePage({ roster, actions, focusId }) {
             bots.map((entry, index) => ownerRow(entry, index)),
             bots.length > 0 && rest.length > 0 ? h('div', { className: 'bt-us-split', role: 'separator' }) : null,
             rest.map((entry, index) => ownerRow(entry, bots.length + index))),
-          h(ListCard, { title: t('Models'), count: usedModels.length, index: 3 }, usedModels.length > 0 ? usedModels.map(modelRow) : nothing)),
+          h(ListCard, { title: t('Models'), count: usedModels.length, aside: modelCardAside(usedModels.length), index: 3 }, usedModels.length > 0 ? usedModels.map(modelRow) : nothing)),
         h(Heat, { key: 'heat', view, ownerAt: -1, modelAt: -1, paint: 'var(--bt-accent)', index: 4 })),
     ]
   }
@@ -736,7 +902,7 @@ export function UsagePage({ roster, actions, focusId }) {
     body)
 }
 
-export const USAGE_CSS = `
+export const USAGE_CSS = `${PROVIDER_LOGO_CSS}
 .bt-us{--bt-us-ease:cubic-bezier(.22,1,.36,1);--bt-us-rest:color-mix(in srgb,var(--bt-ink) 30%,var(--bt-card));--bt-us-more:color-mix(in srgb,var(--bt-ink) 16%,var(--bt-card));display:flex;flex-direction:column;gap:14px;padding-bottom:4px}
 .bt-us-top{position:relative;z-index:4;display:flex;align-items:center;gap:14px;flex-wrap:wrap}
 /* Scrolls instead of running past the page when the column is narrower than the tabs. */
@@ -801,6 +967,17 @@ export const USAGE_CSS = `
 .bt-us-card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:32px}
 .bt-us-card-head h3{display:flex;align-items:baseline;gap:8px;min-width:0;margin:0;font-size:13px;line-height:18px;font-weight:600}
 .bt-us-card-head h3 span,.bt-us-head-note{font-size:12px;font-weight:400;color:var(--bt-ink-3)}
+.bt-us-card-tools{display:inline-flex;align-items:center;gap:4px;flex:none}
+.bt-us-card-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:none;color:var(--bt-ink-3);cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-us-card-btn:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-us-card-btn[aria-pressed=true]{background:color-mix(in srgb,var(--bt-accent) 14%,transparent);color:var(--bt-accent)}
+.bt-us-card-btn:focus-visible,.bt-us-card-reset:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-us-card-reset{height:24px;padding:0 8px;border:0;border-radius:6px;background:none;color:var(--bt-ink-3);font:inherit;font-size:12px;line-height:24px;cursor:pointer;transition:background-color .12s ease,color .12s ease}
+.bt-us-card-reset:hover{background:var(--bt-hover);color:var(--bt-ink)}
+.bt-us-row-edit{align-items:flex-start}
+.bt-us-row-edit .bt-us-row-glyph,.bt-us-row-edit .bt-us-row-num{margin-top:2px}
+.bt-us-swatches{display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-top:4px;animation:bt-us-fade .18s ease}
+.bt-us-swatch{width:18px;height:18px}
 .bt-us-chart-body{display:flex;flex-direction:column;gap:8px;padding-top:6px}
 .bt-us-plot{position:relative;height:200px;margin-left:40px}
 .bt-us-grid{position:absolute;left:0;right:0;border-top:1px dashed var(--bt-line-2);pointer-events:none}

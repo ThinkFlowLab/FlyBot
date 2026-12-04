@@ -1,11 +1,13 @@
 // External API /v1/* service handlers and HTTP + SSE route dispatcher.
 // Exported `service` methods are shared verbatim by REST routes, MCP (/mcp), and OpenAI compat.
 import { createHash, randomBytes } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { openTasksOf } from '../tasks.js'
 import { API_ACTOR } from '../roster.js'
 import { AvatarValidationError, mimeOf } from '../avatar.js'
+import { cleanText } from '../diagnostics.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
 
@@ -16,6 +18,18 @@ const UPLOADS_PER_TOKEN = 20
 const UPLOAD_BYTES_PER_TOKEN = 128 * 1024 * 1024
 const GLOBAL_STREAM_BUFFER = 500
 const SSE_KEEPALIVE_MS = 20_000
+// A stalled slow consumer must never grow the kernel/app write buffer without
+// bound: past 2 MiB of unsent bytes the SSE stream is torn down instead.
+const SSE_BACKPRESSURE_LIMIT = 2 * 1024 * 1024
+// During Last-Event-ID replay, pause for 'drain' once the response requests
+// backpressure or buffers this many bytes so healthy >2 MiB replays make
+// progress instead of tripping SSE_BACKPRESSURE_LIMIT in one synchronous tick.
+const SSE_REPLAY_PAUSE_BYTES = 256 * 1024
+const SSE_REPLAY_DRAIN_TIMEOUT_MS = 15_000
+// After a teardown end(), a stalled/half-open socket gets this long to flush and
+// close before the response is destroyed — guaranteeing revoked streams actually
+// disconnect instead of lingering half-open forever.
+const SSE_DESTROY_GRACE_MS = 1_500
 const BOT_FIELDS = new Set(['name', 'role', 'instructions', 'color', 'avatar', 'model', 'effort'])
 const GROUP_FIELDS = new Set(['name', 'notice', 'mode', 'members', 'add', 'remove', 'avatar'])
 
@@ -61,6 +75,72 @@ export function httpError(status, code, message, details = {}) {
   return Object.assign(new Error(message), { status, code, details })
 }
 
+// External-facing error-message sanitization, shared by the REST gateway, the
+// MCP surface, and the Run coordinator. Domain error codes stay actable, but
+// their messages must never leak host internals: internal I/O failures whose
+// text is written for the local operator (corrupt-session guidance names
+// absolute session-log paths and repair shell commands; read-only diagnostics
+// name the host data path, hostname, and lock-holder PID) map to fixed public
+// messages, and every other message is scrubbed of absolute host filesystem
+// paths, file URIs, and credential-shaped strings by the diagnostics cleaner —
+// the exact same treatment the host's own error log applies before anything is
+// shown.
+const FIXED_PUBLIC_MESSAGES = new Map([
+  ['session/log_unreadable', 'Internal server error'],
+  ['bot/read-only', 'Host is read-only'],
+])
+
+export function sanitizeErrorMessage(code, message) {
+  const fixed = FIXED_PUBLIC_MESSAGES.get(code)
+  if (fixed !== undefined) return fixed
+  const text = typeof message === 'string' && message !== '' ? message : 'Internal server error'
+  return cleanText(text)
+}
+
+// A stored Run error object with its message scrubbed for external readers.
+// Fields like `status` or `requestId` pass through untouched; an error that
+// never carried a string message does not gain one.
+export function sanitizeRunError(error) {
+  if (error === null || typeof error !== 'object') return error ?? null
+  if (typeof error.message !== 'string' || error.message === '') return { ...error }
+  return { ...error, message: sanitizeErrorMessage(error.code, error.message) }
+}
+
+// RFC 6266 Content-Disposition for file downloads, safe for ANY filename.
+// node:http rejects header values containing code points above U+00FF or control
+// characters (ERR_INVALID_CHAR), so a non-ASCII name must never reach writeHead:
+// the ASCII `filename="..."` fallback replaces every non-printable-ASCII byte,
+// while the RFC 5987 `filename*=UTF-8''...` parameter carries the exact name
+// percent-encoded. Control characters are replaced with '_' first so header
+// injection is impossible, and lone UTF-16 surrogates are repaired with
+// toWellFormed() so encodeURIComponent can never throw URIError.
+export function contentDispositionAttachment(name) {
+  const cleaned = String(name ?? 'file')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\x00-\x1f\x7f]/g, '_')
+    .toWellFormed()
+  const fallback = cleaned.replace(/[^\x20-\x7e]|["\\]/g, '_')
+  const safeFallback = fallback.trim() === '' ? 'file' : fallback
+  const encoded = encodeURIComponent(cleaned)
+    .replace(/[!'()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `attachment; filename="${safeFallback}"; filename*=UTF-8''${encoded}`
+}
+
+// A mime value travels into the content-type header verbatim, so the same
+// header-validation rule applies: anything that is not printable ASCII (or not
+// a string at all) falls back to a safe binary type instead of crashing the
+// response with ERR_INVALID_CHAR.
+function safeMimeType(mime) {
+  if (typeof mime !== 'string' || mime.trim() === '' || /[^\x20-\x7e]/.test(mime)) {
+    return 'application/octet-stream'
+  }
+  return mime
+}
+
+// Shared no-op 'error' absorber: keeps late EPIPE/ECONNRESET events on torn-down
+// SSE responses from surfacing as unhandled 'error' events that crash the host.
+function noopErrorListener() {}
+
 async function avatarMutation(change) {
   try {
     return await change()
@@ -70,8 +150,176 @@ async function avatarMutation(change) {
   }
 }
 
+export function assertPrincipalCurrent(principal) {
+  if (!principal) return
+  const tokenErr = principal.currentError?.()
+  if (tokenErr) throw httpError(tokenErr.status, tokenErr.code, tokenErr.message)
+  if (principal.isCurrent?.() === false) {
+    throw httpError(403, 'api/token-changed', 'Token authorization changed')
+  }
+}
+
+export function createRequestAbortSignal(req, res) {
+  const controller = new AbortController()
+  const abort = () => {
+    if (!controller.signal.aborted) controller.abort()
+  }
+  if (res?.destroyed || req?.aborted === true || (req?.destroyed === true && req?.readableEnded !== true && req?.complete !== true)) {
+    abort()
+    return { signal: controller.signal, cleanup: () => {} }
+  }
+  const onResClose = () => {
+    if (!res?.writableEnded) abort()
+  }
+  res?.on?.('close', onResClose)
+  req?.on?.('aborted', abort)
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      res?.removeListener?.('close', onResClose)
+      req?.removeListener?.('aborted', abort)
+    },
+  }
+}
+
+export function createSsePacer(res, { isDead, onCleanup, isCurrent, onUnauthorized }) {
+  const queue = []
+  let replaying = false
+  let collectingReplay = false
+  let liveQueuedBytes = 0
+  let waitingDrain = false
+  let drainListener = null
+  let drainTimer = null
+
+  const clearDrainWait = () => {
+    if (drainTimer !== null) {
+      clearTimeout(drainTimer)
+      drainTimer = null
+    }
+    if (drainListener !== null) {
+      res.removeListener?.('drain', drainListener)
+      drainListener = null
+    }
+    waitingDrain = false
+  }
+
+  const reset = () => {
+    clearDrainWait()
+    queue.length = 0
+    liveQueuedBytes = 0
+    replaying = false
+    collectingReplay = false
+  }
+
+  const destroySlow = () => {
+    reset()
+    onCleanup()
+    try { res.destroy?.() } catch { /* already gone */ }
+  }
+
+  const writeRaw = (chunk) => {
+    if (isDead()) { onCleanup(); return false }
+    try {
+      res.write(chunk)
+    } catch {
+      onCleanup()
+      return false
+    }
+    if ((res.writableLength ?? 0) > SSE_BACKPRESSURE_LIMIT) {
+      destroySlow()
+      return false
+    }
+    return true
+  }
+
+  const pump = () => {
+    if (waitingDrain) return
+    while (queue.length > 0) {
+      if (isDead()) { reset(); onCleanup(); return }
+      if (isCurrent?.() === false) { reset(); onUnauthorized(); return }
+      const item = queue.shift()
+      if (item.live) liveQueuedBytes = Math.max(0, liveQueuedBytes - item.bytes)
+      if (item.canSend && !item.canSend()) continue
+      let ok = true
+      try {
+        ok = res.write(item.chunk) !== false
+      } catch {
+        reset()
+        onCleanup()
+        return
+      }
+      if (item.afterWrite) {
+        item.afterWrite()
+        if (isDead()) { reset(); return }
+      }
+      const needsDrain = !ok || (res.writableLength ?? 0) >= SSE_REPLAY_PAUSE_BYTES
+      if (needsDrain) {
+        if (typeof res.once === 'function') {
+          waitingDrain = true
+          const onDrain = () => {
+            clearDrainWait()
+            pump()
+          }
+          drainListener = onDrain
+          drainTimer = setTimeout(() => {
+            destroySlow()
+          }, SSE_REPLAY_DRAIN_TIMEOUT_MS)
+          drainTimer.unref?.()
+          res.once('drain', onDrain)
+          return
+        }
+        if ((res.writableLength ?? 0) > SSE_BACKPRESSURE_LIMIT) {
+          destroySlow()
+          return
+        }
+      }
+    }
+    replaying = false
+  }
+
+  const enqueue = (chunk, { afterWrite, canSend } = {}) => {
+    if (isDead()) { onCleanup(); return false }
+    if (isCurrent?.() === false) { onUnauthorized(); return false }
+    if (canSend && !canSend()) return false
+    if (replaying) {
+      const bytes = Buffer.byteLength(chunk)
+      const live = !collectingReplay
+      if (live) {
+        liveQueuedBytes += bytes
+        if (liveQueuedBytes > SSE_BACKPRESSURE_LIMIT) {
+          destroySlow()
+          return false
+        }
+      }
+      queue.push({ chunk, bytes, live, afterWrite, canSend })
+      if (!collectingReplay && !waitingDrain) pump()
+      return true
+    }
+    const ok = writeRaw(chunk)
+    if (ok && afterWrite) afterWrite()
+    return ok
+  }
+
+  return {
+    beginReplay: () => {
+      if (isDead()) return
+      replaying = true
+      collectingReplay = true
+    },
+    endReplay: () => {
+      collectingReplay = false
+      if (!replaying) return
+      pump()
+    },
+    enqueue,
+    writeRaw,
+    isReplaying: () => replaying,
+    reset,
+  }
+}
+
 export function sendJson(res, status, data, extraHeaders = {}) {
-  if (res.writableEnded) return
+  if (res.writableEnded || res.destroyed) return
   const payload = JSON.stringify(data)
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
@@ -89,9 +337,19 @@ export function sendError(res, error, extraHeaders = {}) {
     : error?.code === 'bot/forbidden' || error?.code === 'bot/refused' ? 403
     : error?.code === 'bot/stale' ? 409
     : 500
-  const code = typeof error?.code === 'string' ? error.code : 'api/internal-error'
-  const message = error?.message ?? 'Internal server error'
-  const details = error?.details && typeof error.details === 'object' ? error.details : {}
+  // Only intentional domain errors may name themselves on the wire. An
+  // unexpected internal failure (a Node runtime error like ERR_INVALID_CHAR,
+  // ENOENT, EACCES, ...) carries no explicit HTTP status and no 'domain/code'
+  // shape, so it must surface as a generic 'api/internal-error' rather than
+  // leaking host internals to API clients. Domain errors keep their code even
+  // when they derive or carry a non-500 status; every 500 uses the generic
+  // message because a domain-shaped code can still wrap a lower-layer OS failure.
+  const code = typeof error?.code === 'string' && (Number.isInteger(error?.status) || error.code.includes('/'))
+    ? error.code
+    : 'api/internal-error'
+  const internal = status === 500
+  const message = internal ? 'Internal server error' : sanitizeErrorMessage(code, error?.message)
+  const details = !internal && error?.details && typeof error.details === 'object' ? error.details : {}
   const headers = { ...extraHeaders }
   if (status === 429 && Number.isFinite(details.retryAfterMs)) {
     headers['retry-after'] = String(Math.max(1, Math.ceil(details.retryAfterMs / 1_000)))
@@ -151,9 +409,16 @@ function normalizeMemoryEntries(view, wantedScope) {
 }
 
 export function createApiRoutes(rt, { auth, runs, sseClients }) {
-  const { ctx, state } = rt
+  const { state } = rt
   const uploadsDir = join(rt.home, 'api-uploads')
   const uploads = new Map() // uploadId -> { id, path, name, mime, size, tokenId, createdAt }
+  const pendingUploads = new Map() // uploadId -> { tokenId, size }
+  // In-flight upload write + cleanup promises, so dispose() can wait for every
+  // staged temp file to be fully written (or fully removed on failure) before
+  // shutdown returns — never leaving orphan files mid-write on disk.
+  const activeUploadOps = new Set()
+  let uploadsDirReady = null
+  let disposed = false
   const dedupeEvents = new Map()
   const globalBuffer = [] // { id, event, data, targetKind, targetId }
   let globalSeq = 0
@@ -161,13 +426,23 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
   const writes = () => rt.readOnly?.() === undefined
 
+  const ensureUploadsDir = () => {
+    if (uploadsDirReady === null) {
+      uploadsDirReady = mkdir(uploadsDir, { recursive: true }).catch((error) => {
+        uploadsDirReady = null
+        throw error
+      })
+    }
+    return uploadsDirReady
+  }
+
   // Clean up expired temporary uploads periodically.
   const uploadCleaner = setInterval(() => {
     const cutoff = Date.now() - UPLOAD_TTL_MS
     for (const [id, entry] of uploads) {
       if (entry.createdAt < cutoff) {
         uploads.delete(id)
-        try { rmSync(entry.path, { force: true }) } catch {}
+        void rm(entry.path, { force: true }).catch(() => {})
       }
     }
   }, 5 * 60_000)
@@ -176,9 +451,12 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
   function emitGlobal(event, data) {
     globalSeq += 1
     const id = `ev_${globalSeq}`
-    const targetKind = data?.target?.kind ?? (data?.botId ? 'bot' : data?.roomId ? 'group' : null)
-    const targetId = data?.target?.id ?? data?.botId ?? data?.roomId ?? null
-    const record = { id, event, data, targetKind, targetId }
+    const safeData = data && typeof data === 'object' && data.error !== undefined && data.error !== null
+      ? { ...data, error: sanitizeRunError(data.error) }
+      : data
+    const targetKind = safeData?.target?.kind ?? (safeData?.botId ? 'bot' : safeData?.roomId ? 'group' : null)
+    const targetId = safeData?.target?.id ?? safeData?.botId ?? safeData?.roomId ?? null
+    const record = { id, event, data: safeData, targetKind, targetId }
     globalBuffer.push(record)
     if (globalBuffer.length > GLOBAL_STREAM_BUFFER) globalBuffer.shift()
     for (const sub of globalSubscribers) {
@@ -263,50 +541,53 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     }
   }
 
-  async function resolveAttachments(principal, rawAttachments) {
-    if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return []
-    const resolved = []
+  function resolveAttachments(principal, rawAttachments) {
+    if (!Array.isArray(rawAttachments)) return []
+    const resolved = new Map()
+    let total = 0
     for (const item of rawAttachments) {
       const uploadId = typeof item === 'string' ? item : String(item?.uploadId ?? '')
+      if (resolved.has(uploadId)) continue
       const staged = uploads.get(uploadId)
-      if (staged === undefined || staged.tokenId !== principal.keyId) {
-        throw httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
+      const invalid = () => httpError(400, 'api/invalid-attachment', `Unknown or expired uploadId "${uploadId}"`)
+      if (staged === undefined || staged.tokenId !== principal.keyId) throw invalid()
+      total += staged.size
+      if (total > UPLOAD_BODY_LIMIT) {
+        throw httpError(413, 'api/payload-too-large', 'Message attachments exceed the 32 MiB total limit')
       }
-      const bytes = readFileSync(staged.path)
-      if (IMAGE_MIMES.has(staged.mime)) {
-        resolved.push({
-          id: uploadId,
-          name: staged.name,
-          block: { type: 'image', mediaType: staged.mime, data: bytes.toString('base64') },
-        })
-      } else {
-        const attachmentSvc = ctx.get?.('attachments')
-        if (attachmentSvc?.saveFile) {
-          const saved = await attachmentSvc.saveFile({ data: new Uint8Array(bytes), name: staged.name })
-          resolved.push({
-            id: uploadId,
-            name: staged.name,
-            block: { type: 'file', attachment: saved },
-          })
-        } else {
-          // Fallback: inline text note for small plain-text files when host has no attachment store.
-          resolved.push({
-            id: uploadId,
-            name: staged.name,
-            block: { type: 'text', text: `[Attached file: ${staged.name} (${staged.size} bytes)]` },
-          })
+      // Save only metadata until the Run has acquired its slot and is ready to send.
+      const load = async signal => {
+        if (uploads.get(uploadId) !== staged) throw invalid()
+        try {
+          return await readFile(staged.path, { signal })
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
+          uploads.delete(uploadId)
+          throw invalid()
         }
       }
+      resolved.set(uploadId, {
+        id: uploadId, name: staged.name, mime: IMAGE_MIMES.has(staged.mime) ? staged.mime : undefined, load,
+      })
     }
-    return resolved
+    return [...resolved.values()]
+  }
+
+  function assertBotAccess(principal, id) {
+    const access = principal.assertBotAccess(id)
+    if (!access.ok) throw httpError(access.status, access.code, access.message)
+  }
+
+  function assertRoomAccess(principal, id) {
+    const access = principal.assertRoomAccess(id)
+    if (!access.ok) throw httpError(access.status, access.code, access.message)
   }
 
   // Resolve a Bot by ID or exact name (within the caller's authorized scope).
   function findAuthorizedBot(principal, ref) {
     const direct = rt.botOf(ref)
     if (direct !== undefined) {
-      const access = principal.assertBotAccess(direct.id)
-      if (!access.ok) throw httpError(access.status, access.code, access.message)
+      assertBotAccess(principal, direct.id)
       return direct
     }
     const named = Object.values(state.bots).find(bot => bot.name === ref && principal.canAccessBot(bot.id))
@@ -428,10 +709,16 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       }
     },
 
-    async sendToBot(principal, botId, body, { idempotencyKey } = {}) {
+    async sendToBot(principal, botId, body, { idempotencyKey, signal } = {}) {
       requireScope(principal, 'message')
       const bot = findAuthorizedBot(principal, botId)
-      const attachments = await resolveAttachments(principal, body.attachments)
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
+      const attachments = resolveAttachments(principal, body.attachments)
+      if (attachments.length > 0) await auth?.reloadTokensAsync?.()
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
+      assertBotAccess(principal, bot.id)
       const mode = body.mode === 'task' ? 'task' : 'chat'
       const { run, replayed } = await runs.startBotRun({
         principal,
@@ -441,16 +728,29 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         title: body.title,
         attachments,
         idempotencyKey,
+        signal,
       })
       const waitSec = Number(body.wait ?? body.waitSeconds ?? 0)
-      const finalRun = !replayed && waitSec > 0 ? await runs.waitForRun(run.runId, waitSec) : run
-      return { run: finalRun, replayed }
+      if (!replayed && waitSec > 0) {
+        const finalRun = await runs.waitForRun(run.runId, waitSec, { principal, signal })
+        return { run: finalRun, replayed }
+      }
+      await auth?.reloadTokensAsync?.()
+      assertPrincipalCurrent(principal)
+      assertBotAccess(principal, bot.id)
+      return { run, replayed }
     },
 
-    async sendToGroup(principal, groupId, body, { idempotencyKey } = {}) {
+    async sendToGroup(principal, groupId, body, { idempotencyKey, signal } = {}) {
       requireScope(principal, 'message')
       const room = findAuthorizedGroup(principal, groupId)
-      const attachments = await resolveAttachments(principal, body.attachments)
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
+      const attachments = resolveAttachments(principal, body.attachments)
+      if (attachments.length > 0) await auth?.reloadTokensAsync?.()
+      if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+      assertPrincipalCurrent(principal)
+      assertRoomAccess(principal, room.id)
       const { run, replayed } = await runs.startGroupRun({
         principal,
         room,
@@ -458,10 +758,17 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
         mentions: Array.isArray(body.mentions) ? body.mentions : [],
         attachments,
         idempotencyKey,
+        signal,
       })
       const waitSec = Number(body.wait ?? body.waitSeconds ?? 0)
-      const finalRun = !replayed && waitSec > 0 ? await runs.waitForRun(run.runId, waitSec) : run
-      return { run: finalRun, replayed }
+      if (!replayed && waitSec > 0) {
+        const finalRun = await runs.waitForRun(run.runId, waitSec, { principal, signal })
+        return { run: finalRun, replayed }
+      }
+      await auth?.reloadTokensAsync?.()
+      assertPrincipalCurrent(principal)
+      assertRoomAccess(principal, room.id)
+      return { run, replayed }
     },
 
     listRuns(principal, query = {}) {
@@ -564,7 +871,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async addMemory(principal, { kind, targetId, text, topic, scope }) {
       requireScope(principal, 'memory:write')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       let target
       let resolvedScope
       if (kind === 'bot') {
@@ -589,7 +896,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async editMemory(principal, { kind, targetId, entryId, text, scope }) {
       requireScope(principal, 'memory:write')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const { entries } = await service.readMemory(principal, { kind, targetId, scope: scope || 'all' })
       const match = entries.find(entry => entry.id === entryId)
       if (match === undefined) throw httpError(404, 'memory/not-found', 'Memory entry not found')
@@ -607,7 +914,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async deleteMemory(principal, { kind, targetId, entryId, scope }) {
       requireScope(principal, 'memory:write')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const { entries } = await service.readMemory(principal, { kind, targetId, scope: scope || 'all' })
       const match = entries.find(entry => entry.id === entryId)
       if (match === undefined) throw httpError(404, 'memory/not-found', 'Memory entry not found')
@@ -622,7 +929,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async ingestEvent(principal, body, { idempotencyKey } = {}) {
       requireScope(principal, 'event:ingest')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       if (!body || typeof body !== 'object') throw httpError(400, 'api/invalid', 'Event body must be a JSON object')
 
       const source = String(body.source ?? body.sourceId ?? `api:${principal.keyId}`).trim().slice(0, 80)
@@ -746,7 +1053,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async createBot(principal, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const patch = safeFields(body, BOT_FIELDS)
       await checkModelEngine(patch, 'model')
       await rt.bootstrap()
@@ -756,17 +1063,18 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async updateBot(principal, botId, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const bot = findAuthorizedBot(principal, botId)
       const patch = safeFields(body, BOT_FIELDS)
       await checkModelEngine(patch, rt.engineOfBot(bot) ?? 'model')
-      const updated = await avatarMutation(() => rt.updateBot(bot.id, patch, API_ACTOR))
+      const checkAccess = () => assertBotAccess(principal, bot.id)
+      const updated = await avatarMutation(() => rt.updateBot(bot.id, patch, API_ACTOR, undefined, checkAccess))
       return botSummary(updated)
     },
 
     async createGroup(principal, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const members = Array.isArray(body.members) ? body.members.map(String) : []
       for (const memberId of members) {
         const bot = findAuthorizedBot(principal, memberId)
@@ -785,7 +1093,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async updateGroup(principal, groupId, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const room = findAuthorizedGroup(principal, groupId)
       const patch = safeFields(body, GROUP_FIELDS)
       for (const field of ['members', 'add', 'remove']) {
@@ -808,7 +1116,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
 
     async controlGroupGoal(principal, groupId, body) {
       requireScope(principal, 'team:manage')
-      if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
       const room = findAuthorizedGroup(principal, groupId)
       const fields = body.action === 'draft' ? ['action', 'text'] : ['action', 'goalId', ...(body.action === 'pause' ? ['stopWork'] : [])]
       const patch = safeFields(body, new Set(fields))
@@ -834,66 +1142,157 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     },
   }
 
-  function openSse(res, req, principal) {
+  function canAccessTarget(principal, target) {
+    if (!principal || !target) return true
+    if (target.kind === 'bot') return principal.canAccessBot?.(target.id) !== false
+    if (target.kind === 'group') return principal.canAccessRoom?.(target.id) !== false
+    return true
+  }
+
+  function openSse(res, req, principal, { isAuthorized } = {}) {
     const closers = new Set()
-    let authTimer
+    let offTokenChange
+    let offSaved
+    let expiryTimer
+    let cleaned = false
     res.writeHead(200, {
       'content-type': 'text/event-stream; charset=utf-8',
       'cache-control': 'no-store',
       connection: 'keep-alive',
     })
-    const writeEvent = (event, data, id) => {
-      if (principal?.isCurrent?.() === false) { client.close(); return }
-      if (res.writableEnded) return
-      const lines = []
-      if (id !== undefined) lines.push(`id: ${id}`)
-      lines.push(`event: ${event}`)
-      lines.push(`data: ${JSON.stringify(data)}`)
-      res.write(`${lines.join('\n')}\n\n`)
-    }
+    const dead = () => cleaned || res.writableEnded || res.destroyed === true
+    const authorized = () => principal?.isCurrent?.() !== false && (isAuthorized ? isAuthorized() : true)
+    let pacer
     const keepalive = setInterval(() => {
-      if (!res.writableEnded) res.write(': keepalive\n\n')
+      if (!authorized()) { client.close(); return }
+      if (pacer.isReplaying()) return
+      pacer.writeRaw(': keepalive\n\n')
     }, SSE_KEEPALIVE_MS)
     keepalive.unref?.()
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      pacer?.reset()
+      clearInterval(keepalive)
+      if (expiryTimer !== undefined) {
+        clearTimeout(expiryTimer)
+        expiryTimer = undefined
+      }
+      offTokenChange?.()
+      offTokenChange = undefined
+      offSaved?.()
+      offSaved = undefined
+      sseClients.delete(client)
+      req.removeListener?.('close', cleanup)
+      res.removeListener?.('close', cleanup)
+      res.removeListener?.('error', cleanup)
+      // A half-closed socket can still emit 'error' (EPIPE/ECONNRESET) after the
+      // stream is torn down; without a listener that would crash the host with an
+      // unhandled 'error' event. Absorb it until the response object dies.
+      res.on?.('error', noopErrorListener)
+      for (const close of closers) {
+        try { close() } catch { /* one failing closer must not leak the rest */ }
+      }
+      closers.clear()
+    }
     const client = {
       res,
       close: () => {
-        clearInterval(keepalive)
-        sseClients.delete(client)
+        pacer.reset()
         if (!res.writableEnded) {
-          try { res.write('event: shutdown\ndata: {"reason":"server_shutdown"}\n\n') } catch {}
+          pacer.writeRaw('event: shutdown\ndata: {"reason":"server_shutdown"}\n\n')
           try { res.end() } catch {}
+          // A slow or stalled socket can swallow end() without ever flushing
+          // or closing; guarantee a revoked/expired stream actually disconnects.
+          const fallback = setTimeout(() => {
+            try { res.destroy?.() } catch { /* already gone */ }
+          }, SSE_DESTROY_GRACE_MS)
+          fallback.unref?.()
+          const cancel = () => clearTimeout(fallback)
+          res.once?.('finish', cancel)
+          res.once?.('close', cancel)
         }
         cleanup()
       },
     }
-    sseClients.add(client)
-    const cleanup = () => {
-      clearInterval(keepalive)
-      clearInterval(authTimer)
-      sseClients.delete(client)
-      for (const close of closers) close()
-      closers.clear()
+    pacer = createSsePacer(res, {
+      isDead: dead,
+      onCleanup: cleanup,
+      isCurrent: authorized,
+      onUnauthorized: () => client.close(),
+    })
+    const writeEvent = (event, data, id, opts) => {
+      if (!authorized()) { client.close(); return }
+      if (dead()) { cleanup(); return }
+      if (opts?.canSend && !opts.canSend()) return
+      const lines = []
+      if (id !== undefined) lines.push(`id: ${id}`)
+      lines.push(`event: ${event}`)
+      lines.push(`data: ${JSON.stringify(data)}`)
+      pacer.enqueue(`${lines.join('\n')}\n\n`, opts)
     }
-    authTimer = setInterval(() => {
-      if (principal?.isCurrent?.() === false) client.close()
-    }, 1_000)
-    authTimer.unref?.()
-    req.on('close', cleanup)
-    return { writeEvent, cleanup, onClose: fn => closers.add(fn) }
+    sseClients.add(client)
+    offTokenChange = auth?.onTokenChange?.(() => {
+      if (!authorized()) client.close()
+    })
+    if (isAuthorized) {
+      offSaved = rt.onSaved?.(() => {
+        if (!authorized()) client.close()
+      })
+    }
+    const scheduleExpiry = () => {
+      if (typeof principal?.expiresAt !== 'number' || !Number.isFinite(principal.expiresAt)) return
+      const remaining = principal.expiresAt - Date.now()
+      if (remaining <= 0) {
+        client.close()
+        return
+      }
+      const delayMs = Math.min(2_147_483_647, remaining)
+      expiryTimer = setTimeout(() => {
+        expiryTimer = undefined
+        if (!authorized()) client.close()
+        else scheduleExpiry()
+      }, delayMs)
+      expiryTimer.unref?.()
+    }
+    scheduleExpiry()
+    if (!cleaned && !authorized()) {
+      client.close()
+    } else if (!cleaned) {
+      req.on?.('close', cleanup)
+      res.on?.('close', cleanup)
+      res.on?.('error', cleanup)
+    }
+    return {
+      writeEvent,
+      beginReplay: pacer.beginReplay,
+      endReplay: pacer.endReplay,
+      cleanup,
+      onClose: (fn) => {
+        if (cleaned) { fn(); return }
+        closers.add(fn)
+      },
+    }
   }
 
   async function handleUpload(req, res, principal) {
     requireScope(principal, 'message')
-    if (!writes()) throw httpError(503, 'bot/read-only', rt.readOnly() ?? 'Host is read-only')
+    if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
     const checkCapacity = (size = 0) => {
       let count = 0
       let total = 0
+      const now = Date.now()
       for (const [id, entry] of uploads) {
-        if (Date.now() - entry.createdAt >= UPLOAD_TTL_MS) {
+        if (now - entry.createdAt >= UPLOAD_TTL_MS) {
           uploads.delete(id)
-          try { rmSync(entry.path, { force: true }) } catch {}
+          void rm(entry.path, { force: true }).catch(() => {})
         } else if (entry.tokenId === principal.keyId) {
+          count += 1
+          total += entry.size
+        }
+      }
+      for (const entry of pendingUploads.values()) {
+        if (entry.tokenId === principal.keyId) {
           count += 1
           total += entry.size
         }
@@ -926,13 +1325,55 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       mime = contentType.split(';')[0].trim() || 'application/octet-stream'
     }
 
+    await auth?.reloadTokensAsync?.()
+    assertPrincipalCurrent(principal)
+    if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
     checkCapacity(bytes.length)
     mime = mimeOf(bytes) ?? 'application/octet-stream'
     const uploadId = `upl_${randomBytes(8).toString('hex')}`
-    mkdirSync(uploadsDir, { recursive: true })
     const filePath = join(uploadsDir, uploadId)
-    writeFileSync(filePath, bytes, { mode: 0o600 })
-    uploads.set(uploadId, { id: uploadId, path: filePath, name, mime, size: bytes.length, tokenId: principal.keyId, createdAt: Date.now() })
+    pendingUploads.set(uploadId, { tokenId: principal.keyId, size: bytes.length })
+    // The write + any failure cleanup is one tracked op: dispose() awaits the
+    // whole set so shutdown never returns while a temp upload file is still
+    // being written or deleted.
+    const assertCanStage = () => {
+      if (disposed) throw httpError(503, 'api/shutting-down', 'API server is shutting down')
+      if (!writes()) throw httpError(503, 'bot/read-only', 'Host is read-only')
+    }
+    const op = (async () => {
+      let writeAttempted = false
+      try {
+        assertCanStage()
+        await ensureUploadsDir()
+        assertCanStage()
+        try {
+          writeAttempted = true
+          await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error
+          uploadsDirReady = null
+          assertCanStage()
+          await ensureUploadsDir()
+          assertCanStage()
+          writeAttempted = true
+          await writeFile(filePath, bytes, { mode: 0o600, flag: 'wx' })
+        }
+        assertCanStage()
+        uploads.set(uploadId, { id: uploadId, path: filePath, name, mime, size: bytes.length, tokenId: principal.keyId, createdAt: Date.now() })
+      } catch (error) {
+        // EEXIST means the file was never created by us (flag 'wx'): deleting
+        // someone else's file would be wrong, so only clean up our own writes.
+        // The removal is awaited inside the op so dispose() covers it too.
+        if (writeAttempted && error?.code !== 'EEXIST') await rm(filePath, { force: true }).catch(() => {})
+        throw error
+      } finally {
+        pendingUploads.delete(uploadId)
+      }
+    })()
+    activeUploadOps.add(op)
+    const untrack = () => { activeUploadOps.delete(op) }
+    op.then(untrack, untrack)
+    await op
     sendJson(res, 201, { uploadId, name, mime, size: bytes.length })
   }
 
@@ -972,34 +1413,47 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       throw httpError(404, 'file/not-found', 'File not found')
     }
 
-    const safeName = name.replace(/["\r\n]/g, '_')
+    await auth?.reloadTokensAsync?.()
+    assertPrincipalCurrent(principal)
+    if (desc.botId !== undefined) assertBotAccess(principal, desc.botId)
+    else if (desc.roomId !== undefined) assertRoomAccess(principal, desc.roomId)
+
     res.writeHead(200, {
-      'content-type': mime,
+      'content-type': safeMimeType(mime),
       'content-length': bytes.length,
-      'content-disposition': `attachment; filename="${safeName}"`,
+      'content-disposition': contentDispositionAttachment(name),
       'cache-control': 'no-store',
     })
     res.end(bytes)
   }
 
-  function streamRunSse(req, res, runId, principal) {
+  function streamRunSse(req, res, runId, principal, target) {
     const lastEventId = req.headers['last-event-id'] ? String(req.headers['last-event-id']) : undefined
-    const { writeEvent, cleanup, onClose } = openSse(res, req, principal)
-    const unsub = runs.subscribeRun(runId, (entry) => {
-      writeEvent(entry.event, entry.data, entry.id)
-      if (entry.event === 'run.completed' || entry.event === 'run.failed' || entry.event === 'run.stopped') {
-        cleanup()
-        if (!res.writableEnded) res.end()
+    const isAuthorized = () => canAccessTarget(principal, target)
+    const { writeEvent, beginReplay, endReplay, cleanup, onClose } = openSse(res, req, principal, { isAuthorized })
+    if (res.writableEnded) return
+    const endSafely = () => {
+      if (!res.writableEnded) {
+        try { res.end() } catch { /* half-closed socket */ }
       }
+    }
+    beginReplay()
+    const unsub = runs.subscribeRun(runId, (entry) => {
+      const terminal = entry.event === 'run.completed' || entry.event === 'run.failed' || entry.event === 'run.stopped'
+      writeEvent(entry.event, entry.data, entry.id, terminal ? {
+        afterWrite: () => {
+          endSafely()
+          cleanup()
+        },
+      } : undefined)
     }, { lastEventId })
     if (unsub === null) {
+      endSafely()
       cleanup()
-      if (!res.writableEnded) res.end()
       return
     }
     onClose(unsub)
-    if (res.writableEnded) unsub()
-    req.on('close', () => unsub())
+    endReplay()
   }
 
   function streamGlobalEvents(req, res, principal, url) {
@@ -1026,27 +1480,31 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       return true
     }
 
-    const { writeEvent, onClose } = openSse(res, req, principal)
-    writeEvent('hello', { apiVersion: 'v1', revision: state.revision })
+    const isAuthorized = (filterBot || filterGroup)
+      ? () => (!filterBot || principal.canAccessBot?.(filterBot) !== false)
+        && (!filterGroup || principal.canAccessRoom?.(filterGroup) !== false)
+      : undefined
 
+    const { writeEvent, beginReplay, endReplay, onClose } = openSse(res, req, principal, { isAuthorized })
+    if (res.writableEnded) return
+    beginReplay()
+    writeEvent('hello', { apiVersion: 'v1', revision: state.revision })
     if (lastEventId) {
       const idx = globalBuffer.findIndex(item => item.id === lastEventId)
       if (idx >= 0) {
         for (let i = idx + 1; i < globalBuffer.length; i += 1) {
-          if (visible(globalBuffer[i])) writeEvent(globalBuffer[i].event, globalBuffer[i].data, globalBuffer[i].id)
+          const record = globalBuffer[i]
+          if (visible(record)) writeEvent(record.event, record.data, record.id, { canSend: () => visible(record) })
         }
       }
     }
     const listener = (record) => {
-      if (visible(record)) writeEvent(record.event, record.data, record.id)
+      if (visible(record)) writeEvent(record.event, record.data, record.id, { canSend: () => visible(record) })
     }
     globalSubscribers.add(listener)
     onClose(() => { globalSubscribers.delete(listener); syncFeedTap() })
     syncFeedTap()
-    req.on('close', () => {
-      globalSubscribers.delete(listener)
-      syncFeedTap()
-    })
+    endReplay()
   }
 
   async function handleV1(req, res, url, principal, audit) {
@@ -1118,13 +1576,19 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
           const body = await readJsonBody(req)
           const idempotencyKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined
           const wantsStream = body.stream === true || String(req.headers.accept ?? '').includes('text/event-stream')
-          const { run } = await service.sendToBot(principal, id, wantsStream ? { ...body, wait: 0 } : body, { idempotencyKey })
+          const abort = createRequestAbortSignal(req, res)
+          let run
+          try {
+            ({ run } = await service.sendToBot(principal, id, wantsStream ? { ...body, wait: 0 } : body, { idempotencyKey, signal: abort.signal }))
+          } finally {
+            abort.cleanup()
+          }
           audit.targetKind = 'bot'
           audit.targetId = run.target.id
           audit.targetName = run.target.name
           audit.runId = run.runId
           if (wantsStream) {
-            streamRunSse(req, res, run.runId, principal)
+            streamRunSse(req, res, run.runId, principal, run.target)
             return true
           }
           const done = run.status === 'completed' || run.status === 'failed' || run.status === 'stopped'
@@ -1211,13 +1675,19 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
           const body = await readJsonBody(req)
           const idempotencyKey = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined
           const wantsStream = body.stream === true || String(req.headers.accept ?? '').includes('text/event-stream')
-          const { run } = await service.sendToGroup(principal, id, wantsStream ? { ...body, wait: 0 } : body, { idempotencyKey })
+          const abort = createRequestAbortSignal(req, res)
+          let run
+          try {
+            ({ run } = await service.sendToGroup(principal, id, wantsStream ? { ...body, wait: 0 } : body, { idempotencyKey, signal: abort.signal }))
+          } finally {
+            abort.cleanup()
+          }
           audit.targetKind = 'group'
           audit.targetId = run.target.id
           audit.targetName = run.target.name
           audit.runId = run.runId
           if (wantsStream) {
-            streamRunSse(req, res, run.runId, principal)
+            streamRunSse(req, res, run.runId, principal, run.target)
             return true
           }
           const done = run.status === 'completed' || run.status === 'failed' || run.status === 'stopped'
@@ -1308,7 +1778,7 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
       if (method === 'GET' && sub === 'events' && segments.length === 4) {
         const run = service.getRun(principal, id)
         audit.runId = run.runId
-        streamRunSse(req, res, run.runId, principal)
+        streamRunSse(req, res, run.runId, principal, run.target)
         return true
       }
       if (method === 'POST' && sub === 'cancel' && segments.length === 4) {
@@ -1354,14 +1824,20 @@ export function createApiRoutes(rt, { auth, runs, sseClients }) {
     return false
   }
 
-  function dispose() {
+  async function dispose() {
+    disposed = true
     clearInterval(uploadCleaner)
     offFeed?.()
     globalSubscribers.clear()
-    for (const entry of uploads.values()) {
-      try { rmSync(entry.path, { force: true }) } catch {}
-    }
+    // Never return while an upload write (or its failure cleanup) is still in
+    // flight: that would leave orphan temp files mid-write on disk.
+    // Snapshot the set: ops can only shrink after `disposed = true`.
+    await Promise.allSettled(activeUploadOps)
+    const paths = []
+    for (const entry of uploads.values()) paths.push(entry.path)
     uploads.clear()
+    pendingUploads.clear()
+    await Promise.all(paths.map(path => rm(path, { force: true }).catch(() => {})))
   }
 
   return { service, handleV1, dispose }

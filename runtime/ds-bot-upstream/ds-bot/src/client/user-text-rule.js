@@ -1,4 +1,4 @@
-import { mentionSpans } from '../shared/mentions.js'
+import { resolvedMentionSpans } from '../shared/mentions.js'
 
 // DSH 0.2.2-rc.1 draws a user's text by rules: each rule finds the next piece of the
 // original text it owns, and a keyed slot draws that piece. Its file rule ends an "@word"
@@ -20,9 +20,9 @@ export function botMentionRule(bots) {
     match(text, from, context) {
       if (named.length === 0) return undefined
       const references = context.read('sessionLabels') ?? []
-      const span = mentionSpans(text, named, { references }).find(item => item.bot !== undefined && item.start >= from)
+      const span = resolvedMentionSpans(text, named, context.read('botMentionTime'), { references, refs: context.read('botMentionRefs') }).find(item => item.bot !== undefined && item.start >= from)
       if (span === undefined) return undefined
-      return { id: BOT_MENTION_ID, start: span.start, end: span.end, data: { botId: span.bot.id, label: text.slice(span.start + 1, span.end) } }
+      return { id: BOT_MENTION_ID, start: span.start, end: span.end, data: { botId: span.bot.id, label: span.renamed ? span.bot.name : text.slice(span.start + 1, span.end) } }
     },
   }
 }
@@ -34,7 +34,7 @@ export function installBotMentionRule(userText, roster) {
   let off
   const sync = () => {
     const bots = roster.getSnapshot().bots ?? []
-    const next = JSON.stringify(bots.filter(bot => bot?.name).map(bot => [bot.id, bot.name]))
+    const next = JSON.stringify(bots.filter(bot => bot?.name).map(bot => [bot.id, bot.name, bot.createdAt, bot.mentionNames]))
     if (next === key) return
     key = next
     // A rule's id is unique in the registry, so the old one goes first.

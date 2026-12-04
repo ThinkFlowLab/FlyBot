@@ -286,7 +286,7 @@ test('a Bot without a model of its own still moves to a CLI only by the user, co
   assert.equal(env.state().bots.d.model, 'ds/pro')
 })
 
-test('moving to a local agent clears extra folders and excludes group grants', async (t) => {
+test('moving to a local agent preserves extra folders and group folders for the CLI prompt', async (t) => {
   const env = await start(t)
   const extra = join(env.root, 'extra')
   mkdirSync(extra)
@@ -295,14 +295,13 @@ test('moving to a local agent clears extra folders and excludes group grants', a
   assert.deepEqual(env.rt.extraDirsOfSession('b'), [extra])
   assert.deepEqual(env.rt.extraDirsOfSession('gb'), [extra])
   assert.equal((await env.call('update-bot', { id: 'b', model: CLI, changeEngine: true })).ok, true)
-  assert.equal(env.state().bots.b.extraDirs, undefined)
-  assert.deepEqual(env.rt.extraDirsOfSession('b'), [])
-  assert.deepEqual(env.rt.extraDirsOfSession('gb'), [])
-  assert.equal(env.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'gb' } }), '')
-  const refused = await env.call('update-bot', { id: 'b', extraDirs: [extra] })
-  assert.equal(refused.ok, false)
-  assert.match(refused.error.message, /runs on a local agent/)
-  assert.equal(env.state().bots.b.extraDirs, undefined)
+  assert.deepEqual(env.state().bots.b.extraDirs, [extra])
+  assert.deepEqual(env.rt.extraDirsOfSession('b'), [extra])
+  assert.deepEqual(env.rt.extraDirsOfSession('gb'), [extra])
+  assert.match(env.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'gb' } }), /## Your extra folders/)
+  const updated = await env.call('update-bot', { id: 'b', extraDirs: [extra] })
+  assert.equal(updated.ok, true)
+  assert.deepEqual(env.state().bots.b.extraDirs, [extra])
 })
 
 test('a Bot on a CLI keeps a model of it', async (t) => {

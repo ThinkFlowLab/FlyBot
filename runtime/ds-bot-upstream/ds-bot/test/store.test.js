@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { install as installEngineSettings } from '../src/host/engine-settings.js'
 import { install } from '../src/host/store.js'
 
 function patch(method, replace) {
@@ -230,6 +231,23 @@ test('model selection witnesses survive a saved store reload', async (t) => {
   assert.deepEqual(second.state.sessionModelSelections, selections)
 })
 
+test('load drops malformed Bot blocks and preserves valid ones', async (t) => {
+  const valid = { code: 'MISSING_CREDENTIAL', provider: 'deepseek', at: 123 }
+  const blocks = { nullBlock: null, primitive: 'QUOTA', array: [{ code: 'QUOTA' }], missingCode: {}, invalidCode: { code: 123 }, valid }
+  const bots = Object.fromEntries(Object.entries(blocks).map(([id, blocked]) => [id, { id, name: id, capabilities: [], packs: [], blocked }]))
+  const { rt, statePath } = runtime(t, { version: 1, bots, capabilities: { items: {} } })
+
+  await rt.load()
+
+  const saved = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+  for (const id of Object.keys(blocks).filter(id => id !== 'valid')) {
+    assert.equal(Object.hasOwn(rt.state.bots[id], 'blocked'), false, id)
+    assert.equal(Object.hasOwn(saved.bots[id], 'blocked'), false, id)
+  }
+  assert.deepEqual(rt.state.bots.valid.blocked, valid)
+  assert.deepEqual(saved.bots.valid.blocked, valid)
+})
+
 test('a failed migration write warns but load() still resolves', async (t) => {
   const { rt, statePath, warnings } = runtime(t, { version: 1, mainBotId: 'chief', bots: { chief: { id: 'chief', name: 'Chief' } } })
   // The migrated team's first write fails.
@@ -267,6 +285,37 @@ test('a failed state rename rejects and preserves the saved file', async (t) => 
   } finally {
     restore()
   }
+})
+
+test('a rejected Classic inactivity preference save does not change the preview or a later save', async (t) => {
+  const { rt, statePath } = runtime(t)
+  installEngineSettings(rt)
+  await rt.load()
+  await rt.save()
+  const restore = patch('rename', originalRename => async (from, to) => {
+    if (to === statePath) throw Object.assign(new Error('synthetic rename failure'), { code: 'ENOSPC' })
+    return originalRename(from, to)
+  })
+  try {
+    await assert.rejects(rt.engineEndpoint('inactive-sessions-set', { days: 30 }), { code: 'ENOSPC' })
+  } finally {
+    restore()
+  }
+  assert.deepEqual(await rt.engineEndpoint('inactive-sessions'), { enabled: false, days: null, sessions: [] })
+  await rt.save()
+  assert.equal(Object.hasOwn(JSON.parse(fs.readFileSync(statePath, 'utf8')).prefs, 'classicInactivityDays'), false)
+})
+
+test('a superseded Classic inactivity preference save rejects and keeps the adopted setting', async (t) => {
+  const { rt, home, statePath } = runtime(t)
+  installEngineSettings(rt)
+  await rt.engineEndpoint('inactive-sessions-set', { days: 30 })
+  fs.writeFileSync(statePath, JSON.stringify({ version: 1, revision: 900, prefs: { classicInactivityDays: 90 } }))
+  fs.rmSync(join(home, 'state.lock'))
+
+  await assert.rejects(rt.engineEndpoint('inactive-sessions-set', { days: 7 }), { code: 'ELOCKLOST' })
+  assert.deepEqual(await rt.engineEndpoint('inactive-sessions'), { enabled: true, days: 90, sessions: [] })
+  assert.equal(JSON.parse(fs.readFileSync(statePath, 'utf8')).prefs.classicInactivityDays, 90)
 })
 
 // After a crash or power loss, a renamed file whose data never reached the disk can come
@@ -922,4 +971,31 @@ test('indexSessions normalizes missing ids, empty sessionId, switched segments, 
   assert.equal(rt.selfOf(''), undefined)
   assert.equal(rt.selfOf(undefined), undefined)
   assert.equal(rt.roomOf(''), undefined)
+})
+
+test('a required save rejects with ELOCKLOST when reclaiming a lock adopts a changed file', async (t) => {
+  const { rt, home, statePath } = runtime(t, {
+    version: 1,
+    revision: 1,
+    views: { s1: { id: 'v1', kind: 'publish-issue' } },
+  })
+  await rt.load()
+  assert.equal(rt.state.views.s1?.id, 'v1')
+
+  fs.writeFileSync(statePath, JSON.stringify({
+    version: 1,
+    revision: 2,
+    views: { s1: { id: 'v1', kind: 'publish-issue' } },
+  }) + '\n  ')
+  fs.unlinkSync(join(home, 'state.lock'))
+
+  delete rt.state.views.s1
+  await assert.rejects(
+    () => rt.save({ required: true }),
+    (error) => error?.code === 'ELOCKLOST',
+  )
+  await rt.refresh()
+  const disk = JSON.parse(fs.readFileSync(statePath, 'utf8'))
+  assert.equal(disk.revision, 2)
+  assert.equal(disk.views.s1?.id, 'v1')
 })
