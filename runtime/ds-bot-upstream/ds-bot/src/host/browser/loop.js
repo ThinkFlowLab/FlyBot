@@ -76,7 +76,7 @@ export async function runToolLoop({ tools, complete, goal, system, maxSteps = 8 
         value = { text: error instanceof Error ? error.message : String(error) }
       }
       const text = asText(value).slice(0, 12_000)
-      trace.push({ name, args, text: text.slice(0, 500) })
+      trace.push({ name, args, text: text.slice(0, 500), chars: text.length })
       messages.push({ role: 'tool', tool_call_id: call.id, content: text })
       const image = imageOf(value)
       if (image) pictures.push(image)

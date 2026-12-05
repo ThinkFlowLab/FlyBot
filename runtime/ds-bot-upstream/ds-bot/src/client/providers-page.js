@@ -9,12 +9,13 @@ import { KeyIcon, MaskedInput } from './secret-card.js'
 import { SPRING_SHAPE, SPRING_TAP } from './motion.js'
 import { reducedMotion } from './effects.js'
 import { isLocalRoute } from './agent-routes.js'
-import { ProviderLogo, matchProviderId } from './provider-logos.js'
+import { PROVIDER_LOGO_CSS, ProviderLogo, matchProviderId } from './provider-logos.js'
 import { SelectMenu } from './select-menu.js'
 import { hostText, t } from './i18n.js'
 import { ChatGPTSettings } from './chatgpt-settings.js'
 import { MODEL_EDITOR_CSS, ModelsEditor, modelRows } from './model-editor.js'
 import { RETRY_EDITOR_CSS, RetryEditor } from './retry-editor.js'
+import { lruGet, lruSet } from './lru.js'
 
 const PROTOCOL_NAMES = {
   'openai-completions': 'OpenAI Chat Completions',
@@ -154,7 +155,7 @@ export function KeyEditor({ provider, apply, actions, compact = false }) {
 
 function Logo({ id, name, model, size = 32 }) {
   const logoId = matchProviderId({ provider: id, providerName: name, model: model?.ref, name: model?.name })
-  const mark = logoId ? h(ProviderLogo, { provider: id, providerName: name, model: model?.ref, name: model?.name, size: Math.round(size * 0.56) }) : null
+  const mark = logoId ? h(ProviderLogo, { provider: id, providerName: name, model: model?.ref, name: model?.name, size: Math.round(size * 0.62) }) : null
   const monogram = (String(name || id).match(/[\p{L}\p{N}]/u)?.[0] ?? '?').toUpperCase()
   return h('span', { className: 'bt-pv-logo', 'data-size': size, 'data-provider': logoId ?? undefined, 'aria-hidden': true }, mark ?? monogram)
 }
@@ -253,6 +254,7 @@ function AddChooser({ actions }) {
 // A draft holds while the provider reads as it did when the draft began: an edit to
 // another provider moves the shared revision but not this one.
 const drafts = new Map()
+const MAX_PROVIDER_DRAFTS = 64
 
 function initialDraft(detail, kind) {
   return {
@@ -326,7 +328,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
 
   const adopt = (next, keepDraft) => {
     const start = initialDraft(next, kind)
-    const remembered = drafts.get(memoryKey)
+    const remembered = lruGet(drafts, memoryKey)
     setDetail(next)
     setBase(start)
     if (keepDraft && remembered && remembered.base === JSON.stringify(start)) setDraftState({ ...remembered.draft, key: '' })
@@ -350,7 +352,7 @@ function ProviderEditor({ kind, id, actions, roster }) {
       if (patch.api === GEMINI && current.api !== GEMINI) next.models = toGemini(next.models)
       if (detail) {
         const { key: _key, ...kept } = next
-        drafts.set(memoryKey, { base: JSON.stringify(base), draft: kept })
+        lruSet(drafts, memoryKey, { base: JSON.stringify(base), draft: kept }, MAX_PROVIDER_DRAFTS)
       }
       return next
     })
@@ -622,7 +624,7 @@ function SaveBar({ shown, creating, saving, ready, notice, error, missing, impac
         saving ? t('Saving…') : creating ? t('Add provider') : warnings.length > 0 ? t('Save anyway') : t('Save'))))
 }
 
-export const PROVIDERS_CSS = `
+export const PROVIDERS_CSS = `${PROVIDER_LOGO_CSS}
 .bt-chatgpt{padding:12px;border:1px solid var(--bt-line);border-radius:12px;min-width:0}
 .bt-chatgpt-account{display:flex;flex-direction:column;gap:2px;overflow-wrap:anywhere}
 .bt-chatgpt .bt-set-hint{margin:0}

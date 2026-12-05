@@ -14,13 +14,16 @@ export function install(rt) {
   const { ctx, state } = rt
 
   const resolveAgent = async (sessionId) => {
-    if (ctx.fiber?.uid === null || ctx.sessionController === undefined) {
-      throw Object.assign(new Error('Plugin context is inactive'), { code: 'plugin/disposed' })
+    try {
+      const agent = await rt.resolveAgent(sessionId)
+      rt.clearCorruptSession?.(sessionId)
+      return agent
+    } catch (error) {
+      if (rt.isCorruptSessionError?.(error)) {
+        throw await rt.decorateCorruptSessionError(sessionId, error)
+      }
+      throw error
     }
-    const resolved = await ctx.sessionController.resolveAgent(sessionId)
-    if ('error' in resolved) throw Object.assign(new Error(resolved.error?.message ?? 'Session unavailable'), { code: resolved.error?.code })
-    rt.hideBotUnusedTools?.(resolved.agent)
-    return resolved.agent
   }
 
   const headerFor = (role, fromName, roomName, audience, note, deferred = false, { resumed = false, retried = false, resent = false, abandoned = false, abandonedReason, asker, workRef } = {}) => {
@@ -50,6 +53,7 @@ export function install(rt) {
     if (role === 'ask_back') return `[Work${tag} · ${fromName} asks before continuing${goesOn} · call answer_work to unblock or cancel_work to stop]`
     if (role === 'answer') return `[Work${tag} · ${fromName} answered your question · continue and reply when done]`
     if (role === 'room') return `[Group chat "${roomName}" · ${label}]`
+    if (role === 'group-note') return `[Group chat "${roomName}" · body @Name woke nobody · no reply needed]`
     if (role === 'report') return `[Group chat "${roomName}" · ${reportLabel}${goesOn}]`
     if (role === 'kickoff') return '[Bot team setup]'
     if (role === 'continue') return '[Retry after a failed turn]'
@@ -205,6 +209,53 @@ export function install(rt) {
 
   const wasReplyDelivered = (fromId, toId, replyTo) => deliveredReplyOf(fromId, toId, replyTo) !== undefined
 
+  // A reply that was WRITTEN but never confirmed delivered. Restart recovery must treat
+  // its delegation as real work in flight: the bytes exist in the ledger and only the
+  // delivery mark is missing, so the reply still goes out through the late-answer path.
+  // `state.exchanges` entries count as delivered the moment they migrate or land there.
+  function undeliveredReplyOf(fromId, toId, replyTo) {
+    if (typeof fromId !== 'string' || fromId === '' || typeof replyTo !== 'string' || replyTo === '') return undefined
+    const undeliveredIn = (a, b) => {
+      const { written, shown } = pairRecords(a, b)
+      for (const record of written.values()) {
+        if (record.from !== a || record.role !== 'reply' || record.replyTo !== replyTo) continue
+        if (shown.has(record.id)) continue
+        return record
+      }
+      return undefined
+    }
+    if (typeof toId === 'string' && toId !== '' && rt.botOf(fromId) !== undefined && rt.botOf(toId) !== undefined) {
+      return undeliveredIn(fromId, toId)
+    }
+    if (rt.botOf(fromId) !== undefined) {
+      for (const otherId of Object.keys(state.bots ?? {})) {
+        if (otherId === fromId) continue
+        const found = undeliveredIn(fromId, otherId)
+        if (found !== undefined) return found
+      }
+    }
+    return undefined
+  }
+
+  // Confirms an already-written ledger reply as delivered WITHOUT re-sending it: restart
+  // recovery replays an undelivered reply by settling the delegation through coordDb
+  // (atomic, wakes the caller's inbox), so the ledger only needs its `delivered` mark for
+  // bookkeeping consistency — otherwise every later boot would replay the same reply again
+  // and `deliveredReplyOf`/`undeliveredReplyOf` would disagree with reality forever.
+  async function markReplyDelivered(fromId, toId, replyTo, { sessionId } = {}) {
+    const record = undeliveredReplyOf(fromId, toId, replyTo)
+    if (record === undefined) return false
+    const book = pairBook(record.from, record.to)
+    rt.ledger.append(book, {
+      event: 'delivered',
+      id: record.id,
+      sessionId: sessionId ?? record.sessionId,
+      time: Date.now(),
+    })
+    await rt.ledger.written(book).catch(() => {})
+    return true
+  }
+
   function deliveredFailuresOf(fromId, toId, requestId, targetSessionId, parentWork) {
     if (typeof fromId !== 'string' || typeof toId !== 'string' || typeof requestId !== 'string' || requestId === '') return []
     if (rt.botOf(fromId) === undefined || rt.botOf(toId) === undefined) return []
@@ -258,6 +309,7 @@ export function install(rt) {
     follows,
     batchKey,
     resumedUpstream = false,
+    userOriginated = false,
     fromRoomId,
     fromPart,
     images = [],
@@ -272,6 +324,9 @@ export function install(rt) {
     coordWorkId,
     coordThroughSeq,
     coordExactSeq,
+    coordClaimToken,
+    coordDeliveryKey,
+    shouldEnqueue,
   }) {
     const from = rt.botOf(fromId)
     const to = rt.botOf(toId)
@@ -309,11 +364,14 @@ export function install(rt) {
       ...(follows ? { follows } : {}),
       ...(batchKey ? { batchKey } : {}),
       ...(resumedUpstream ? { resumedUpstream: true } : {}),
+      ...(userOriginated ? { userOriginated: true } : {}),
       ...(fromRoomId ? { senderRoomId: fromRoomId } : {}),
       ...(abandoned ? { abandoned: true } : {}),
       ...(coordWorkId ? { coordWorkId } : {}),
       ...(Number.isInteger(coordThroughSeq) ? { coordThroughSeq } : {}),
       ...(Number.isInteger(coordExactSeq) ? { coordExactSeq } : {}),
+      ...(typeof coordClaimToken === 'string' && coordClaimToken !== '' ? { coordClaimToken } : {}),
+      ...(typeof coordDeliveryKey === 'string' && coordDeliveryKey !== '' ? { coordDeliveryKey } : {}),
     }
     const targetSessionId = sessionId ?? (logicalAddress ? rt.resolveLogicalSession?.(logicalAddress) : undefined) ?? rt.chatOf(toId)
     const bookPeer = fromId !== undefined && from !== undefined
@@ -361,7 +419,7 @@ export function install(rt) {
 
       if (wake === false) {
         if (typeof rt.dispatchNote === 'function') {
-          await rt.dispatchNote(logicalAddress ?? targetSessionId, message, {
+          const noteRes = await rt.dispatchNote(logicalAddress ?? targetSessionId, message, {
             idempotencyKey: idemKey,
             dedupKey: idemKey,
             sessionId: targetSessionId,
@@ -369,24 +427,31 @@ export function install(rt) {
             bodyPreview: renderedText.slice(0, 400),
             payload: { renderedText, role, exchangeId },
           })
-          enqueued = true
+          enqueued = noteRes === undefined
+            ? true
+            : (noteRes === true || noteRes?.delivered === true || noteRes?.queuedInDb === true)
         } else {
-          await rt.ensureCapabilities?.(targetSessionId)
-          const agent = await resolveAgent(targetSessionId)
-          if (typeof agent.appendNote === 'function') {
-            agent.appendNote(message, { idempotencyKey: idemKey })
-            await ctx.sessions.flush(agent.session)
-            enqueued = true
-          }
+          await (rt.withSessionLease ?? ((_id, fn) => fn()))(targetSessionId, async () => {
+            await rt.ensureCapabilities?.(targetSessionId)
+            const agent = await resolveAgent(targetSessionId)
+            if (typeof agent.appendNote === 'function') {
+              agent.appendNote(message, { idempotencyKey: idemKey })
+              enqueued = true
+              await ctx.sessions.flush(agent.session)
+            }
+          })
         }
       } else {
-        await rt.ensureCapabilities?.(targetSessionId)
-        const agent = await resolveAgent(targetSessionId)
-        if (steer) agent.steer(message, { idempotencyKey: idemKey })
-        else agent.followup(message, { idempotencyKey: idemKey })
-        enqueued = true
-        rt.notePendingDelivery?.(targetSessionId, { exchangeId, transferId: resolvedTransferId, role, work, replyTo, ...(taskId ? { taskId } : {}) })
-        await ctx.sessions.flush(agent.session)
+        await (rt.withSessionLease ?? ((_id, fn) => fn()))(targetSessionId, async () => {
+          await rt.ensureCapabilities?.(targetSessionId)
+          const agent = await resolveAgent(targetSessionId)
+          if (shouldEnqueue?.() === false) return exchangeId
+          if (steer) agent.steer(message, { idempotencyKey: idemKey })
+          else agent.followup(message, { idempotencyKey: idemKey })
+          enqueued = true
+          rt.notePendingDelivery?.(targetSessionId, { exchangeId, transferId: resolvedTransferId, role, work, replyTo, ...(taskId ? { taskId } : {}) })
+          await ctx.sessions.flush(agent.session)
+        })
       }
     } catch (error) {
       if (error !== null && typeof error === 'object' && error.delivered === undefined) {
@@ -395,7 +460,7 @@ export function install(rt) {
       throw error
     }
 
-    if (ledgerMeta !== undefined) {
+    if (enqueued && ledgerMeta !== undefined) {
       await markLedgerDelivered(ledgerMeta, targetSessionId)
     }
     return exchangeId
@@ -433,7 +498,7 @@ export function install(rt) {
     }
   }
 
-  async function fileText(file, maxLength = TEXT_SHOW_MAX) {
+  async function fileText(file, maxLength = TEXT_SHOW_MAX, mask) {
     const attachments = ctx.get?.('attachments')
     if (attachments === undefined) return undefined
     const decoder = new TextDecoder()
@@ -441,14 +506,42 @@ export function install(rt) {
     try {
       for await (const chunk of attachments.readFileStream(file, AbortSignal.timeout(HISTORY_TIMEOUT_MS))) {
         text += decoder.decode(chunk, { stream: true })
-        if (text.length > maxLength) return { text: headOf(text, maxLength), whole: false }
+        if (text.length > maxLength) {
+          const prefix = headOf(text, maxLength)
+          const end = mask?.pendingAt?.(prefix) ?? prefix.length
+          return { text: mask === undefined ? prefix : mask(prefix.slice(0, end)), whole: false }
+        }
       }
     } catch (error) {
       rt.warn('ds-bot: file %s not read: %s', file?.name, error)
       return undefined
     }
     text += decoder.decode()
-    return { text, whole: true }
+    text = mask?.(text) ?? text
+    return { text: headOf(text, maxLength), whole: text.length <= maxLength }
+  }
+
+  async function projectRoomOverflow(file, maxBytes = Infinity) {
+    await rt.loadSecrets()
+    const withheld = { name: 'Post.txt', bytes: Buffer.from('[hidden until vault unlocks]'), withheld: true }
+    if (rt.groupVaultUnavailable()) return withheld
+    const attachments = ctx.get?.('attachments')
+    if (attachments === undefined) return undefined
+    const chunks = []
+    let size = 0
+    for await (const chunk of attachments.readFileStream(file, AbortSignal.timeout(HISTORY_TIMEOUT_MS))) {
+      size += chunk.length
+      if (size > maxBytes) return undefined
+      chunks.push(Buffer.from(chunk))
+    }
+    if (rt.groupVaultUnavailable()) return withheld
+    const mask = rt.roomFileTextMask()
+    const raw = Buffer.concat(chunks)
+    const original = raw.toString('utf8')
+    const text = mask(original)
+    const name = mask(file.name ?? 'Post.txt')
+    const changed = text !== original || name !== file.name
+    return { name, bytes: changed ? Buffer.from(text) : raw, changed }
   }
 
   const exchangesOf = (a, b) => pairMessages(a, b).map((record) => {
@@ -483,17 +576,19 @@ export function install(rt) {
   }
 
   Object.assign(rt, {
-    resolveAgent,
     deliver,
     dropBotLedgers,
     migrateLegacyExchanges,
     exchangeText,
     attachLong,
+    projectRoomOverflow,
     fileText,
     exchangesOf,
     exchangeOf,
     exchangeById,
     deliveredReplyOf,
+    undeliveredReplyOf,
+    markReplyDelivered,
     wasReplyDelivered,
     deliveredFailuresOf,
     wasFailureRequestDelivered,

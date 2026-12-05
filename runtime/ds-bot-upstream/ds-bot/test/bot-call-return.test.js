@@ -297,6 +297,29 @@ test('ask_back suspends work without closing, answer_work resumes it, and closed
   await assert.rejects(() => tool('answer_work', { work_id: 'W1', answer: '收到' }, 'a'), /already closed/)
 })
 
+test('a Bot that asked back shows as waiting since it asked, not since the work it waits on began', async (t) => {
+  const { rt, agents, emit, tool, stop } = await start()
+  t.after(stop)
+
+  await tool('delegate_work', { to: 'Writer', goal: 'clean old backups' }, 'a')
+  const req = agents.get('b').calls[0][1]
+  emit('b', 'turn/start', { turn: 1 })
+  emit('b', 'user/message', { content: req.content, source: req.source })
+  await delay(20)
+  const before = Date.now()
+  await tool('ask_back', { question: '删 10 月还是 11 月的备份？' }, 'b')
+  const after = Date.now()
+  emit('b', 'assistant/message', assistantText('waiting for Chief'))
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settled(() => (agents.get('a')?.calls.length ?? 0) >= 1)
+
+  const waits = rt.waitingView().b?.waits ?? []
+  assert.equal(waits.length, 1)
+  assert.equal(waits[0].to, 'a')
+  assert.ok(rt.coordDb.getWork(waits[0].id).createdAt < before, 'the asked work began before the question')
+  assert.ok(waits[0].at >= before && waits[0].at <= after, `wait time ${waits[0].at} is outside the ask window [${before}, ${after}]`)
+})
+
 test('cancel_work and stop_bot cancel silently via dispatchNote without waking the target or echoing back', async (t) => {
   const { rt, agents, emit, tool, stop } = await start()
   t.after(stop)
@@ -637,45 +660,31 @@ test('P0 #1: note_bot on a running Bot stores silently in SQLite inbox without w
   assert.equal(rt.coordDb.listInbox('fg:b', { unreadOnly: true }).filter(m => m.kind === 'note').length, 0)
 })
 
-test('P0 #2: bot-handoff background task stays waiting_work on ask_back and receives answer_work in its task session', async (t) => {
+test('P0 #2: delegated work stays need_input on ask_back and receives answer_work cleanly without spawning a background task', async (t) => {
   const { rt, agentOf, emit, tool, stop } = await start()
   t.after(stop)
 
-  // Writer's foreground chat is busy running a tool for the user, so Chief's delegation spawns a bot-handoff task ('s1').
-  emit('b', 'turn/start', { turn: 1 })
-  emit('b', 'user/message', { content: textBlock('用户正在和 Writer 聊天'), source: { kind: 'user' } })
-  emit('b', 'tool/call', { callId: 'fg-bash', name: 'bash', arguments: '{"command":"ls"}' })
-
   const delegated = await tool('delegate_work', { to: 'Writer', goal: '整理部署清单' }, 'a')
-  assert.match(delegated, /background task/)
-  const task = rt.state.bots.b.tasks.find(item => item.origin === 'bot-handoff')
-  assert.ok(task, 'bot-handoff task created')
+  assert.match(delegated, /Delegated work #W1 to Writer/)
+  assert.equal(rt.state.bots.b.tasks?.length ?? 0, 0, 'no hidden bot-handoff background task spawned')
   const work = rt.resolveWork('W1')?.work
-  assert.equal(work?.toSession, task.sessionId)
-  assert.equal(work?.apiMeta?.taskId, task.id)
+  assert.equal(work?.toSession, 'b')
 
-  // Task runs and calls ask_back, then its turn ends cleanly.
-  const req = agentOf(task.sessionId).calls[0][1]
-  emit(task.sessionId, 'turn/start', { turn: 1 })
-  emit(task.sessionId, 'user/message', { content: req.content, source: req.source })
-  await tool('ask_back', { question: '要包含灰度环境吗？' }, task.sessionId)
-  emit(task.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  // Writer runs and calls ask_back, then its turn ends cleanly.
+  const req = agentOf('b').calls[0][1]
+  emit('b', 'turn/start', { turn: 1 })
+  emit('b', 'user/message', { content: req.content, source: req.source })
+  await tool('ask_back', { question: '要包含灰度环境吗？' }, 'b')
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await delay(30)
 
-  // Task must remain waiting_work (NOT completed), and restart reconciliation must keep it waiting_work (NOT interrupted).
-  assert.equal(task.status, 'waiting_work')
-  assert.equal(rt.workStateOf(task.exchangeId), 'need_input')
-  await rt.reconcileTasksAfterRestart(new Set())
-  assert.equal(task.status, 'waiting_work')
-  assert.equal(rt.workStateOf(task.exchangeId), 'need_input')
+  assert.equal(rt.workStateOf(work.id), 'need_input')
 
-  // Chief answers via answer_work -> delivered to the background task session, NOT Writer's foreground chat!
-  const fgCallsBefore = agentOf('b').calls.length
+  // Chief answers via answer_work -> delivered cleanly to Writer.
   await tool('answer_work', { answer: '只包含生产环境。' }, 'a')
-  assert.equal(agentOf('b').calls.length, fgCallsBefore, 'foreground chat must NOT receive background task answer')
-  const taskAnswer = agentOf(task.sessionId).calls.find(([, m]) => m.source?.role === 'answer')
-  assert.ok(taskAnswer, 'background task session must receive answer_work')
-  assert.match(textOf(taskAnswer[1].content), /\[Work #W1 · Chief answered your question/)
+  const answerCall = agentOf('b').calls.find(([, m]) => m.source?.role === 'answer')
+  assert.ok(answerCall, 'Writer must receive answer_work')
+  assert.match(textOf(answerCall[1].content), /\[Work #W1 · Chief answered your question/)
 })
 
 test('P0 #4: concurrent resumePausedWork dispatches once, cancel_work/stop_bot wake waiting parent, and cancelled joined request is not re-delivered', async (t) => {

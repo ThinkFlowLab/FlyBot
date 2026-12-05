@@ -108,6 +108,26 @@ test('a Bot message hands work on with 转告 and takes its time with 慢慢做'
   assert.deepEqual([back.text, back.tools], ['Coder 交回了，我把结果交给 Chief。', []])
 })
 
+const groupNote = '[Group chat "研发群" · body @Name woke nobody · no reply needed]\nYour post in "研发群" mentioned @Writer in the body, but @ in a group reply is display-only: it woke nobody.'
+
+test('a private command after non-waking group notes delegates work', async t => {
+  const url = await startMock(t)
+  const command = '转告 Writer: route-contract: check backup'
+  for (const content of [
+    groupNote + '\n' + command,
+    [groupNote, groupNote, command].map(text => ({ type: 'text', text })),
+  ]) {
+    const out = await call(url, [{ role: 'user', content }], ['delegate_work'])
+    assert.deepEqual(out.tools.map(used => used.name), ['delegate_work'])
+  }
+})
+
+test('a non-waking group note on its own keeps the group reply', async t => {
+  const url = await startMock(t)
+  const out = await call(url, [{ role: 'user', content: groupNote }], ['delegate_work'])
+  assert.deepEqual(out, { text: 'Bot：我负责自己那一摊，有需要直接点我。', tools: [] })
+})
+
 test('mock-llm strips conversation-layer memory blocks and reads latest group Members line across turns', async (t) => {
   const url = await startMock(t)
 

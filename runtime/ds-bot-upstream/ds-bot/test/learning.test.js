@@ -523,6 +523,7 @@ test('skillProblem validates actions, learned-skill limits, and secret-looking c
   assert.equal(skillProblem({ action: 'none' }, { skills: {}, learned: [] }), undefined)
   assert.match(skillProblem({ ...proposal, name: 'Bad_Name' }, { skills: {}, learned: [] }), /capability name/)
   assert.match(skillProblem(proposal, { skills: { 'release-checks': { kind: 'skill' } }, learned: [] }), /already exists/)
+  assert.match(skillProblem({ ...proposal, name: 'test-first' }, { skills: {}, learned: [] }), /built-in/)
   assert.match(skillProblem(proposal, { skills: {}, learned: ['one', 'two'], limit: 2 }), /learned skills/)
   assert.match(skillProblem({ ...proposal, action: 'update' }, { skills: { 'release-checks': { kind: 'skill', content: 'Old', description: 'Old' } }, learned: [] }), /not a learned skill/)
   assert.match(skillProblem({ ...proposal, action: 'update' }, {

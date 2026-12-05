@@ -77,7 +77,7 @@ export function SubagentLineageBar({ stack, rootLabel, running = false, onBack, 
       current?.mode && current.mode !== 'unknown'
         ? h('span', { className: 'dsb-tool-pill' }, subagentModeLabel(current.mode))
         : null,
-      h('span', { className: 'dsb-tool-pill' }, t('Read-only'))))
+      current?.mode !== 'continuable' ? h('span', { className: 'dsb-tool-pill' }, t('Read-only')) : null))
 }
 
 /**

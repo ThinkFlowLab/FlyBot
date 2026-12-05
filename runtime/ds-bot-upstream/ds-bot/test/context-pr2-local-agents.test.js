@@ -139,7 +139,10 @@ function makePartsHarness({ local = true, context = { used: 220_000, size: 262_0
     config: {},
     state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
     warn: (...args) => warnings.push(format(...args)),
-    async save() {
+    async save({ stage, commit } = {}) {
+      const revert = stage?.()
+      revert?.()
+      commit?.()
       if (bot.sessionId) rt.chatOwners.set(bot.sessionId, bot.id)
     },
     async load() {},
@@ -572,7 +575,137 @@ test('D1: local note failure before reaching CLI (LOCAL_AGENT_BUSY) stays on par
 // L6: Local canMakeRoom ignores DSH tokenMeter & recoverOverflowPart escape hatch
 // ---------------------------------------------------------------------------
 
-test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverOverflowPart starts a clean bare part', async () => {
+test('an input-content block neither auto-recovers as overflow nor wakes queued input in the blocked part', async () => {
+  const failure = { code: 'INVALID_REQUEST', message: '400: {"code":"data_inspection_failed","message":"Prompt is too long"}' }
+  const lastEnd = { type: 'turn/end', data: { reason: { kind: 'error', error: failure } } }
+  const parts = makePartsHarness({ local: false, lastEnd })
+  for (const listener of parts.ctx.listeners.get('agent/request-error') ?? []) {
+    assert.equal(await listener({ agent: parts.agent, failure, signal: AbortSignal.timeout(5000) }, () => 'next'), 'next')
+  }
+  assert.equal(parts.rt.isSwitchingPart('s1'), false)
+  assert.equal(parts.rt.liveOf('s1').overflowFailure, undefined)
+  let wakes = 0
+  parts.agent.inbox.nextTurn.push(user('queued', 'Still waiting to be sent'))
+  parts.agent.inbox.remove = () => true
+  parts.agent.send = () => { wakes += 1 }
+  parts.ctx.emit('agent/status', { agent: parts.agent, status: 'idle' })
+  await Promise.resolve()
+  assert.equal(wakes, 0)
+})
+
+test('clean recovery can use a saved content block, but rejects unrelated failures and stale records', async () => {
+  for (const code of ['CONTENT_REFUSED', 'CONTENT_POLICY', 'INVALID_REQUEST']) {
+    const parts = makePartsHarness({ local: false })
+    parts.bot.failures = { s1: { code } }
+    await assert.rejects(parts.rt.recoverNewPart('b1', 's1'), /does not need a recovery switch/)
+  }
+
+  const stale = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+  stale.bot.failures = { s1: { code: 'INPUT_CONTENT_BLOCKED' } }
+  await assert.rejects(stale.rt.recoverNewPart('b1', 's1'), /does not need a recovery switch/)
+
+  const parts = makePartsHarness({ local: false })
+  parts.bot.failures = { s1: { code: 'INPUT_CONTENT_BLOCKED' } }
+  assert.deepEqual(await parts.rt.recoverNewPart('b1', 's1'), { sessionId: 's2' })
+  assert.deepEqual(parts.followed, [])
+})
+
+test('recoverNewPart allows manual /new-part and consecutive >= 2 recoverable failures with clean switch', async () => {
+  // 1) Manual /new-part on an idle Bot DM works even after a completed turn and creates a clean part.
+  const manual = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+  assert.deepEqual(await manual.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), { sessionId: 's2' })
+  assert.equal(manual.bot.sessionId, 's2')
+  assert.equal(manual.bot.segments.at(-1)?.cleanPart, true)
+  assert.deepEqual(manual.followed, [])
+
+  // 2) Manual /new-part still rejects while the Bot is mid-turn.
+  const busy = makePartsHarness({ local: false })
+  busy.agent.status = 'running'
+  await assert.rejects(busy.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), /Wait for the current turn to finish/)
+
+  // 3) Consecutive >= 2 recoverable failures (e.g. INVALID_REQUEST / CONTENT_POLICY / SERVER) allow clean switch without manual.
+  for (const code of ['INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'SERVER']) {
+    const repeated = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code } } } } })
+    repeated.bot.failures = { s1: { turn: 2, code, consecutive: 2 } }
+    assert.deepEqual(await repeated.rt.recoverNewPart('b1', 's1', { clean: true }), { sessionId: 's2' }, code)
+    assert.equal(repeated.bot.sessionId, 's2')
+    assert.equal(repeated.bot.failures, undefined)
+    assert.equal(repeated.bot.segments.at(-1)?.cleanPart, true)
+    assert.deepEqual(repeated.followed, [])
+  }
+
+  // 4) Consecutive >= 2 non-recoverable failures (auth/quota/model/paused/401/402/403) still reject without manual.
+  for (const entry of [
+    { code: 'AUTH' },
+    { code: 'HTTP_401', status: 401 },
+    { code: 'HTTP_403', status: 403 },
+    { code: 'INVALID_REQUEST', status: 401 },
+    { code: 'INVALID_REQUEST', status: 402 },
+    { code: 'INVALID_REQUEST', status: 403 },
+    { code: 'QUOTA' },
+    { code: 'ACCOUNT_QUOTA' },
+    { code: 'UNKNOWN_MODEL' },
+    { code: 'LOCAL_AGENT_SIGNIN' },
+    { code: 'TURN_PAUSED_LOOP' },
+  ]) {
+    const nonRec = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: entry.code } } } } })
+    nonRec.bot.failures = { s1: { turn: 2, code: entry.code, status: entry.status, consecutive: 3 } }
+    await assert.rejects(nonRec.rt.recoverNewPart('b1', 's1', { clean: true }), /does not need a recovery switch/, `${entry.code}:${entry.status ?? ''}`)
+  }
+
+  // 4b) CONTENT_POLICY with HTTP 403 is still eligible for consecutive clean recovery.
+  const policy403 = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'CONTENT_POLICY' } } } } })
+  policy403.bot.failures = { s1: { turn: 2, code: 'CONTENT_POLICY', status: 403, consecutive: 2 } }
+  assert.deepEqual(await policy403.rt.recoverNewPart('b1', 's1', { clean: true }), { sessionId: 's2' })
+
+  // 5) Single failure (consecutive: 1) without manual still rejects.
+  const single = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'SERVER' } } } } })
+  single.bot.failures = { s1: { turn: 1, code: 'SERVER', consecutive: 1 } }
+  await assert.rejects(single.rt.recoverNewPart('b1', 's1', { clean: true }), /does not need a recovery switch/)
+
+  // 6) Manual /new-part forwards race-arriving queued input and migrates pending cards without injecting a handoff package.
+  const racing = makePartsHarness({ local: false })
+  racing.rt.state.questions = { s1: { id: 'q1', callId: 'c1', botId: 'b1' } }
+  const queued = user('race-1', 'Arrived during manual switch')
+  racing.agent.inbox.nextTurn.push(queued)
+  assert.deepEqual(await racing.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), { sessionId: 's2' })
+  assert.equal(racing.bot.sessionId, 's2')
+  assert.equal(racing.rt.state.questions.s1, undefined, 'old part pending card key must be removed')
+  assert.equal(racing.rt.state.questions.s2?.callSessionId, 's1', 'pending card must move to the clean part with callSessionId')
+  assert.equal(racing.followed.some(m => m.source?.handoff === true), false, 'manual clean switch must not inject a handoff package')
+  assert.equal(racing.followed.some(m => m.content?.[0]?.text === 'Arrived during manual switch'), true, 'race-arriving user input must be forwarded')
+
+  // 7) Manual /new-part rejects active background task sessions (only Bot DM current part is allowed).
+  const bgTask = makePartsHarness({ local: false })
+  bgTask.bot.tasks = [{ id: 'task-1', sessionId: 't1', status: 'waiting_work', segments: [] }]
+  bgTask.rt.chatOwners.set('t1', 'b1')
+  await assert.rejects(bgTask.rt.recoverNewPart('b1', 't1', { manual: true, clean: true }), /does not need a recovery switch/)
+
+  // 8) Running session-owned background jobs defer both /new-part and repeated-failure clean switches
+  //    so archiveSession({ stopActivity: true }) cannot cancel live background work.
+  const bgJob = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'SERVER' } } } } })
+  bgJob.bot.failures = { s1: { turn: 2, code: 'SERVER', consecutive: 2 } }
+  bgJob.rt.runningJobs = id => (id === 's1' ? [{ id: 'job-1' }] : [])
+  await assert.rejects(bgJob.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), /Wait for the current turn to finish/)
+  await assert.rejects(bgJob.rt.recoverNewPart('b1', 's1', { clean: true }), /Wait for the current turn to finish/)
+  assert.equal(bgJob.bot.sessionId, 's1', 'background job guard must keep the current part intact')
+
+  // 9) Explicit manual /new-part after INPUT_CONTENT_BLOCKED preserves independent queued follow-ups
+  //    without replaying the rejected turn or injecting a handoff package.
+  const blockedManual = makePartsHarness({
+    local: false,
+    lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'INPUT_CONTENT_BLOCKED', message: 'data_inspection_failed' } } } },
+  })
+  blockedManual.bot.failures = { s1: { turn: 2, code: 'INPUT_CONTENT_BLOCKED' } }
+  blockedManual.agent.inbox.nextTurn.push(user('queued-after-block', 'Separate follow-up question'))
+  assert.deepEqual(await blockedManual.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), { sessionId: 's2' })
+  assert.equal(blockedManual.bot.sessionId, 's2')
+  assert.equal(blockedManual.bot.segments.at(-1)?.cleanPart, true)
+  assert.equal(blockedManual.followed.some(m => m.source?.handoff === true), false, 'manual /new-part after block must not carry rejected context')
+  assert.equal(blockedManual.followed.some(m => m.content?.[0]?.text === 'Separate follow-up question'), true, 'independent queued follow-up must reach the clean part')
+})
+
+test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverNewPart starts a clean bare part', async () => {
   // Fresh local part with a handoff and NO post-handoff messages + unreported CLI used:
   // canMakeRoom must return false (cannot shrink) instead of falling back to DSH tokenMeter.
   const handoffMsg = user('h1', '[Handoff · part 2]\n...', { kind: 'bot', role: 'handoff', handoff: true })
@@ -595,9 +728,9 @@ test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverOverfl
   assert.equal(parts.bot.sessionId, 's1')
   assert.equal(parts.rt.liveOf('s1').overflowFailure, true)
 
-  // Now invoke recoverOverflowPart (backed by `new-part` endpoint): switches cleanly to bare part s2.
+  // The new-part endpoint switches cleanly to bare part s2.
   parts.bot.failures = { s1: { turn: 1, code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Prompt is too long' } }
-  const result = await parts.rt.recoverOverflowPart('b1', 's1')
+  const result = await parts.rt.recoverNewPart('b1', 's1')
   assert.equal(result.sessionId, 's2')
   assert.equal(parts.bot.sessionId, 's2')
   assert.equal(parts.bot.failures, undefined)
@@ -605,8 +738,7 @@ test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverOverfl
   assert.match(handoffText, /starts without the latest messages from the previous part/)
   assert.equal(parts.followed.at(-1)?.source?.resume, undefined, 'bare recovery handoff must not auto-resume failing turn')
 
-  // Calling recoverOverflowPart on a healthy part without an overflow failure is rejected.
-  await assert.rejects(parts.rt.recoverOverflowPart('b1', 's2'), /does not need an overflow recovery switch/)
+  await assert.rejects(parts.rt.recoverNewPart('b1', 's2'), /does not need a recovery switch/)
 
   // Helper to run the agent/request-error middleware chain in reverse-prepend order.
   const dispatchRequestError = async (harness, failure) => {

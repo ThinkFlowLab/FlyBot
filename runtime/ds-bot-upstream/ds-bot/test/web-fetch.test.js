@@ -731,4 +731,87 @@ describe('createAutoFetchProvider Tier 1 & Tier 2 behavior', () => {
       await new Promise(resolve => server.close(resolve))
     }
   })
+
+  test('extractVisibleText, shouldFallbackToBrowser, and sniffHtmlCharset stay linear-time on pathological unclosed HTML', () => {
+    const inputs = [
+      '<!--'.repeat(25_000),
+      '<'.repeat(100_000),
+      `${'<'.repeat(50_000)}>`,
+      `${'<a '.repeat(30_000)}>`,
+      `${'<a "'.repeat(30_000)}>`,
+      '<script '.repeat(12_500),
+      '<div '.repeat(20_000),
+    ]
+    const t0 = performance.now()
+    for (const html of inputs) {
+      extractVisibleText(html)
+      shouldFallbackToBrowser({ statusCode: 200, body: { kind: 'html', content: html } })
+    }
+    sniffHtmlCharset(new TextEncoder().encode('<meta '.repeat(680)))
+    const elapsedMs = performance.now() - t0
+    assert.ok(elapsedMs < 500, `expected linear-time HTML scanning (<500ms), took ${elapsedMs.toFixed(1)}ms`)
+  })
+
+  test('extractVisibleText preserves HTML5 semantics for bare <, custom elements, non-void /> tags, and whitespace closing tags', () => {
+    // Non-void tags with trailing / must still strip their body (only <svg .../> is self-closing).
+    assert.equal(
+      extractVisibleText('<script src=https://cdn.example/a/>SECRET_SCRIPT()</script><p>Hello</p>'),
+      'Hello',
+    )
+    assert.equal(
+      extractVisibleText('<script src="a.js" />SECRET_XHTML()</script><p>World</p>'),
+      'World',
+    )
+    assert.equal(
+      extractVisibleText('<script data-x="<br/>">SECRET_ATTR()</script><p>Clean</p>'),
+      'Clean',
+    )
+    assert.equal(
+      extractVisibleText('<svg viewBox="0 0 10 10" /><p>After self-closing SVG</p>'),
+      'After self-closing SVG',
+    )
+    // Bare '<' in text must not swallow a following <script> open tag.
+    assert.equal(
+      extractVisibleText('<div>a < b<script>LEAK()</script>x</div>'),
+      'a < b x',
+    )
+    assert.equal(
+      extractVisibleText('<div>a <b<script>LEAK2()</script>x</div>'),
+      'a <b x',
+    )
+    // Hyphenated custom elements like <svg-icon> must not be truncated to <svg>.
+    assert.equal(
+      extractVisibleText('<svg-icon>icon</svg-icon><main>Important Article</main><svg>hidden</svg>'),
+      'icon Important Article',
+    )
+    // Closing tags with whitespace or attributes must match.
+    assert.equal(
+      extractVisibleText('<script>HIDDEN_1()</script ><p>Mid</p><SCRIPT>HIDDEN_2()</SCRIPT\t\n><p>End</p>'),
+      'Mid End',
+    )
+  })
+
+  test('sniffHtmlCharset handles unquoted, nested-quote, truncated http-equiv, and ignores meta name content', () => {
+    const enc = s => new TextEncoder().encode(s)
+    assert.equal(
+      sniffHtmlCharset(enc('<meta http-equiv="Content-Type" content=text/html;charset=gb2312>')),
+      'gb2312',
+    )
+    assert.equal(
+      sniffHtmlCharset(enc(`<meta http-equiv="Content-Type" content="text/html; p='a'; charset=gb18030">`)),
+      'gb18030',
+    )
+    // Truncated at the 4096-byte head boundary right before the closing quote
+    const metaTag = '<meta http-equiv="Content-Type" content="text/html; charset=shift_jis">'
+    const pad = ' '.repeat(4096 - (metaTag.length - 2))
+    assert.equal(
+      sniffHtmlCharset(enc(`${pad}${metaTag}`)),
+      'shift_jis',
+    )
+    // <meta name="description" content="charset=foo"> must not override real <meta charset="utf-8">
+    assert.equal(
+      sniffHtmlCharset(enc('<meta name="description" content="charset=latin1"><meta charset="utf-8">')),
+      'utf-8',
+    )
+  })
 })

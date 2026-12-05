@@ -5,12 +5,13 @@ import { FishLogo } from './dsh-primitives.js'
 import { inkFill } from './inks.js'
 import { isMainOf, sectionCollapsed } from './sources.js'
 import { currentPart, previewOf, relativeShort } from './text.js'
+import { activityTime } from '../shared/conversation-order.js'
+import { orderedTeamEntries } from './sidebar-order.js'
 import { PlusIcon, SearchIcon, SidebarIcon, GaugeIcon, ClockIcon, GearIcon, PinMarkIcon, ConnectorIcon, PlugIcon, SwitchIcon, CloudDownloadIcon, SignInIcon, SignOutIcon, SlidersIcon, ChevronRightIcon, DotsIcon, FolderIcon } from './icons.js'
 import { lookOf, MAIN_LOOK } from './characters.js'
 import { botState, lastTurnFailed, latestTurnOf, BotMark, BotAvatar, RoomAvatar } from './mark.js'
 export { botPendingOf } from './mark.js'
 import { AgentBadge } from './agent-badge.js'
-import { SidebarTaskPill, taskCountsOf } from './bot-tasks.js'
 import { reducedMotion } from './activity-row.js'
 import { Shimmer, workPhrase } from './cells.js'
 import { SPRING_GLIDE, SPRING_POP, SPRING_SHAPE, SPRING_SLIDE, SPRING_TAP, liveSprings, stepMenuFocus, useLinger, useViewport, viewBottom } from './motion.js'
@@ -21,7 +22,8 @@ import { quietly } from './diagnostics.js'
 import { frameLayout, dragColumn, RAIL_WIDTH, FALLBACK_SIDEBAR_WIDTH, userSidebarToggle } from './frame-layout.js'
 import { chatRoom, dshCollapsed } from './chat-room.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
-import { InboxEntry, waitLineOf, waitsOf } from './inbox.js'
+import { InboxEntry, waitLineOf, waitsOf } from './inbox-summary.js'
+import { awayText, minutesLabel, statusFacts, useMinuteNow, waitText } from './bot-status.js'
 
 // Maximum retries to collapse DSH's own sidebar before stopping, so a shell that
 // stays uncollapsed never spins data-bt-collapsing and re-renders forever (#2050).
@@ -41,10 +43,12 @@ const PinMark = () => h('span', { className: 'bt-pin', 'aria-hidden': true }, h(
 
 // The rail shows a row's name only on hover; the wide list does so when the name is
 // cut, which only the laid-out row can tell, so it is measured as the pointer enters.
+// A Bot row keeps its status lines on data-status, for the title to carry them too.
 const nameIfCut = (event) => {
   const row = event.currentTarget
   const name = row.querySelector('.bt-row-title')
-  if (name && name.scrollWidth > name.clientWidth) row.title = name.textContent
+  const status = row.getAttribute('data-status')
+  if (name && name.scrollWidth > name.clientWidth) row.title = status ? `${name.textContent}\n${status}` : name.textContent
   else row.removeAttribute('title')
 }
 
@@ -64,15 +68,13 @@ const useGroupWork = (useWork, pick) => {
   const raw = useReadWork(work => JSON.stringify(pick(work.rooms ?? {})))
   return useMemo(() => JSON.parse(raw), [raw])
 }
-const doingOf = ({ tool, said, note, target, switching }) => ({ tool, said, note, target, switching })
+const doingOf = ({ tool, said, note, target, switching, since }) => ({ tool, said, note, target, switching, since })
 const workLine = (lead, doing, more) => h(Shimmer, null, `${lead} · ${workPhrase(doing)}…${more > 0 ? ` +${more}` : ''}`)
 // The row already names the Bot; its own-chat preview is just what it is doing.
 const doingLine = doing => h(Shimmer, null, `${workPhrase(doing)}…`)
-// The Bots and groups a Bot waits for (handoffs.js), by the names they have now.
-const waitingFor = (roster, waits) => {
-  const names = [...(waits?.bots ?? []).map(id => roster.byId[id]?.name), ...(waits?.rooms ?? []).map(id => roster.roomsById[id]?.name)].filter(Boolean)
-  return names.length === 0 ? '' : t('Waiting for {names}', { names: names.join(t(' and ')) })
-}
+// The text span takes the ellipsis, so a long line never cuts the time after it.
+const previewLine = (className, content, time) => h('span', { className: `${className} bt-row-line` }, h('span', { className: 'bt-row-text' }, content), time ? h('span', { className: 'bt-row-time' }, time) : null)
+const withTime = (text, time) => (time ? `${text} · ${time}` : text)
 
 const sameBotRow = (a, b) => a.bot === b.bot
   && a.wide === b.wide
@@ -90,12 +92,15 @@ const sameBotRow = (a, b) => a.bot === b.bot
   && a.roster.byId === b.roster.byId
   && a.roster.roomsById === b.roster.roomsById
   && a.roster.exchangeTurns === b.roster.exchangeTurns
+  && a.roster.botTails?.[a.bot.id]?.preview === b.roster.botTails?.[b.bot.id]?.preview
+  && a.roster.secretRequests?.[a.bot.id] === b.roster.secretRequests?.[b.bot.id]
   && a.roster.inbox === b.roster.inbox
 
 const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotCompletions, useSessionStatus, useSessionRetainInfo, useActivity, useWork, wide, marked, onDragStart }) {
   const id = bot.id
   const part = currentPart(bot)
-  const preview = useSessions(list => previewOf(list, part, roster.exchangeTurns[part]))
+  const livePreview = useSessions(list => previewOf(list, part, roster.exchangeTurns[part]))
+  const preview = livePreview || roster.botTails?.[id]?.preview
   const completionUnread = useBotCompletions(unread => unread[part] === true)
   const running = useSessionStatus(map => map.get(part)?.running === true)
   const active = useSessionRetainInfo(part, info => (info?.retainedBy?.mainView ?? 0) > 0)
@@ -111,53 +116,65 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   const alert = asks.any
   const doing = useActivity(map => map[id])
   // Work in a group runs in a Session of its own, so the Bot's chat stays idle meanwhile.
-  const groups = useGroupWork(useWork, rooms => Object.entries(rooms).flatMap(([roomId, entries]) => entries.filter(entry => entry.botId === id).map(entry => ({ id: roomId, ...doingOf(entry) }))))
+  const groups = useGroupWork(useWork, rooms => Object.entries(rooms).flatMap(([roomId, entries]) => entries.filter(entry => entry.botId === id).map(entry => ({ roomId, ...doingOf(entry) }))))
   const away = !running && groups.length > 0
   // Group approvals live on the group's row and header island, not on the Bot's
   // own DM avatar (#1623). Blocking DM approvals/questions/handoffs override 'working' so
   // a running turn paused on a card still wears the alert mark; any remaining
   // 'alert' activity comes from a group, background-task, or unanswerable approval
   // and is stripped while the foreground turn runs.
-  const taskCounts = taskCountsOf({ bot })
   const failed = lastTurnFailed(bot, useSessions(list => latestTurnOf(list, part)))
   const dmDoing = asks.blocking ? 'alert' : doing === 'alert' ? undefined : doing
-  const markAlert = Boolean(asks.blocking) || (asks.deferred !== undefined && asks.deferred.kind !== 'blocked') || taskCounts.waitingApproval > 0
+  const markAlert = Boolean(asks.blocking) || (asks.deferred !== undefined && asks.deferred.kind !== 'blocked')
   const state = botState(running || away, dmDoing, markAlert, {
     failed,
-    background: taskCounts.active > 0,
+    background: false,
     replied: finished,
   })
   const waitLine = waitLineOf(asks.blocking)
   const deferredWaitLine = waitLineOf(asks.deferred)
   // A Bot running in its own chat previews what it is doing, like a group's row.
   const runningLine = running && !asks.blocking ? doingLine(dmDoing ?? 'working') : null
-  const awayLine = away ? workLine(roster.roomsById[groups[0].id]?.name ?? t('a group chat'), groups[0], groups.length - 1) : null
+  const awayLine = away ? awayText(roster, groups[0], groups.length - 1) : ''
   const useReadWaits = useWork ?? useNullJson
   const waitsRaw = useReadWaits(work => JSON.stringify(work.waiting?.[id] ?? null))
   const waits = useMemo(() => JSON.parse(waitsRaw), [waitsRaw])
-  const waitsFor = state === 'waiting' ? waitingFor(roster, waits) : ''
+  // The hand-off waits show whenever the Bot is idle here and in its groups, whatever
+  // its avatar says: an approval or a reply can mark it while it still waits.
+  const waitFacts = statusFacts(bot, { rooms: groups, waiting: waits }, roster, { running }).filter(fact => fact.kind === 'wait')
+  const waitsFor = waitText(waitFacts.map(fact => fact.name))
+  const waitsAt = Math.min(...waitFacts.map(fact => fact.at ?? Infinity))
+  const now = useMinuteNow()
+  const askTime = minutesLabel((asks.blocking ?? asks.deferred)?.at, now)
+  const awayTime = away ? minutesLabel(groups[0].since, now) : ''
+  const waitsTime = minutesLabel(waitsAt, now)
+  const statusLines = [
+    waitLine || deferredWaitLine ? withTime(waitLine || deferredWaitLine, askTime) : '',
+    runningLine ? `${workPhrase(dmDoing ?? 'working')}…` : '',
+    awayLine ? withTime(awayLine, awayTime) : '',
+    waitsFor ? withTime(waitsFor, waitsTime) : '',
+  ].filter(Boolean)
   if (bot.hidden && !active && !main) return null
   const onContextMenu = (event) => {
     event.preventDefault()
     actions.openMenu({ kind: 'bot', id, x: event.clientX, y: event.clientY })
   }
   const pinned = bot.pinned === true && !tile
-  const openTasks = () => { actions.openSession(id); actions.openTaskDeck?.(id) }
-  const label = [bot.name, main ? t('Main Bot') : '', pinned ? t('Pinned') : '', running || away ? t('Working') : '', taskCounts.active > 0 ? t('{count} background tasks running', { count: taskCounts.active }) : '', waitsFor, waitLine || deferredWaitLine || '', unread ? t('Unread activity') : ''].filter(Boolean).join(', ')
+  const label = [bot.name, main ? t('Main Bot') : '', pinned ? t('Pinned') : '', running || away ? t('Working') : '', waitsFor, waitLine || deferredWaitLine || '', unread ? t('Unread activity') : ''].filter(Boolean).join(', ')
   if (tile && wide) {
     return h('div', { className: 'bt-tile-wrap' }, h('button', {
       type: 'button', className: 'bt-tile', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
-      'data-bot-id': id, title: waitLine || deferredWaitLine || preview || bot.name, onClick: () => actions.openSession(id), onContextMenu,
+      'data-bot-id': id, title: [bot.name, ...(statusLines.length > 0 ? statusLines : [preview])].filter(Boolean).join('\n'), onClick: () => actions.openSession(id), onContextMenu,
     },
     h(BotAvatar, { bot, size: 60, state, main: true }),
     alert && !active && state !== 'alert' ? h('span', { className: 'bt-dot bt-dot-wait', 'aria-hidden': true }) : null,
     h('span', { className: 'bt-tile-name' }, bot.name),
-    bot.role ? h('span', { className: 'bt-chip' }, bot.role) : null,
-    h(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })))
+    bot.role ? h('span', { className: 'bt-chip' }, bot.role) : null))
   }
   return h('button', {
     type: 'button', className: 'bt-row', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
-    'data-bot-id': id, title: wide ? undefined : bot.name,
+    'data-bot-id': id, title: wide ? undefined : [bot.name, ...statusLines].join('\n'),
+    'data-status': wide && statusLines.length > 0 ? statusLines.join('\n') : undefined,
     draggable: wide && !tile && onDragStart ? true : undefined,
     onDragStart: wide && !tile && onDragStart ? event => onDragStart(event, id) : undefined,
     onMouseEnter: wide ? nameIfCut : undefined, onClick: () => actions.openSession(id), onContextMenu,
@@ -165,12 +182,12 @@ const BotRow = memo(function BotRow({ bot, roster, actions, useSessions, useBotC
   h(BotAvatar, { bot, size: wide ? 36 : 44, state, main }),
   pinned && !wide ? h(PinMark) : null,
   wide ? h('span', { className: 'bt-row-body' },
-    h('span', { className: 'bt-row-name' }, h('span', { className: 'bt-row-title' }, bot.name), bot.engine ? h(AgentBadge, { engine: bot.engine }) : null, pinned ? h(PinMark) : null, h(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })),
-    waitLine ? h('span', { className: 'bt-row-preview bt-row-preview-wait' }, waitLine)
+    h('span', { className: 'bt-row-name' }, h('span', { className: 'bt-row-title' }, bot.name), bot.engine ? h(AgentBadge, { engine: bot.engine }) : null, pinned ? h(PinMark) : null),
+    waitLine ? previewLine('bt-row-preview bt-row-preview-wait', waitLine, askTime)
       : runningLine ? h('span', { className: 'bt-row-preview' }, runningLine)
-        : awayLine ? h('span', { className: 'bt-row-preview' }, awayLine)
-          : deferredWaitLine ? h('span', { className: 'bt-row-preview bt-row-preview-wait' }, deferredWaitLine)
-            : waitsFor ? h('span', { className: 'bt-row-preview' }, waitsFor)
+        : awayLine ? previewLine('bt-row-preview', h(Shimmer, null, awayLine), awayTime)
+          : deferredWaitLine ? previewLine('bt-row-preview bt-row-preview-wait', deferredWaitLine, askTime)
+            : waitsFor ? previewLine('bt-row-preview', waitsFor, waitsTime)
               : preview ? h('span', { className: 'bt-row-preview' }, preview) : null) : null,
   wide && alert && !active ? h('span', { className: 'bt-unread bt-unread-wait', 'aria-hidden': true })
     : wide && unread && !active ? h('span', { className: 'bt-unread', 'aria-hidden': true })
@@ -207,9 +224,7 @@ const RoomRow = memo(function RoomRow({ room, roster, actions, useSessions, useS
   const workingLine = first ? workLine(first.name, members[0], members.length - 1) : null
   if (room.hidden && !active) return null
   const pinned = room.pinned === true
-  const taskCounts = taskCountsOf({ room, roster })
-  const openTasks = () => { actions.openSession(id); actions.openTaskDeck?.(id) }
-  const label = [room.name, pinned ? t('Pinned') : '', members.length > 0 ? t('Working') : '', taskCounts.active > 0 ? t('{count} background tasks running', { count: taskCounts.active }) : '', waitLine ?? ''].filter(Boolean).join(', ')
+  const label = [room.name, pinned ? t('Pinned') : '', members.length > 0 ? t('Working') : '', waitLine ?? ''].filter(Boolean).join(', ')
   return h('button', {
     type: 'button', className: 'bt-row', 'aria-label': label, 'aria-current': active ? 'page' : undefined,
     'data-room-id': id, title: wide ? undefined : room.name,
@@ -221,7 +236,7 @@ const RoomRow = memo(function RoomRow({ room, roster, actions, useSessions, useS
   h(RoomAvatar, { room, roster, size: wide ? 36 : 44 }),
   pinned && !wide ? h(PinMark) : null,
   wide ? h('span', { className: 'bt-row-body' },
-    h('span', { className: 'bt-row-name' }, h('span', { className: 'bt-row-title' }, room.name), pinned ? h(PinMark) : null, h(SidebarTaskPill, { active: taskCounts.active, waitingApproval: taskCounts.waitingApproval, onClick: openTasks })),
+    h('span', { className: 'bt-row-name' }, h('span', { className: 'bt-row-title' }, room.name), pinned ? h(PinMark) : null),
     approval ? h('span', { className: 'bt-row-preview bt-row-preview-wait' }, waitLine)
       : workingLine ? h('span', { className: 'bt-row-preview' }, workingLine)
         : preview ? h('span', { className: 'bt-row-preview' }, preview) : null) : null,
@@ -288,7 +303,7 @@ function AgentRow({ agent, actions, useSessions, useSessionStatus, useUi, wide, 
       id,
       // A blank Session's title is the workspace folder name; show the label instead.
       title: row?.blank === true ? '' : (row?.displayTitle ?? row?.title ?? ''),
-      at: row?.updatedAt ?? 0,
+      at: activityTime(row?.updatedAt),
       running: row?.running === true,
       active: (row?.retainedBy?.mainView ?? 0) > 0,
     }
@@ -352,6 +367,20 @@ const entrySessionIds = entry => (
     : entry.kind === 'room' ? [entry.item.sessionId ?? entry.item.id]
       : entry.item.sessions ?? []
 )
+
+// The folded pile shows who is stopped on the user first, then who has a deferred card, then who
+// is working; ties keep the section order.
+function pileFaces(bots, roster, parsedStatuses) {
+  const running = new Map(parsedStatuses.map(([id, run]) => [id, run === 1]))
+  const face = (bot, rank, line) => ({ bot, rank, title: [bot.name, line].filter(Boolean).join(' · ') })
+  return bots.map((bot) => {
+    const w = waitsOf(roster, { botId: bot.id })
+    if (w.blocking) return face(bot, 0, waitLineOf(w.blocking))
+    if (w.any) return face(bot, 1, waitLineOf(w.deferred))
+    if (running.get(currentPart(bot))) return face(bot, 2, t('Working'))
+    return face(bot, 3)
+  }).sort((a, b) => a.rank - b.rank).slice(0, 3)
+}
 
 function SectionBlock({ section, entries, rowProps, markedUnread, renaming, dropTarget, onDragStart, onDragOverSec, onDropSec }) {
   const { roster, actions, useSessions, useBotCompletions, useSessionStatus, useWork, wide } = rowProps
@@ -417,6 +446,7 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
   const hasUnread = hasBotUnread || parsedStatuses.some(([id, , unread]) => unread === 1 && id !== activeSession)
     || shownEntries.some(entry => markedUnread[entry.item.id] === true && entry !== activeEntry)
   const statusKind = hasAlert ? 'alert' : hasWorking ? 'working' : hasUnread ? 'unread' : null
+  const faces = section.collapsed && botsInSec.length > 0 ? pileFaces(botsInSec, roster, parsedStatuses) : []
   const toggle = () => {
     void Promise.resolve(actions.saveSection({ id: section.id, collapsed: !section.collapsed })).catch(error => actions.reportError(error, 'section'))
   }
@@ -480,7 +510,7 @@ function SectionBlock({ section, entries, rowProps, markedUnread, renaming, drop
         h('span', { className: 'bt-sec-tail' },
           section.collapsed && botsInSec.length > 0
             ? h('span', { className: 'bt-sec-pile', 'aria-hidden': true },
-                botsInSec.slice(0, 3).map(bot => h('span', { key: bot.id, className: 'bt-sec-pile-item' }, h(BotMark, { bot, size: 18 }))),
+                faces.map(({ bot, title }) => h('span', { key: bot.id, className: 'bt-sec-pile-item', title }, h(BotMark, { bot, size: 18 }))),
                 botsInSec.length > 3 ? h('span', { className: 'bt-sec-pile-more' }, `+${botsInSec.length - 3}`) : null)
             : null,
           section.collapsed && statusKind
@@ -516,21 +546,41 @@ function useListGlide(listRef, layout, key) {
   const tops = useRef({ layout, map: new Map() })
   useLayoutEffect(() => {
     const list = listRef.current
-    if (!list) return
-    const next = new Map()
-    const still = reducedMotion() || tops.current.layout !== layout
-    for (const row of list.querySelectorAll('[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]')) {
-      if (row.closest?.('[aria-hidden="true"]')) continue
-      const id = row.dataset.secId ? `sec:${row.dataset.secId}` : (row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId)
-      // offsetTop ignores transforms, so a glide in flight does not skew the next one.
-      const top = row.offsetTop
-      next.set(id, top)
-      const before = tops.current.map.get(id)
-      if (!still && before !== undefined && Math.abs(before - top) > 0.5) {
-        row.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], SPRING_GLIDE)
+    if (!list) return undefined
+    const measure = (animate) => {
+      const next = new Map()
+      for (const row of list.querySelectorAll('[data-bot-id],[data-room-id],[data-agent-id],[data-sec-id]')) {
+        if (row.closest?.('[aria-hidden="true"]')) continue
+        const id = row.dataset.secId ? `sec:${row.dataset.secId}` : (row.dataset.botId ?? row.dataset.roomId ?? row.dataset.agentId)
+        // offsetTop ignores transforms, so a glide in flight does not skew the next one.
+        const top = row.offsetTop
+        next.set(id, top)
+        if (animate) {
+          const before = tops.current.map.get(id)
+          if (before !== undefined && Math.abs(before - top) > 0.5) {
+            row.animate([{ transform: `translateY(${before - top}px)` }, { transform: 'none' }], SPRING_GLIDE)
+          }
+        }
       }
+      tops.current = { layout, map: next }
     }
-    tops.current = { layout, map: next }
+    const still = reducedMotion() || tops.current.layout !== layout || tops.current.map.size === 0
+    if (!still) {
+      measure(true)
+      return undefined
+    }
+    if (reducedMotion()) {
+      tops.current = { layout, map: new Map() }
+      return undefined
+    }
+    // Defer initial/layout-switch baseline capture past first paint so boot never
+    // triggers a forced synchronous layout for rows that have no prior position to glide from.
+    if (typeof requestAnimationFrame === 'function') {
+      const id = requestAnimationFrame(() => measure(false))
+      return () => cancelAnimationFrame(id)
+    }
+    measure(false)
+    return undefined
   }, [layout, key])
 }
 
@@ -613,21 +663,14 @@ export function TeamSidebar(props) {
   const updated = useSessions(list => {
     const stamps = {}
     for (const id of list.ids) {
-      // A row opened before its first message has no time yet; the Bot keeps its place.
-      const at = list.byId[id]?.updatedAt
-      if (Number.isFinite(at)) stamps[id] = at
+      const at = activityTime(list.byId[id]?.updatedAt)
+      if (at > 0) stamps[id] = at
     }
     return JSON.stringify(stamps)
   })
   const order = useMemo(() => {
     const stamps = JSON.parse(updated)
-    const entries = [
-      ...roster.bots.filter(bot => bot.id !== roster.mainBotId).map(bot => ({ kind: 'bot', item: bot, at: stamps[currentPart(bot)] ?? bot.createdAt })),
-      ...roster.rooms.map(room => ({ kind: 'room', item: room, at: stamps[currentPart(room)] ?? room.createdAt })),
-      // The Agent sorts by its most recent Session, falling back to when it was added.
-      ...(roster.agents ?? []).map(agent => ({ kind: 'agent', item: agent, at: Math.max(0, ...agent.sessions.map(id => stamps[id] ?? 0)) || agent.createdAt })),
-    ]
-    return entries.sort((a, b) => Number(Boolean(b.item.pinned)) - Number(Boolean(a.item.pinned)) || b.at - a.at)
+    return orderedTeamEntries(roster, id => stamps[id])
   }, [roster, updated])
   const sections = useMemo(() => {
     const sections = roster.sections ?? []
@@ -1301,12 +1344,18 @@ const NO_SNAPSHOT = () => null
 // `seat` is the shell's settings.launcher seat: at priority -10 the whale wins it
 // over a shell account plugin's own launcher (the Desktop's "··· More"), which comes
 // back in Agent mode; FooterAccount stands in while no seat exists at all.
-export function AccountLauncher({ seat = true, settingsOpen, actions }) {
+export function AccountLauncher({ seat = true, settingsOpen, openSettings: seatOpenSettings, actions: rawActions }) {
+  const actions = rawActions && typeof rawActions.openSettings === 'function'
+    ? rawActions
+    : {
+      ...rawActions,
+      ...(typeof seatOpenSettings === 'function' ? { openSettings: (page) => seatOpenSettings(page) } : {}),
+    }
   const [open, setOpen] = useState(false)
   useLayoutEffect(() => {
     if (!seat) return undefined
-    actions.seatAccount(true)
-    return () => actions.seatAccount(false)
+    actions.seatAccount?.(true)
+    return () => actions.seatAccount?.(false)
   }, [seat])
   const [box, setBox] = useState(null)
   const button = useRef(null)
@@ -1561,25 +1610,30 @@ function useLandOnMainBot(roster, useSessions, actions) {
     return row ? `${row.id}|${row.blank ? 1 : 0}` : ''
   })
   const lastChat = useRef(null)
-  const plan = landingPlan({ mainView, roster, isAgentSession: actions.isAgentSession, last: lastChat.current })
+  const actionsRef = useRef(actions)
+  actionsRef.current = actions
+  const plan = landingPlan({ mainView, roster, isAgentSession: actions?.isAgentSession, last: lastChat.current })
   const planRef = useRef(plan)
   planRef.current = plan
+  const canLand = typeof actions?.landOn === 'function'
+  const canOpenSession = typeof actions?.openSession === 'function'
   useEffect(() => {
     const current = planRef.current
     lastChat.current = current.nextLast
     if (current.kind === 'follow-bot') {
-      actions.landOn(current.id)
+      actionsRef.current?.landOn?.(current.id)
       return undefined
     }
     if (current.kind === 'follow-room') {
-      actions.openSession(current.id)
+      actionsRef.current?.openSession?.(current.id)
       return undefined
     }
     if (current.kind !== 'home') return undefined
-    const armedSeq = actions.navSeq?.()
-    const timer = setTimeout(() => actions.landOn(current.id, current.last, armedSeq), current.delay)
+    if (typeof actionsRef.current?.landOn !== 'function') return undefined
+    const armedSeq = actionsRef.current?.navSeq?.()
+    const timer = setTimeout(() => actionsRef.current?.landOn?.(current.id, current.last, armedSeq), current.delay)
     return () => clearTimeout(timer)
-  }, [plan.key])
+  }, [plan.key, canLand, canOpenSession])
 }
 
 // The Plugins icon beside the foot's account gear: it opens the shell's plugin
@@ -1685,7 +1739,8 @@ export const SIDEBAR_CSS = `
 @keyframes bt-agent-pulse{0%,100%{opacity:1}50%{opacity:.55}}
 .bt-agent-sub{display:grid;grid-template-rows:0fr;transition:grid-template-rows ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-agent-sub[data-open]{grid-template-rows:1fr}
-.bt-agent-sub-in{overflow:hidden;min-height:0;margin-left:44px}
+.bt-agent-sub-in{overflow:hidden;min-height:0;margin-left:44px;display:flex;flex-direction:column;gap:4px}
+.bt-agent-sub[data-open] .bt-agent-sub-in{padding-top:4px;padding-bottom:2px}
 .bt-agent-sub-row{display:flex;align-items:center;gap:8px;width:100%;box-sizing:border-box;padding:5px 10px 5px 8px;border:0;border-radius:8px;background:none;color:var(--bt-ink-2);font:inherit;font-size:13px;line-height:20px;text-align:left;cursor:pointer}
 .bt-agent-sub-row:hover{background:var(--bt-hover);color:var(--bt-ink)}
 .bt-agent-sub-row[aria-current=page]{background:var(--bt-hover);color:var(--bt-ink);font-weight:500}
@@ -1743,9 +1798,9 @@ export const SIDEBAR_CSS = `
 .bt-sec-edit input{width:100%;box-sizing:border-box;height:24px;padding:0 8px;border:0;border-radius:6px;background:var(--bt-card);color:var(--bt-ink);font:inherit;font-size:12px;line-height:16px;font-weight:600;outline:none;box-shadow:inset 0 0 0 1.5px var(--bt-accent)}
 .bt-sec-body{display:grid;grid-template-rows:1fr;transition:grid-template-rows ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing}}
 .bt-sec[data-collapsed=true] .bt-sec-body{grid-template-rows:0fr}
-.bt-sec-body-in{overflow:hidden;min-height:0;display:flex;flex-direction:column;gap:3px;position:relative}
+.bt-sec-body-in{overflow:hidden;min-height:0;display:flex;flex-direction:column;gap:3px;padding-left:10px;position:relative}
 .bt-sec[data-collapsed=false] .bt-sec-body-in{padding-top:2px}
-.bt-sec[data-collapsed=false]:hover .bt-sec-body-in::before{content:'';position:absolute;left:10px;top:6px;bottom:6px;width:1.5px;border-radius:999px;background:var(--bt-line-2);opacity:.55;pointer-events:none}
+.bt-sec[data-collapsed=false]:hover .bt-sec-body-in::before{content:'';position:absolute;left:3px;top:6px;bottom:6px;width:1.5px;border-radius:999px;background:var(--bt-line-2);opacity:.55;pointer-events:none}
 .bt-rail-sec{display:flex;flex-direction:column;align-items:center;gap:4px;width:100%}
 .bt-rail-sec-div{display:flex;align-items:center;justify-content:center;width:100%;padding:5px 0 2px;cursor:pointer}
 .bt-rail-sec-pill{width:22px;height:3px;border-radius:999px;background:var(--bt-line-2);transition:width .14s ease,background-color .14s ease}

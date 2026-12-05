@@ -5,12 +5,52 @@ import { canSetGoal } from '../../../ds-bot/src/client/goal.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import {
   BlocksIcon, ChatsIcon, ClockIcon, DownloadIcon, FileIcon, FolderIcon, GoalIcon,
-  InfoIcon, LayersIcon, PeopleIcon, SendIcon, ShieldIcon, SideIcon, SlidersIcon, TerminalIcon,
+  InfoIcon, LayersIcon, PaperclipIcon, PeopleIcon, SendIcon, ShieldIcon, SideIcon, SlidersIcon, TerminalIcon,
 } from '../../../ds-bot/src/client/icons.js'
 import { BotMark } from '../../../ds-bot/src/client/mark.js'
 import { relativeShort } from '../../../ds-bot/src/client/text.js'
 import { ALL_WORDS } from '../../../ds-bot/src/shared/mentions.js'
-import { PlanModeIcon } from './classic-controls.js'
+
+const PlanModeIcon = () => h('svg', { width: 14, height: 14, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+  h('rect', { x: 4, y: 3.5, width: 12, height: 13, rx: 2 }),
+  h('path', { d: 'M7 7.5h6M7 10.5h6M7 13.5h3.5' }))
+
+export const BUILTIN_COMMAND_ALIASES = Object.freeze({
+  goal: Object.freeze(['目标']),
+  plan: Object.freeze(['计划']),
+  feedback: Object.freeze(['反馈']),
+  compact: Object.freeze(['压缩']),
+  permission: Object.freeze(['权限']),
+  export: Object.freeze(['导出']),
+})
+
+export function aliasesOfCommand(cmd) {
+  if (!cmd || typeof cmd !== 'object') return []
+  const out = new Set()
+  if (Array.isArray(cmd.aliases)) {
+    for (const alias of cmd.aliases) {
+      if (typeof alias === 'string' && alias.trim() !== '') out.add(alias.trim())
+    }
+  }
+  const canonical = typeof cmd.name === 'string' ? cmd.name.toLowerCase() : ''
+  if (Object.hasOwn(BUILTIN_COMMAND_ALIASES, canonical)) {
+    for (const alias of BUILTIN_COMMAND_ALIASES[canonical]) out.add(alias)
+  }
+  return [...out]
+}
+
+/**
+ * Resolves a typed slash-command token (ASCII or localized alias like `计划`, `压缩`, `目标`)
+ * to its registered Classic host command descriptor.
+ */
+export function resolveClassicCommand(token, commands) {
+  const raw = String(token ?? '').trim()
+  if (raw === '' || !Array.isArray(commands)) return undefined
+  const lower = raw.toLowerCase()
+  const exact = commands.find(cmd => typeof cmd?.name === 'string' && cmd.name.toLowerCase() === lower)
+  if (exact) return exact
+  return commands.find(cmd => aliasesOfCommand(cmd).some(alias => alias.toLowerCase() === lower))
+}
 
 const CLASSIC_COMMAND_FACES = {
   compact: { label: 'Compact conversation', description: 'Summarize earlier messages to free context', icon: LayersIcon },
@@ -37,14 +77,14 @@ const SLASH_FILES_LIMIT_QUERY = 24
  * Formats a workspace file or directory candidate as DSH `@file` / `@"path with spaces"` prompt text.
  * Directories keep a trailing `/` (and open quote when quoted) so completion can keep descending.
  */
-export function formatClassicFileMention(candidate, preserveQuote = false) {
+export function formatClassicFileMention(candidate, preserveQuote = false, { closeDirectory = false } = {}) {
   if (!candidate || typeof candidate.path !== 'string' || candidate.path === '') return ''
   const path = candidate.kind === 'directory' ? `${candidate.path.replace(/\/+$/, '')}/` : candidate.path
   // eslint-disable-next-line no-control-regex
   if (/[\x00-\x1f\x7f-\x9f"]/.test(path)) return ''
   const quoted = preserveQuote || /\s/.test(path)
-  if (!quoted) return `@${path}`
-  if (candidate.kind === 'directory') return `@"${path}`
+  if (!quoted) return closeDirectory && candidate.kind === 'directory' ? `@${path} ` : `@${path}`
+  if (candidate.kind === 'directory') return closeDirectory ? `@"${path}" ` : `@"${path}`
   return `@"${path}"`
 }
 
@@ -69,7 +109,7 @@ export function activeComposerTrigger(text, caret, { fileMentions = false } = {}
     const body = before.slice(1)
     if (!/\s/.test(body)) {
       let end = pos
-      const tokenChar = fileMentions ? /[^\s]/ : /[A-Za-z0-9_-]/
+      const tokenChar = fileMentions ? /[^\s]/ : /[\p{L}\p{N}_-]/u
       while (end < text.length && tokenChar.test(text[end])) end += 1
       return { kind: 'command', start: 0, end, query: body }
     }
@@ -149,7 +189,18 @@ function matchesQuery(needle, ...fields) {
  * For Classic Agent chats, merges DSH host commands, user-invocable skills, and workspace files
  * when `classicCatalog` is provided alongside the built-in `/files`, `/terminal`, and `/shortcuts`.
  */
-export function buildSlashCommands({ roster, sessionId, actions, query = '', classicCatalog = null, onRunCommand = null }) {
+export function buildSlashCommands({
+  roster,
+  sessionId,
+  actions,
+  query = '',
+  classicCatalog = null,
+  onRunCommand = null,
+  onOpenModel = null,
+  onAttachFile = null,
+  onOpenPermission = null,
+  onOpenFeedback = null,
+}) {
   if (!roster?.ready || !sessionId) return []
   const room = roster.roomsById?.[sessionId]
   const bot = roster.byId?.[sessionId]
@@ -170,6 +221,8 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
     for (const cmd of hostCommands) {
       if (!cmd?.name || seenCmds.has(cmd.name)) continue
       seenCmds.add(cmd.name)
+      const aliases = aliasesOfCommand(cmd)
+      const aliasTokens = aliases.flatMap(alias => [alias, `/${alias}`])
       if (cmd.name === 'plan') {
         const code = planActive ? '/plan off' : '/plan'
         const label = planActive ? t('Exit plan mode') : t('Enter plan mode')
@@ -178,11 +231,12 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
           label,
           code,
         )
-        if (!matchesQuery(needle, '/plan', code, 'plan', label, description)) continue
+        if (!matchesQuery(needle, '/plan', code, 'plan', ...aliasTokens, label, description)) continue
         items.push({
           key: 'host-cmd:plan',
           kind: 'command',
           name: code,
+          aliases,
           label,
           description,
           icon: PlanModeIcon,
@@ -197,13 +251,42 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
       const rawDescription = face ? (face.description ? t(face.description) : '') : (cmd.description || '')
       const description = cleanSubtitle(rawDescription, label, code)
       const icon = face?.icon ?? TerminalIcon
+      if (!matchesQuery(needle, code, cmd.name, ...aliasTokens, label, description)) continue
+      if (cmd.name === 'permission' && typeof onOpenPermission === 'function') {
+        items.push({
+          key: 'host-cmd:permission',
+          kind: 'command',
+          name: code,
+          aliases,
+          label,
+          description,
+          icon,
+          ...(hasRichCatalog ? { section: t('Commands') } : {}),
+          run: () => onOpenPermission(),
+        })
+        continue
+      }
+      if (cmd.name === 'feedback' && typeof onOpenFeedback === 'function') {
+        items.push({
+          key: 'host-cmd:feedback',
+          kind: 'command',
+          name: code,
+          aliases,
+          label,
+          description,
+          icon,
+          ...(hasRichCatalog ? { section: t('Commands') } : {}),
+          run: () => onOpenFeedback(),
+        })
+        continue
+      }
       // Commands with an input hint insert `/<name> ` so the user can supply arguments.
       const insertOnly = cmd.input !== undefined
-      if (!matchesQuery(needle, code, cmd.name, label, description)) continue
       items.push({
         key: `host-cmd:${cmd.name}`,
         kind: insertOnly ? 'insert' : 'command',
         name: code,
+        aliases,
         label,
         description,
         icon,
@@ -214,6 +297,40 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
       })
     }
 
+    if (typeof onOpenModel === 'function' && !seenCmds.has('model')) {
+      const label = t('Switch model')
+      const description = t('Choose model and thinking level')
+      if (matchesQuery(needle, '/model', 'model', '/模型', '模型', label, description)) {
+        items.push({
+          key: 'cmd:model',
+          kind: 'command',
+          name: '/model',
+          aliases: ['模型'],
+          label,
+          description,
+          icon: SlidersIcon,
+          ...(hasRichCatalog ? { section: t('Commands') } : {}),
+          run: () => onOpenModel(),
+        })
+      }
+    }
+    if (typeof onAttachFile === 'function' && !seenCmds.has('file')) {
+      const label = t('Add files')
+      const description = t('Attach files to this message')
+      if (matchesQuery(needle, '/file', 'file', '/文件', '文件', label, description)) {
+        items.push({
+          key: 'cmd:file',
+          kind: 'command',
+          name: '/file',
+          aliases: ['文件'],
+          label,
+          description,
+          icon: PaperclipIcon,
+          ...(hasRichCatalog ? { section: t('Commands') } : {}),
+          run: () => onAttachFile(),
+        })
+      }
+    }
     if (typeof actions?.openFiles === 'function' && !seenCmds.has('files')) {
       const label = t('Files')
       const description = t('Browse workspace files')
@@ -318,6 +435,7 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
     items.push({
       key: `cmd:${contrib.name}`,
       name: `/${contrib.name}`,
+      ...(Array.isArray(contrib.aliases) && contrib.aliases.length > 0 ? { aliases: contrib.aliases } : {}),
       label: typeof contrib.label === 'function' ? contrib.label() : contrib.name,
       description: typeof contrib.description === 'function' ? contrib.description() : '',
       icon: contrib.icon ?? ClockIcon,
@@ -326,15 +444,16 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
     })
   }
 
-  if (bot && !room && typeof actions?.newSideChat === 'function') {
+  if (bot && !room && (typeof actions?.newSideChat === 'function' || typeof actions?.openSideChat === 'function')) {
     items.push({
       key: 'cmd:side',
+      kind: 'insert',
       name: '/side',
       label: t('Side chat'),
-      description: t('Open a side chat'),
+      description: t('Ask without interrupting'),
       icon: SideIcon,
       ...(hasRichCatalog ? { section: t('Commands') } : {}),
-      run: () => actions.newSideChat(sessionId),
+      insertText: '/side ',
     })
   }
 
@@ -394,13 +513,28 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
   if (needle === '') return items
   return items.filter(item => item.name.toLowerCase().includes(needle)
     || item.label.toLowerCase().includes(needle)
-    || item.description.toLowerCase().includes(needle))
+    || item.description.toLowerCase().includes(needle)
+    || (Array.isArray(item.aliases) && item.aliases.some(alias => alias.toLowerCase().includes(needle))))
 }
 
 /**
  * Computes the list of selectable items for a composer trigger menu (`mention`, `reference`, or `command`).
  */
-export function buildComposerMenuItems({ mode, query = '', quoted = false, roster, sessions, sessionId, actions, classicCatalog = null, onRunCommand = null }) {
+export function buildComposerMenuItems({
+  mode,
+  query = '',
+  quoted = false,
+  roster,
+  sessions,
+  sessionId,
+  actions,
+  classicCatalog = null,
+  onRunCommand = null,
+  onOpenModel = null,
+  onAttachFile = null,
+  onOpenPermission = null,
+  onOpenFeedback = null,
+}) {
   if (!roster?.ready || !sessionId) return []
   const isAgent = !roster.byId?.[sessionId] && !roster.roomsById?.[sessionId] && roster.agentOf?.[sessionId] !== undefined
 
@@ -411,16 +545,22 @@ export function buildComposerMenuItems({ mode, query = '', quoted = false, roste
       if (!entry?.path) continue
       const formatted = formatClassicFileMention(entry, quoted)
       if (!formatted) continue
+      const isDir = entry.kind === 'directory'
       const { title, dir } = fileTitleAndDir(entry.path)
-      const label = entry.kind === 'directory' ? `${title}/` : title
+      const label = isDir ? `${title}/` : title
       fileItems.push({
         key: `atfile:${entry.kind}:${entry.path}`,
         kind: 'insert',
-        icon: entry.kind === 'directory' ? FolderIcon : FileIcon,
+        isDirectory: isDir,
+        icon: isDir ? FolderIcon : FileIcon,
         title: label,
         subtitle: cleanSubtitle(dir, label, title),
         section: t('Workspace files'),
-        insertText: entry.kind === 'directory' ? formatted : `${formatted} `,
+        insertText: isDir ? formatted : `${formatted} `,
+        ...(isDir ? {
+          drillText: formatted,
+          enterInsertText: formatClassicFileMention(entry, quoted, { closeDirectory: true }),
+        } : {}),
       })
     }
     if (isAgent) return fileItems
@@ -460,7 +600,18 @@ export function buildComposerMenuItems({ mode, query = '', quoted = false, roste
     }))
   }
   if (mode === 'command') {
-    return buildSlashCommands({ roster, sessionId, actions, query, classicCatalog, onRunCommand }).map(cmd => ({
+    return buildSlashCommands({
+      roster,
+      sessionId,
+      actions,
+      query,
+      classicCatalog,
+      onRunCommand,
+      onOpenModel,
+      onAttachFile,
+      onOpenPermission,
+      onOpenFeedback,
+    }).map(cmd => ({
       key: cmd.key,
       kind: cmd.kind === 'insert' ? 'insert' : 'command',
       icon: cmd.icon,
@@ -480,7 +631,7 @@ const keepFocus = event => event.preventDefault()
 /**
  * Floating listbox above the composer for `@` mentions/files, `+ → Reference a chat`, and `/` commands/skills/files.
  */
-export function ComposerMenu({ items, activeIndex, label, onHover, onSelect }) {
+export function ComposerMenu({ items, activeIndex, label, breadcrumb = '', onHover, onSelect }) {
   const listRef = useRef(null)
   useEffect(() => {
     listRef.current?.querySelector?.('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
@@ -494,7 +645,11 @@ export function ComposerMenu({ items, activeIndex, label, onHover, onSelect }) {
     role: 'listbox',
     'aria-label': label,
     onMouseDown: keepFocus,
-  }, items.map((item, index) => {
+  },
+  breadcrumb ? h('div', { className: 'dsb-cmenu-crumb', role: 'presentation' },
+    h(FolderIcon),
+    h('span', { className: 'dsb-cmenu-crumb-path' }, breadcrumb)) : null,
+  items.map((item, index) => {
     const selected = index === clamped
     const showHeading = item.section && item.section !== lastSection
     if (item.section) lastSection = item.section

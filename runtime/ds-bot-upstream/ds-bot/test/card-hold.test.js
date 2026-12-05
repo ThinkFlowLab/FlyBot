@@ -76,6 +76,16 @@ runInNewContext(outputFiles[0].text, {
   URL,
 })
 const { useDockHold, PendingQuestion, SettledQuestion, SecretCard, PendingView, AnsweredReply, SettledView, AnsweredCell, HandoffCall, HandoffDock, PendingHandoff, SettledHandoff, CellEmpty } = module.exports
+const UI_CARRIERS = new Set(['ActionCard', 'SettledCard'])
+const expand = (node) => {
+  if (Array.isArray(node)) return node.map(expand)
+  if (!node || typeof node !== 'object') return node
+  if (typeof node.type === 'function' && UI_CARRIERS.has(node.type.name)) {
+    return expand(node.type(node.props))
+  }
+  if (!node.props || !('children' in node.props)) return node
+  return { ...node, props: { ...node.props, children: expand(node.props.children) } }
+}
 const mount = (Component, props) => {
   const instance = {
     slots: [], effects: [], props,
@@ -83,7 +93,7 @@ const mount = (Component, props) => {
       instance.props = next
       instance.index = 0
       current = instance
-      const out = Component(next)
+      const out = expand(Component(next))
       current = undefined
       for (const run of instance.effects.splice(0)) run()
       return out
@@ -115,9 +125,10 @@ const deferred = () => {
 }
 const lease = () => {
   const source = createSource({})
-  const actions = teamActions({ heldCards: source })
+  const ui = createSource({})
+  const actions = teamActions({ heldCards: source, ui })
   const count = (sessionId, kind, id) => source.getSnapshot()[sessionId]?.[heldCardKey(kind, id)] ?? 0
-  return { source, actions, count }
+  return { source, ui, actions, count }
 }
 const Hold = props => useDockHold(props.sessionId, props.kind, props.id, props.actions, props.inline)
 const question = { id: 'question', question: 'Which draft?', options: ['Short', 'Detailed'], allowCustom: true, multiSelect: true }
@@ -371,6 +382,27 @@ test('a pending view stays visible and busy while its request is in flight', asy
   assert.equal(count('chief', 'view', 'view-1'), 0)
 })
 
+// A card the host already closed (the user wrote in the chat, a newer card replaced it)
+// refuses its answer with `bot/stale`. The user must see why, not a card that snaps
+// back as if the click never happened (#2357).
+test('a refused answer tells the user why instead of snapping back silently', async (t) => {
+  const { actions, ui } = lease()
+  const refuse = message => () => Promise.reject(Object.assign(new Error(message), { code: 'bot/stale' }))
+  actions.answerQuestion = refuse('This question is no longer open')
+  actions.answerView = refuse('This view is no longer open')
+  const asked = mount(PendingQuestion, { actions, sessionId: 'chief', question: { ...question, multiSelect: false }, inline: false })
+  const initial = childOf(asked.render())
+  const card = mount(initial.type, initial.props)
+  const shown = mount(PendingView, { actions, sessionId: 'chief', view: pendingView(), inline: false })
+  t.after(() => { for (const instance of [card, asked, shown]) instance.unmount() })
+  options(card.render())[0].props.onClick()
+  await tick()
+  assert.equal(ui.getSnapshot().toast?.text, 'This question is no longer open')
+  childOf(shown.render()).props.onSubmit('pick', { selected: ['A'] })
+  await tick()
+  assert.equal(ui.getSnapshot().toast?.text, 'This view is no longer open')
+})
+
 test('letter keys answer a card only while it is the sole open card with keys', async () => {
   const { actions } = lease()
   const answers = []
@@ -550,17 +582,17 @@ test('the dock draws a handoff the transcript does not, and keeps one the user s
 })
 
 test('an answered handoff keeps its title and how it ended, and nothing to press', () => {
-  const done = SettledHandoff({ handoff: { reason: 'payment', note: 'Pay the invoice.', outcome: 'done' } })
+  const done = mount(SettledHandoff, { handoff: { reason: 'payment', note: 'Pay the invoice.', outcome: 'done' } }).render()
   assert.equal(byClass(done, 'bt-q-title').props.children[0], 'Payment needed')
   assert.ok(byClass(done, 'bt-q-check'))
   assert.equal(byClass(done, 'bt-q-badge'), undefined)
   assert.equal(buttons(done).length, 0)
-  const skipped = SettledHandoff({ handoff: { reason: 'login', note: '', outcome: 'skipped' } })
+  const skipped = mount(SettledHandoff, { handoff: { reason: 'login', note: '', outcome: 'skipped' } }).render()
   assert.equal(byClass(skipped, 'bt-q-badge').props.children[0], 'Skipped')
   assert.equal(byClass(skipped, 'bt-q-check'), undefined)
   assert.match(skipped.props.children[0].props.className, /bt-q-dismissed/)
   assert.doesNotMatch(done.props.children[0].props.className, /bt-q-dismissed/)
-  const returned = SettledHandoff({ handoff: { reason: 'login', note: '', outcome: 'returned' } })
+  const returned = mount(SettledHandoff, { handoff: { reason: 'login', note: '', outcome: 'returned' } }).render()
   assert.equal(byClass(returned, 'bt-q-badge').props.children[0], 'Returned')
   assert.equal(byClass(returned, 'bt-q-check'), undefined)
   assert.doesNotMatch(returned.props.children[0].props.className, /bt-q-dismissed/)

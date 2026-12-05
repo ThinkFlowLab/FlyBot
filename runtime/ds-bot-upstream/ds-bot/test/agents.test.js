@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { hostname, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
-import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TEAM_TOOLS } from '../src/host/constants.js'
+import { CATALOG_PACK_TOOLS, GROUP_ONLY_TOOLS, TEAM_TOOLS, VAULT_SHELL_TOOL } from '../src/host/constants.js'
 import { fakeContext } from './fake-ctx.js'
 import { installAgentForks } from '../src/client/agent-fork.js'
 
@@ -448,7 +448,7 @@ test('a Bot Session gets the team tools in its own scope; a DSH Agent Session ge
   await flush()
   // Main Bot m1 in a team with no groups and no catalog packs omits group-only tools
   // (keeping create_group), delete_group, group_relay, and catalog pack tools.
-  const prunedForGrouplessMain = new Set(['read_browser', 'read_document', 'group_relay', 'delete_group', ...GROUP_ONLY_TOOLS, ...CATALOG_PACK_TOOLS])
+  const prunedForGrouplessMain = new Set(['read_browser', 'read_document', 'group_relay', 'delete_group', VAULT_SHELL_TOOL, ...GROUP_ONLY_TOOLS, ...CATALOG_PACK_TOOLS])
   assert.deepEqual(scoped.filter(entry => entry.sessionId === 'm1').map(entry => entry.name).sort(),
     [...TEAM_TOOLS].filter(name => !prunedForGrouplessMain.has(name)).sort())
   assert.equal(restricted.length, 0)
@@ -470,4 +470,38 @@ test('a Bot Session gets the team tools in its own scope; a DSH Agent Session ge
   await flush()
   assert.equal(restricted.length, 0)
   assert.equal(scoped.some(entry => entry.sessionId === agent.sessions[0]), false)
+})
+
+test('session-fork forks a Classic agent session, adopts it into the agent, and agent-session honors explicit workDir', async (t) => {
+  const { call, stop, ctx, created } = start(TEAM)
+  t.after(stop)
+  await call('state', {})
+  const agent = (await call('add-agent')).value
+  const sourceId = agent.sessions[0]
+
+  const forkCalls = []
+  ctx.sessionController.fork = async (opts) => {
+    forkCalls.push(opts)
+    return { sessionId: `forked-${forkCalls.length}` }
+  }
+
+  const forked = await call('session-fork', { sessionId: sourceId, atSeq: 5 })
+  assert.equal(forked.ok, true)
+  assert.equal(forked.value.sessionId, 'forked-1')
+  assert.equal(forked.value.agentId, agent.id)
+  assert.deepEqual(forkCalls[0], { sessionId: sourceId, atSeq: 5 })
+  assert.ok((await call('state', {})).value.agents[0].sessions.includes('forked-1'))
+
+  // Refuses forking a Bot session or unknown session.
+  assert.equal((await call('session-fork', { sessionId: 'm1' })).ok, false)
+  assert.equal((await call('session-fork', { sessionId: 'missing' })).ok, false)
+
+  // Explicit workDir on agent-session registers or reuses a workspace at that folder.
+  const customDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'dsb-classic-custom-dir-')))
+  t.after(() => rmSync(customDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
+  const withDir = await call('agent-session', { agentId: agent.id, workDir: customDir })
+  assert.equal(withDir.ok, true)
+  const lastCreated = created.at(-1)
+  const resolvedPath = lastCreated.cwd ?? ctx.workspaceRegistry.get(lastCreated.workspaceId)?.path
+  assert.equal(resolvedPath, customDir)
 })

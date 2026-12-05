@@ -194,12 +194,21 @@ async function start(t, { saved = team(), presets } = {}) {
   const preStep = (sessionId, messages = [], step = 1, modelSelection) => ctx.listeners.get('agent/pre-step').at(-1)(
     { agent: agentOf(sessionId), messages, step, signal: AbortSignal.timeout(60_000), ...(modelSelection === undefined ? {} : { modelSelection }) }, async () => 'next')
   const state = () => JSON.parse(readFileSync(join(home, 'state.json'), 'utf8'))
+  // store.js writes state.json, then commits and indexes it, so a wait on the file can win
+  // that race. The part switch reads `rt.chatOwners`, not the file.
+  const untilChatMoved = (botId, fromSessionId) => until(
+    () => {
+      const sid = state().bots[botId].sessionId
+      return sid !== fromSessionId && rt.chatOwners.get(sid) === botId
+    },
+    `bot ${botId} to move off session ${fromSessionId}`,
+  )
   const handoffOf = sessionId => agentOf(sessionId).calls.filter(([kind, message]) => kind === 'followup' && message.source?.role === 'handoff').map(([, message]) => textOf(message)).at(-1)
   const startCount = () => (existsSync(starts) ? readFileSync(starts, 'utf8').trim().split('\n').length : 0)
   await tool('list_bots', {}, 'a')
   // Everything a route could not register for until the state load has finished.
   await until(() => llm.routes.has('local-acp-fake'), 'the custom routes')
-  return { rt, ctx, llm, call, tool, preStep, state, agentOf, handoffOf, created, archived, selected, lastRoute, starts, startCount, root, headers }
+  return { rt, ctx, llm, call, tool, preStep, state, untilChatMoved, agentOf, handoffOf, created, archived, selected, lastRoute, starts, startCount, root, headers }
 }
 
 for (const pick of ['ptc', 'removed']) {
@@ -286,7 +295,7 @@ test('a Bot without a model of its own still moves to a CLI only by the user, co
   assert.equal(env.state().bots.d.model, 'ds/pro')
 })
 
-test('moving to a local agent clears extra folders and excludes group grants', async (t) => {
+test('moving to a local agent preserves extra folders and group folders for the CLI prompt', async (t) => {
   const env = await start(t)
   const extra = join(env.root, 'extra')
   mkdirSync(extra)
@@ -295,14 +304,13 @@ test('moving to a local agent clears extra folders and excludes group grants', a
   assert.deepEqual(env.rt.extraDirsOfSession('b'), [extra])
   assert.deepEqual(env.rt.extraDirsOfSession('gb'), [extra])
   assert.equal((await env.call('update-bot', { id: 'b', model: CLI, changeEngine: true })).ok, true)
-  assert.equal(env.state().bots.b.extraDirs, undefined)
-  assert.deepEqual(env.rt.extraDirsOfSession('b'), [])
-  assert.deepEqual(env.rt.extraDirsOfSession('gb'), [])
-  assert.equal(env.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'gb' } }), '')
-  const refused = await env.call('update-bot', { id: 'b', extraDirs: [extra] })
-  assert.equal(refused.ok, false)
-  assert.match(refused.error.message, /runs on a local agent/)
-  assert.equal(env.state().bots.b.extraDirs, undefined)
+  assert.deepEqual(env.state().bots.b.extraDirs, [extra])
+  assert.deepEqual(env.rt.extraDirsOfSession('b'), [extra])
+  assert.deepEqual(env.rt.extraDirsOfSession('gb'), [extra])
+  assert.match(env.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'gb' } }), /## Your extra folders/)
+  const updated = await env.call('update-bot', { id: 'b', extraDirs: [extra] })
+  assert.equal(updated.ok, true)
+  assert.deepEqual(env.state().bots.b.extraDirs, [extra])
 })
 
 test('a Bot on a CLI keeps a model of it', async (t) => {
@@ -441,7 +449,7 @@ test('an earlier part of the other run mode, opened again, moves on at its next 
   env.lastRoute.set('c', { provider: 'ds', model: 'flash' })
   const step = await env.preStep('c', [], 1)
   assert.deepEqual(step, { kind: 'enter', messages: [] })
-  await until(() => env.state().bots.c.sessionId !== 'c', 'the fresh part')
+  await env.untilChatMoved('c', 'c')
 })
 
 test('a part already on the Bot\'s run mode just goes on', async (t) => {
@@ -455,14 +463,14 @@ test('a part whose new route cannot be selected does not move on at every step',
   const env = await start(t)
   env.lastRoute.set('b', { provider: 'ds', model: 'flash' })
   await env.call('update-bot', { id: 'b', model: CLI, changeEngine: true })
-  await until(() => env.state().bots.b.sessionId !== 'b', 'the fresh part')
+  await env.untilChatMoved('b', 'b')
   // The next pre-step of a part that made its request elsewhere stays put once it failed to follow.
   const fresh = env.state().bots.b.sessionId
   const select = env.ctx.sessionController.selectModel
   env.ctx.sessionController.selectModel = async () => { throw new Error('no route') }
   env.lastRoute.set(fresh, { provider: 'ds', model: 'flash' })
   assert.deepEqual(await env.preStep(fresh), { kind: 'enter', messages: [] })
-  await until(() => env.state().bots.b.sessionId !== fresh, 'the second part')
+  await env.untilChatMoved('b', fresh)
   const stuck = env.state().bots.b.sessionId
   env.ctx.sessionController.selectModel = select
   env.lastRoute.set(stuck, { provider: 'ds', model: 'flash' })
@@ -475,7 +483,7 @@ test('a part whose new route cannot be selected does not move on at every step',
   const now = Date.now.bind(Date)
   t.mock.method(Date, 'now', () => now() + 600_000)
   assert.deepEqual(await env.preStep(stuck), { kind: 'enter', messages: [] })
-  await until(() => env.state().bots.b.sessionId !== stuck, 'the next try')
+  await env.untilChatMoved('b', stuck)
   const next = env.state().bots.b.sessionId
   await until(() => env.agentOf(next).calls.some(([, message]) => textOf(message) === 'wait for me'), 'the kept input')
 })
@@ -490,7 +498,7 @@ test('a fresh part whose run mode did not apply waits instead of running on the 
     return select(options)
   }
   await env.call('update-bot', { id: 'b', model: CLI, changeEngine: true })
-  await until(() => env.state().bots.b.sessionId !== 'b', 'the fresh part')
+  await env.untilChatMoved('b', 'b')
   const fresh = env.state().bots.b.sessionId
   // It never made a request; the step it is about to take would go to a model.
   const input = createUserMessage({ content: [{ type: 'text', text: 'hello' }], source: { kind: 'user' } })

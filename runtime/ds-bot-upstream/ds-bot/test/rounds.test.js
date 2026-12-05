@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { afterRound } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { lineText } from '../src/host/groups.js'
+import { bookFile } from '../src/host/ledger.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
 // A fake team of two Bots in one group; member answers are played back through the
@@ -38,6 +39,8 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
     return inboxes.get(sessionId)
   }
   let sessions = 0
+  const liveSessions = new Map()
+  const sessionEvents = new Map()
   Object.assign(ctx, {
     llm: {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
@@ -60,13 +63,27 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
       selectModel: async () => {},
       prompt: async (request) => {
         const inbox = inboxOf(request.sessionId)
-        inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn'].push({ id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
+        const target = request.mode === 'steer' ? 'next-step' : 'next-turn'
+        const list = inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn']
+        const start = list.length
+        const msg = { id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content }
+        list.push(msg)
+        const events = sessionEvents.get(request.sessionId) ?? []
+        events.push({
+          type: 'agent/inbox/spliced',
+          seq: events.length + 1,
+          data: { target, start, removedCount: 0, inserted: [msg] },
+        })
+        sessionEvents.set(request.sessionId, events)
+        if (!liveSessions.has(request.sessionId)) {
+          liveSessions.set(request.sessionId, { id: request.sessionId, snapshotEvents: () => [...(sessionEvents.get(request.sessionId) ?? [])] })
+        }
         return { accepted: true }
       },
       page: async () => ({ events: [] }),
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: { get: id => liveSessions.get(id), flush: async () => true },
   })
   let route
   const register = ctx.connection.fetch.register
@@ -898,16 +915,50 @@ test('in admin mode a sole admin that passes leaves the group a notice', async (
   assert.equal(notices.length, 1, 'the group is told once')
   assert.deepEqual({ reason: notices[0].reason, names: notices[0].names },
     { reason: 'admin-passed', names: ['Chief'] })
-  assert.match(lineText(notices[0]), /did not answer or call anyone/)
-  assert.match(lineText(notices[0]), /@Name/)
+  const notice = /Chief did not answer or delegate to anyone\. The user can address a member with @Name\./
+  assert.match(lineText(notices[0]), notice)
 
   // The notice is in the group: the next member to speak reads it.
   await emit(room.id, userMessage('Anyone there?'))
   const next = relay(room.id, 'relay-2')
   const turn = await turnFor(sent, first)
-  assert.match(turn.message.content[0].text, /did not answer or call anyone/)
+  assert.match(turn.message.content[0].text, notice)
   await answer(turn.sessionId, turn.message.source.exchangeId, 'Here.', 2)
   await next
+})
+
+test('in admin mode a private secret handoff does not leave a no-answer notice', async (t) => {
+  const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  const chief = (await call('state', {})).value.mainBotId
+  await call('update-room', { id: room.id, mode: 'admin' })
+
+  await emit(room.id, userMessage('Check the service.'))
+  const running = relay(room.id, 'secret-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+  await answer(first.sessionId, first.message.source.exchangeId, '', 1, { during: async () => {
+    let concluded = false
+    const request = rt.teamTools.find(tool => tool.name === 'request_secret')
+    assert.match(await request.execute({ name: 'SERVICE_KEY', purpose: 'Check the service' }, {
+      agent: { id: first.sessionId }, concludeTurn() { concluded = true },
+    }), /waiting/i)
+    assert.equal(concluded, true)
+  } })
+  const result = JSON.parse(await running)
+  assert.equal(rt.state.secretRequests[chief][0].status, 'pending')
+  const log = rt.roomOf(room.id).log
+  assert.ok(log.some(line => line.text === 'Waiting for the user to answer a private request.'))
+  assert.equal(result.replies.some(reply => reply.kind === 'admin-passed'), false)
+  assert.equal(log.some(line => line.reason === 'admin-passed'), false)
+
+  await emit(room.id, userMessage('Anything else?'))
+  const next = relay(room.id, 'silent-round')
+  const second = await turnFor(sent, first)
+  assert.ok(second)
+  await answer(second.sessionId, second.message.source.exchangeId, '[PASS]', 2)
+  assert.ok(JSON.parse(await next).replies.some(reply => reply.kind === 'admin-passed'))
 })
 
 test('in admin mode an admin that answers leaves the group no notice', async (t) => {
@@ -1694,6 +1745,31 @@ test('waitingLines preserves strict FIFO across nextStep, nextTurn, images, and 
   assert.equal(inboxOf(room.id).nextTurn.length, 2)
 })
 
+test('a queued API message waits for its own group turn', async (t) => {
+  const { call, ctx, emit, userMessage, relay, inboxOf, answer, stop, sent } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+
+  await emit(room.id, userMessage('Start'))
+  const running = relay(room.id, 'current-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+
+  await ctx.sessionController.prompt({
+    requestId: 'api:fixture:run_later',
+    sessionId: room.id,
+    mode: 'queue',
+    content: [{ type: 'text', text: 'Separate API request' }],
+  })
+  await answer(first.sessionId, first.message.source.exchangeId, 'chief done', 1)
+  const second = await turnFor(sent, first)
+  assert.ok(second)
+  assert.doesNotMatch(second.message.content[0].text, /Separate API request/)
+  await answer(second.sessionId, second.message.source.exchangeId, 'writer done', 2)
+  await running
+  assert.deepEqual(inboxOf(room.id).nextTurn.map(message => message.source.rpcId), ['api:fixture:run_later'])
+})
+
 test('removing or deleting a speaking member immediately resolves its round waiter, cleans cards, and lets the round continue', async (t) => {
   for (const action of ['remove', 'delete']) {
     const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()
@@ -1943,4 +2019,82 @@ test('in-round pass-with-files reports admin goal tasks and late [PASS] with @me
   assert.equal(posts[0].message.source.route?.kind, 'result', 'late pass-with-files routes back to askedBy, not as a request')
   assert.deepEqual(posts[0].message.source.route?.to, [adminId])
   assert.deepEqual(posts[0].message.source.presented, [{ path: '/work/final.pdf', sessionId: second.sessionId, seq: 51, index: 0 }])
+})
+
+test('a visible line the book cannot keep is not drawn in the rows', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const { call, sent, rt, stop } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  const chief = rt.state.mainBotIds[0]
+  const book = `group-${room.id}`
+  rt.ledger.append(book, { event: 'anchor', id: 'a1', from: 1, time: Date.now() })
+  const ledgerDir = join(rt.home, 'ledger')
+  mkdirSync(ledgerDir, { recursive: true })
+  chmodSync(ledgerDir, 0o555)
+  try {
+    await rt.postToRoom(rt.roomOf(room.id), rt.botOf(chief), 'a line the book cannot keep', { route: { kind: 'visible' } })
+  } finally {
+    try { chmodSync(ledgerDir, 0o755) } catch {}
+  }
+  await new Promise(resolve => setTimeout(resolve, 60))
+  // dev8 keeps the line in room.log even after the book refused it; a client only
+  // cannot see it yet because there is no tail merge. Assert the log itself.
+  const live = rt.roomOf(room.id)
+  const refused = live.log.filter(line => line.kind === undefined && line.text === 'a line the book cannot keep')
+  assert.equal(refused.length, 0, 'a line the book refused must not stay in the room log')
+  const notices = live.log.filter(line => line.kind === 'notice' && line.reason === 'unsaved')
+  assert.equal(notices.length, 1, 'the room is told once that the line was not saved')
+  // After the tail merge lands, the refused line must stay invisible to clients too.
+  const rows = rt.groupRows(room.id, 0)
+  assert.equal(rows.filter(row => row.text === 'a line the book cannot keep').length, 0, 'a refused line must not be drawn')
+})
+
+// #2066 review (Devin at 63f83141): the active-round Bot post is drawn as a normal
+// message before its own write lands, and rowsView's tail merge then shows a post the
+// book refused in the rows clients fetch. A refused post is drawn nowhere, the warning
+// keeps its own line, and a retry that lands draws the post exactly once.
+test('a Bot post the book refused in a running round is not drawn in the rows', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const { call, emit, userMessage, relay, stop, sent, rt, home } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  await emit(room.id, userMessage('Kick off'))
+  const running = relay(room.id, 'relay-refused-post-rows').catch(() => undefined)
+  const first = await turnFor(sent)
+  assert.ok(first)
+  const live = await waitFor(() => {
+    const round = [...rt.roomProgress.values()].find(entry => entry.roomId === room.id && entry.nudge !== undefined)
+    return round === undefined ? undefined : rt.roomOf(room.id)
+  })
+  assert.ok(live)
+  const sender = rt.botOf(room.members[0])
+  const wrote = 'a Bot post the book refuses'
+  const ledgerDir = join(home, 'ledger')
+  const book = join(ledgerDir, bookFile(`group-${room.id}`))
+  mkdirSync(ledgerDir, { recursive: true })
+  if (!existsSync(book)) writeFileSync(book, '')
+  // The rows from here on: the refused post and its warning are the first lines after
+  // this seq, so the assertions do not depend on where the relay anchor sits.
+  const from = rt.roomOf(room.id).seq + 1
+  let refusal
+  chmodSync(book, 0o444)
+  try {
+    // The caller holds the promise: the round harness swallows a rejection from a post
+    // it drove, so only a directly awaited call can assert it.
+    await rt.postToRoom(live, sender, wrote, { progress: true }).catch((error) => { refusal = error })
+    assert.ok(refusal instanceof Error, 'the caller of a refused post hears the refusal')
+    const refused = rt.groupRows(room.id, from)
+    assert.equal(refused.filter(row => row.text === wrote).length, 0,
+      'a post the book refused is not drawn as a normal message')
+    assert.equal(refused.filter(row => row.text?.includes('may not have been saved')).length, 1,
+      'the warning still shows on its own line')
+  } finally {
+    chmodSync(book, 0o644)
+  }
+  // A retry that lands must not add a second copy of a post that was never drawn.
+  await rt.postToRoom(live, sender, wrote, { progress: true })
+  const retried = rt.groupRows(room.id, from).filter(row => row.text === wrote)
+  assert.equal(retried.length, 1, 'the retry that lands is drawn exactly once')
+  rt.stopRoomRound?.(room.id)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  await running
 })

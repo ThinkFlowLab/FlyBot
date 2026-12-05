@@ -5,16 +5,50 @@
 // trigger. Buttons are Block Kit actions; block_actions come back as
 // interactive envelopes. Wire details ported from dsh-im (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
+import {
+  discardBody, fetchTimeoutOf, fetchWithDeadline, FILE_LIMIT, IMAGE_LIMIT,
+  mediaSignal, readCappedBytes, readJson,
+} from './media.js'
 import { retryDelay } from './retry.js'
+
+// Loaded on first socket so plugin startup skips `ws` when Slack is unused.
+// The production socket has to be `ws`, not Node's built-in WebSocket: the
+// built-in only has close(), which waits for the peer's close handshake, and a
+// gateway that accepts the upgrade, never speaks and blackholes close frames
+// leaves its TCP socket open on every reconnect forever. `ws` speaks the same
+// standard interface (constructor, addEventListener, readyState, send, close)
+// and adds terminate(), which destroys the transport at once.
+let wsModule
+const loadWs = () => (wsModule ??= import('ws').then(mod => mod.default))
+// A test's own WebSocket class wins. Anything else — undefined, or Node's
+// built-in passed straight through by the host — is replaced by `ws`.
+const socketClass = (env) => env.WebSocket !== undefined && env.WebSocket !== null && env.WebSocket !== globalThis.WebSocket
+  ? Promise.resolve(env.WebSocket)
+  : loadWs()
+// Dropping a socket for good: terminate() when the implementation has it, so
+// the TCP transport dies even when the peer ignores close frames; close()
+// otherwise, which is all a standard socket (or a fake one in a test) can do.
+const teardown = (socket, code, reason) => {
+  if (typeof socket?.terminate === 'function') socket.terminate()
+  else socket?.close(code, reason)
+}
 
 const API = 'https://slack.com/api/'
 const TEXT_LIMIT = 4000
+// How long a fresh socket gets to deliver the Socket Mode `hello` envelope.
+// Without this deadline a server that accepts the connection but never speaks
+// held the adapter open forever: no close event, no reconnect, no status.
+const SOCKET_TIMEOUT = 30_000
 // A section block's `text` is capped at 3000 characters. Slack rejects the whole
 // message with invalid_blocks when one is longer, so the blocks have to be split
 // by that limit even though the message-level `text` field allows more.
 const SECTION_LIMIT = 3000
 const FENCE = '```'
+
+// Retried multi-chunk sends must not repeat chunks already posted: the core
+// retries the same message object, so delivered chunks are tracked here and
+// retries resume at the first chunk that did not complete.
+const delivered = new WeakMap()
 
 const apiBase = env => `${String(env.config?.api ?? API).replace(/\/+$/, '')}/`
 
@@ -25,9 +59,46 @@ const parseRetryAfter = (headers) => {
   return Number.isFinite(seconds) && seconds > 0 ? seconds : undefined
 }
 
-const fail = (reason) => {
-  const error = new Error(`Slack answered ${String(reason).replaceAll('_', ' ')}`)
-  error.permanent = !['rate_limited', 'fatal_error', 'internal_error'].includes(String(reason))
+// Slack reports most logical errors as HTTP 200 with `ok: false` and an error
+// string, while outages and edge proxies surface as bare HTTP statuses with HTML
+// or empty bodies. Both carry the verdict on retryability: the transient statuses
+// (5xx, 429, 408) and Slack's transient error strings mean try again, and so does
+// a bare malformed body — a genuine `invalid_auth` or `channel_not_found` is what
+// is permanent. The earlier shape classified by the error string alone, so a
+// `HTTP 502` fallback was marked permanent: Socket Mode never reconnected again
+// and the send queue dropped every retry. A transient verdict from either side
+// wins over a permanent one, because a wrongly permanent error silently drops
+// messages (or the whole socket) while a wrongly retryable one only burns a few
+// bounded attempts before the send is parked.
+const TRANSIENT_CODES = new Set([
+  // `ratelimited` (no underscore) is what Slack really sends; `rate_limited`
+  // is kept for the fixtures and proxies that spell it with one.
+  'ratelimited', 'rate_limited', 'fatal_error', 'internal_error',
+  'service_unavailable', 'request_timeout',
+])
+
+const fail = (reason, status, headers) => {
+  const code = String(reason ?? '')
+  const bare = /^HTTP (\d+)$/.exec(code)
+  const http = Number.isFinite(status) ? status : (bare === null ? undefined : Number(bare[1]))
+  const transient = TRANSIENT_CODES.has(code) || (http !== undefined && (http >= 500 || http === 429 || http === 408))
+  const permanent = !transient && (
+    (http !== undefined && http >= 400 && http < 500)
+    || (bare === null && code !== '')
+  )
+  const error = new Error(`Slack answered ${code.replaceAll('_', ' ')}`)
+  error.permanent = permanent
+  // `failClass` in im/index.js reads any 4xx status except 429 as permanent on
+  // its own, no matter what `permanent` says, so a retryable 408 must not carry
+  // it. Every other status agrees with `permanent` and stays for logging.
+  if (http !== undefined && http !== 408) error.status = http
+  // The Retry-After hint only means something when the failure is retried; on a
+  // permanent error it would make the socket reconnect loop retry what it just
+  // gave up on.
+  if (!permanent) {
+    const retryAfter = parseRetryAfter(headers)
+    if (retryAfter !== undefined) error.retryAfter = retryAfter
+  }
   return error
 }
 
@@ -59,24 +130,28 @@ export default {
     let socket
     let generation = 0
     let reconnectTimer
+    let helloTimer
     let reconnectAttempt = 0
     let selfId = ''
 
-    const api = (method, params) => call(env, { botToken }, method, params)
-    const openUrl = async () => {
-      const response = await env.fetch(`${apiBase(env)}apps.connections.open`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${appToken}` },
-        signal: stopping.signal,
-      })
-      const body = await response.json().catch(() => ({}))
-      if (response.status === 429) {
-        const retryAfter = parseRetryAfter(response.headers)
-        throw Object.assign(new Error('Slack rate limited the connection'), retryAfter !== undefined ? { retryAfter } : {})
-      }
-      if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`)
+    // A send invoked after stop() must not touch the wire and carries `stopped`
+    // so the core drops it. An in-flight send interrupted by stop() (e.g. while
+    // saving settings or reading a stalled 503 body) rejects retryably WITHOUT
+    // `stopped: true`, matching WeCom and QQ so im/index.js preserves it for the
+    // restarted connection instead of dropping the reply.
+    const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
+    const interruptedByStopError = () => new Error('Slack connection stopped before delivery')
+    const api = (method, params) => call(env, { botToken }, method, params, stopping.signal)
+    const openUrl = async () => fetchWithDeadline(env.fetch, `${apiBase(env)}apps.connections.open`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${appToken}` },
+      signal: stopping.signal,
+    }, async (response, signal) => {
+      const { value } = await readJson(response, { allowInvalid: true, signal })
+      const body = value && typeof value === 'object' ? value : {}
+      if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
       return body.url
-    }
+    }, fetchTimeoutOf(env))
 
     const onEvent = async (event) => {
       // Bots and message subtypes (joins, edits) are not user messages.
@@ -117,32 +192,75 @@ export default {
       })
     }
 
+    // One reconnect wait, shared by every failure path: the close handler, an
+    // apps.connections.open answer that can be retried, and a WebSocket
+    // constructor that throws. `retryAfter` is the server's own hint in seconds;
+    // everything else backs off. The generation check keeps a stale timer from
+    // opening a second socket next to a live one.
+    const scheduleReconnect = (gen, error) => {
+      clearTimeout(reconnectTimer)
+      const asked = Number(error?.retryAfter)
+      const wait = Number.isFinite(asked) && asked > 0
+        ? asked * 1000
+        : retryDelay(reconnectAttempt++)
+      reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void open() }, wait)
+      reconnectTimer.unref?.()
+    }
+
+    // A socket that never delivers its `hello` is torn down like a dropped one:
+    // close it (a half-open socket may never answer with a close event, so the
+    // generation moves on here rather than waiting for one) and schedule the
+    // reconnect directly, the same shape retry() uses in the other adapters.
+    const helloTimedOut = (gen, next) => {
+      if (stopped || generation !== gen || socket !== next) return
+      generation += 1
+      clearTimeout(helloTimer)
+      helloTimer = undefined
+      const previous = socket
+      socket = undefined
+      try { teardown(previous, 4001, 'hello timeout') } catch { /* already gone */ }
+      // One verdict, matching the other retryable Slack failures: overwriting
+      // it with `connecting` in the same tick hid the cause from the status.
+      handlers.onStatus({ state: 'error', error: 'Slack socket hello timed out' })
+      scheduleReconnect(generation)
+    }
+
     const open = async () => {
       if (stopped) return
       const gen = ++generation
       const previous = socket
       socket = undefined
-      try { previous?.close(1000, 'replaced') } catch { /* not open */ }
+      try { teardown(previous, 1000, 'replaced') } catch { /* not open */ }
+      // The deadline belongs to the socket being replaced: dropping it here
+      // keeps a late close event on that socket from finding a live timer to
+      // clear — the identity check in the close handler is the second guard.
+      clearTimeout(helloTimer)
+      helloTimer = undefined
       let url
       try { url = await openUrl() } catch (error) {
         if (stopped || generation !== gen) return
         handlers.onStatus({ state: 'error', error: error.message })
         if (error.retryAfter === undefined && error.permanent) return
-        clearTimeout(reconnectTimer)
-        const wait = Number.isFinite(error.retryAfter) && error.retryAfter > 0
-          ? error.retryAfter * 1000
-          : retryDelay(reconnectAttempt++)
-        reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void open() }, wait)
-        reconnectTimer.unref?.()
+        scheduleReconnect(gen, error)
         return
       }
       if (stopped || generation !== gen) return
       let next
       try {
-        next = new env.WebSocket(url)
+        // `ws` loads lazily, so the constructor is asynchronous in shape even
+        // though it stays synchronous for a test's own class; the same
+        // generation guard as every other await in this loop applies.
+        const Socket = await socketClass(env)
+        if (stopped || generation !== gen) return
+        next = new Socket(url)
         socket = next
       } catch (error) {
+        // A constructor that throws used to end the connection for good: no
+        // socket, no close event, no timer. It is the same kind of transient
+        // failure as a refused handshake, so it waits and tries again.
+        if (stopped || generation !== gen) return
         handlers.onStatus({ state: 'error', error: `Slack could not open a socket: ${error?.message ?? error}` })
+        scheduleReconnect(gen)
         return
       }
       next.addEventListener('message', (event) => {
@@ -150,6 +268,8 @@ export default {
         let packet
         try { packet = JSON.parse(String(event.data)) } catch { return }
         if (packet.type === 'hello') {
+          clearTimeout(helloTimer)
+          helloTimer = undefined
           reconnectAttempt = 0
           handlers.onStatus({ state: 'ready' })
           return
@@ -166,13 +286,22 @@ export default {
         }
       })
       next.addEventListener('close', () => {
-        if (stopped || generation !== gen) return
+        // The identity checks come first: a close event on a torn-down socket
+        // can arrive after its replacement already armed a fresh hello deadline,
+        // and clearing that shared timer would leave the live socket unwatched.
+        if (stopped || generation !== gen || socket !== next) return
+        clearTimeout(helloTimer)
+        helloTimer = undefined
         handlers.onStatus({ state: 'connecting' })
-        clearTimeout(reconnectTimer)
-        reconnectTimer = setTimeout(() => { if (!stopped && generation === gen) void open() }, retryDelay(reconnectAttempt++))
-        reconnectTimer.unref?.()
+        scheduleReconnect(gen)
       })
       next.addEventListener('error', () => {})
+      // The hello deadline is armed only after the socket exists: constructing
+      // it can throw, and a socket that never opens must not double with the
+      // close its refusal already produces.
+      clearTimeout(helloTimer)
+      helloTimer = setTimeout(() => helloTimedOut(gen, next), SOCKET_TIMEOUT)
+      helloTimer.unref?.()
     }
 
     handlers.onStatus({ state: 'connecting' })
@@ -204,99 +333,110 @@ export default {
     }
 
     return {
-      send: async (chat, { text, buttons }) => {
+      send: async (chat, message) => {
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        const { text, buttons } = message
+        const rawText = String(text ?? '')
         const chunks = chunkMarkdown(text, TEXT_LIMIT)
-        let messageId
-        for (const [index, chunk] of chunks.entries()) {
-          const result = await api('chat.postMessage', {
-            channel: chat.key,
-            text: chunk,
-            blocks: blocksFor(toMrkdwn(chunk), index === chunks.length - 1 ? buttons : undefined),
-          })
-          messageId = String(result?.ts ?? messageId ?? '')
+        const done = delivered.get(message)?.text === rawText ? delivered.get(message) : undefined
+        let count = done?.count ?? 0
+        let messageId = done?.messageId
+        try {
+          for (const [index, chunk] of chunks.entries()) {
+            if (index < count) continue
+            if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+            const result = await api('chat.postMessage', {
+              channel: chat.key,
+              text: chunk,
+              blocks: blocksFor(toMrkdwn(chunk), index === chunks.length - 1 ? buttons : undefined),
+            })
+            messageId = String(result?.ts ?? messageId ?? '')
+            count += 1
+            delivered.set(message, { text: rawText, count, messageId })
+          }
+          delivered.delete(message)
+          return { messageId }
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
+          throw error
         }
-        return { messageId }
       },
       sendImage: async (chat, image) => {
         const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
+        if (stopped || stopping.signal.aborted) throw stoppedError()
         const name = image.name || 'image.png'
-        const metaResp = await env.fetch(`${apiBase(env)}files.getUploadURLExternal`, {
-          method: 'POST',
-          headers: {
-            authorization: `Bearer ${botToken}`,
-            'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
-          },
-          body: new URLSearchParams({ filename: name, length: String(bytes.byteLength) }),
-          signal: AbortSignal.timeout(30_000),
-        })
-        const meta = await metaResp.json().catch(() => ({}))
-        if (metaResp.status === 429) {
-          const retryAfter = parseRetryAfter(metaResp.headers)
-          throw Object.assign(new Error('Slack rate limited the send'), retryAfter !== undefined ? { retryAfter } : {})
-        }
-        let uploadUrl
-        try { uploadUrl = meta?.upload_url ? new URL(String(meta.upload_url)) : undefined } catch { uploadUrl = undefined }
-        const customApiHost = (() => { try { return env.config?.api ? new URL(String(env.config.api)).host : '' } catch { return '' } })()
-        const trustedSlackHost = uploadUrl !== undefined && uploadUrl.username === '' && uploadUrl.password === ''
-          && ((customApiHost !== '' && uploadUrl.host === customApiHost && (uploadUrl.protocol === 'http:' || uploadUrl.protocol === 'https:'))
-            || (uploadUrl.protocol === 'https:' && (uploadUrl.port === '' || uploadUrl.port === '443')
-              && /(^|\.)(slack\.com|slack-edge\.com|slack-files\.com)$/i.test(uploadUrl.hostname)))
-        if (!meta?.ok || !meta.file_id || !trustedSlackHost) {
-          const error = fail(meta?.error ?? (!trustedSlackHost && meta?.ok ? 'untrusted_upload_url' : `HTTP ${metaResp.status}`))
-          error.status = metaResp.status
-          if (meta?.error === undefined && !(!trustedSlackHost && meta?.ok)) {
-            error.permanent = metaResp.status >= 400 && metaResp.status < 500 && metaResp.status !== 429
-          }
-          throw error
-        }
-        const upResp = await env.fetch(uploadUrl, {
-          method: 'POST',
-          headers: { 'content-type': image.mediaType || 'application/octet-stream' },
-          body: bytes,
-          redirect: 'error',
-          signal: AbortSignal.timeout(30_000),
-        })
+        const imageTimeoutMs = fetchTimeoutOf(env, 30_000)
         try {
-          if (!upResp.ok) {
-            const error = new Error(`Slack image upload answered ${upResp.status}`)
-            error.status = upResp.status
-            if (upResp.status === 429) {
-              const retryAfter = parseRetryAfter(upResp.headers)
-              if (retryAfter !== undefined) error.retryAfter = retryAfter
+          const { response: metaResp, body: meta } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.getUploadURLExternal`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${botToken}`,
+              'content-type': 'application/x-www-form-urlencoded; charset=utf-8',
+            },
+            body: new URLSearchParams({ filename: name, length: String(bytes.byteLength) }),
+            signal: stopping.signal,
+          }, async (response, signal) => {
+            const { value } = await readJson(response, { allowInvalid: true, signal })
+            return { response, body: value && typeof value === 'object' ? value : {} }
+          }, imageTimeoutMs)
+          let uploadUrl
+          try { uploadUrl = meta?.upload_url ? new URL(String(meta.upload_url)) : undefined } catch { uploadUrl = undefined }
+          const customApiHost = (() => { try { return env.config?.api ? new URL(String(env.config.api)).host : '' } catch { return '' } })()
+          const trustedSlackHost = uploadUrl !== undefined && uploadUrl.username === '' && uploadUrl.password === ''
+            && ((customApiHost !== '' && uploadUrl.host === customApiHost && (uploadUrl.protocol === 'http:' || uploadUrl.protocol === 'https:'))
+              || (uploadUrl.protocol === 'https:' && (uploadUrl.port === '' || uploadUrl.port === '443')
+                && /(^|\.)(slack\.com|slack-edge\.com|slack-files\.com)$/i.test(uploadUrl.hostname)))
+          if (!meta?.ok || !meta.file_id || !trustedSlackHost) {
+            throw fail(meta?.error ?? (!trustedSlackHost && meta?.ok ? 'untrusted_upload_url' : `HTTP ${metaResp.status}`), metaResp.status, metaResp.headers)
+          }
+          await fetchWithDeadline(env.fetch, uploadUrl, {
+            method: 'POST',
+            headers: { 'content-type': image.mediaType || 'application/octet-stream' },
+            body: bytes,
+            redirect: 'error',
+            signal: stopping.signal,
+          }, async (upResp) => {
+            try {
+              if (!upResp.ok) throw fail(`HTTP ${upResp.status}`, upResp.status, upResp.headers)
+            } finally {
+              await discardBody(upResp)
             }
-            error.permanent = upResp.status >= 400 && upResp.status < 500 && upResp.status !== 429
+          }, imageTimeoutMs)
+          let doneResp
+          let done
+          try {
+            ({ response: doneResp, body: done } = await fetchWithDeadline(env.fetch, `${apiBase(env)}files.completeUploadExternal`, {
+              method: 'POST',
+              headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json; charset=utf-8' },
+              body: JSON.stringify({ files: [{ id: meta.file_id, title: image.alt || name }], channel_id: chat.key }),
+              signal: stopping.signal,
+            }, async (response, signal) => {
+              let value
+              try {
+                ({ value } = await readJson(response, { allowInvalid: true, signal }))
+              } catch (error) {
+                if (response.ok) {
+                  throw Object.assign(new Error('Slack did not finish answering the image send'), { unknown: true, cause: error })
+                }
+                throw error
+              }
+              return { response, body: value && typeof value === 'object' ? value : {} }
+            }, imageTimeoutMs))
+          } catch (error) {
+            if (error?.unknown === true) throw error
+            if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+            if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+              throw Object.assign(new Error('Slack did not answer the image send in time'), { unknown: true })
+            }
             throw error
           }
-        } finally {
-          await discardBody(upResp)
-        }
-        let doneResp
-        try {
-          doneResp = await env.fetch(`${apiBase(env)}files.completeUploadExternal`, {
-            method: 'POST',
-            headers: { authorization: `Bearer ${botToken}`, 'content-type': 'application/json; charset=utf-8' },
-            body: JSON.stringify({ files: [{ id: meta.file_id, title: image.alt || name }], channel_id: chat.key }),
-            signal: AbortSignal.timeout(30_000),
-          })
+          if (!doneResp.ok || !done?.ok) throw fail(done?.error ?? `HTTP ${doneResp.status}`, doneResp.status, doneResp.headers)
+          return { messageId: String(meta.file_id) }
         } catch (error) {
-          if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
-            throw Object.assign(new Error('Slack did not answer the image send in time'), { unknown: true })
-          }
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
           throw error
         }
-        const done = await doneResp.json().catch(() => ({}))
-        if (doneResp.status === 429) {
-          const retryAfter = parseRetryAfter(doneResp.headers)
-          throw Object.assign(new Error('Slack rate limited the send'), retryAfter !== undefined ? { retryAfter } : {})
-        }
-        if (!doneResp.ok || !done?.ok) {
-          const error = fail(done?.error ?? `HTTP ${doneResp.status}`)
-          error.status = doneResp.status
-          if (done?.error === undefined) error.permanent = doneResp.status >= 400 && doneResp.status < 500 && doneResp.status !== 429
-          throw error
-        }
-        return { messageId: String(meta.file_id) }
       },
       edit: async (chat, messageId, { text, buttons, sentLength }) => {
         // `send` spreads a long card over several messages and answers with the last
@@ -312,42 +452,60 @@ export default {
         // of the card alone — which for a settled card is just `— yes`. Its budget also
         // has to be measured against the chunk that was sent, not against the whole card:
         // the offset of the answer inside `head` is not the offset inside the card.
-        await api('chat.update', {
-          channel: chat.key,
-          ts: messageId,
-          text: clipText(toMrkdwn(accessibleText(head, tail)), TEXT_LIMIT),
-          blocks: blocksFor(toMrkdwn(head + tail), buttons),
-        })
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        try {
+          await api('chat.update', {
+            channel: chat.key,
+            ts: messageId,
+            text: clipText(toMrkdwn(accessibleText(head, tail)), TEXT_LIMIT),
+            blocks: blocksFor(toMrkdwn(head + tail), buttons),
+          })
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true) throw interruptedByStopError()
+          throw error
+        }
       },
       stop: () => {
         stopped = true
         stopping.abort()
         generation += 1
         clearTimeout(reconnectTimer)
+        clearTimeout(helloTimer)
+        helloTimer = undefined
         const previous = socket
         socket = undefined
-        try { previous?.close(1000) } catch { /* not open */ }
+        try { teardown(previous, 1000, 'stop') } catch { /* not open */ }
       },
     }
   },
 }
 
-async function call(env, fields, method, params) {
-  const response = await env.fetch(`${apiBase(env)}${method}`, {
+async function call(env, fields, method, params, signal) {
+  return await fetchWithDeadline(env.fetch, `${apiBase(env)}${method}`, {
     method: 'POST',
     headers: {
       authorization: `Bearer ${String(fields.botToken ?? fields.appToken ?? '').trim()}`,
       'content-type': 'application/json; charset=utf-8',
     },
     body: JSON.stringify(params),
-  })
-  const body = await response.json().catch(() => ({}))
-  if (response.status === 429) {
-    const retryAfter = parseRetryAfter(response.headers)
-    throw Object.assign(new Error('Slack rate limited the send'), retryAfter !== undefined ? { retryAfter } : {})
-  }
-  if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`)
-  return body
+    ...(signal !== undefined ? { signal } : {}),
+  }, async (response, deadlineSignal) => {
+    let value
+    try {
+      ({ value } = await readJson(response, { allowInvalid: true, signal: deadlineSignal }))
+    } catch (error) {
+      // Once Slack returns HTTP 2xx on a delivery call (`chat.postMessage`),
+      // an abort/timeout while reading the body leaves delivery outcome unknown:
+      // retrying would risk posting a duplicate message.
+      if (response.ok && method === 'chat.postMessage') {
+        throw Object.assign(new Error('Slack accepted the HTTP request but did not finish the response body'), { unknown: true, cause: error })
+      }
+      throw error
+    }
+    const body = value && typeof value === 'object' ? value : {}
+    if (!body.ok) throw fail(body.error ?? `HTTP ${response.status}`, response.status, response.headers)
+    return body
+  }, fetchTimeoutOf(env))
 }
 
 async function download(url, token, env, limit, signal) {

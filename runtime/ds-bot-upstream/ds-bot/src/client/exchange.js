@@ -4,7 +4,7 @@ import { dayLabel } from './text.js'
 import { colorOf, BotMark } from './mark.js'
 import { Bubbles } from './cells.js'
 import { stripLongNote } from './fold.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { layoutOf } from './themes.js'
 import { WorkPauseCard } from './work-pause-card.js'
 import { t } from './i18n.js'
@@ -42,6 +42,7 @@ export function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
     setTimeout(() => actions.closeOverlay(), SHEET_EXIT_MS)
   }
   useEscape(close)
+  useCloseLayer(close)
   useEffect(() => {
     let stop = false
     let timer
@@ -92,6 +93,8 @@ export function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
                 const whole = entry.length === undefined ? undefined : { length: entry.length, load: () => actions.exchangeText(entry.id, entry.from, entry.to) }
                 const lead = h('span', { className: 'bt-lead' }, h(BotMark, { bot: bot, size: 22 }))
                 const tag = roleTagOf(entry.role)
+                const knownBot = roster.byId[entry.from]
+                const exchangeSessionId = knownBot?.sessionId ?? knownBot?.id
                 return h(Fragment, { key: entry.id },
                   showDay ? h('time', { className: 'bt-time' }, dayLabel(entry.time)) : null,
                   h('div', { className: 'bt-group-msg' },
@@ -100,7 +103,7 @@ export function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
                       bot.name,
                       entry.workRef ? h('span', { className: 'bt-tag', style: { marginLeft: '6px' } }, `#${entry.workRef}`) : null,
                       tag ? h('span', { className: 'bt-tag', style: { marginLeft: '4px' } }, tag) : null),
-                    h(Bubbles, { texts: [stripLongNote(entry.text)], roster, selfId: bot.id, actions, whole, lead: flat ? null : lead })))
+                    h(Bubbles, { texts: [stripLongNote(entry.text)], roster, selfId: bot.id, actions, ...(exchangeSessionId ? { sessionId: exchangeSessionId } : {}), whole, lead: flat ? null : lead })))
               }),
               pausedHere.map(item => h(WorkPauseCard, { key: item.id, work: item, roster, actions, inline: true })))),
       h('div', { className: 'bt-dialog-foot' }, h('button', { type: 'button', className: 'bt-soft', onClick: close }, t('Close Chat')))))

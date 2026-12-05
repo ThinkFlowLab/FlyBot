@@ -2,9 +2,10 @@
 // Account, Web search, Plugins, Engine diagnostics, Agent presets,
 // and Archived sessions.
 import { createElement as h, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { call } from '../../../ds-bot/src/client/api.js'
-import { Switch } from '../../../ds-bot/src/client/bot-settings.js'
+import { SettingRow as EngineRow, SettingSection as EngineSection, Switch } from '../../../ds-bot/src/client/ui/controls.js'
+import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
+export { NotificationsRow } from '../../../ds-bot/src/client/notifications.js'
 import { MAIN_LOOK } from '../../../ds-bot/src/client/characters.js'
 import { hostText, language, t } from '../../../ds-bot/src/client/i18n.js'
 import {
@@ -28,7 +29,9 @@ import {
 } from '../../../ds-bot/src/client/icons.js'
 import { toTraditional } from '../../../ds-bot/src/client/locales/zh-tw.js'
 import { BotMark } from '../../../ds-bot/src/client/mark.js'
-import { ESCAPE_PRIORITY, useEscape, useModalFocusTrap } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { Segmented } from '../../../ds-bot/src/client/motion.js'
+import { ESCAPE_PRIORITY, useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { presetDanger, presetName } from '../../../ds-bot/src/client/permission-picker.js'
 import { SelectMenu } from '../../../ds-bot/src/client/select-menu.js'
 import { relativeShort } from '../../../ds-bot/src/client/text.js'
 import { isBlockedEngineBundle } from '../../../ds-bot/src/shared/engine-bundles.js'
@@ -94,6 +97,7 @@ const ENGINE_NAMESPACE_META = {
 const DEDICATED_NAMESPACES = new Set([
   'agent-default-model',
   'agent-preset-registry',
+  'permission',
   'session-log-deepseek',
   'ds-bot',
   'ui-settings',
@@ -542,20 +546,6 @@ export function extractSchemaFields(schema, value, secrets = [], ns = '') {
 
   walk(rootTarget, [], new Set(), 0)
   return fields
-}
-
-function EngineSection({ title, action, children }) {
-  return h('section', { className: 'bt-set-section' },
-    action ? h('div', { className: 'bt-la-sec-head' }, h('h3', null, title), action) : (title ? h('h3', null, title) : null),
-    h('div', { className: 'bt-set-card' }, children))
-}
-
-function EngineRow({ label, hint, children }) {
-  return h('div', { className: 'bt-set-row' },
-    h('div', { className: 'bt-set-copy' },
-      h('span', null, label),
-      hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
-    children ? h('div', { className: 'bt-set-control' }, children) : null)
 }
 
 function StatusAlert({ error, notice }) {
@@ -1429,6 +1419,7 @@ function dropKeysFromMap(map, keys) {
 function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fallbackDisabled = false, onFallbackMutate }) {
   const [state, setState] = useState({ status: 'loading', available: false, configured: false, writable: true, source: '', managedBy: '' })
   const [draft, setDraft] = useState('')
+  const [revealed, setRevealed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
   const mounted = useRef(true)
@@ -1472,6 +1463,7 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
 
   useEffect(() => {
     setDraft('')
+    setRevealed(false)
     setErr('')
     void describe()
   }, [describe])
@@ -1494,6 +1486,7 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
       const res = await call('engine-credentials-set', { ref: refName, value: clean })
       if (!mounted.current) return
       setDraft('')
+      setRevealed(false)
       setState(prev => ({
         ...prev,
         configured: Boolean(res?.configured),
@@ -1540,7 +1533,7 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
         h('span', { className: 'dsb-ui-plug-status', 'data-status': state.configured ? 'active' : 'idle' }, statusTag),
         !modelManaged ? h('input', {
           className: 'bt-input dsb-engine-secret',
-          type: 'password',
+          type: revealed ? 'text' : 'password',
           autoComplete: 'off',
           'aria-label': t('API key'),
           disabled: locked,
@@ -1549,6 +1542,14 @@ function CredentialRefRow({ refName, readOnly = false, fallbackField = null, fal
           onChange: event => { setDraft(event.target.value); setErr('') },
           onKeyDown: event => { if (event.key === 'Enter') { event.preventDefault(); void saveKey() } },
         }) : null,
+        !modelManaged ? h('button', {
+          type: 'button',
+          className: 'bt-soft bt-soft-sm',
+          'aria-pressed': revealed,
+          'data-credential-toggle': '',
+          disabled: locked,
+          onClick: () => setRevealed(prev => !prev),
+        }, t(revealed ? 'Hide' : 'Show')) : null,
         !modelManaged ? h('button', {
           type: 'button',
           className: 'bt-soft bt-soft-sm',
@@ -1736,11 +1737,15 @@ function WebSearchDetailForm({ entries, disabled, readOnly = false, writable = t
   const showLegacyFields = Boolean(legacyEntry) && (searchProvider === 'deepseek-official' || (!providers.available && searchProvider === ''))
   const showFetchApiFields = Boolean(apiEntry) && (fetchProvider === 'deepseek-fetch-api' || (!providers.available && fetchProvider === ''))
 
+  const legacyFieldNames = useMemo(
+    () => new Set((legacyEntry?.fields ?? []).map(f => f.path.join('.'))),
+    [legacyEntry],
+  )
   const hasSearchRpsField = storedSearchRps !== undefined || readPath(apiEntry?.descriptor?.base, ['searchRequestsPerSecond']) !== undefined
   const hasSendOriginalField = storedSendOriginal !== undefined || readPath(apiEntry?.descriptor?.base, ['sendOriginalQuestion']) !== undefined
-  const hasLegacyModelField = storedLegacyModel !== '' || baseLegacyModel !== ''
-  const hasLegacyApiVersionField = storedLegacyApiVersion !== '' || baseLegacyApiVersion !== ''
-  const hasLegacyMaxTokensField = storedLegacyMaxTokens !== undefined || readPath(legacyEntry?.descriptor?.base, ['maxTokens']) !== undefined
+  const hasLegacyModelField = legacyFieldNames.has('model') || storedLegacyModel !== '' || baseLegacyModel !== ''
+  const hasLegacyApiVersionField = legacyFieldNames.has('apiVersion') || storedLegacyApiVersion !== '' || baseLegacyApiVersion !== ''
+  const hasLegacyMaxTokensField = legacyFieldNames.has('maxTokens') || storedLegacyMaxTokens !== undefined || readPath(legacyEntry?.descriptor?.base, ['maxTokens']) !== undefined
 
   // Only validate and commit fields belonging to currently visible provider sections,
   // so switching away from a provider cannot leave Save blocked by a hidden error.
@@ -3985,10 +3990,7 @@ export function PluginsSettingsPage({ readOnly = false, subTarget = null, jump =
 function PresetConfigModal({ doc, onClose }) {
   const [copied, setCopied] = useState(false)
   const copyTimer = useRef(0)
-  const modalRef = useRef(null)
   const closeBtnRef = useRef(null)
-  useEscape(onClose, true, { priority: ESCAPE_PRIORITY.MODAL_CHILD })
-  useModalFocusTrap(modalRef, true, { initialFocusRef: closeBtnRef })
   useEffect(() => () => clearTimeout(copyTimer.current), [])
 
   const copyYaml = async () => {
@@ -3999,21 +4001,28 @@ function PresetConfigModal({ doc, onClose }) {
     }
   }
 
-  const modal = h('div', { ref: modalRef, tabIndex: -1, className: 'dsb-preset-modal-layer', role: 'dialog', 'aria-modal': true, 'aria-label': `${t('View configuration')} · ${doc.title}` },
-    h('div', { className: 'dsb-preset-modal-scrim', onMouseDown: onClose }),
-    h('div', { className: 'dsb-preset-modal' },
-      h('div', { className: 'dsb-preset-modal-head' },
-        h('div', { className: 'dsb-preset-modal-titles' },
-          h('h3', null, doc.title),
-          h('code', { className: 'dsb-preset-id' }, doc.id)),
-        h('div', { className: 'dsb-preset-modal-acts' },
-          h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', onClick: () => { void copyYaml() } },
-            copied ? h(CheckIcon) : h(CopyIcon),
-            copied ? t('Copied') : t('Copy')),
-          h('button', { ref: closeBtnRef, type: 'button', className: 'bt-icon-btn', 'aria-label': t('Close'), onClick: onClose }, h(CloseIcon)))),
-      h('pre', { className: 'dsb-preset-code' }, doc.content || t('No configuration content.'))))
-  const target = typeof document !== 'undefined' && document.body ? document.body : null
-  return target ? createPortal(modal, target) : modal
+  return h(Dialog, {
+    open: true,
+    size: 'lg',
+    portal: true,
+    focusTrap: true,
+    initialFocusRef: closeBtnRef,
+    maskClassName: 'dsb-preset-modal-layer',
+    className: 'dsb-preset-modal',
+    label: `${t('View configuration')} · ${doc.title}`,
+    escapePriority: ESCAPE_PRIORITY.MODAL_CHILD,
+    onClose,
+    header: h('div', { className: 'dsb-preset-modal-head' },
+      h('div', { className: 'dsb-preset-modal-titles' },
+        h('h3', null, doc.title),
+        h('code', { className: 'dsb-preset-id' }, doc.id)),
+      h('div', { className: 'dsb-preset-modal-acts' },
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm bt-with-icon', onClick: () => { void copyYaml() } },
+          copied ? h(CheckIcon) : h(CopyIcon),
+          copied ? t('Copied') : t('Copy')),
+        h('button', { ref: closeBtnRef, type: 'button', className: 'bt-icon-btn', 'aria-label': t('Close'), onClick: onClose }, h(CloseIcon)))),
+  },
+  h('pre', { className: 'dsb-preset-code' }, doc.content || t('No configuration content.')))
 }
 
 export function AgentPresetsSettingsPage({ readOnly = false, close, onStartPresetCreator }) {
@@ -4198,7 +4207,83 @@ function shortFolderName(cwd) {
   return parts[parts.length - 1] ?? ''
 }
 
-export function ArchivedSessionsPage({ readOnly = false, onRestoredSession }) {
+function InactiveSessionsPreview({ readOnly, onOpenSession }) {
+  const [preview, setPreview] = useState(null)
+  const [busy, setBusy] = useState(true)
+  const [error, setError] = useState('')
+  const mounted = useRef(true)
+
+  const load = useCallback(async () => {
+    const next = await call('engine-inactive-sessions')
+    if (mounted.current) setPreview(next)
+  }, [])
+
+  const refresh = useCallback(() => {
+    setBusy(true)
+    setError('')
+    void load().catch(failure => {
+      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
+    }).finally(() => {
+      if (mounted.current) setBusy(false)
+    })
+  }, [load])
+
+  useEffect(() => {
+    mounted.current = true
+    refresh()
+    return () => { mounted.current = false }
+  }, [refresh])
+
+  const changeDays = async (days) => {
+    if (readOnly || busy || days === preview?.days) return
+    setBusy(true)
+    setError('')
+    try {
+      const next = await call('engine-inactive-sessions-set', { days })
+      if (!mounted.current) return
+      setPreview({ ...next, sessions: next.enabled ? null : [] })
+      if (next.enabled) await load()
+    } catch (failure) {
+      if (mounted.current) setError(hostText(failure?.message ?? String(failure)))
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
+  }
+
+  const label = t('Preview after')
+  return h(EngineSection, { title: t('Inactive Classic sessions') },
+    h(EngineRow, { label, hint: t('Nothing is archived automatically.') },
+      h(Segmented, { label, value: preview?.days }, [null, 7, 30, 90].map(days => h('button', {
+        key: days ?? 'off',
+        type: 'button',
+        disabled: readOnly || busy,
+        'aria-pressed': preview?.days === days,
+        onClick: () => { void changeDays(days) },
+      }, days === null ? t('Off') : t('{count} days', { count: days }))))),
+    busy ? h('div', { className: 'dsb-engine-empty', role: 'status' }, t('Loading…')) : null,
+    error ? h('div', { className: 'bt-set-row' },
+      h('div', { className: 'bt-set-copy' }, h(StatusAlert, { error })),
+      preview?.sessions == null ? h('button', {
+        type: 'button',
+        className: 'bt-soft bt-soft-sm',
+        onClick: refresh,
+      }, t('Retry')) : null) : null,
+    !busy && preview?.enabled && preview.sessions?.length === 0
+      ? h('div', { className: 'dsb-engine-empty' }, t('No inactive Classic sessions.'))
+      : null,
+    !busy ? preview?.sessions?.map(entry => h('button', {
+      key: entry.id,
+      type: 'button',
+      className: 'bt-set-row',
+      onClick: () => onOpenSession(entry.id),
+    },
+    h('span', { className: 'bt-set-copy' },
+      h('span', null, entry.title || t('New session')),
+      h('span', { className: 'bt-set-hint' }, t('Inactive for {count} days', { count: entry.inactiveDays }))),
+    h('span', { className: 'bt-chevron', 'aria-hidden': true }, h(ChevronRightIcon)))) : null)
+}
+
+export function ArchivedSessionsPage({ readOnly = false, close, onRestoredSession, onOpenClassicSession }) {
   const [sessions, setSessions] = useState(() => archivedCache)
   const [loading, setLoading] = useState(() => archivedCache === null)
   const [busyId, setBusyId] = useState('')
@@ -4240,14 +4325,16 @@ export function ArchivedSessionsPage({ readOnly = false, onRestoredSession }) {
     }
   }
 
-  if (loading && sessions === null) {
-    return h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
-  }
-
   const list = sessions ?? []
   return h('div', { className: 'dsb-engine-page', 'data-engine-section': 'archived-sessions' },
+    h(InactiveSessionsPreview, { readOnly, onOpenSession: sessionId => {
+      onOpenClassicSession?.(sessionId)
+      close?.()
+    } }),
     h(StatusAlert, { error }),
-    list.length === 0
+    loading && sessions === null
+      ? h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…'))
+      : list.length === 0
       ? h('div', { className: 'dsb-engine-empty' }, t('No archived sessions.'))
       : h(EngineSection, {},
         list.map(entry => h(EngineRow, {
@@ -4261,6 +4348,83 @@ export function ArchivedSessionsPage({ readOnly = false, onRestoredSession }) {
           disabled: Boolean(busyId) || readOnly,
           onClick: () => { void restore(entry.id) },
         }, t('Restore'))))))
+}
+
+/**
+ * Default permission preset (`permission.defaultPreset` / `dsh-permission-presets`)
+ * rendered inside `Settings → General → Advanced` for Classic Agent sessions.
+ */
+export function DefaultPermissionPresetItem({ readOnly = false }) {
+  const { settingsData, busyKey, error, mutateField } = useEngineSettingsState({ active: true, readOnly })
+  const [pendingDanger, setPendingDanger] = useState(null)
+  const descriptor = useMemo(
+    () => (settingsData?.namespaces ?? []).find(entry => entry?.ns === 'permission') ?? null,
+    [settingsData],
+  )
+
+  const fields = useMemo(
+    () => (descriptor ? extractSchemaFields(descriptor.schema, descriptor.value, descriptor.secrets, descriptor.ns) : []),
+    [descriptor],
+  )
+  const hasDefaultPresetField = Boolean(
+    descriptor
+    && (fields.some(f => f.path.join('.') === 'defaultPreset')
+      || readPath(descriptor.value, ['defaultPreset']) !== undefined
+      || readPath(descriptor.base, ['defaultPreset']) !== undefined),
+  )
+
+  useEscape(() => setPendingDanger(null), Boolean(pendingDanger), { priority: ESCAPE_PRIORITY.INLINE_ACTION })
+
+  if (!hasDefaultPresetField) return null
+
+  const presetMap = (descriptor.value?.presets && typeof descriptor.value.presets === 'object' ? descriptor.value.presets : null)
+    ?? (descriptor.base?.presets && typeof descriptor.base.presets === 'object' ? descriptor.base.presets : null)
+    ?? { 'workspace-write': {}, 'danger-full-access': {} }
+  const current = typeof descriptor.value?.defaultPreset === 'string' && descriptor.value.defaultPreset !== ''
+    ? descriptor.value.defaultPreset
+    : (typeof descriptor.base?.defaultPreset === 'string' && descriptor.base.defaultPreset !== ''
+      ? descriptor.base.defaultPreset
+      : Object.keys(presetMap)[0] ?? 'workspace-write')
+  const baseValue = typeof descriptor.base?.defaultPreset === 'string' ? descriptor.base.defaultPreset : ''
+  const keys = Object.keys(presetMap)
+  if (current && !keys.includes(current)) keys.unshift(current)
+  const catalog = {
+    options: keys.map(value => ({ value, name: presetMap[value]?.name || value })),
+  }
+  const options = keys.map(value => ({ value, label: presetName(value, catalog) }))
+  const disabled = Boolean(busyKey) || readOnly || !settingsData?.writable
+  const overridden = hasPath(descriptor.user, ['defaultPreset']) || (baseValue !== '' && current !== baseValue)
+
+  const commit = (next) => {
+    setPendingDanger(null)
+    void mutateField(descriptor, { op: 'set', path: ['defaultPreset'], value: next })
+  }
+
+  return h('div', { className: 'dsb-engine-field-wrap', 'data-permission-default-preset': '' },
+    h(EngineRow, { label: t('Default preset') },
+      h('div', { className: 'dsb-engine-inline' },
+        overridden && !disabled ? h('button', {
+          type: 'button',
+          className: 'bt-mini',
+          onClick: () => { setPendingDanger(null); void mutateField(descriptor, { op: 'unset', path: ['defaultPreset'] }) },
+        }, t('Reset')) : null,
+        h(SelectMenu, {
+          'aria-label': t('Default preset'),
+          value: current,
+          disabled,
+          options,
+          onChange: (next) => {
+            if (next === current) return
+            if (presetDanger(next)) { setPendingDanger(next); return }
+            commit(next)
+          },
+        }))),
+    pendingDanger ? h('div', { className: 'dsb-acct-confirm', role: 'alert' },
+      h('span', { className: 'dsb-acct-confirm-msg' }, t('Edit files and run commands without asking.')),
+      h('div', { className: 'dsb-engine-inline' },
+        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: () => setPendingDanger(null) }, t('Cancel')),
+        h('button', { type: 'button', className: 'bt-send bt-soft-sm dsb-risk-danger-btn', disabled, onClick: () => commit(pendingDanger) }, t('Confirm')))) : null,
+    error ? h('div', { className: 'dsb-engine-field-err', role: 'alert' }, error) : null)
 }
 
 function SchemaSecretField({ field, disabled, onSave }) {

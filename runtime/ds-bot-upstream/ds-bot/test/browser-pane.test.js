@@ -139,6 +139,7 @@ function createHarness() {
 const allNodes = (node, check) => {
   if (Array.isArray(node)) return node.flatMap((child) => allNodes(child, check))
   if (!node || typeof node !== 'object') return []
+  if (typeof node.type === 'function' && node.type.name === 'Switch') return allNodes(node.type(node.props ?? {}), check)
   return [...(check(node) ? [node] : []), ...allNodes(node.props?.children, check)]
 }
 const textOf = (node) => {
@@ -831,4 +832,85 @@ test('BrowserView hides takeover bar in read-only mode, shows external-window no
   assert.equal(browserPaneMode({ active: 'provider:custom-pane', controlsPane: true }).windowMode, 'pane')
   assert.equal(browserPaneMode({ active: 'provider:custom-pane', controlsPane: true }).isExternal, false)
   assert.equal(browserPaneMode({ active: 'dsh:dsh-ego-browser', activeName: 'My Ego', customName: true }).activeLabel, 'My Ego')
+})
+
+test('PanelStrip uses tab.title ?? tab.label tooltip, supports tab context menu (Close / Close Others / Close to Right), and BrowserView renders Open in system browser', () => {
+  const h = createHarness()
+  const { PanelStrip, BrowserView } = h.exports
+  const closed = []
+  const closedOthers = []
+  const closedRight = []
+
+  const wsTabs = [
+    { id: 'preview:a', label: 'a.js', title: 'src/a.js', closable: true },
+    { id: 'preview:b', label: 'b.js', title: 'src/b.js', closable: true },
+    { id: 'preview:c', label: 'c.js', closable: true },
+  ]
+  const inst = h.mount(PanelStrip, {
+    bot: { id: 'b1', name: 'Bot' },
+    view: 'workspace',
+    ids: [],
+    active: null,
+    sides: [],
+    workspace: {
+      tabs: wsTabs,
+      active: 'preview:a',
+      onSelect() {},
+      onCloseTab: key => closed.push(key),
+      onCloseOtherTabs: key => closedOthers.push(key),
+      onCloseTabsToRight: key => closedRight.push(key),
+    },
+    useBrowserPages: sel => sel({}),
+    actions: { canOpenTerminal: () => false, canOpenFiles: () => false },
+    onView() {},
+    onClose() {},
+  })
+  let tree = inst.render()
+  const tabEls = allNodes(tree, n => n.props?.role === 'tab')
+  // tabEls[0] is Details (Bot tab), tabEls[1..3] are wsTabs
+  assert.equal(tabEls[1].props.title, 'src/a.js', 'tab tooltip must prefer tab.title over tab.label')
+  assert.equal(tabEls[3].props.title, 'c.js', 'tab tooltip falls back to tab.label when tab.title is omitted')
+
+  // Right-click on preview:a opens context menu with Close, Close Others, Close to Right.
+  tabEls[1].props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 120, clientY: 36 })
+  tree = inst.render()
+  const items = allNodes(tree, n => n.type === 'button' && n.props?.role === 'menuitem')
+  assert.deepEqual(items.map(i => textOf(i).trim()), ['Close', 'Close Others', 'Close to Right'])
+  items[1].props.onClick()
+  assert.deepEqual(closedOthers, ['preview:a'])
+
+  // Reopen context menu on preview:a and trigger Close to Right.
+  tabEls[1].props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 120, clientY: 36 })
+  tree = inst.render()
+  allNodes(tree, n => n.type === 'button' && n.props?.role === 'menuitem')[2].props.onClick()
+  assert.deepEqual(closedRight, ['preview:a'])
+  inst.unmount()
+
+  // BrowserView toolbar exposes Open in system browser for http/https URLs.
+  const openedExternal = []
+  h.window.open = (url) => openedExternal.push(url)
+  const bInst = h.mount(BrowserView, {
+    bot: { id: 'b1', name: 'Bot' },
+    ownerId: 'b1',
+    tabId: 'tab-1',
+    leaving: false,
+    landed: true,
+    hold: null,
+    useBrowserPages: sel => sel({ 'tab-1': { url: 'https://example.com/docs', title: 'Docs', loading: false, canGoBack: false, canGoForward: false, error: null } }),
+    actions: {
+      browserShow() {},
+      browserNavigate: async () => true,
+      browserFocus() {},
+      browserCommand() {},
+      browserNewTab() {},
+      browserImport: { sources: async () => [], paste: async () => ({}) },
+    },
+  })
+  const bTree = bInst.render()
+  const openSysBtn = allNodes(bTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Open in system browser')[0]
+  assert.ok(openSysBtn, 'BrowserView must render Open in system browser button')
+  assert.equal(openSysBtn.props.disabled, false)
+  openSysBtn.props.onClick()
+  assert.deepEqual(openedExternal, ['https://example.com/docs'])
+  bInst.unmount()
 })

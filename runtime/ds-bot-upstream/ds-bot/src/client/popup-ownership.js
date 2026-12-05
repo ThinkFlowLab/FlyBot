@@ -1,5 +1,11 @@
 const owners = new Map()
 
+// The stock history modal puts the rest of the document behind its dialog.
+export function messagePopupRoot(anchor) {
+  const history = anchor.closest('[data-bt-history]')
+  return history?.querySelector('[data-bt-history-popups]') ?? anchor.ownerDocument.body
+}
+
 export function registerPopupOwner(owner, popup) {
   owners.set(popup, owner)
   return () => { owners.delete(popup) }

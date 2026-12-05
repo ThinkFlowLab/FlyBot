@@ -41,7 +41,7 @@ export function lastTurnFailed(bot, latestTurn) {
 }
 
 const useFalse = () => false
-const hasPendingRequest = list => Array.isArray(list) && list.some(entry => entry?.status === 'pending')
+const hasPendingRequest = (list, matches = () => true) => Array.isArray(list) && list.some(entry => entry?.status === 'pending' && matches(entry))
 
 // Pending user-action cards stored on the roster for one Bot's DM:
 // skill / AGENTS.md learning proposals, secret / connector / mail approvals,
@@ -51,7 +51,7 @@ export function botPendingOf(roster, bot) {
   const id = bot.id
   const part = currentPart(bot)
   const learning = (roster?.learning?.[id]?.length ?? 0) > 0
-  const cardApproval = hasPendingRequest(roster?.secretRequests?.[id])
+  const cardApproval = hasPendingRequest(roster?.secretRequests?.[id], entry => entry.roomId === undefined)
     || hasPendingRequest(roster?.connectorRequests?.[id])
     || hasPendingRequest(roster?.mailRequests?.[id])
   const question = roster?.questions?.[part] !== undefined || roster?.views?.[part] !== undefined

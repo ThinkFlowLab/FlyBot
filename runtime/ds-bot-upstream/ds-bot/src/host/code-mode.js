@@ -150,15 +150,52 @@ export class CodeModeExecutor {
     }
   }
 
+  canAppendToolEvent(agent, log) {
+    const session = agent?.session
+    if (session === undefined) return false
+    const hasEventLog = typeof session.eventAt === 'function' && Number.isInteger(session.seq)
+    if (!hasEventLog || session.seq === 0) return true
+    let sawLifecycle = false
+    for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+      const ev = session.eventAt(seq)
+      if (ev?.type === 'step/end' || ev?.type === 'turn/end') return false
+      if (ev?.type === 'step/start') {
+        sawLifecycle = true
+        if (log?.turn !== undefined && ev.data?.turn !== log.turn) return false
+        if (log?.step !== undefined && ev.data?.step !== log.step) return false
+        break
+      }
+      if (ev?.type === 'turn/start') return false
+    }
+    if (!sawLifecycle) return true
+    const agents = this.ctx.get?.('agents')
+    if (typeof agents?.turnBoundaryOf === 'function') {
+      try {
+        const boundary = agents.turnBoundaryOf(session)
+        if (boundary?.openTurnStartSeq === null || boundary?.openTurnStartSeq === undefined) return false
+      } catch {
+        return false
+      }
+    }
+    return true
+  }
+
   async execute(input) {
     if (input.maxParallelToolCalls !== undefined && (!Number.isInteger(input.maxParallelToolCalls) || input.maxParallelToolCalls < 1)) {
       throw new RangeError('maxParallelToolCalls must be a positive integer')
     }
     const combined = { results: [], additionalContexts: [], concluded: false }
+    const refuseClosedTurn = (kind) => {
+      const err = new Error(`Refused to append ${kind} outside an open turn/step`)
+      err.code = 'CODE_MODE_CLOSED_TURN'
+      this.ctx.logger?.warn?.('ds-bot: %s (session=%s)', err.message, input.agent?.session?.id ?? 'unknown')
+      throw err
+    }
     const collect = (batch, program, callSeq) => {
       for (const item of batch.results) {
         const result = program ? { ...item.result, content: capContent(item.result.content, this.config.maxResultChars) } : item.result
-        if (program && input.log) {
+        if (program && input.log && callSeq !== undefined) {
+          if (!this.canAppendToolEvent(input.agent, input.log)) refuseClosedTurn('tool/result')
           input.agent.session.append('tool/result', {
             ...input.log,
             message: createToolResultMessage({ callId: item.callId, content: result.content, isError: result.isError }),
@@ -183,9 +220,12 @@ export class CodeModeExecutor {
       // also covers pre-dispatch denials.
       let callSeq
       try {
-        if (program && input.log) callSeq = input.agent.session.append('tool/call', {
-          ...input.log, callId: block.id, name: block.name, arguments: block.arguments,
-        }).seq
+        if (program && input.log) {
+          if (!this.canAppendToolEvent(input.agent, input.log)) refuseClosedTurn('tool/call')
+          callSeq = input.agent.session.append('tool/call', {
+            ...input.log, callId: block.id, name: block.name, arguments: block.arguments,
+          }).seq
+        }
         const result = await (program ? this.program : this.native).execute({ ...input, calls: input.calls.slice(offset, end), toolSet, ...(program ? { log: undefined } : {}) })
         collect(result, program, callSeq)
       } catch (error) {
@@ -193,11 +233,15 @@ export class CodeModeExecutor {
         if (isBatchError) collect(error.partial, program, callSeq)
         const cause = isBatchError ? error.cause : error
         if (!isBatchError && program && input.log && callSeq !== undefined && !combined.results.some(item => item.callId === block.id)) {
-          const message = cause instanceof Error ? cause.message : String(cause)
-          input.agent.session.append('tool/result', {
-            ...input.log,
-            message: createToolResultMessage({ callId: block.id, content: [{ type: 'text', text: capResultText(`Error: ${message}`, this.config.maxResultChars) }], isError: true }),
-          }, { surfaceOp: 'append', sourceEventSeqs: [callSeq] })
+          if (this.canAppendToolEvent(input.agent, input.log)) {
+            const message = cause instanceof Error ? cause.message : String(cause)
+            input.agent.session.append('tool/result', {
+              ...input.log,
+              message: createToolResultMessage({ callId: block.id, content: [{ type: 'text', text: capResultText(`Error: ${message}`, this.config.maxResultChars) }], isError: true }),
+            }, { surfaceOp: 'append', sourceEventSeqs: [callSeq] })
+          } else {
+            this.ctx.logger?.warn?.('ds-bot: skipped error tool/result append outside an open turn/step (session=%s)', input.agent?.session?.id ?? 'unknown')
+          }
         }
         const hasProgress = combined.results.length > 0 || combined.additionalContexts.length > 0 || combined.concluded
         if (!isBatchError && !hasProgress && !input.signal?.aborted) throw cause

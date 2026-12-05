@@ -22,7 +22,7 @@ export const BROWSER_ALLOWED = new Set([
   'create-bot', 'update-bot', 'duplicate-bot', 'delete-bot', 'set-main',
   'create-room', 'update-room', 'delete-room',
   // Folders, workspace, schedules, and memory
-  'folders', 'folder-list', 'team-workspace',
+  'folders', 'folder-list', 'folder-mkdir', 'team-workspace',
   'schedules', 'schedule-create', 'schedule-delete', 'schedule-pause',
   'memory-view', 'memory-ask', 'memory-add', 'memory-edit', 'memory-forget',
   // Bot browser handoff controls

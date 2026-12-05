@@ -4,14 +4,15 @@ import { currentPart } from './text.js'
 import { CheckIcon, SlidersIcon } from './icons.js'
 import { BotMark } from './mark.js'
 import { KeyIcon, MaskedInput } from './secret-card.js'
-import { SPRING_POP, SPRING_SHAPE, SPRING_TAP, spring, stepMenuFocus, useLinger, useViewport, viewBottom } from './motion.js'
+import { SPRING_POP, SPRING_SHAPE, SPRING_TAP, spring, stepMenuFocus, useLinger } from './motion.js'
 import { hostText, t } from './i18n.js'
 import { isLocalRoute, modelsFor, routeOf } from './agent-routes.js'
-import { registerPopupOwner } from './popup-ownership.js'
-import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { lruGet, lruSet } from './memo.js'
+import { Slider } from './ui/slider.js'
+import { Collapse, useAnchoredMenu, useInlineMenu } from './ui/popover.js'
 
-const MENU_EXIT_MS = 120
+export { Collapse, useAnchoredMenu, useInlineMenu }
+
 const MAX_EFFORT_CACHE = 200
 
 // -------------------------------------------------------------------------
@@ -97,21 +98,15 @@ export function effortStops(reasoning) {
     : [{ effort: undefined, label: t('Default') }, ...efforts.map(effort => ({ effort: effort.id, label: effort.name }))]
 }
 
-const ResetIcon = () => h('svg', { width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
-  h('path', { d: 'M2.8 6.5A5.5 5.5 0 1 1 4 11.8' }),
-  h('path', { d: 'M2.5 3.2v3.4h3.4' }))
-
 export function EffortBar({ reasoning, current, onPick }) {
   const stops = effortStops(reasoning)
-  const track = useRef(null)
-  const drag = useRef(null)
   const [picked, setPicked] = useState(current)
-  const [dragRatio, setDragRatio] = useState(null)
   // One write at a time. A pick that lands while a write is out replaces the single
   // pending target and follows it, so an older save cannot land last and pull the knob
   // off the level the user chose. The knob keeps that level until the queue finishes,
   // and a failed save falls back to the roster.
   const queue = useRef({ busy: false, hasPending: false, pending: undefined })
+  const dragging = useRef(false)
   const chosen = useRef(undefined)
   const latest = useRef(current)
   const pick = useRef(onPick)
@@ -119,7 +114,7 @@ export function EffortBar({ reasoning, current, onPick }) {
   pick.current = onPick
   const same = (a, b) => (a ?? null) === (b ?? null)
   useEffect(() => {
-    if (drag.current || queue.current.busy || queue.current.hasPending) return
+    if (dragging.current || queue.current.busy || queue.current.hasPending) return
     if (chosen.current !== undefined && !same(current, chosen.current)) return
     chosen.current = undefined
     setPicked(current)
@@ -129,8 +124,6 @@ export function EffortBar({ reasoning, current, onPick }) {
   const activeEffort = picked ?? (hasDefault ? reasoning.defaultEffort : undefined)
   const activeIndex = Math.max(0, stops.findIndex(stop => (stop.effort ?? null) === (activeEffort ?? null)))
   const active = stops[activeIndex]
-  const stopRatio = stops.length <= 1 ? 1 : activeIndex / (stops.length - 1)
-  const ratio = dragRatio ?? stopRatio
   const drain = async () => {
     const state = queue.current
     if (state.busy) return
@@ -151,7 +144,6 @@ export function EffortBar({ reasoning, current, onPick }) {
           try { ok = await saving }
           catch { ok = false }
           if (ok === false) {
-            // A newer pick is already waiting, so this level is not the one that lands.
             if (state.hasPending && !same(state.pending, effort)) continue
             failed = true
             break
@@ -166,7 +158,7 @@ export function EffortBar({ reasoning, current, onPick }) {
     if (failed) {
       state.hasPending = false
       chosen.current = undefined
-      if (!drag.current) setPicked(latest.current)
+      if (!dragging.current) setPicked(latest.current)
       return
     }
     if (didWrite) chosen.current = written
@@ -182,86 +174,22 @@ export function EffortBar({ reasoning, current, onPick }) {
     state.hasPending = true
     if (!state.busy) void drain()
   }
-  const ratioAt = (clientX) => {
-    const rect = track.current?.getBoundingClientRect()
-    if (!rect || stops.length <= 1) return 1
-    const span = Math.max(1, rect.width - 16)
-    return Math.max(0, Math.min(1, (clientX - rect.left - 8) / span))
-  }
-  const nearestStop = r => stops[Math.round(r * (stops.length - 1))] ?? stops[0]
-  const onPointerDown = (event) => {
-    if (event.button !== 0) return
-    event.preventDefault()
-    try { event.currentTarget.setPointerCapture?.(event.pointerId) } catch {}
-    const r = ratioAt(event.clientX)
-    const next = nearestStop(r)
-    drag.current = { id: event.pointerId, startX: event.clientX, moved: false, effort: next?.effort }
-    if (next) setPicked(next.effort)
-  }
-  const onPointerMove = (event) => {
-    const state = drag.current
-    if (!state || state.id !== event.pointerId) return
-    if (!state.moved && Math.abs(event.clientX - state.startX) > 2) state.moved = true
-    const r = ratioAt(event.clientX)
-    const next = nearestStop(r)
-    if (state.moved) setDragRatio(r)
-    if (next) {
-      state.effort = next.effort
-      setPicked(next.effort)
-    }
-  }
-  const finishDrag = (event) => {
-    const state = drag.current
-    if (!state || (event && state.id !== event.pointerId)) return
-    drag.current = null
-    setDragRatio(null)
-    commit(state.effort)
-  }
-  const onKeyDown = (event) => {
-    if (!['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
-    event.preventDefault()
-    event.stopPropagation()
-    const nextIndex = event.key === 'Home' ? 0
-      : event.key === 'End' ? stops.length - 1
-        : (event.key === 'ArrowLeft' || event.key === 'ArrowDown') ? Math.max(0, activeIndex - 1)
-          : Math.min(stops.length - 1, activeIndex + 1)
-    const next = stops[nextIndex]
-    if (next) commit(next.effort)
-  }
-  return h('div', { className: 'bt-effort-bar', role: 'group', 'aria-label': t('Thinking level') },
-    h('div', { className: 'bt-effort-head' },
-      h('span', { className: 'bt-effort-label' }, t('Thinking level')),
-      h('span', { className: 'bt-effort-meta' },
-        picked === undefined && hasDefault ? h('span', { className: 'bt-effort-tag' }, t('Default')) : null,
-        h('span', { className: 'bt-effort-val' }, active.label),
-        picked !== undefined || !hasDefault
-          ? h('button', {
-              type: 'button', className: 'bt-effort-reset', 'aria-label': t('Default'),
-              disabled: picked === undefined, onClick: () => commit(undefined),
-            }, h(ResetIcon))
-          : null)),
-    h('div', {
-      ref: track, className: 'bt-effort-track', role: 'slider', tabIndex: 0,
-      'aria-label': t('Thinking level'), 'aria-valuemin': 0, 'aria-valuemax': stops.length - 1,
-      'aria-valuenow': activeIndex, 'aria-valuetext': active.label,
-      'data-dragging': dragRatio !== null ? '' : undefined,
-      style: { '--bt-effort-p': ratio },
-      onPointerDown, onPointerMove,
-      onPointerUp: finishDrag, onPointerCancel: finishDrag, onLostPointerCapture: finishDrag,
-      onKeyDown,
-    },
-    h('span', { className: 'bt-effort-fill', 'aria-hidden': true }),
-    stops.map((stop, index) => {
-      const dotRatio = stops.length <= 1 ? 1 : index / (stops.length - 1)
-      return h('span', {
-        key: stop.effort ?? 'default',
-        className: 'bt-effort-dot',
-        'data-filled': dotRatio <= ratio + 0.001 || undefined,
-        style: { '--bt-dot-p': dotRatio },
-        'aria-hidden': true,
-      })
-    }),
-    h('span', { className: 'bt-effort-knob', 'aria-hidden': true })))
+  return h(Slider, {
+    label: t('Thinking level'),
+    headerLabel: t('Thinking level'),
+    stops: stops.map(stop => ({ key: stop.effort ?? 'default', value: stop.effort, label: stop.label })),
+    activeIndex,
+    defaultTag: picked === undefined && hasDefault ? t('Default') : '',
+    valueLabel: active.label,
+    showDots: true,
+    onDragChange: activeDrag => { dragging.current = activeDrag },
+    onChange: effort => setPicked(effort),
+    onCommit: effort => commit(effort),
+    onReset: picked !== undefined || !hasDefault ? () => commit(undefined) : null,
+    resetLabel: t('Default'),
+    resetDisabled: picked === undefined,
+    resetClassName: 'bt-effort-reset',
+  })
 }
 
 // The stable id of a provider group: the models' provider, never the display name,
@@ -311,6 +239,7 @@ export function ModelGroupList({ groups, current, currentId, defaultModel, onPic
         onClick: () => onPick(model.ref),
       },
       h('span', { className: 'bt-menu-label' }, nameOf(model)),
+      model.needsKey ? h('span', { className: 'bt-menu-hint' }, t('Needs an API key')) : null,
       model.ref === defaultModel ? h('span', { className: 'bt-menu-hint' }, t('Default')) : null,
       h('span', { className: 'bt-model-tick', 'aria-hidden': true }, model.ref === current ? h(CheckIcon) : null))) : null)
   })
@@ -350,103 +279,6 @@ export function ModelRows({ roster, current, onPick, query = '', filtering = fal
 }
 
 export const Caret = () => h('svg', { className: 'bt-model-caret', width: 12, height: 12, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: 'M5.5 8l4.5 4.5L14.5 8' }))
-
-// A menu that opens under its trigger, or above when the window has no room below. A
-// click outside, Escape, or scrolling the page or a trigger ancestor closes it.
-export function useAnchoredMenu(minWidth = 240, align = 'right') {
-  const [anchor, setAnchor] = useState(null)
-  const [place, setPlace] = useState(null)
-  const [shownPlace, leaving] = useLinger(place, MENU_EXIT_MS)
-  const button = useRef(null)
-  const menu = useRef(null)
-  useLayoutEffect(() => registerPopupOwner(button, menu), [button, menu])
-  const tick = useViewport(anchor !== null || Boolean(shownPlace))
-  const close = () => { setAnchor(null); setPlace(null) }
-  useEffect(() => {
-    if (place === null) return undefined
-    const onDown = (event) => {
-      if (menu.current?.contains(event.target) || button.current?.contains(event.target)) return
-      close()
-    }
-    const onKey = (event) => {
-      stepMenuFocus(menu.current, event, button.current)
-    }
-    const onScroll = ({ target }) => {
-      if (target !== document && !(target instanceof Element)) return
-      if (menu.current?.contains(target)) return
-      if (target === document || target === document.scrollingElement || target.contains(button.current)) close()
-    }
-    window.addEventListener('mousedown', onDown)
-    window.addEventListener('keydown', onKey, true)
-    window.addEventListener('scroll', onScroll, true)
-    return () => {
-      window.removeEventListener('mousedown', onDown)
-      window.removeEventListener('keydown', onKey, true)
-      window.removeEventListener('scroll', onScroll, true)
-    }
-  }, [place])
-  useEscape(() => { close(); button.current?.focus() }, place !== null, { priority: ESCAPE_PRIORITY.MENU })
-  const open = () => setAnchor({})
-  // Re-reads the trigger's rect whenever the visible viewport moves: the menu
-  // tracks its anchor through the on-screen keyboard, not past it.
-  useLayoutEffect(() => {
-    if (anchor === null || !button.current) return
-    const rect = button.current.getBoundingClientRect()
-    const width = Math.min(Math.max(minWidth, rect.width), window.innerWidth - 16)
-    const rawLeft = align === 'left' ? rect.left : rect.right - width
-    const left = Math.max(8, Math.min(rawLeft, window.innerWidth - width - 8))
-    const below = viewBottom() - rect.bottom
-    const originX = align === 'left' ? 'left' : 'right'
-    setPlace(below >= 260 || below >= rect.top
-      ? { left, width, top: rect.bottom + 4, maxHeight: below - 16, '--bt-origin': `top ${originX}` }
-      : { left, width, bottom: viewBottom() - rect.top + 4, maxHeight: rect.top - 16, '--bt-origin': `bottom ${originX}` })
-  }, [anchor, tick, minWidth, align])
-  return { isOpen: place !== null, shownPlace, leaving, button, menu, open, close }
-}
-
-// The same menu opened in the flow under its trigger, so what follows it moves with it.
-// A click outside the group (trigger, list, and what sits under them) or Escape closes it.
-export function useInlineMenu() {
-  const [isOpen, setOpen] = useState(false)
-  const root = useRef(null)
-  const button = useRef(null)
-  const menu = useRef(null)
-  const close = () => setOpen(false)
-  useEffect(() => {
-    if (!isOpen) return undefined
-    const onDown = (event) => { if (!root.current?.contains(event.target)) close() }
-    const onKey = (event) => {
-      stepMenuFocus(menu.current, event, button.current)
-    }
-    window.addEventListener('mousedown', onDown)
-    window.addEventListener('keydown', onKey, true)
-    return () => {
-      window.removeEventListener('mousedown', onDown)
-      window.removeEventListener('keydown', onKey, true)
-    }
-  }, [isOpen])
-  useEscape(() => { close(); button.current?.focus() }, isOpen, { priority: ESCAPE_PRIORITY.MENU })
-  return { isOpen, root, button, menu, open: () => setOpen(true), close }
-}
-
-// Content that grows from nothing and shrinks back to nothing in the flow, so what
-// follows it moves with it. It stays mounted for the length of the shrink and keeps what
-// it last showed meanwhile; a quick reopen turns the move around where it stands.
-export function Collapse({ open, children }) {
-  const [shown] = useLinger(open, SPRING_SHAPE.duration)
-  const [expanded, setExpanded] = useState(open)
-  const box = useRef(null)
-  const last = useRef(children)
-  if (open) last.current = children
-  useLayoutEffect(() => {
-    // Reading the height settles the collapsed layout first, so the opening has a start.
-    if (open) void box.current?.offsetHeight
-    setExpanded(open)
-  }, [open])
-  if (!shown) return null
-  return h('div', { ref: box, className: 'bt-collapse', 'data-open': expanded || undefined },
-    h('div', { className: 'bt-collapse-in' }, open ? children : last.current))
-}
 
 // A local agent's list comes from its CLI, which only its own menu asks: the menu opens
 // at once and fills in when the CLI has answered.
@@ -501,34 +333,36 @@ function useModelPicker({ bot, roster, actions, run, onPick, onPickEffort, withE
   }
 }
 
-const modelTrigger = (picker, { wide, compact, disabled, button, isOpen, onClick }) => {
+const modelTrigger = (picker, { wide, compact, disabled, button, isOpen, onClick, unsetLabel }) => {
   const { shown, models, withEfforts, effortLabel, inherited } = picker
+  const emptyLabel = unsetLabel ?? t('Choose a model')
+  const accessibleName = unsetLabel !== undefined ? `${picker.bot.name}: ${shown?.name ?? unsetLabel}` : t('Model: {model}', { model: shown?.name ?? t('none') })
   if (compact) {
     const sub = withEfforts && effortLabel !== undefined ? effortLabel : null
     return h('button', {
       ref: button, type: 'button', className: 'bt-model-trigger bt-model-trigger-compact',
       disabled,
       'aria-haspopup': 'menu', 'aria-expanded': isOpen,
-      'aria-label': t('Model: {model}', { model: shown?.name ?? t('none') }),
-      title: shown ? (sub ? `${shown.name} · ${sub}` : shown.name) : t('Choose a model'),
+      'aria-label': accessibleName,
+      title: shown ? (sub ? `${shown.name} · ${sub}` : shown.name) : emptyLabel,
       'data-missing': shown !== undefined && !shown.served && models.length > 0 ? '' : undefined,
       'data-empty': !shown || undefined,
       onClick,
     },
-    h('span', { className: 'bt-model-name' }, shown?.name ?? t('Choose a model')),
+    h('span', { className: 'bt-model-name' }, shown?.name ?? emptyLabel),
     sub ? h('span', { className: 'bt-model-compact-effort' }, sub) : null,
     h(Caret))
   }
   return h('button', {
     ref: button, type: 'button', className: 'bt-model-trigger', 'data-wide': wide || undefined,
     disabled,
-    'aria-haspopup': 'menu', 'aria-expanded': isOpen, 'aria-label': t('Model: {model}', { model: shown?.name ?? t('none') }),
+    'aria-haspopup': 'menu', 'aria-expanded': isOpen, 'aria-label': accessibleName,
     'data-missing': shown !== undefined && !shown.served && models.length > 0 ? '' : undefined, onClick,
     'data-empty': !shown || undefined,
   },
   h('span', { className: 'bt-model-copy' },
     h(wide ? 'span' : Fragment, wide ? { className: 'bt-model-label' } : null,
-    h('span', { className: 'bt-model-name' }, shown?.name ?? t('Choose a model')),
+    h('span', { className: 'bt-model-name' }, shown?.name ?? emptyLabel),
     shown ? h('span', { className: 'bt-model-provider' }, shown.served || models.length === 0
       ? (!withEfforts || effortLabel === undefined ? shown.provider : `${shown.provider} · ${effortLabel}`)
       : t('{provider} · not available', { provider: shown.provider })) : null),
@@ -554,7 +388,10 @@ const modelSearch = ({ models, query, setQuery }, menu) => {
     })) : null
 }
 
-const modelScroll = ({ roster, models, current, local, reading, opening, query }, pick) => h('div', { className: 'bt-model-scroll' },
+const modelScroll = ({ roster, models, current, local, reading, opening, query }, pick, unsetLabel) => h('div', { className: 'bt-model-scroll' },
+  unsetLabel !== undefined ? h('button', { type: 'button', role: 'menuitemradio', 'aria-checked': current === undefined, onClick: () => pick(null) },
+    h('span', { className: 'bt-menu-label' }, unsetLabel),
+    h('span', { className: 'bt-model-tick', 'aria-hidden': true }, current === undefined ? h(CheckIcon) : null)) : null,
   models.length > 0 ? h(ModelRows, { roster: { ...roster, models }, current, onPick: pick, query, opening })
     : local ? null : h('div', { className: 'bt-model-none' }, t('No models are set up in DeepSeek Harness yet.')),
   reading ? h('div', { className: 'bt-model-none' }, t('Reading models…')) : null)
@@ -573,11 +410,23 @@ export function ModelMenu(props) {
 }
 
 // A Thinking section at the foot of the menu lists the levels of the shown model when it has them.
-function PopupModelMenu({ bot, roster, actions, run, wide = false, compact = false, disabled = false, align = 'right', onPick, onPickEffort, withEfforts = true, fallbackModel }) {
+function PopupModelMenu({ bot, roster, actions, run, wide = false, compact = false, disabled = false, align = 'right', onPick, onPickEffort, withEfforts = true, fallbackModel, unsetLabel, portalRef, openRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(wide ? 260 : 240, align)
   const picker = useModelPicker({ bot, roster, actions, run, onPick, onPickEffort, withEfforts, fallbackModel })
   const { manage, hasEfforts } = picker
   const hasModels = picker.models.length > 0
+  useEffect(() => {
+    if (!openRef) return undefined
+    openRef.current = () => {
+      if (disabled) return
+      button.current?.focus?.()
+      if (!isOpen) {
+        picker.opened()
+        open()
+      }
+    }
+    return () => { openRef.current = undefined }
+  }, [openRef, disabled, isOpen, picker, open, button])
   useLayoutEffect(() => {
     if (!wide || typeof ResizeObserver !== 'function') return
     const provider = button.current?.querySelector('.bt-model-provider')
@@ -596,17 +445,17 @@ function PopupModelMenu({ bot, roster, actions, run, wide = false, compact = fal
   }
   const pick = (ref) => {
     close()
-    picker.choose(ref)
+    if (!disabled) picker.choose(ref)
   }
   return h(Fragment, null,
-    modelTrigger(picker, { wide, compact, disabled, button, isOpen, onClick: toggle }),
+    modelTrigger(picker, { wide, compact, disabled, button, isOpen, onClick: toggle, unsetLabel }),
     shownPlace ? createPortal(h('div', { ref: menu, className: `bt-menu bt-model-menu${shownPlace.bottom !== undefined ? ' bt-menu-up' : ''}`, 'data-wide': wide || undefined, role: 'menu', 'aria-label': modelMenuLabel(bot), style: shownPlace, 'data-leaving': leaving || undefined },
       modelSearch(picker, menu),
-      modelScroll(picker, pick),
+      modelScroll(picker, pick, unsetLabel),
       hasEfforts || manage ? h('div', { className: 'bt-model-foot' },
         hasEfforts ? h(EffortBar, { reasoning: picker.reasoning, current: picker.picked, onPick: picker.chooseEffort }) : null,
         hasEfforts && manage ? h('div', { className: 'bt-menu-sep', role: 'separator' }) : null,
-        manage ? manageButton(manage, close) : null) : null), document.body) : null)
+        manage ? manageButton(manage, close) : null) : null), portalRef?.current ?? document.body) : null)
 }
 
 // The list opens under the trigger and pushes what follows it down; the Thinking slider
@@ -821,15 +670,15 @@ export const MODEL_CSS = `
 .bt-collapse[data-open]{grid-template-rows:1fr}
 .bt-collapse:not([data-open]){pointer-events:none}
 .bt-collapse-in{min-height:0;overflow:hidden}
-/* The collapse clips at its box: bottom padding matches the track's negative margin and an inset focus ring stays unclipped while keeping the slider flush with the trigger above. */
-.bt-model-effort{padding:10px 0 6px}
-.bt-model-effort .bt-effort-bar{padding:0}
-.bt-effort-bar{display:flex;flex-direction:column;gap:6px;padding:6px 8px 4px}
-.bt-effort-head{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:18px}
-.bt-effort-label{font-size:12px;line-height:16px;font-weight:450;color:var(--bt-ink-2)}
-.bt-effort-meta{display:inline-flex;align-items:center;gap:6px;min-width:0}
+/* The collapse clips at its box: the extra 3px keeps the slider's focus ring inside it. */
+.bt-model-effort{padding:2px 0 3px}
+.bt-model-effort .bt-effort-bar{padding:4px 12px 5px}
+.bt-effort-bar{display:flex;flex-direction:column;gap:6px;padding:4px 6px 5px}
+.bt-effort-head{display:flex;align-items:center;justify-content:space-between;gap:8px;height:18px;padding:0 2px}
+.bt-effort-label{font-size:11px;line-height:14px;font-weight:500;color:var(--bt-ink-3)}
+.bt-effort-meta{display:inline-flex;align-items:center;gap:5px;min-width:0}
 .bt-effort-tag{font-size:11px;line-height:14px;color:var(--bt-ink-3)}
-.bt-effort-val{font-size:12px;line-height:16px;font-weight:500;color:var(--bt-ink);white-space:nowrap}
+.bt-effort-val{font-size:12px;line-height:16px;font-weight:600;color:var(--bt-accent);white-space:nowrap}
 .bt-effort-bar button.bt-effort-reset{flex:none;position:relative;width:28px;height:28px;min-height:0;margin:-5px;padding:0;border:0;border-radius:50%;background:transparent;color:var(--bt-ink-2);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;animation:bt-check-pop ${SPRING_POP.duration}ms ${SPRING_POP.easing};transition:color .12s ease}
 .bt-effort-bar button.bt-effort-reset::before{content:"";position:absolute;inset:5px;border-radius:50%;background:var(--bt-hover);transition:background-color .12s ease}
 .bt-effort-bar button.bt-effort-reset svg{position:relative;width:11px;height:11px;margin:0}
@@ -838,13 +687,13 @@ export const MODEL_CSS = `
 .bt-effort-bar button.bt-effort-reset:disabled{opacity:.35;cursor:default}
 .bt-effort-bar button.bt-effort-reset:disabled::before{background:none}
 .bt-effort-bar button.bt-effort-reset:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
-.bt-effort-track{position:relative;height:28px;margin:-6px 0;border-radius:999px;cursor:pointer;user-select:none;touch-action:none}
-.bt-effort-track::before{content:"";position:absolute;left:0;right:0;top:11px;height:6px;border-radius:999px;background:var(--bt-seg-track);box-shadow:inset 0 0 0 .5px var(--bt-line)}
-.bt-effort-track:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
-.bt-effort-fill{position:absolute;left:0;top:11px;height:6px;width:calc(8px + (100% - 16px) * var(--bt-effort-p,0));border-radius:999px;background:var(--bt-accent);transition:${spring(SPRING_TAP, 'width')}}
-.bt-effort-dot{position:absolute;top:50%;left:calc(8px + (100% - 16px) * var(--bt-dot-p,0));width:4px;height:4px;margin:-2px 0 0 -2px;border-radius:50%;background:var(--bt-line-2);pointer-events:none;transition:background-color .12s ease}
-.bt-effort-dot[data-filled]{background:color-mix(in srgb,var(--bt-accent-ink) 72%,transparent)}
-.bt-effort-knob{position:absolute;top:50%;left:calc(8px + (100% - 16px) * var(--bt-effort-p,0));width:16px;height:16px;margin:-8px 0 0 -8px;border-radius:50%;corner-shape:round;background:var(--bt-card);box-shadow:inset 0 0 0 1.5px var(--bt-accent),0 1px 3px rgba(0,0,0,.16);pointer-events:none;transition:${spring(SPRING_TAP, 'left')},${spring(SPRING_TAP, 'scale')}}
+.bt-effort-track{position:relative;height:28px;margin:-3px 0;border-radius:999px;cursor:pointer;user-select:none;touch-action:none}
+.bt-effort-track::before{content:"";position:absolute;left:0;right:0;top:3px;bottom:3px;border-radius:999px;background:var(--bt-hover);box-shadow:inset 0 0 0 .5px var(--bt-line)}
+.bt-effort-track:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
+.bt-effort-fill{position:absolute;left:0;top:3px;bottom:3px;width:calc(22px + (100% - 22px) * var(--bt-effort-p,0));border-radius:999px;background:linear-gradient(90deg,color-mix(in srgb,var(--bt-accent) 76%,var(--bt-main)),var(--bt-accent));transition:${spring(SPRING_TAP, 'width')}}
+.bt-effort-dot{position:absolute;top:50%;left:calc(11px + (100% - 22px) * var(--bt-dot-p,0));width:4px;height:4px;margin:-2px 0 0 -2px;border-radius:50%;background:color-mix(in srgb,var(--bt-ink-3) 45%,transparent);pointer-events:none;transition:background-color .12s ease}
+.bt-effort-dot[data-filled]{background:color-mix(in srgb,var(--bt-accent-ink) 65%,transparent)}
+.bt-effort-knob{position:absolute;top:5px;left:calc(11px + (100% - 22px) * var(--bt-effort-p,0) - 9px);width:18px;height:18px;border-radius:50%;background:var(--bt-accent-ink);box-shadow:0 1px 3px rgba(0,0,0,.2),0 0 0 .5px rgba(0,0,0,.06);pointer-events:none;transition:${spring(SPRING_TAP, 'left')},${spring(SPRING_TAP, 'scale')}}
 .bt-effort-track[data-dragging] .bt-effort-fill,.bt-effort-track[data-dragging] .bt-effort-knob{transition:none}
 .bt-effort-track:hover .bt-effort-knob,.bt-effort-track[data-dragging] .bt-effort-knob{scale:1.08}
 .bt-model-group{flex:none;padding:8px 8px 2px;font-size:11px;line-height:14px;font-weight:500;color:var(--bt-ink-3);text-transform:none}

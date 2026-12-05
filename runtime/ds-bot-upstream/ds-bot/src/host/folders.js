@@ -3,12 +3,38 @@
 // folder is fixed when it is made, so a change moves the conversation on to a fresh
 // part (parts.js).
 import { ownChatSessions } from './threads.js'
-import { mkdir, realpath, stat } from 'node:fs/promises'
+import { mkdir, readdir, realpath, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path'
 import { unquote } from './text.js'
 
 const PICK_TIMEOUT_MS = 10 * 60_000
+const FOLDER_LIST_MAX = 500
+const WINDOWS_BAD_NAME = /[<>:"/\\|?*]/u
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/iu
+
+export function folderNameOk(name, platform = process.platform) {
+  if (typeof name !== 'string' || name.trim() === '' || name === '.' || name === '..' || name.length > 255) return false
+  if (name.includes('/') || name.includes('\\') || name.includes('\0')) return false
+  if (platform === 'win32') {
+    return !WINDOWS_BAD_NAME.test(name)
+      && ![...name].some(char => char.charCodeAt(0) < 32)
+      && !WINDOWS_RESERVED_NAME.test(name)
+      && !/[ .]$/u.test(name)
+  }
+  return true
+}
+
+export function folderCrumbs(folderPath) {
+  const { root } = parse(folderPath)
+  const steps = [{ name: root.replace(/[\\/]+$/u, '') || root, path: root }]
+  let at = root
+  for (const part of folderPath.slice(root.length).split(/[\\/]+/u).filter(Boolean)) {
+    at = join(at, part)
+    steps.push({ name: part, path: at })
+  }
+  return steps
+}
 
 const foldPath = path => (process.platform === 'win32' ? path.toLowerCase() : path)
 export const within = (inner, outer) => {
@@ -26,7 +52,7 @@ export const dshHomeOf = value => resolve(expandHome(value?.trim() ? value : joi
 export function install(rt) {
   const { ctx, state } = rt
 
-  const teamFolder = () => ctx.workspaceRegistry.get?.(state.workspaceId)?.path
+  const teamFolder = () => ctx.workspaceRegistry?.get?.(state.workspaceId)?.path
   // The desktop app names the folder the user chose for the Bots' files.
   const defaultTeamFolder = () => rt.config.workspace ?? (process.env.DS_BOT_WORKSPACE?.trim() || join(rt.home, 'workspace'))
   // A member's own pick inside one group, made with working_directory there: a path,
@@ -208,9 +234,16 @@ export function install(rt) {
           return 'workspace-write'
         }
       }
-      const agents = await Promise.all(sessions.map(id => rt.resolveAgent(id)))
+      const sessionModes = await Promise.all(sessions.map(async (id) => {
+        if (rt.inspectSession !== undefined) {
+          const inspected = await rt.inspectSession(id, session => policy.resolve({ session }).mode)
+          if (inspected?.ok) return inspected.value
+        }
+        const entry = await rt.resolveAgent(id)
+        return policy.resolve({ session: entry.session }).mode
+      }))
       const modes = places.length === 0 ? [fallback] : [
-        ...agents.map(entry => policy.resolve({ session: entry.session }).mode),
+        ...sessionModes,
         ...places.filter(place => Object.hasOwn(place, 'preset')).map(place => presetMode(place.preset)),
       ]
       if (!modes.includes('workspace-write')) return
@@ -240,6 +273,89 @@ export function install(rt) {
     } catch {
       return undefined
     }
+  }
+
+  async function listHostFolders(rawPath, { includeHidden = false } = {}) {
+    const home = resolve(homedir())
+    const text = typeof rawPath === 'string' ? unquote(rawPath) : ''
+    let folder = home
+    if (text !== '') {
+      const expanded = resolve(expandHome(text))
+      let info
+      try {
+        info = await stat(expanded)
+      } catch {
+        throw new Error(`There is no folder at ${text}`)
+      }
+      if (!info.isDirectory()) throw new Error(`${text} is a file, not a folder`)
+      folder = await realpath(expanded).catch(() => expanded)
+    } else {
+      folder = await realpath(home).catch(() => home)
+    }
+    let rawEntries
+    try {
+      rawEntries = await readdir(folder, { withFileTypes: true })
+    } catch (error) {
+      if (error?.code === 'EACCES' || error?.code === 'EPERM') throw new Error(`Permission denied reading ${folder}`)
+      throw new Error(`Could not read folder ${folder}`)
+    }
+    const visible = []
+    const hidden = []
+    for (const entry of rawEntries) {
+      if (entry.name.startsWith('$') || entry.name === 'System Volume Information') continue
+      const full = join(folder, entry.name)
+      let isDir = entry.isDirectory()
+      if (entry.isSymbolicLink()) {
+        try { isDir = (await stat(full)).isDirectory() } catch { continue }
+      }
+      if (!isDir) continue
+      const isHidden = entry.name.startsWith('.')
+      const row = { name: entry.name, path: full, hidden: isHidden }
+      if (isHidden) hidden.push(row)
+      else visible.push(row)
+    }
+    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+    visible.sort((a, b) => collator.compare(a.name, b.name))
+    hidden.sort((a, b) => collator.compare(a.name, b.name))
+    const combined = includeHidden
+      ? [...visible, ...hidden].sort((a, b) => collator.compare(a.name, b.name))
+      : visible
+    const totalCount = combined.length
+    const truncated = totalCount > FOLDER_LIST_MAX
+    const parent = dirname(folder)
+    return {
+      path: folder,
+      parent: parent === folder ? null : parent,
+      home,
+      crumbs: folderCrumbs(folder),
+      entries: combined.slice(0, FOLDER_LIST_MAX),
+      truncated,
+    }
+  }
+
+  async function createHostFolder(parentPath, rawName) {
+    const parentText = unquote(String(parentPath ?? ''))
+    const name = String(rawName ?? '').trim()
+    if (!folderNameOk(name)) throw new Error('Invalid folder name')
+    const expandedParent = expandHome(parentText)
+    if (parentText === '' || !isAbsolute(expandedParent)) throw new Error(`Give the full path of the folder, not ${parentText}`)
+    let realParent
+    try {
+      realParent = await realpath(expandedParent)
+    } catch {
+      throw new Error(`There is no folder at ${parentText}`)
+    }
+    if (!(await isFolder(realParent))) throw new Error(`${parentText} is a file, not a folder`)
+    const target = join(realParent, name)
+    if (await guarded(target)) throw new Error(`${target} holds DeepSeek Harness data, so folders cannot be created there`)
+    try {
+      await mkdir(target)
+    } catch (error) {
+      if (error?.code === 'EEXIST') throw new Error(`Folder "${name}" already exists`)
+      if (error?.code === 'EACCES' || error?.code === 'EPERM') throw new Error(`Permission denied creating "${name}"`)
+      throw new Error(`Could not create folder "${name}"`)
+    }
+    return { path: await realpath(target).catch(() => target), name }
   }
 
   async function folderEndpoint(endpoint, body, signal) {
@@ -273,9 +389,15 @@ export function install(rt) {
       }
       case 'folder-list': {
         const browse = picker()
-        if (browse?.kind !== 'browse') throw new Error('This DeepSeek Harness cannot list folders')
-        const listing = await browse.list(typeof body.path === 'string' && body.path !== '' ? body.path : undefined, signal)
-        return { path: listing.path, home: listing.home, crumbs: listing.crumbs, entries: listing.entries, truncated: listing.truncated }
+        const target = typeof body.path === 'string' && body.path !== '' ? body.path : undefined
+        if (browse?.kind === 'browse' && body.includeHidden !== true) {
+          const listing = await browse.list(target, signal)
+          return { path: listing.path, home: listing.home, crumbs: listing.crumbs, entries: listing.entries, truncated: listing.truncated }
+        }
+        return await listHostFolders(target, { includeHidden: body.includeHidden === true })
+      }
+      case 'folder-mkdir': {
+        return await createHostFolder(body.path, body.name)
       }
       default:
         throw new Error(`Unknown endpoint ${endpoint}`)

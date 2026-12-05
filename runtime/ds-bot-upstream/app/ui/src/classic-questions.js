@@ -5,9 +5,10 @@ import { createElement as h, Fragment, useEffect, useId, useMemo, useRef, useSta
 import { MarkdownText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { isImeComposing, sendsOnEnter } from '../../../ds-bot/src/client/enter-key.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, CopyIcon } from '../../../ds-bot/src/client/icons.js'
+import { CheckIcon, ChevronDownIcon, ChevronLeftIcon, ChevronRightIcon, ChevronUpIcon, CloseIcon, CopyIcon, SidebarIcon } from '../../../ds-bot/src/client/icons.js'
 import { useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
 import { keyLetter, useOptionKeys } from '../../../ds-bot/src/client/questions.js'
+import { ActionCard } from '../../../ds-bot/src/client/ui/card.js'
 import { PlanModeIcon } from './classic-controls.js'
 
 const RECOMMENDED_SUFFIX = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/iu
@@ -62,14 +63,23 @@ export function clearClassicQuestionProgress(key) {
   else classicQuestionProgress.delete(typeof key === 'object' && key !== null ? questionProgressKey(key) : key)
 }
 
+function normalizeOptions(question) {
+  return (Array.isArray(question?.options) ? question.options : [])
+    .map(opt => (typeof opt === 'string' ? { label: opt } : opt))
+    .filter(opt => opt !== null && typeof opt === 'object' && typeof opt.label === 'string')
+}
+
 function emptyDraftFor(question) {
-  const options = Array.isArray(question?.options) ? question.options : []
-  const recommended = question?.multiSelect === true
-    ? null
-    : options.find(opt => parseRecommendedLabel(opt?.label).recommended)
+  const options = normalizeOptions(question)
+  const selected = question?.multiSelect === true
+    ? options.filter(opt => parseRecommendedLabel(opt.label).recommended).map(opt => opt.label)
+    : (() => {
+      const first = options.find(opt => parseRecommendedLabel(opt.label).recommended)
+      return first ? [first.label] : []
+    })()
   return {
-    id: question.id,
-    selected: recommended ? [recommended.label] : [],
+    id: question?.id,
+    selected,
     custom: '',
     skipped: false,
   }
@@ -130,7 +140,8 @@ function formatCountdown(ms) {
 }
 
 function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
-  const questions = entry.questions ?? []
+  const questions = (Array.isArray(entry?.questions) ? entry.questions : [])
+    .filter(item => item !== null && typeof item === 'object')
   const total = questions.length
   const stableKey = questionProgressKey(entry)
   const initialProgress = useMemo(() => readStoredProgress(stableKey, questions), [stableKey])
@@ -141,14 +152,20 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
   const [visited, setVisited] = useState(() => initialProgress.visited)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const isTimed = entry.mode === 'blocking' && (entry.timed === true || Number.isFinite(entry.deadlineAt))
+  const [explicitHeld, setExplicitHeld] = useState(() => entry.held === true)
+  const [focused, setFocused] = useState(false)
+  const [edited, setEdited] = useState(false)
   const [remainingMs, setRemainingMs] = useState(() => (
     entry.mode === 'blocking' && Number.isFinite(entry.deadlineAt)
       ? Math.max(0, entry.deadlineAt - Date.now())
-      : null
+      : (entry.mode === 'blocking' && Number.isFinite(entry.remainingMs) ? entry.remainingMs : null)
   ))
+  const formRef = useRef(null)
   const ownRef = useRef(null)
   const titleId = useId()
   const prevKeyRef = useRef(stableKey)
+  const lastHostHeldRef = useRef(entry.held === true)
 
   // Restore saved progress when switching to a genuinely different question (`sessionId:callId`),
   // never when a timed question transitions from blocking `<uuid>` to `continued:<callId>`.
@@ -163,6 +180,10 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     setVisited(restored.visited)
     setBusy(false)
     setError('')
+    setExplicitHeld(entry.held === true)
+    setFocused(false)
+    setEdited(false)
+    lastHostHeldRef.current = entry.held === true
   }, [stableKey])
 
   // Record every visited question index so multi-question cards with every option marked
@@ -179,20 +200,51 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     classicQuestionProgress.set(stableKey, { index, drafts, minimized, visited })
   }, [stableKey, progressKey, index, drafts, minimized, visited])
 
+  // Compute local hold intent without feeding host-acknowledged `entry.held` back in,
+  // so blurring after a temporary focus hold properly resumes the countdown.
+  const countdownPaused = Boolean(explicitHeld || focused || edited)
+
   useEffect(() => {
-    if (entry.mode !== 'blocking' || !Number.isFinite(entry.deadlineAt)) {
+    if (!isTimed || readOnly) return
+    if (lastHostHeldRef.current === countdownPaused) return
+    lastHostHeldRef.current = countdownPaused
+    if (typeof actions?.holdUserQuestion === 'function') {
+      void Promise.resolve(actions.holdUserQuestion(entry.sessionId, entry.id, countdownPaused)).catch(() => {})
+    }
+  }, [isTimed, readOnly, countdownPaused, actions, entry.sessionId, entry.id])
+
+  useEffect(() => {
+    if (!isTimed) {
       setRemainingMs(null)
+      return undefined
+    }
+    if (countdownPaused) {
+      if (Number.isFinite(entry.remainingMs)) setRemainingMs(entry.remainingMs)
+      return undefined
+    }
+    if (!Number.isFinite(entry.deadlineAt)) {
       return undefined
     }
     const update = () => setRemainingMs(Math.max(0, entry.deadlineAt - Date.now()))
     update()
     const timer = setInterval(update, 1000)
     return () => clearInterval(timer)
-  }, [entry.mode, entry.deadlineAt])
+  }, [isTimed, countdownPaused, entry.deadlineAt, entry.remainingMs])
 
   const safeIndex = Math.max(0, Math.min(index, Math.max(0, total - 1)))
   const question = questions[safeIndex]
   const draft = drafts[safeIndex] ?? (question ? emptyDraftFor(question) : null)
+
+  const noteCustomDraft = (q, idx, text) => {
+    if (!stableKey || !entry?.sessionId) return
+    actions?.noteQuestionDraft?.({
+      kind: 'blocking',
+      id: stableKey,
+      subId: q?.id ?? String(idx),
+      sessionId: entry.sessionId,
+      text,
+    })
+  }
 
   const updateDraft = (at, updater) => {
     setDrafts(prev => prev.map((item, idx) => (idx === at ? updater(item) : item)))
@@ -203,10 +255,15 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     if (busy || readOnly) return
     setBusy(true)
     setError('')
+    if (stableKey) actions?.beginQuestionSettle?.('blocking', stableKey, 'answered')
     try {
       await actions.answerUserQuestion(entry.sessionId, entry.id, buildAnswerPayload(nextDrafts))
-      if (stableKey) classicQuestionProgress.delete(stableKey)
+      if (stableKey) {
+        actions?.finishQuestionSettle?.('blocking', stableKey, true)
+        classicQuestionProgress.delete(stableKey)
+      }
     } catch (failure) {
+      if (stableKey) actions?.finishQuestionSettle?.('blocking', stableKey, false)
       setError(failure?.message ?? t('Couldn’t submit answer'))
       setBusy(false)
     }
@@ -220,20 +277,26 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
     }
     setBusy(true)
     setError('')
+    if (stableKey) actions?.beginQuestionSettle?.('blocking', stableKey, 'dismissed')
     try {
       await actions.dismissUserQuestion(entry.sessionId, entry.id)
-      if (stableKey) classicQuestionProgress.delete(stableKey)
+      if (stableKey) {
+        actions?.finishQuestionSettle?.('blocking', stableKey, true)
+        classicQuestionProgress.delete(stableKey)
+      }
     } catch (failure) {
+      if (stableKey) actions?.finishQuestionSettle?.('blocking', stableKey, false)
       setError(failure?.message ?? t('Couldn’t dismiss question'))
       setBusy(false)
     }
   }
 
-  const options = question?.options ?? []
+  const options = normalizeOptions(question)
   const multi = question?.multiSelect === true
 
   const chooseOption = (rawLabel) => {
     if (!question || busy || readOnly) return
+    setEdited(true)
     if (multi) {
       updateDraft(safeIndex, cur => {
         const has = cur.selected.includes(rawLabel)
@@ -246,6 +309,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
       return
     }
     // Single-select: clear custom text and select this option without auto-submitting on click.
+    noteCustomDraft(question, safeIndex, '')
     const nextDrafts = drafts.map((item, idx) => (idx === safeIndex
       ? { ...item, selected: [rawLabel], custom: '', skipped: false }
       : item))
@@ -260,6 +324,8 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
 
   const skipCurrent = () => {
     if (!question || busy || readOnly) return
+    setEdited(true)
+    noteCustomDraft(question, safeIndex, '')
     const nextDrafts = drafts.map((item, idx) => (idx === safeIndex
       ? { id: item.id, selected: [], custom: '', skipped: true }
       : item))
@@ -307,69 +373,133 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
   }
 
   if (minimized) {
-    return h('div', { className: 'bt-q bt-q-raised dsb-cq-mini', 'data-classic-question': '' },
-      h('div', { className: 'dsb-cq-mini-bar' },
-        h('span', { className: 'dsb-cq-mini-title' }, question.header ? `${question.header} · ${question.question}` : question.question),
-        total > 1 ? h('span', { className: 'bt-q-badge' }, `${answeredCount}/${total}`) : null,
-        h('button', {
-          type: 'button',
-          className: 'bt-q-btn dsb-cq-mini-btn',
-          onClick: () => setMinimized(false),
-        }, t('Expand'))))
+    return h(ActionCard, {
+      mode: 'dock',
+      wrap: false,
+      as: 'div',
+      className: 'dsb-cq-mini',
+      dataAttrs: { 'data-classic-question': '' },
+    },
+    h('div', { className: 'dsb-cq-mini-bar' },
+      h('span', { className: 'dsb-cq-mini-title' }, question.header ? `${question.header} · ${question.question}` : question.question),
+      total > 1 ? h('span', { className: 'bt-q-badge' }, `${answeredCount}/${total}`) : null,
+      h('button', {
+        type: 'button',
+        className: 'bt-q-btn dsb-cq-mini-btn',
+        onClick: () => setMinimized(false),
+      }, t('Expand'))))
   }
 
-  return h('form', {
-    className: 'bt-q bt-q-raised dsb-cq',
-    'data-classic-question': '',
-    'aria-labelledby': titleId,
-    'aria-busy': busy || undefined,
+  const takeMyTime = () => {
+    if (busy || readOnly || !isTimed) return
+    setExplicitHeld(true)
+    if (lastHostHeldRef.current !== true) {
+      lastHostHeldRef.current = true
+      if (typeof actions?.holdUserQuestion === 'function') {
+        void Promise.resolve(actions.holdUserQuestion(entry.sessionId, entry.id, true)).catch(() => {})
+      }
+    }
+  }
+
+  return h(ActionCard, {
+    mode: 'dock',
+    wrap: false,
+    as: 'form',
+    cardRef: formRef,
+    className: 'dsb-cq',
+    titleId,
+    busy,
+    dataAttrs: {
+      'data-classic-question': '',
+      ...(isTimed && countdownPaused ? { 'data-countdown-paused': '' } : {}),
+    },
+    onFocus: () => {
+      if (isTimed && !readOnly) setFocused(true)
+    },
+    onBlur: (event) => {
+      if (!isTimed) return
+      const nextTarget = event?.relatedTarget
+      if (nextTarget && formRef.current?.contains?.(nextTarget)) return
+      setFocused(false)
+    },
     onSubmit: (event) => {
       event.preventDefault()
       handleCustomSubmit()
     },
+    header: h('div', { className: 'bt-q-head' },
+      h('div', { className: 'bt-q-text' },
+        total > 1 ? h('div', { className: 'dsb-cq-pager' },
+          h('span', { className: 'dsb-cq-step' }, t('Question {current} of {total}', { current: safeIndex + 1, total })),
+          h('div', { className: 'dsb-cq-nav' },
+            h('button', {
+              type: 'button',
+              className: 'dsb-cq-nav-btn',
+              disabled: safeIndex === 0 || busy,
+              'aria-label': t('Previous question'),
+              title: t('Previous question'),
+              onClick: () => setIndex(Math.max(0, safeIndex - 1)),
+            }, h(ChevronLeftIcon)),
+            h('button', {
+              type: 'button',
+              className: 'dsb-cq-nav-btn',
+              disabled: safeIndex >= total - 1 || busy,
+              'aria-label': t('Next question'),
+              title: t('Next question'),
+              onClick: () => setIndex(Math.min(total - 1, safeIndex + 1)),
+            }, h(ChevronRightIcon)))) : null,
+        h('p', { className: 'bt-q-title', id: titleId }, question.header ? `${question.header} · ` : '', question.question),
+        question.detail ? h('div', { className: 'bt-q-detail' }, h(MarkdownText, { text: question.detail })) : null,
+        multi ? h('div', { className: 'bt-q-detail' }, t('Choose all that apply')) : null),
+      h('div', { className: 'dsb-cq-head-acts' },
+        isTimed && !explicitHeld && !readOnly
+          ? h('button', {
+            type: 'button',
+            className: 'dsb-cq-hold-btn',
+            disabled: busy,
+            onClick: takeMyTime,
+          }, t('Take my time'))
+          : null,
+        isTimed && explicitHeld
+          ? h('span', { className: 'dsb-cq-timer is-paused', 'aria-live': 'off' }, t('Paused'))
+          : (remainingMs !== null ? h('span', { className: 'dsb-cq-timer', 'aria-live': 'off' }, formatCountdown(remainingMs)) : null),
+        h('button', {
+          type: 'button',
+          className: 'bt-q-x',
+          'aria-label': t('Minimize'),
+          title: t('Minimize'),
+          disabled: busy,
+          onClick: () => setMinimized(true),
+        }, h(ChevronDownIcon)),
+        entry.mode !== 'continued' ? h('button', {
+          type: 'button',
+          className: 'bt-q-x',
+          'aria-label': t('Dismiss question'),
+          title: t('Dismiss'),
+          disabled: busy || readOnly,
+          onClick: () => { void dismiss() },
+        }, h(CloseIcon)) : null)),
+    footer: h('div', { className: 'bt-q-foot dsb-cq-foot' },
+      draft.skipped ? h('span', { className: 'bt-q-badge' }, t('Skipped')) : null,
+      h('div', { className: 'dsb-cq-foot-acts' },
+        h('button', {
+          type: 'button',
+          className: 'bt-q-btn',
+          disabled: busy || readOnly,
+          onClick: skipCurrent,
+        }, t('Skip')),
+        total > 1 && safeIndex < total - 1 && (!allReady || !allVisited)
+          ? h('button', {
+            type: 'button',
+            className: 'bt-q-submit',
+            disabled: !currentReady || busy || readOnly,
+            onClick: () => setIndex(safeIndex + 1),
+          }, t('Next question'))
+          : h('button', {
+            type: 'submit',
+            className: 'bt-q-submit',
+            disabled: (total > 1 ? !allReady : !currentReady) || busy || readOnly,
+          }, total > 1 ? t('Submit ({answered}/{total})', { answered: answeredCount, total }) : t('Submit')))),
   },
-  h('div', { className: 'bt-q-head' },
-    h('div', { className: 'bt-q-text' },
-      total > 1 ? h('div', { className: 'dsb-cq-pager' },
-        h('span', { className: 'dsb-cq-step' }, t('Question {current} of {total}', { current: safeIndex + 1, total })),
-        h('div', { className: 'dsb-cq-nav' },
-          h('button', {
-            type: 'button',
-            className: 'dsb-cq-nav-btn',
-            disabled: safeIndex === 0 || busy,
-            'aria-label': t('Previous question'),
-            title: t('Previous question'),
-            onClick: () => setIndex(Math.max(0, safeIndex - 1)),
-          }, h(ChevronLeftIcon)),
-          h('button', {
-            type: 'button',
-            className: 'dsb-cq-nav-btn',
-            disabled: safeIndex >= total - 1 || busy,
-            'aria-label': t('Next question'),
-            title: t('Next question'),
-            onClick: () => setIndex(Math.min(total - 1, safeIndex + 1)),
-          }, h(ChevronRightIcon)))) : null,
-      h('p', { className: 'bt-q-title', id: titleId }, question.header ? `${question.header} · ` : '', question.question),
-      question.detail ? h('div', { className: 'bt-q-detail' }, h(MarkdownText, { text: question.detail })) : null,
-      multi ? h('div', { className: 'bt-q-detail' }, t('Choose all that apply')) : null),
-    h('div', { className: 'dsb-cq-head-acts' },
-      remainingMs !== null ? h('span', { className: 'dsb-cq-timer', 'aria-live': 'off' }, formatCountdown(remainingMs)) : null,
-      h('button', {
-        type: 'button',
-        className: 'bt-q-x',
-        'aria-label': t('Minimize'),
-        title: t('Minimize'),
-        disabled: busy,
-        onClick: () => setMinimized(true),
-      }, h(ChevronDownIcon)),
-      entry.mode !== 'continued' ? h('button', {
-        type: 'button',
-        className: 'bt-q-x',
-        'aria-label': t('Dismiss question'),
-        title: t('Dismiss'),
-        disabled: busy || readOnly,
-        onClick: () => { void dismiss() },
-      }, h(CloseIcon)) : null)),
   h('div', { className: 'bt-q-list', role: 'group' },
     options.map((option, optionIndex) => {
       const parsed = parseRecommendedLabel(option.label)
@@ -413,6 +543,8 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
         onChange: (event) => {
           if (busy || readOnly) return
           const value = event.target.value
+          setEdited(true)
+          noteCustomDraft(question, safeIndex, value)
           updateDraft(safeIndex, cur => ({
             ...cur,
             skipped: false,
@@ -428,28 +560,7 @@ function ClassicQuestionCard({ entry, enterToSend, readOnly, actions }) {
           handleCustomSubmit()
         },
       })))),
-  error ? h('p', { className: 'dsb-cq-error', role: 'alert' }, error) : null,
-  h('div', { className: 'bt-q-foot dsb-cq-foot' },
-    draft.skipped ? h('span', { className: 'bt-q-badge' }, t('Skipped')) : null,
-    h('div', { className: 'dsb-cq-foot-acts' },
-      h('button', {
-        type: 'button',
-        className: 'bt-q-btn',
-        disabled: busy || readOnly,
-        onClick: skipCurrent,
-      }, t('Skip')),
-      total > 1 && safeIndex < total - 1 && (!allReady || !allVisited)
-        ? h('button', {
-          type: 'button',
-          className: 'bt-q-submit',
-          disabled: !currentReady || busy || readOnly,
-          onClick: () => setIndex(safeIndex + 1),
-        }, t('Next question'))
-        : h('button', {
-          type: 'submit',
-          className: 'bt-q-submit',
-          disabled: (total > 1 ? !allReady : !currentReady) || busy || readOnly,
-        }, total > 1 ? t('Submit ({answered}/{total})', { answered: answeredCount, total }) : t('Submit')))))
+  error ? h('p', { className: 'dsb-cq-error', role: 'alert' }, error) : null)
 }
 
 const NO_CONN_HOOK = selector => selector({ status: 'connected' })
@@ -475,12 +586,13 @@ export function ClassicQuestionDock({ sessionId, useUserQuestions, useRoster, us
 }
 
 function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
-  const question = entry.questions?.[0]
-  const planMarkdown = question?.detail ?? ''
+  const question = Array.isArray(entry?.questions) ? entry.questions[0] : undefined
+  const planMarkdown = typeof question?.detail === 'string' ? question.detail : ''
   const title = extractPlanHeading(planMarkdown) || t('Plan review')
   const bodyMarkdown = stripPlanHeading(planMarkdown, title)
-  const approveLabel = question?.intent?.approve ?? question?.options?.[0]?.label ?? 'Approve'
-  const keepLabel = question?.options?.find(opt => opt.label !== approveLabel)?.label ?? 'Keep planning'
+  const planOptions = normalizeOptions(question)
+  const approveLabel = question?.intent?.approve ?? planOptions[0]?.label ?? 'Approve'
+  const keepLabel = planOptions.find(opt => opt.label !== approveLabel)?.label ?? 'Keep planning'
   const stableKey = questionProgressKey(entry)
 
   const [expanded, setExpanded] = useState(false)
@@ -565,41 +677,90 @@ function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
     }
   }
 
-  return h('section', {
-    className: 'bt-q bt-q-raised dsb-plan-review',
-    'data-plan-review': '',
-    'aria-labelledby': titleId,
-    'aria-busy': busy || undefined,
+  const canOpenInPanel = Boolean(planMarkdown && typeof actions?.openMarkdownPreview === 'function')
+  const openInPanel = () => {
+    if (!canOpenInPanel) return
+    actions.openMarkdownPreview({
+      id: `plan:${stableKey || entry.id || title}`,
+      title,
+      content: planMarkdown,
+      sessionId: entry.sessionId,
+    })
+  }
+
+  return h(ActionCard, {
+    mode: 'dock',
+    wrap: false,
+    className: 'dsb-plan-review',
+    titleId,
+    busy,
+    dataAttrs: { 'data-plan-review': '' },
+    header: h('div', { className: 'dsb-plan-review-head' },
+      h('span', { className: 'dsb-plan-review-ico', 'aria-hidden': true }, h(PlanModeIcon)),
+      h('div', { className: 'dsb-plan-review-titles' },
+        h('h3', { id: titleId, className: 'dsb-plan-review-title' }, title),
+        h('span', { className: 'dsb-plan-badge', 'data-tone': 'pending' }, t('Pending review'))),
+      h('div', { className: 'dsb-plan-review-tools' },
+        canOpenInPanel ? h('button', {
+          type: 'button',
+          className: 'bt-q-x',
+          'data-plan-open-panel': '',
+          'aria-label': t('Open in panel'),
+          title: t('Open in panel'),
+          onClick: openInPanel,
+        }, h(SidebarIcon)) : null,
+        planMarkdown ? h('button', {
+          type: 'button',
+          className: 'bt-q-x',
+          'aria-label': copied ? t('Copied') : t('Copy plan'),
+          title: copied ? t('Copied') : t('Copy plan'),
+          onClick: () => { void copyPlan() },
+        }, copied ? h(CheckIcon) : h(CopyIcon)) : null,
+        bodyMarkdown ? h('button', {
+          type: 'button',
+          className: 'bt-q-x',
+          'aria-label': expanded ? t('Collapse plan') : t('Show full plan'),
+          title: expanded ? t('Collapse plan') : t('Show full plan'),
+          'aria-expanded': expanded,
+          onClick: () => setExpanded(value => !value),
+        }, expanded ? h(ChevronUpIcon) : h(ChevronDownIcon)) : null,
+        entry.mode !== 'continued' ? h('button', {
+          type: 'button',
+          className: 'bt-q-x',
+          'aria-label': t('Dismiss'),
+          title: t('Dismiss'),
+          disabled: busy || readOnly,
+          onClick: () => { void dismiss() },
+        }, h(CloseIcon)) : null)),
+    footer: h('div', { className: 'bt-q-foot dsb-plan-review-foot' },
+      askingChanges
+        ? h(Fragment, null,
+          h('button', {
+            type: 'button',
+            className: 'bt-q-btn',
+            disabled: busy,
+            onClick: () => { setAskingChanges(false); setError('') },
+          }, t('Cancel')),
+          h('button', {
+            type: 'button',
+            className: 'bt-q-submit',
+            disabled: busy || readOnly,
+            onClick: () => { void requestChanges() },
+          }, t('Send feedback')))
+        : h(Fragment, null,
+          h('button', {
+            type: 'button',
+            className: 'bt-q-btn',
+            disabled: busy || readOnly,
+            onClick: () => setAskingChanges(true),
+          }, t('Ask for changes')),
+          h('button', {
+            type: 'button',
+            className: 'bt-q-submit',
+            disabled: busy || readOnly,
+            onClick: () => { void approve() },
+          }, t('Approve')))),
   },
-  h('div', { className: 'dsb-plan-review-head' },
-    h('span', { className: 'dsb-plan-review-ico', 'aria-hidden': true }, h(PlanModeIcon)),
-    h('div', { className: 'dsb-plan-review-titles' },
-      h('h3', { id: titleId, className: 'dsb-plan-review-title' }, title),
-      h('span', { className: 'dsb-plan-badge', 'data-tone': 'pending' }, t('Pending review'))),
-    h('div', { className: 'dsb-plan-review-tools' },
-      planMarkdown ? h('button', {
-        type: 'button',
-        className: 'bt-q-x',
-        'aria-label': copied ? t('Copied') : t('Copy plan'),
-        title: copied ? t('Copied') : t('Copy plan'),
-        onClick: () => { void copyPlan() },
-      }, copied ? h(CheckIcon) : h(CopyIcon)) : null,
-      bodyMarkdown ? h('button', {
-        type: 'button',
-        className: 'bt-q-x',
-        'aria-label': expanded ? t('Collapse plan') : t('Show full plan'),
-        title: expanded ? t('Collapse plan') : t('Show full plan'),
-        'aria-expanded': expanded,
-        onClick: () => setExpanded(value => !value),
-      }, expanded ? h(ChevronUpIcon) : h(ChevronDownIcon)) : null,
-      entry.mode !== 'continued' ? h('button', {
-        type: 'button',
-        className: 'bt-q-x',
-        'aria-label': t('Dismiss'),
-        title: t('Dismiss'),
-        disabled: busy || readOnly,
-        onClick: () => { void dismiss() },
-      }, h(CloseIcon)) : null)),
   bodyMarkdown ? h('div', {
     className: 'dsb-plan-review-body',
     'data-expanded': expanded ? '' : undefined,
@@ -622,35 +783,7 @@ function ClassicPlanReviewCard({ entry, enterToSend, readOnly, actions }) {
         void requestChanges()
       },
     })) : null,
-  error ? h('p', { className: 'dsb-cq-error', role: 'alert' }, error) : null,
-  h('div', { className: 'bt-q-foot dsb-plan-review-foot' },
-    askingChanges
-      ? h(Fragment, null,
-        h('button', {
-          type: 'button',
-          className: 'bt-q-btn',
-          disabled: busy,
-          onClick: () => { setAskingChanges(false); setError('') },
-        }, t('Cancel')),
-        h('button', {
-          type: 'button',
-          className: 'bt-q-submit',
-          disabled: busy || readOnly,
-          onClick: () => { void requestChanges() },
-        }, t('Send feedback')))
-      : h(Fragment, null,
-        h('button', {
-          type: 'button',
-          className: 'bt-q-btn',
-          disabled: busy || readOnly,
-          onClick: () => setAskingChanges(true),
-        }, t('Ask for changes')),
-        h('button', {
-          type: 'button',
-          className: 'bt-q-submit',
-          disabled: busy || readOnly,
-          onClick: () => { void approve() },
-        }, t('Approve')))))
+  error ? h('p', { className: 'dsb-cq-error', role: 'alert' }, error) : null)
 }
 
 export function ClassicPlanReviewDock({ sessionId, useUserQuestions, useRoster, actions, readOnly = false }) {

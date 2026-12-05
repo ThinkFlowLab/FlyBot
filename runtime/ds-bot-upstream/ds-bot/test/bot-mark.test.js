@@ -112,6 +112,18 @@ test('dmMarkState alerts on background task approvals when idle without overridi
   assert.equal(dmMarkState({ running: true, doing: 'alert' }), 'working')
 })
 
+test('only private secret requests can set the chat header and drawer approval mark', () => {
+  const bot = { id: 'b' }
+  const group = { id: 'group-key', roomId: 'r1', sessionId: 'room-b', status: 'pending' }
+  const own = { id: 'own-key', sessionId: 'b', status: 'pending' }
+  const pending = list => botPendingOf({ secretRequests: { b: list } }, bot)
+  assert.equal(pending([]).cardApproval, false)
+  assert.equal(pending([group]).cardApproval, false)
+  assert.equal(dmMarkState({ running: true, doing: 'working', pending: pending([group]) }), 'working')
+  assert.equal(dmMarkState({ running: true, doing: 'working', pending: pending([group, own]) }), 'alert')
+  assert.equal(pending([group, { ...own, status: 'canceled' }]).cardApproval, false)
+})
+
 test('a last turn failed until a later turn of that chat shows in its live outline', () => {
   // The host's shapes (turns.js): a failure under the part and turn it happened in, a
   // block on the Bot. The outline is DSH's turnOutline, numbered by the same turn/start.

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { fork } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -159,6 +160,7 @@ const FIELDS = {
   telegram: { token: 'tok-1234' },
   dingtalk: { clientId: 'cli-1', clientSecret: 'sec-1234' },
   feishu: { domain: 'feishu', appId: 'app-1', appSecret: 'sec-1' },
+  qq: { appId: '1020', appSecret: 'sec-1' },
 }
 const add = (s, fields = FIELDS[s.platform]) => s.rt.imEndpoint('im-add', { platform: s.platform, botId: 'a', fields })
 const dm = (s, senderId, text, extra = {}) => s.fake.handlers.onMessage({
@@ -965,6 +967,38 @@ test('a pending secret request sends text without buttons', async (t) => {
   const card = s.fake.sent.at(-1)
   assert.match(card.text, /MY_KEY/)
   assert.equal(card.buttons, undefined)
+})
+
+test('a group secret request sends only a generic waiting line to IM', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats.g1 = { kind: 'group', title: 'G1', target: { roomId: 'r1' }, at: 1 }
+  const room = s.rt.roomOf('r1')
+  room.sessions = { a: 'member-a' }
+  s.rt.groupOwners.set('member-a', { botId: 'a', roomId: 'r1' })
+  await s.rt.save()
+  await dm(s, 'u1', 'private hello')
+  s.imTurn('a')
+  await gm(s, 'u1', 'work in the group')
+  s.imTurn('r1')
+  s.fake.sent.length = 0
+  const name = 'GROUP_TEST_KEY'
+  const purpose = 'private group test purpose'
+  const value = randomUUID()
+  const ask = s.rt.teamTools.find(tool => tool.name === 'request_secret')
+  assert.match(await ask.execute({ name, purpose }, { agent: { id: 'member-a' }, concludeTurn() {} }), /wait/i)
+  const [request] = s.rt.state.secretRequests.a
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => entry.chat.key), ['g1'])
+  assert.match(s.fake.sent[0].text, /wait/i)
+
+  const settled = await s.rt.secretEndpoint('secret-set', { requestId: request.id, value })
+  assert.equal(settled.name, name)
+  await s.rt.imWhenIdle()
+  const groupOutput = JSON.stringify([s.fake.sent, room.log, s.agentOf('member-a').lastFollowup])
+  for (const detail of [name, purpose, value]) assert.equal(groupOutput.includes(detail), false, 'group output exposed a private request detail')
+  assert.equal(s.agentOf('a').lastFollowup, undefined)
 })
 
 test('a read-only host runs no adapter; becoming writable starts it', async (t) => {
@@ -2097,6 +2131,31 @@ test('numbered group answers keep the mention gate and resume the asking member'
   assert.equal(s.rt.roomHasImOrigin('r1'), true)
 })
 
+test('group question and view cards omit vault inputs before room and IM delivery', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats.g1 = { kind: 'group', target: { roomId: 'r1' }, at: 1 }
+  const room = s.rt.roomOf('r1')
+  room.sessions = { b: 'member-b' }
+  s.rt.groupOwners.set('member-b', { botId: 'b', roomId: 'r1' })
+  await s.rt.save()
+  await s.rt.secretEndpoint('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' })
+  await s.rt.secretEndpoint('secret-set', { name: 'SECOND_KEY', value: 'second synthetic value', purpose: 'options' })
+  await gm(s, 'u1', 'ask')
+  s.imTurn('r1')
+  const execute = (name, args) => s.rt.teamTools.find(tool => tool.name === name).execute(args, { agent: { id: 'member-b' }, concludeTurn() {} })
+  await execute('show_view', { title: 'View PRIVATE_KEY', view: { type: 'metric', label: 'Status', value: 'private vault purpose' } })
+  await execute('ask_user', { question: 'Choose PRIVATE_KEY', options: [{ label: 'private vault purpose' }, { label: 'Other' }] })
+  await s.flush()
+  assert.equal(s.rt.state.questions['member-b']?.options.length, 2)
+  for (const surface of [room.log, s.fake.sent, s.rt.state.questions['member-b']]) {
+    const projection = JSON.stringify(surface)
+    assert.match(projection, /\[secret\]/)
+    assert.doesNotMatch(projection, /PRIVATE_KEY|private vault purpose/)
+  }
+})
+
 for (const result of ['calculated total: 431', '', undefined]) {
   test(`reply origin: #2033 a real background job settled within its IM turn keeps the reply (${result === undefined ? 'failed' : result === '' ? 'empty' : 'output'})`, async (t) => {
     const jobsCtx = new Context()
@@ -2306,6 +2365,91 @@ test('reply origin: alternating desktop and Feishu private turns only sends Feis
   await s.rt.imWhenIdle()
   assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'reply 2'], ['dm-u1', 'reply 4']])
   assert.deepEqual(warnings, [])
+})
+
+test('QQ coalesces consecutive bot text blocks and still filters bot-triggered silent blocks (#2488)', async (t) => {
+  const s = await start({ platform: 'qq' })
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'make a pdf')
+  const requestId = s.prompts.at(-1).requestId
+  s.emitEvent('a', 'turn/start', { turn: 1 })
+  s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'continue' }, content: [{ type: 'text', text: 'continue' }] })
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'from the chat' }] })
+  s.emitEvent('a', 'assistant/message', {
+    turn: 1,
+    message: {
+      content: [
+        { type: 'text', text: 'Checking the environment' },
+        { type: 'text', text: '[PASS]' },
+        { type: 'text', text: 'Compiling the document' },
+        { type: 'text', text: 'Done: report.pdf' },
+      ],
+    },
+  })
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [[
+    'dm-u1',
+    'Checking the environment\n\nCompiling the document\n\nDone: report.pdf',
+  ]])
+})
+
+
+test('QQ keeps silent-looking text when the Bot reply is addressed to the user (#2488)', async (t) => {
+  const s = await start({ platform: 'qq' })
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'status')
+  const requestId = s.prompts.at(-1).requestId
+  s.emitEvent('a', 'turn/start', { turn: 1 })
+  s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'request', audience: 'user' }, content: [{ type: 'text', text: 'answer the user' }] })
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'status' }] })
+  s.emitEvent('a', 'assistant/message', {
+    turn: 1,
+    message: { content: [{ type: 'text', text: 'Pass' }, { type: 'text', text: '(done)' }] },
+  })
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Pass\n\n(done)']])
+})
+
+test('non-QQ platforms keep filtering bot-triggered silent text regardless of the audience hint (#2488)', async (t) => {
+  // The audience relaxation is a QQ-only quota adaptation. On every other
+  // platform a Bot-triggered turn keeps the exact pre-existing behavior: silent
+  // progress text never reaches IM even when the triggering message names the
+  // user as its audience.
+  for (const platform of ['telegram', 'feishu']) {
+    const s = await start({ platform })
+    t.after(s.stop)
+    await pairedConn(s)
+    await dm(s, 'u1', 'status')
+    const requestId = s.prompts.at(-1).requestId
+    s.emitEvent('a', 'turn/start', { turn: 1 })
+    s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'request', audience: 'user' }, content: [{ type: 'text', text: 'answer the user' }] })
+    s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'status' }] })
+    s.emitEvent('a', 'assistant/message', {
+      turn: 1,
+      message: { content: [{ type: 'text', text: '[PASS]' }, { type: 'text', text: 'Here is your report' }] },
+    })
+    await s.rt.imWhenIdle()
+    assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', 'Here is your report']], `${platform} must drop silent text from a bot-triggered turn`)
+    await s.close()
+  }
+
+  // And on QQ the same input keeps the audience-relaxed behavior.
+  const s = await start({ platform: 'qq' })
+  t.after(s.stop)
+  await pairedConn(s)
+  await dm(s, 'u1', 'status')
+  const requestId = s.prompts.at(-1).requestId
+  s.emitEvent('a', 'turn/start', { turn: 1 })
+  s.emitEvent('a', 'user/message', { source: { kind: 'bot', role: 'request', audience: 'user' }, content: [{ type: 'text', text: 'answer the user' }] })
+  s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: requestId }, content: [{ type: 'text', text: 'status' }] })
+  s.emitEvent('a', 'assistant/message', {
+    turn: 1,
+    message: { content: [{ type: 'text', text: '[PASS]' }, { type: 'text', text: 'Here is your report' }] },
+  })
+  await s.rt.imWhenIdle()
+  assert.deepEqual(s.fake.sent.map(entry => [entry.chat.key, entry.text]), [['dm-u1', '[PASS]\n\nHere is your report']], 'QQ keeps user-audience text')
 })
 
 test('reply origin: an unregistered Feishu request after a desktop turn is withheld and diagnosed once', async (t) => {
@@ -3361,6 +3505,34 @@ test('a retrying send shows a retrying status before the budget runs out', async
   assert.equal(s.rt.imStatusView()[conn.id].state, 'ready')
 })
 
+test('explicit permanent: false on a 4xx error is retried while unclassified 4xx stays permanent', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const conn = await add(s)
+  const one = s.rt.state.im.connections[conn.id]
+  one.paired.push({ id: 'u1', name: 'U1', at: 1 })
+  await s.rt.save()
+  await dm(s, 'u1', 'hi')
+  s.imTurn('a')
+  s.fake.sent.length = 0
+  // Adapter explicitly marks HTTP 401 as transient (e.g. QQ post-refresh 401):
+  // failClass must honor permanent === false and let the send queue retry.
+  s.fake.fails.push(Object.assign(new Error('token expired'), { status: 401, permanent: false, retryAfter: 0.005 }))
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'transient-401' }] } })
+  await waitFor(
+    () => s.fake.sent.filter(job => job.text === 'transient-401').length === 2 && s.rt.imStatusView()[conn.id]?.state === 'ready',
+    { label: 'permanent: false 401 is automatically retried and delivered' },
+  )
+  // An unclassified 401 (no explicit permanent flag) still falls back to permanent.
+  s.fake.fails.push(Object.assign(new Error('unclassified 401'), { status: 401 }))
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'unclassified-401' }] } })
+  await waitFor(
+    () => s.rt.imStatusView()[conn.id]?.state === 'error',
+    { label: 'unclassified 401 enters error state without auto-retry' },
+  )
+  assert.equal(s.fake.sent.filter(job => job.text === 'unclassified-401').length, 1)
+})
+
 test('send recovery restores the adapter state, isolates chats, and keeps adapter errors visible', async (t) => {
   const s = await start()
   t.after(s.stop)
@@ -4321,24 +4493,12 @@ test('IM /steer, /background, and platform messageId redelivery deduplication (#
   await dm(s, 'u1', '?', { messageId: 'qq-msg-2' })
   assert.equal(s.prompts.length, 3, 'distinct platform messageId with identical text must still deliver')
 
-  // 3) /background calls moveForegroundToBackground explicitly with operationId, and redelivery
-  //    with the same messageId does NOT move a later turn OR another Bot after rebinding the chat.
-  const bgCalls = []
-  s.rt.moveForegroundToBackground = async ({ botId, operationId }) => {
-    bgCalls.push({ botId, operationId })
-    return { sessionId: `${botId}-new-${bgCalls.length}`, taskId: `k_im_bg_${bgCalls.length}`, moved: true }
-  }
+  // 3) /background & /bg are retired (#2808): respond with a helpful retirement notice without prompting.
+  const promptsBeforeBg = s.prompts.length
   await dm(s, 'u1', '/background', { messageId: 'im-bg-1' })
-  await dm(s, 'u1', '/bg', { messageId: 'im-bg-1' })
-  // Rebind chat from Bot 'a' to Bot 'b' and redeliver the exact same platform messageId -> MUST still dedup!
-  one.chats['dm-u1'].target = { botId: 'b' }
-  await dm(s, 'u1', '/bg', { messageId: 'im-bg-1' })
-  one.chats['dm-u1'].target = { botId: 'a' }
-  assert.equal(bgCalls.length, 1, 'redelivered /bg with same messageId must NOT move a second turn or another Bot after rebinding')
-  assert.equal(bgCalls[0].botId, 'a')
-  assert.ok(bgCalls[0].operationId?.includes('im-bg-1'), '/background must pass a stable operationId derived from platform messageId')
-  assert.equal(bgCalls[0].operationId?.includes(':bot:a:'), false, '/background operationId must NOT depend on current Bot binding')
-  assert.match(s.fake.sent.at(-1).text, /background/i)
+  await dm(s, 'u1', '/bg', { messageId: 'im-bg-2' })
+  assert.equal(s.prompts.length, promptsBeforeBg)
+  assert.match(s.fake.sent.at(-1).text, /retired|steer|queue/i)
 
   // 4) If origin persistence fails before sendUser (e.g. Weixin save failure), seenInboundIds is cleared so redelivery succeeds.
   const origPlatform = one.platform
@@ -5063,19 +5223,25 @@ test('merged Web + IM delegate_work work stores mixed marker and drops IM origin
   assert.equal(s.agentOf('b').lastFollowup.source.exchangeId, dispatchId, 'v2 serializes 1 active claim per session on Writer')
   s.emitEvent('a', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
 
-  // Finish the IM work on Writer first; dsh-adapter then automatically dispatches the queued Web work.
+  // Finish the IM work on Writer first; fg:a immediately receives the completed IM result (#2695)
+  // while dsh-adapter dispatches the queued Web work to Writer.
   s.emitEvent('b', 'turn/start', { turn: 1 })
   s.emitEvent('b', 'user/message', { source: firstSent.source, content: firstSent.content })
   s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: 'IM 状态正常' }] } })
   s.emitEvent('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await waitFor(() => s.agentOf('b').lastFollowup?.source?.exchangeId === webWork.workId)
+  await waitFor(() => s.agentOf('a').lastFollowup?.source?.replyTo === dispatchId)
+  const imReply = s.agentOf('a').lastFollowup
+  s.emitEvent('a', 'turn/start', { turn: 3 })
+  s.emitEvent('a', 'user/message', { source: imReply.source, content: imReply.content })
+  s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'IM 状态正常已同步' }] } })
+  s.emitEvent('a', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
   const webSent = s.agentOf('b').lastFollowup
   const webId = webSent.source.exchangeId
   assert.notEqual(webId, dispatchId)
   assert.equal(s.rt.workImOrigin(webId), undefined)
 
-  // Reply to the isolated Web assignment; fg:a waits until both open child calls settle,
-  // then receives the batched return whose latest replyTo is webId (no IM origin).
+  // Reply to the isolated Web assignment; fg:a receives the Web return (no IM origin).
   s.emitEvent('b', 'turn/start', { turn: 2 })
   s.emitEvent('b', 'user/message', { source: webSent.source, content: webSent.content })
   s.emitEvent('b', 'assistant/message', { message: { content: [{ type: 'text', text: '包含 Web 私密内容的答复' }] } })
@@ -5088,11 +5254,11 @@ test('merged Web + IM delegate_work work stores mixed marker and drops IM origin
   s.fake.sent.length = 0
   await dm(s, 'u1', '顺便问一下别的')
   const req2 = s.prompts.at(-1).requestId
-  s.emitEvent('a', 'turn/start', { turn: 3 })
+  s.emitEvent('a', 'turn/start', { turn: 4 })
   s.emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: req2 }, content: [{ type: 'text', text: '顺便问一下别的' }] })
   s.emitEvent('a', 'user/message', { source: webReply.source, content: webReply.content })
   s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: '合并后的含私密回复' }] } })
-  s.emitEvent('a', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
+  s.emitEvent('a', 'turn/end', { turn: 4, reason: { kind: 'completed' } })
   await s.flush()
   assert.deepEqual(s.fake.sent, [], 'Web/mixed-origin dispatch reply coalesced into an IM turn must drop origin and withhold IM send')
 })
@@ -5317,6 +5483,41 @@ test('IM dispatch return or task-report coalesced into a non-IM Web/Bot turn nev
   s.emitEvent('a', 'turn/end', { turn: 4, reason: { kind: 'completed' } })
   await s.flush()
   assert.deepEqual(s.fake.sent.map(e => [e.chat.key, e.text]), [['dm-u1', '纯净的 IM 回报汇总']])
+})
+
+test('memory recall or time context before an IM dispatch return keeps the saved IM origin (#2928)', async (t) => {
+  const s = await start()
+  t.after(s.stop)
+  const { one } = await pairedConn(s)
+  one.chats['dm-u1'] = { kind: 'direct', title: 'U1', at: 1 }
+  await s.rt.save()
+  const origin = { connId: one.id, chatKey: 'dm-u1', senderId: 'u1', binding: 'bot:a' }
+  const recall = { kind: 'ds-bot-memory-recall', form: 'snapshot', epoch: 1, ids: ['m1'], sections: [] }
+  const clock = { kind: 'ds-bot-time-context', form: 'snapshot', sections: [] }
+  const reply = replyTo => ({ kind: 'bot', form: 'relay', role: 'reply', replyTo })
+  const turn = async (n, sources, text) => {
+    s.emitEvent('a', 'turn/start', { turn: n })
+    for (const source of sources) s.emitEvent('a', 'user/message', { source, content: [{ type: 'text', text: 'context' }] })
+    s.emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text } ] } })
+    s.emitEvent('a', 'turn/end', { turn: n, reason: { kind: 'completed' } })
+    await s.flush()
+  }
+  for (const id of ['rep-recall', 'rep-clock', 'rep-after', 'rep-web']) s.rt.rememberImReplyOrigin(id, origin)
+  s.fake.sent.length = 0
+
+  await turn(1, [recall, reply('rep-recall')], 'after recall')
+  await turn(2, [clock, reply('rep-clock')], 'after clock')
+  await turn(3, [reply('rep-after'), recall], 'recall after')
+  assert.deepEqual(s.fake.sent.map(e => [e.chat.key, e.text]), [
+    ['dm-u1', 'after recall'],
+    ['dm-u1', 'after clock'],
+    ['dm-u1', 'recall after'],
+  ])
+
+  // Context prefixes must not hide a Web turn's non-IM start from a later IM return.
+  s.fake.sent.length = 0
+  await turn(4, [recall, { kind: 'user' }, reply('rep-web')], 'web turn')
+  assert.deepEqual(s.fake.sent, [])
 })
 
 test('group IM dispatch return blocks live late Web work, keeps multi-user IM group alive, and respects member non-IM turns (#1836, #1894)', async (t) => {

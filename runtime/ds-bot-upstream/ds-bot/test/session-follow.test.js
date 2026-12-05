@@ -3,8 +3,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { createSystemMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { Session } from '@deepseek-ai/dsh-session'
 import { apply } from '../index.js'
 import { addressOf } from '../src/host/session-follow.js'
+import { encryptSecrets } from '../src/host/secrets-crypto.js'
 import { fakeContext } from './fake-ctx.js'
 
 // What DSH 0.2.2-rc.1 streamed through api/bot/session on the mock model
@@ -23,10 +26,11 @@ const TEAM = {
   questions: {},
 }
 
-function start({ follow, page } = {}) {
+function start({ follow, page, team = TEAM, services = {}, vault } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-follow-'))
-  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
-  const ctx = fakeContext()
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
+  if (vault !== undefined) writeFileSync(join(home, 'secrets.json'), JSON.stringify(vault), { mode: 0o600 })
+  const ctx = fakeContext({ services })
   const asked = { follow: [], page: [] }
   ctx.sessionController = {
     resolveAgent: async sessionId => ({ agent: { session: { id: sessionId, seq: 1 } } }),
@@ -66,6 +70,254 @@ async function events(response) {
     return { event: event.slice(7), data: JSON.parse(data.slice(6)) }
   })
 }
+
+const CLASSIC_TEAM = {
+  ...TEAM,
+  agents: { a1: { id: 'a1', name: 'Classic', sessions: ['classic-a', 'classic-b'], createdAt: 1 } },
+}
+
+test('Classic trace pages a fixed journal, reconstructs old and new request surfaces, and excludes Bot chats', async (t) => {
+  const session = Session.create('classic-a')
+  const add = (type, data, intent) => session.append(type, data, intent)
+  const header = model => ({ config: { provider: 'mock', model } })
+  const position = (turn, step = 1) => ({ turn, step })
+  add('step/start', position(1))
+  const system = add('system/message', { ...position(1), message: createSystemMessage('first system') }, { surfaceOp: 'append' })
+  const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'first prompt' }] })
+  add('user/message', user, { surfaceOp: 'append' })
+  add('request/header', { header: header('one'), reason: 'initial' })
+  add('assistant/attempt', { ...position(1), stream: [] })
+  add('step/end', position(1))
+  const second = add('step/start', position(2))
+  add('system/message', { ...position(2), message: createSystemMessage('second system') }, {
+    surfaceOp: { op: 'replace', startSeq: system.seq, endSeq: system.seq },
+    sourceEventSeqs: [system.seq],
+  })
+  add('request/header', { header: header('two'), reason: 'change' })
+  add('assistant/attempt', { ...position(2), stream: [] })
+  add('step/end', position(2))
+  add('step/start', position(3))
+  const journal = session.snapshotEvents()
+  const cursor = journal.at(-1).seq
+  const { call, asked, stop } = start({
+    team: CLASSIC_TEAM,
+    page: ({ beforeSeq, address, throughSeq }) => {
+      assert.equal(address.sessionId, 'classic-a')
+      if (throughSeq !== undefined) assert.equal(throughSeq, cursor)
+      const end = Math.min(beforeSeq ?? Infinity, journal.length)
+      const start = Math.max(0, end - 4)
+      return { cursor, hasMore: start > 0, records: journal.slice(start, end).map(event => ({ type: 'event', event })) }
+    },
+  })
+  t.after(stop)
+  const trace = (args) => call('session-trace', { sessionId: 'classic-a', ...args })
+  const first = (await trace({ turn: 1, step: 1 })).value
+  assert.deepEqual(first.steps.map(({ turn, step }) => [turn, step]), [[1, 1], [2, 1], [3, 1]])
+  assert.equal(first.prompt.header.config.model, 'one')
+  assert.equal(first.prompt.system.content[0].text, 'first system')
+  assert.deepEqual(first.prompt.messages.map(message => message.content[0].text), ['first system', 'first prompt'])
+  assert.ok(asked.page.length > 1)
+  const later = (await trace({ turn: 2 })).value
+  assert.equal(later.prompt.header.config.model, 'two')
+  assert.deepEqual(later.prompt.messages.map(message => message.content[0].text), ['second system', 'first prompt'])
+  assert.equal((await trace({})).value.prompt, null)
+  assert.equal((await trace({ beforeSeq: second.seq })).value.selected.turn, 1)
+  assert.equal((await trace({ beforeSeq: cursor + 100 })).value.selected.turn, 3)
+  assert.equal((await trace({ step: 1 })).error.code, 'bot/invalid')
+  assert.equal((await trace({ turn: 99 })).error.code, 'bot/not-found')
+  const pageCount = asked.page.length
+  const denied = await trace({ sessionId: 'm1' })
+  assert.equal(denied.error.code, 'bot/refused')
+  assert.match(denied.error.message, /Classic sessions/)
+  assert.equal(asked.page.length, pageCount)
+})
+
+test('Classic trace reads one observation per request for a journal over 25,000 events', async (t) => {
+  const session = Session.create('classic-a')
+  const position = { turn: 1, step: 1 }
+  const first = session.append('step/start', position)
+  const system = createSystemMessage('first system')
+  session.append('system/message', { ...position, message: system }, { surfaceOp: 'append' })
+  const firstAttempt = session.append('assistant/attempt', { ...position, stream: [] })
+  for (let i = 0; i < 25_000; i++) session.append('step/end', position)
+  const later = { turn: 2, step: 1 }
+  const second = session.append('step/start', later)
+  const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'latest prompt' }] })
+  session.append('user/message', user, { surfaceOp: 'append' })
+  const secondAttempt = session.append('assistant/attempt', { ...later, stream: [] })
+  let observed = 0
+  let disposed = 0
+  const { call, asked, stop } = start({
+    team: CLASSIC_TEAM,
+    page: () => ({
+      cursor: session.seq - 1,
+      hasMore: false,
+      records: session.snapshotEvents().map(event => ({ type: 'event', event })),
+    }),
+    services: { sessionQuery: { async observeSession(id, { projectionMode, signal }) {
+      assert.equal(id, 'classic-a')
+      assert.equal(projectionMode, 'none')
+      assert.ok(signal instanceof AbortSignal)
+      observed++
+      return { cursor: session.seq - 1, header: { cwd: '/workspace' }, events: session.snapshotEvents(), [Symbol.dispose]() { disposed++ } }
+    } } },
+  })
+  t.after(stop)
+  const trace = args => call('session-trace', { sessionId: 'classic-a', ...args })
+  const latest = await trace({})
+  assert.equal(latest.ok, true, JSON.stringify(latest.error))
+  assert.deepEqual(latest.value.selected, { ...later, startSeq: second.seq, requestThroughSeq: secondAttempt.seq - 1 })
+  assert.deepEqual(latest.value.prompt.messages, [system, user])
+  const older = await trace({ beforeSeq: second.seq })
+  assert.equal(older.ok, true, JSON.stringify(older.error))
+  assert.deepEqual(older.value.selected, { ...position, startSeq: first.seq, requestThroughSeq: firstAttempt.seq - 1 })
+  assert.deepEqual(older.value.prompt.messages, [system])
+  const added = session.append('step/start', { turn: 3, step: 1 })
+  assert.deepEqual((await trace({})).value.selected, { ...added.data, startSeq: added.seq, requestThroughSeq: null })
+  assert.equal(observed, 3)
+  assert.equal(disposed, 3)
+  assert.equal(asked.page.length, 0)
+})
+
+test('Classic trace accepts exactly 32 MiB of journal JSON across batches and refuses one byte more', async (t) => {
+  const session = Session.create('classic-a')
+  const position = { turn: 1, step: 1 }
+  session.append('step/start', position)
+  const system = createSystemMessage('system at the replay limit')
+  session.append('system/message', { ...position, message: system }, { surfaceOp: 'append' })
+  const attempt = session.append('assistant/attempt', { ...position, stream: [] })
+  while (session.seq < 1024) session.append('step/end', position)
+  const user = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'é' }] })
+  const last = session.append('user/message', user, { surfaceOp: 'append' })
+  const base = session.snapshotEvents()
+  const budget = 32 * 1024 * 1024
+  const bytes = events => Buffer.byteLength(JSON.stringify(events))
+  const pad = 'x'.repeat(budget - bytes(base))
+  const sized = extra => Object.freeze([
+    ...base.slice(0, -1),
+    { ...last, data: { ...user, content: [{ type: 'text', text: `é${pad}${extra}` }] } },
+  ])
+  let journal = sized('')
+  assert.equal(bytes(journal), budget)
+  const { call, stop } = start({
+    team: CLASSIC_TEAM,
+    page: ({ beforeSeq }) => ({
+      cursor: journal.length - 1,
+      hasMore: false,
+      records: journal.slice(0, beforeSeq).map(event => ({ type: 'event', event })),
+    }),
+    services: { sessionQuery: { async observeSession() {
+      return { cursor: journal.length - 1, header: { cwd: '/workspace' }, events: journal, [Symbol.dispose]() {} }
+    } } },
+  })
+  t.after(stop)
+  const trace = args => call('session-trace', { sessionId: 'classic-a', ...args })
+  const exact = await trace({})
+  assert.equal(exact.ok, true, JSON.stringify(exact.error))
+  assert.deepEqual(exact.value.selected, { ...position, startSeq: 0, requestThroughSeq: attempt.seq - 1 })
+  assert.deepEqual(exact.value.prompt.messages, [system])
+  const tail = session.append('step/end', position)
+  journal = Object.freeze([...journal, tail])
+  assert.deepEqual(await trace({ beforeSeq: tail.seq }), exact)
+  journal = sized('x')
+  assert.equal(bytes(journal), budget + 1)
+  assert.equal((await trace({})).error.code, 'bot/limit')
+})
+
+test('Classic subagent discovery preserves direct parents and excludes external and unreadable transcripts', async (t) => {
+  const roots = []
+  const { call, stop } = start({
+    team: CLASSIC_TEAM,
+    services: {
+      subagents: { listDescendants: async (id, signal) => {
+        roots.push(id)
+        assert.ok(signal instanceof AbortSignal)
+        return [
+          { kind: 'child', id: 'child', parentId: id, depth: 1, mode: 'continuable', label: 'Read logs', name: 'reader', activity: 'running' },
+          { kind: 'child', id: 'external', parentId: 'child', depth: 2, mode: 'external', activity: 'inactive' },
+          { kind: 'diagnostic', id: 'broken', parentId: 'child', depth: 2, reason: 'corrupt' },
+        ]
+      } },
+    },
+  })
+  t.after(stop)
+  const listing = await call('session-subagents', { sessionId: 'classic-a' })
+  assert.deepEqual(listing.value, { sessionId: 'classic-a', descendants: [
+    { id: 'child', parentId: 'classic-a', depth: 1, title: 'Read logs', agentName: 'reader', mode: 'continuable', status: 'running', external: false, transcriptAvailable: true },
+    { id: 'external', parentId: 'child', depth: 2, title: 'external', agentName: null, mode: 'external', status: 'inactive', external: true, transcriptAvailable: false },
+    { id: 'broken', parentId: 'child', depth: 2, title: 'broken', agentName: null, mode: 'unknown', status: 'unknown', external: false, transcriptAvailable: false, reason: 'corrupt' },
+  ] })
+  assert.equal((await call('session-subagents', { sessionId: 'm1' })).error.code, 'bot/refused')
+  assert.deepEqual(roots, ['classic-a'])
+})
+
+test('opt-in Classic stats snapshot and live deltas ignore other sessions and do not change Bot follows', async (t) => {
+  const subscribed = new Set()
+  const unsubscribed = []
+  const emit = (id, seq, key, val) => {
+    for (const listener of subscribed) listener({ id }, [{ key, val }], seq)
+  }
+  const { open, stop } = start({
+    team: CLASSIC_TEAM,
+    services: { sessionProjections: { onEventChanged: (fn) => {
+      subscribed.add(fn)
+      return () => {
+        subscribed.delete(fn)
+        unsubscribed.push(fn)
+      }
+    } } },
+    follow: async function* ({ address }) {
+      emit(address.sessionId, 2, 'sessionStats', { steps: 1 })
+      emit(address.sessionId, 3, 'contextPressure', { pressureTokens: 10 })
+      yield { type: 'snapshot', cursor: 2, records: [], projections: { asOfSeq: 2, values: { sessionStats: { steps: 2 } } } }
+      emit('classic-b', 4, 'contextPressure', { pressureTokens: 99, contextWindow: 100 })
+      emit('m1', 5, 'sessionStats', { steps: 99 })
+      emit(address.sessionId, 6, 'subagentCatalog', [{ id: 'not-a-stat' }])
+      emit(address.sessionId, 7, 'contextPressure', { pressureTokens: 10, projectedTokens: 20, contextWindow: 100 })
+    },
+  })
+  t.after(stop)
+  const response = await open('id=classic-a&stats=1')
+  assert.equal(response.status, 200)
+  const live = (await events(response)).filter(entry => entry.event === 'classic-stats').map(entry => entry.data)
+  assert.deepEqual(live, [
+    { kind: 'snapshot', sessionId: 'classic-a', asOfSeq: 2, values: { sessionStats: { steps: 2 }, tokenUsage: null, contextPressure: null } },
+    { kind: 'delta', sessionId: 'classic-a', asOfSeq: 3, values: { contextPressure: { pressureTokens: 10, percent: null } } },
+    { kind: 'delta', sessionId: 'classic-a', asOfSeq: 7, values: { contextPressure: { pressureTokens: 10, projectedTokens: 20, contextWindow: 100, percent: 20 } } },
+  ])
+  assert.equal(unsubscribed.length, 1)
+  const bot = await open('id=m1&stats=1')
+  assert.equal(bot.status, 403)
+  assert.equal((await bot.json()).error.code, 'bot/refused')
+  assert.deepEqual((await events(await open('id=m1'))).map(({ event }) => event), ['frame', 'end'])
+})
+
+test('session pages and follow frames carry the stored IDs for only their events', async (t) => {
+  const user = { type: 'user/message', seq: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '@Chief' }] } }
+  const assistant = { type: 'assistant/message', seq: 2, data: { message: { content: [{ type: 'text', text: '@Chief' }] } } }
+  const record = event => ({ type: 'event', event })
+  const page = { cursor: 1, records: [record(user)] }
+  const opening = { type: 'snapshot', ...page }
+  const { ctx, call, open, stop } = start({
+    page: async () => page,
+    follow: (request, signal) => frames([opening, record(assistant)], signal),
+  })
+  t.after(stop)
+  ctx.workspaceRegistry = { get: () => undefined }
+  await call('state', {})
+  for (const event of [user, assistant]) {
+    for (const listener of ctx.listeners.get('session/event')) {
+      if (listener.length >= 2) listener({ id: 'm1' }, event)
+    }
+  }
+  const refs = [{ start: 0, end: 6, botId: 'm1' }]
+  const earlier = (await call('session-page', { sessionId: 'm1', beforeSeq: 2 })).value
+  assert.deepEqual(earlier.records[0].event.botMentions.lines, refs)
+  const [snapshot, live] = await events(await open('id=m1'))
+  assert.deepEqual(snapshot.data.records[0].event.botMentions.lines, refs)
+  assert.deepEqual(live.data.event.botMentions.assistant, [refs])
+  assert.equal(user.botMentions, undefined)
+})
 
 test('the recorded follow keeps DSH\'s promise: one opening, then every event in order, the reply alongside', () => {
   const [opening, ...rest] = LIVE
@@ -121,6 +373,19 @@ test('a window that leaves stops the follow in DSH', async (t) => {
 
 // DSH's RemoteError codes for an address it cannot serve (dsh-api-session-controller 0.2.2-rc.1).
 const remote = (code, message) => Object.assign(new Error(message), { code })
+
+test('Classic reads report corrupt journals and conflicting journal sources as unavailable', async (t) => {
+  let failure
+  const read = async () => { throw failure }
+  const { call, stop } = start({ team: CLASSIC_TEAM, page: read, services: { subagents: { listDescendants: read } } })
+  t.after(stop)
+  for (const code of ['SESSION_QUERY_CORRUPT_SESSION', 'SESSION_QUERY_SOURCE_CONFLICT']) {
+    failure = remote(code, 'The engine could not replay the session journal')
+    for (const endpoint of ['session-trace', 'session-subagents']) {
+      assert.equal((await call(endpoint, { sessionId: 'classic-a' })).error.code, 'bot/unavailable', `${endpoint}: ${code}`)
+    }
+  }
+})
 
 test('what DSH refuses reaches the window as gone, turned away, or a failure', async (t) => {
   let failure
@@ -275,6 +540,175 @@ test('a subagent\'s Session is read under its parent', () => {
   assert.deepEqual(addressOf({ sessionId: 'child', parent: 'p1', mode: 'one-shot' }), { kind: 'subagent', parentSessionId: 'p1', childSessionId: 'child', mode: 'one-shot' })
   assert.equal(addressOf({ sessionId: 'child', parent: 'p1' }).mode, 'unknown')
   assert.throws(() => addressOf({ sessionId: 'child', parent: 'p1', mode: 'other' }), /subagent mode/)
+})
+
+test('group session pages and live events omit vault tool inputs', async (t) => {
+  const argumentsText = JSON.stringify({ command: 'echo $DSH_SECRET_PRIVATE_KEY', description: 'private vault purpose', nested: { PRIVATE_KEY: 'private vault purpose' } })
+  const callEvent = { type: 'tool/call', seq: 1, data: { name: 'bash', callId: 'native-shell', arguments: argumentsText } }
+  const assistant = { type: 'assistant/message', seq: 2, data: {
+    message: { content: [{ type: 'tool-call', name: 'bash', arguments: argumentsText }, { type: 'tool-call', name: 'vault_shell', arguments: argumentsText }] },
+    stream: [{ type: 'tool-call-chunks', args: [argumentsText] }],
+  } }
+  const attempt = { type: 'assistant/attempt', seq: 3, data: { stream: [{ type: 'tool-call-chunks', args: [argumentsText] }] } }
+  const nestedCall = { type: 'tool/ptc-dispatch-start', seq: 4, data: {
+    name: 'pwsh', callId: 'parent', subCallId: 'parent:ptc:1', arguments: { description: 'private vault purpose', command: '$env:DSH_SECRET_PRIVATE_KEY' },
+  } }
+  const catalog = { type: 'subagent/catalog', seq: 5, data: { childId: 'helper', label: 'PRIVATE_KEY: private vault purpose' } }
+  const notice = { type: 'user/message', seq: 6, data: {
+    source: { kind: 'tool-jobs', summary: 'echo $DSH_SECRET_PRIVATE_KEY' },
+    content: [{ type: 'text', text: 'private vault purpose' }],
+  } }
+  const records = [callEvent, assistant, attempt, nestedCall, catalog, notice].map(event => ({ type: 'event', event }))
+  const page = { cursor: 6, records }
+  const { call, open, asked, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => page,
+    follow: (request, signal) => frames([{ type: 'snapshot', ...page }, ...records, {
+      type: 'assistant-stream', frame: { type: 'chunk', chunk: { type: 'tool-call-delta', argumentsDelta: argumentsText } },
+    }], signal),
+  })
+  t.after(stop)
+  assert.equal((await call('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' })).ok, true)
+  const stats = await open('id=group-member&stats=1')
+  assert.equal(stats.status, 403)
+  assert.equal((await stats.json()).error.code, 'bot/refused')
+  assert.deepEqual(asked.follow, [])
+  for (const projection of [
+    (await call('session-page', { sessionId: 'group-member' })).value,
+    await events(await open('id=group-member')),
+  ]) {
+    assert.match(JSON.stringify(projection), /vault_shell/)
+    assert.match(JSON.stringify(projection), /bash/)
+    assert.match(JSON.stringify(projection), /pwsh/)
+    assert.doesNotMatch(JSON.stringify(projection), /PRIVATE_KEY|private vault purpose/)
+    const projectedCall = (Array.isArray(projection) ? projection[0].data : projection).records[0].event
+    assert.equal(JSON.parse(projectedCall.data.arguments), '[secret]')
+  }
+  assert.match(JSON.stringify((await call('session-page', { sessionId: 'm1' })).value), /PRIVATE_KEY/)
+})
+
+for (const locked of [false, true]) {
+  test(`group history with a ${locked ? 'locked vault' : 'deleted key'} never returns raw shell inputs`, async (t) => {
+    const entry = { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose', scope: 'all' }
+    const record = { type: 'event', event: { type: 'tool/call', seq: 1, data: {
+      callId: 'shell', name: 'bash', arguments: JSON.stringify({ command: 'echo $DSH_SECRET_PRIVATE_KEY', description: entry.purpose }),
+    } } }
+    const page = { cursor: 1, records: [record] }
+    const { call, open, stop } = start({
+      team: { ...TEAM, rooms: { room: { id: 'room', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
+      vault: locked ? encryptSecrets({ version: 1, secrets: [entry] }, 'synthetic passphrase for this test') : undefined,
+      page: async () => page,
+      follow: (request, signal) => frames([{ type: 'snapshot', ...page }], signal),
+    })
+    t.after(stop)
+    if (!locked) {
+      assert.equal((await call('secret-set', entry)).ok, true)
+      assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+    }
+    for (const projected of [(await call('session-page', { sessionId: 'group-member' })).value, await events(await open('id=group-member'))]) {
+      const output = JSON.stringify(projected)
+      assert.match(output, locked ? /hidden until vault unlocks/ : /\[secret\]/)
+      assert.doesNotMatch(output, /PRIVATE_KEY|private vault purpose/)
+    }
+  })
+}
+
+test('group session follow projects pending input in snapshots and live inbox splices', async (t) => {
+  const entry = { name: 'FOLLOW_QUEUE_KEY', purpose: 'private follow queue purpose', value: 'synthetic follow queue value', scope: 'all' }
+  const passphrase = 'synthetic follow queue passphrase'
+  const team = { ...TEAM, rooms: { room: { id: 'room', members: ['m1'], sessions: { m1: 'group-member' } } } }
+  const queued = { id: 'pending', role: 'user', source: { kind: 'user', rpcId: 'rpc', title: entry.name },
+    content: [{ type: 'text', text: `Remember ${entry.purpose}` },
+      { type: 'file', attachment: { attachmentId: 'attachment', name: `${entry.name}.txt`, bytes: 10 } }] }
+  const snapshot = { type: 'snapshot', cursor: 1, records: [], projections: { asOfSeq: 1, values: {
+    inbox: { 'next-turn': [queued], 'next-step': [] },
+  } } }
+  const event = { type: 'event', event: { type: 'agent/inbox/spliced', seq: 2, data: { target: 'next-step', inserted: [queued] } } }
+  const { call, open, stop } = start({
+    team,
+    vault: encryptSecrets({ version: 1, secrets: [entry] }, passphrase),
+    page: async () => snapshot,
+    follow: (_, signal) => frames([snapshot, event], signal),
+  })
+  t.after(stop)
+  for (const locked of [true, false]) {
+    if (!locked) {
+      assert.equal((await call('secret-unlock', { passphrase })).ok, true)
+      assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+    }
+    const [opening, splice] = await events(await open('id=group-member'))
+    for (const row of [opening.data.projections.values.inbox['next-turn'][0], splice.data.event.data.inserted[0]]) {
+      assert.equal(row.id, queued.id)
+      assert.equal(row.source.rpcId, 'rpc')
+      assert.equal(row.content[1].attachment.attachmentId, 'attachment')
+      assert.equal(row.content[0].text, locked ? '[hidden until vault unlocks]' : 'Remember [secret]')
+      assert.doesNotMatch(JSON.stringify(row), /FOLLOW_QUEUE_KEY|private follow queue purpose/)
+    }
+  }
+  assert.equal(queued.content[0].text, `Remember ${entry.purpose}`)
+})
+
+test('deleted keys stay masked in settled group task pages and snapshots', async (t) => {
+  const entry = { name: 'SETTLED_KEY', purpose: 'private settled purpose', value: 'synthetic settled value' }
+  const sessionId = 'settled-task'
+  const team = { ...TEAM, bots: { m1: { ...TEAM.bots.m1, tasks: [{ id: 'task', sessionId, roomId: 'room', status: 'done' }] } }, rooms: {
+    room: { id: 'room', members: ['m1'] },
+  } }
+  const page = { cursor: 1, records: [{ type: 'event', event: { type: 'tool/call', seq: 1, data: {
+    callId: 'shell', name: 'bash', arguments: JSON.stringify({ command: 'echo $DSH_SECRET_SETTLED_KEY', description: entry.purpose, value: entry.value }),
+  } } }] }
+  const { call, open, stop } = start({ team, page: async () => page, follow: (_, signal) => frames([{ type: 'snapshot', ...page }], signal) })
+  t.after(stop)
+  assert.equal((await call('secret-set', entry)).ok, true)
+  const check = async () => {
+    const result = await call('session-page', { sessionId })
+    assert.equal(result.ok, true)
+    for (const projection of [result.value, await events(await open(`id=${sessionId}`))]) {
+      const serialized = JSON.stringify(projection)
+      assert.doesNotMatch(serialized, /SETTLED_KEY|private settled purpose|synthetic settled value/)
+      assert.match(serialized, /\[secret\]/)
+    }
+  }
+  await check()
+  assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+  await check()
+})
+
+test('group assistant streams and checkpoint request records mask vault phrases', async (t) => {
+  const entry = { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' }
+  const raw = `Echo: ${entry.name}, ${entry.value}, ${entry.purpose}.`
+  const content = [{ type: 'text', text: raw }]
+  const records = [
+    { type: 'user/message', seq: 1, data: { source: { kind: 'compact-checkpoint', compactionId: 'checkpoint' }, content } },
+    { type: 'assistant/message', seq: 2, data: { message: { content } } },
+    { type: 'compaction/summary', seq: 3, data: { summary: content } },
+  ].map(event => ({ type: 'event', event }))
+  const page = { cursor: 3, records }
+  const chunks = ['Echo: PRIVATE_', 'KEY, synthetic vault ', 'value, private vault ', 'purpose.'].map(text => ({
+    type: 'assistant-stream', frame: { type: 'chunk', attemptId: 'one', chunk: { type: 'text-delta', index: 0, text } },
+  }))
+  const { call, open, stop } = start({
+    team: { ...TEAM, rooms: { room: { id: 'room', name: 'Group', memberIds: ['m1'], sessions: { m1: 'group-member' } } } },
+    page: async () => page,
+    follow: (request, signal) => frames([{ type: 'snapshot', ...page, assistantStream: {
+      revision: 2, activeAttempt: { attemptId: 'one', nextIndex: 1, stream: [
+        { type: 'text-chunks', index: 0, texts: [chunks[0].frame.chunk.text] },
+      ] },
+    } }, ...chunks.slice(1)], signal),
+  })
+  t.after(stop)
+  assert.equal((await call('secret-set', entry)).ok, true)
+  assert.equal((await call('secret-delete', { name: entry.name })).ok, true)
+  const snapshot = (await call('session-page', { sessionId: 'group-member' })).value
+  for (const { event } of snapshot.records) {
+    assert.match(JSON.stringify(event), /Echo: \[secret\], \[secret\], \[secret\]\./)
+    assert.doesNotMatch(JSON.stringify(event), /PRIVATE_KEY|synthetic vault value|private vault purpose/)
+  }
+  const followed = await events(await open('id=group-member'))
+  const opening = followed[0].data.assistantStream.activeAttempt.stream[0].texts
+  const streamed = [...opening, ...followed.map(frame => frame.data.frame?.chunk?.text).filter(text => text !== undefined)]
+  assert.equal(streamed.join(''), 'Echo: [secret], [secret], [secret].')
+  assert.ok(streamed.every(text => !/PRIVATE_|synthetic vault|private vault/.test(text)))
 })
 
 test('session-page reads an earlier page through the channel', async (t) => {

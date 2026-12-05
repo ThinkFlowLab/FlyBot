@@ -387,9 +387,16 @@ export function TaskIslandPanel({ bot, room, roster, approvals = [], focusTaskId
       h('span', { className: 'bt-goal-facts' },
         isApproval && approvalItem.kind === 'computer-app'
           ? h(Fragment, null,
-              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy, onClick: () => answerApproval('deny') }, t('Deny')),
-              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy, onClick: () => answerApproval('once') }, t('This time')),
-              h('button', { type: 'button', className: 'bt-btask-btn is-primary', disabled: busy, onClick: () => answerApproval('always') }, t('Always')))
+              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy || readOnly, onClick: () => answerApproval('deny') }, t('Deny')),
+              h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy || readOnly, onClick: () => answerApproval('once') }, t('This time')),
+              h('button', { type: 'button', className: 'bt-btask-btn is-primary', disabled: busy || readOnly, onClick: () => answerApproval('always') }, t('Always')),
+              h('button', {
+                type: 'button',
+                className: 'bt-btask-btn is-danger',
+                disabled: busy || readOnly,
+                title: t('Allow {name} to use all apps without asking', { name: ownerBot?.name ?? t('a Bot') }),
+                onClick: () => answerApproval('full'),
+              }, t('Full access')))
           : isApproval
             ? h(Fragment, null,
                 h('button', { type: 'button', className: 'bt-btask-btn', disabled: busy || readOnly, onClick: () => answerApproval('reject') }, t('Reject')),
@@ -602,9 +609,16 @@ export function TaskReaderView({ bot, task, actions }) {
                     h('span', { className: 'bt-tread-step-name' }, tool.label || tool.name || 'tool'))))
               }
               if (entry.kind === 'bot') {
+                const taskSessionId = entry.sessionId ?? page?.sessionId ?? task.sessionId ?? bot.sessionId
                 return entry.text
                   ? h('div', { key, className: 'bt-tread-row is-bot' },
-                      h('div', { className: 'bt-tread-bot' }, h(MarkdownText, { text: entry.text, labels: mdLabels(), variant: 'compact' })))
+                      h('div', { className: 'bt-tread-bot' }, h(MarkdownText, {
+                        text: entry.text,
+                        labels: mdLabels(),
+                        variant: 'compact',
+                        ...(taskSessionId ? { sessionId: taskSessionId } : {}),
+                        ...(bot.id ? { botId: bot.id } : {}),
+                      })))
                   : null
               }
               if (entry.text) {

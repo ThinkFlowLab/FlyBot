@@ -11,8 +11,8 @@ import { createApiRoutes, UPLOAD_BODY_LIMIT } from '../src/host/api/routes.js'
 
 function authHarness(t) {
   const home = mkdtempSync(join(tmpdir(), 'dsb-api-limits-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
   const auth = createApiAuth({ home, botOf: () => undefined, roomOf: () => undefined })
+  t.after(async () => { await auth.dispose(); rmSync(home, { recursive: true, force: true }) })
   const created = auth.createToken({ name: 'Limited', targetScope: 'all_public' })
   const req = (token = created.token, address = '127.0.0.1') => ({
     headers: { host: 'localhost', authorization: `Bearer ${token}` }, url: '/v1/health',
@@ -102,6 +102,56 @@ test('failed-auth attempts are bounded before scrypt and isolated per remote add
   assert.equal((await auth.authenticate(req(created.token, 'attacker'))).ok, true)
 })
 
+test('warm-cache concurrent valid bursts never hit failed-auth 429', async t => {
+  const { auth, created, req } = authHarness(t)
+  let derivations = 0
+  const hook = createHook({ init: (_id, type) => { if (type === 'SCRYPTREQUEST') derivations += 1 } })
+  hook.enable()
+  t.after(() => hook.disable())
+  // Warm the verification cache once.
+  assert.equal((await auth.authenticate(req(created.token, '127.0.0.1'))).ok, true)
+  assert.equal(derivations, 1)
+  // Fire 20 parallel valid requests from the same loopback IP: none may trip
+  // AUTH_FAILURE_LIMIT (10) while awaiting reloadTokensAsync().
+  const burst = await Promise.all(Array.from({ length: 20 }, () => auth.authenticate(req(created.token, '127.0.0.1'))))
+  assert.equal(burst.filter(result => result.ok).length, 20, `statuses: ${burst.map(r => r.status ?? 200).join(',')}`)
+  assert.equal(derivations, 1, 'warm-cache burst runs zero extra scrypt derivations')
+  await auth.dispose()
+})
+
+test('cold-cache concurrent valid bursts never hit failed-auth 429 (same token or distinct tokens)', async t => {
+  const { auth, created, req } = authHarness(t)
+  let derivations = 0
+  const hook = createHook({ init: (_id, type) => { if (type === 'SCRYPTREQUEST') derivations += 1 } })
+  hook.enable()
+  t.after(() => hook.disable())
+
+  // 1. Cold-cache burst of 20 concurrent requests with the SAME valid token:
+  // single-flight deduplicates scrypt to 1 derivation and all 20 succeed.
+  const sameBurst = await Promise.all(Array.from({ length: 20 }, () => auth.authenticate(req(created.token, '127.0.0.1'))))
+  assert.equal(sameBurst.filter(result => result.ok).length, 20, `same-token cold burst statuses: ${sameBurst.map(r => r.status ?? 200).join(',')}`)
+  assert.equal(derivations, 1, 'cold-cache burst for the same valid token runs only one scrypt derivation')
+
+  // 2. Cold-cache burst of 15 concurrent requests with 15 DISTINCT valid tokens
+  // from the same IP (> AUTH_FAILURE_LIMIT = 10): none may get a false 429 or
+  // consume any failure-rate-limit slots.
+  const manyTokens = Array.from({ length: 15 }, (_, i) => auth.createToken({ name: `Cold-${i}`, targetScope: 'all_public' }))
+  const distinctBurst = await Promise.all(manyTokens.map(item => auth.authenticate(req(item.token, '127.0.0.1'))))
+  assert.equal(distinctBurst.filter(result => result.ok).length, 15, `distinct cold burst statuses: ${distinctBurst.map(r => r.status ?? 200).join(',')}`)
+
+  // 3. 11 concurrent DISTINCT wrong secrets from one attacker IP still stop
+  // at AUTH_FAILURE_LIMIT (10) before running an 11th scrypt derivation.
+  const beforeWrong = derivations
+  const prefix = created.token.slice(0, created.token.lastIndexOf('_') + 1)
+  const wrongBurst = await Promise.all(
+    Array.from({ length: 11 }, (_, i) => auth.authenticate(req(`${prefix}wrong-${i}`, 'distinct-attacker'))),
+  )
+  assert.equal(wrongBurst.filter(result => result.status === 401).length, 10)
+  assert.equal(wrongBurst.filter(result => result.status === 429).length, 1)
+  assert.equal(derivations - beforeWrong, 10, 'distinct wrong-secret burst is bounded at 10 scrypt derivations')
+  await auth.dispose()
+})
+
 test('unauthenticated browser traffic never consumes the failed-secret budget', async t => {
   const { auth, created, req } = authHarness(t)
   for (let i = 0; i < 20; i += 1) {
@@ -130,7 +180,10 @@ test('a full failed-auth address table evicts its oldest entry', async t => {
   for (let i = 0; i < 1024; i += 1) {
     assert.equal((await auth.authenticate(req('dsb_unknown', `address-${i}`))).status, 401)
   }
+  // A valid client from a new address succeeds without touching the failed-auth table.
   assert.equal((await auth.authenticate(req(created.token, 'new-address'))).ok, true)
+  // A 1025th failing address evicts the oldest entry (address-0) instead of growing unbounded.
+  assert.equal((await auth.authenticate(req('dsb_unknown', 'address-1024'))).status, 401)
   for (let i = 0; i < 10; i += 1) {
     assert.equal((await auth.authenticate(req('dsb_unknown', 'address-0'))).status, 401)
   }

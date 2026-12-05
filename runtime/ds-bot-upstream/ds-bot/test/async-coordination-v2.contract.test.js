@@ -46,15 +46,22 @@ import { createRoomReports } from '../src/host/room-reports.js'
 import { textOf } from '../src/host/text.js'
 
 const tempDirs = []
+const activeEnvs = []
 function makeHome(tag) {
   const dir = mkdtempSync(join(tmpdir(), `dsb-v2-${tag}-`))
   tempDirs.push(dir)
   return dir
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeEnvs.length > 0) {
+    const { ctx, rt } = activeEnvs.pop()
+    try { rt?.existingCoordDb?.()?.close?.() } catch {}
+    try { rt?.coordDb?.close?.() } catch {}
+    try { await ctx?.fiber?.dispose?.() } catch {}
+  }
   while (tempDirs.length > 0) {
-    rmSync(tempDirs.pop(), { recursive: true, force: true })
+    rmSync(tempDirs.pop(), { recursive: true, force: true, maxRetries: 5 })
   }
 })
 
@@ -83,6 +90,10 @@ async function* toolCallStream(id, name, args = {}) {
     block: { type: 'tool-call', id, name, arguments: JSON.stringify(args) },
   }
   yield { type: 'finish', reason: { kind: 'tool-calls' } }
+}
+
+async function* errorStream(failure) {
+  yield { type: 'finish', reason: { kind: 'error', failure } }
 }
 
 class RecordingStreamAdapter extends LlmAdapter {
@@ -164,11 +175,13 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
   installAdapter(rt)
 
   const openTurnBySession = new Map()
+  const openToolCountBySession = new Map()
   const lastAssistantText = new Map()
   ctx.on('session/event', (session, event) => {
     const sid = session.id
     if (event.type === 'turn/start') {
       openTurnBySession.set(sid, event.data.turn)
+      openToolCountBySession.set(sid, 0)
       lastAssistantText.delete(sid)
       rt.notifyTurnLifecycle({ type: 'turn/started', sessionId: sid, turn: event.data.turn })
     } else if (event.type === 'user/message') {
@@ -178,6 +191,8 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
         turn: openTurnBySession.get(sid),
         source: event.data.source,
       })
+    } else if (event.type === 'tool/call') {
+      openToolCountBySession.set(sid, (openToolCountBySession.get(sid) ?? 0) + 1)
     } else if (event.type === 'assistant/message') {
       const text = textOf(event.data.message.content).trim()
       if (text !== '') lastAssistantText.set(sid, text)
@@ -185,12 +200,14 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
       const turn = event.data.turn
       const reason = event.data.reason
       const text = lastAssistantText.get(sid) ?? ''
+      const toolCount = openToolCountBySession.get(sid) ?? 0
       openTurnBySession.delete(sid)
+      openToolCountBySession.delete(sid)
       onTurnEnd?.({ sessionId: sid, turn, reason, text })
       if (reason.kind === 'yielded') {
-        rt.notifyTurnLifecycle({ type: 'turn/yielded', sessionId: sid, turn, reasonKind: 'yielded', text })
+        rt.notifyTurnLifecycle({ type: 'turn/yielded', sessionId: sid, turn, reasonKind: 'yielded', text, toolCount })
       } else if (reason.kind === 'error' || reason.kind === 'blocked') {
-        rt.notifyTurnLifecycle({ type: 'turn/failed', sessionId: sid, turn, reasonKind: reason.kind, failure: reason.error })
+        rt.notifyTurnLifecycle({ type: 'turn/failed', sessionId: sid, turn, reasonKind: reason.kind, failure: reason.error, toolCount })
       } else if (reason.kind === 'aborted' || reason.kind === 'interrupted') {
         rt.notifyTurnLifecycle({
           type: 'turn/aborted',
@@ -200,7 +217,7 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
           cancelCause: reason.reason?.kind,
         })
       } else {
-        rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: sid, turn, reasonKind: reason.kind, text })
+        rt.notifyTurnLifecycle({ type: 'turn/ended', sessionId: sid, turn, reasonKind: reason.kind, text, toolCount })
       }
     }
   })
@@ -214,6 +231,7 @@ async function bootRealEnv(home, { bots = {}, llmHandler, registerTools, onTurnE
     return handle
   }
 
+  activeEnvs.push({ ctx, rt })
   return { ctx, rt, llmCalls, ensureSession }
 }
 
@@ -390,6 +408,78 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
     } finally {
       await ctx.fiber.dispose()
     }
+  })
+
+  it('real DSH transient 503 retries only a clean pre-tool turn and never re-executes a post-tool side effect', async () => {
+    const home = makeHome('transient-tool-boundary')
+    let sideEffects = 0
+    const transient503 = { code: 'SERVER', status: 503, message: 'temporary upstream 503' }
+    const { rt, llmCalls, ensureSession } = await bootRealEnv(home, {
+      bots: { botA: { id: 'botA', name: 'Alpha' } },
+      registerTools: (c) => {
+        c.tools.register({
+          name: 'count_side_effect',
+          description: 'Counts one non-idempotent side effect',
+          parameters: { type: 'object', properties: {}, additionalProperties: false },
+          output: {
+            schema: { type: 'object', properties: { count: { type: 'number' } }, required: ['count'] },
+            render: (_a, v) => [{ type: 'text', text: `count:${v.count}` }],
+          },
+          async execute() {
+            sideEffects += 1
+            return { count: sideEffects }
+          },
+        })
+      },
+      llmHandler: (options, entry) => {
+        if (options.sessionId === 'sess-transient-pre') {
+          return entry.callIndex === 1 ? errorStream(transient503) : textStream('pre-tool retry recovered')
+        }
+        if (options.sessionId === 'sess-transient-after-tool') {
+          if (entry.callIndex === 1) return toolCallStream('call-side-effect-1', 'count_side_effect', {})
+          if (entry.callIndex === 2) return errorStream(transient503)
+          return textStream('unexpected duplicate continuation')
+        }
+        return textStream('ok')
+      },
+    })
+    rt.coordinationTransientRetryBackoffMs = 5
+
+      await ensureSession('sess-transient-pre')
+      await ensureSession('sess-transient-after-tool')
+
+      const pre = rt.coordDb.createWork({
+        workId: 'task-transient-pre',
+        kind: 'task',
+        botId: 'botA',
+        logicalAddress: 'task:task-transient-pre',
+        sessionId: 'sess-transient-pre',
+      }).work
+      rt.coordDb.receiveMessage({ workId: pre.workId, kind: 'request', bodyPreview: 'Retry a clean transient failure', wake: true })
+      await rt.kickScheduler({ workId: pre.workId })
+      await waitUntil(() => rt.coordDb.getWork(pre.workId).status === 'done')
+      const preCalls = llmCalls.filter(call => call.sessionId === 'sess-transient-pre')
+      assert.equal(preCalls.length, 2)
+      assert.match(preCalls[1].userTexts.at(-1) ?? '', /\(continue work\)/)
+      assert.equal(sideEffects, 0)
+
+      const after = rt.coordDb.createWork({
+        workId: 'task-transient-after-tool',
+        kind: 'task',
+        botId: 'botA',
+        logicalAddress: 'task:task-transient-after-tool',
+        sessionId: 'sess-transient-after-tool',
+      }).work
+      rt.coordDb.receiveMessage({ workId: after.workId, kind: 'request', bodyPreview: 'Run one side effect then hit a transient failure', wake: true })
+      await rt.kickScheduler({ workId: after.workId })
+      await waitUntil(() => rt.coordDb.getWork(after.workId).status === 'needs_verification')
+      const paused = rt.coordDb.getWork(after.workId)
+      assert.equal(paused.pauseReason, 'transient_failure_after_tool_execution')
+      assert.equal(paused.pauseDetail.toolCalls, 1)
+      assert.equal(sideEffects, 1)
+      await new Promise(resolve => setTimeout(resolve, 40))
+      assert.equal(sideEffects, 1, 'retry must not execute the non-idempotent tool a second time')
+      assert.equal(llmCalls.filter(call => call.sessionId === 'sess-transient-after-tool').length, 2)
   })
 
   it('Scenario 3: multi-party delegations (A & D -> B) stay isolated, D4 ask_back yields deterministically with 0 wrap-up step, D1 zero-wake note does not wake idle work, and late result on cancelled work archives without resurrecting', async () => {
@@ -1786,31 +1876,15 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       }
     }
 
-    // Phase 1: Verify BOTH task mode and chat mode commit SQLite BEFORE side effects fire,
-    // then simulate an immediate crash right inside the side-effecting call (never running syncWorkMeta).
+    // Phase 1: Verify retired `mode: 'task'` is rejected upfront with 410 `bot/unsupported`
+    // WITHOUT persisting a work row, while `mode: 'chat'` commits SQLite BEFORE side effects
+    // fire and survives an immediate crash right inside `sendUser` (never running syncWorkMeta).
     const db1 = openCoordinationDb({ home })
-    const preSideEffectCheck = { task: false, chat: false }
-    let taskRunId
+    const preSideEffectCheck = { chat: false }
     let chatRunId
     const crashErr = Object.assign(new Error('SIMULATED_CRASH_BEFORE_POST_SYNC'), { code: 'test/crash' })
     const runs1 = createRunCoordinator(makeApiRt(db1, {
-      startTask: async () => {
-        const ro = openCoordinationDb({ home, readonly: true })
-        try {
-          const found = ro.getWorkByApiIdempotencyKey('key_v1_test\0bot\0botApi\0idem-task-1')
-          assert.ok(found, 'task API work + Idempotency-Key must already exist in SQLite BEFORE startTask runs')
-          const inbox = ro.listInbox(found.workId)
-          assert.equal(inbox.length, 1)
-          assert.equal(inbox[0].kind, 'request')
-          assert.equal(inbox[0].payload?.text, 'Deploy build #42')
-          taskRunId = found.apiRunId
-          preSideEffectCheck.task = true
-        } finally {
-          ro.close()
-        }
-        // Hang/abandon process without calling finishRun (simulates SIGKILL right after side effect).
-        return await new Promise(() => {})
-      },
+      startTask: async () => { throw new Error('startTask must never be invoked for retired mode=task') },
       sendUser: async () => {
         const ro = openCoordinationDb({ home, readonly: true })
         try {
@@ -1828,14 +1902,23 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       },
     }), authStub)
 
-    // Fire both requests (their promises stay pending because we simulated SIGKILL inside dispatch).
-    void runs1.startBotRun({
-      principal,
-      bot,
-      mode: 'task',
-      text: 'Deploy build #42',
-      idempotencyKey: 'idem-task-1',
-    }).catch(() => crashErr)
+    await assert.rejects(
+      () => runs1.startBotRun({
+        principal,
+        bot,
+        mode: 'task',
+        text: 'Deploy build #42',
+        idempotencyKey: 'idem-task-1',
+      }),
+      err => err?.status === 410 && err?.code === 'bot/unsupported',
+    )
+    assert.equal(
+      db1.getWorkByApiIdempotencyKey('key_v1_test\0bot\0botApi\0idem-task-1'),
+      undefined,
+      'retired mode=task must not persist a work row or idempotency key in SQLite',
+    )
+
+    // Fire chat request (promise stays pending because we simulated SIGKILL inside dispatch).
     void runs1.startBotRun({
       principal,
       bot,
@@ -1844,43 +1927,26 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       idempotencyKey: 'idem-chat-1',
     }).catch(() => crashErr)
 
-    await waitUntil(() => preSideEffectCheck.task && preSideEffectCheck.chat)
-    assert.ok(taskRunId && chatRunId)
+    await waitUntil(() => preSideEffectCheck.chat)
+    assert.ok(chatRunId)
     db1.close()
 
     // Phase 2: Fresh host instance opens the same SQLite DB after restart.
     const db2 = openCoordinationDb({ home })
-    let restartedTaskCalls = 0
     let restartedSendCalls = 0
     const runs2 = createRunCoordinator(makeApiRt(db2, {
-      startTask: async () => { restartedTaskCalls += 1; return { id: 't-dup', sessionId: 's-dup' } },
+      startTask: async () => { throw new Error('retired') },
       sendUser: async () => { restartedSendCalls += 1 },
     }), authStub)
 
     try {
-      // Both crashed Runs remain queryable (never 404) and reconcile cleanly to stopped(api/host-restarted).
-      const fetchedTask = runs2.getRunForPrincipal(taskRunId, principal)
-      assert.equal(fetchedTask.ok, true)
-      assert.equal(fetchedTask.run.status, 'stopped')
-      assert.equal(fetchedTask.run.error?.code, 'api/host-restarted')
-
+      // Crashed Run remains queryable (never 404) and reconciles cleanly to stopped(api/host-restarted).
       const fetchedChat = runs2.getRunForPrincipal(chatRunId, principal)
       assert.equal(fetchedChat.ok, true)
       assert.equal(fetchedChat.run.status, 'stopped')
       assert.equal(fetchedChat.run.error?.code, 'api/host-restarted')
 
       // Retrying with the same Idempotency-Key replays the persisted Run with ZERO duplicate side effects!
-      const replayTask = await runs2.startBotRun({
-        principal,
-        bot,
-        mode: 'task',
-        text: 'Deploy build #42',
-        idempotencyKey: 'idem-task-1',
-      })
-      assert.equal(replayTask.replayed, true)
-      assert.equal(replayTask.run.runId, taskRunId)
-      assert.equal(restartedTaskCalls, 0)
-
       const replayChat = await runs2.startBotRun({
         principal,
         bot,
@@ -1897,13 +1963,13 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
         () => runs2.startBotRun({
           principal,
           bot,
-          mode: 'task',
-          text: 'Deploy DIFFERENT build #99',
-          idempotencyKey: 'idem-task-1',
+          mode: 'chat',
+          text: 'Send DIFFERENT invoice #99',
+          idempotencyKey: 'idem-chat-1',
         }),
         err => err?.status === 409 && err?.code === 'api/idempotency-conflict',
       )
-      assert.equal(restartedTaskCalls, 0)
+      assert.equal(restartedSendCalls, 0)
     } finally {
       runs2.dispose()
       db2.close()
@@ -2021,14 +2087,6 @@ describe('Wave 3 real-runtime end-to-end coordination contracts (Scenarios 2–8
       assert.equal(runs3.getRunForPrincipal('run_chat_done', principal).run.output.text, 'Recovered chat answer')
       assert.equal(runs3.getRunForPrincipal('run_chat_interrupted', principal).run.status, 'needs_verification')
       assert.equal(runs3.getRunForPrincipal('run_chat_unstarted', principal).run.status, 'stopped')
-
-      // Drive the REAL `bot-tasks.js` settlement chain (`reconcileEndedTask` -> `settleTask` ->
-      // `emitTaskEvent('task.completed')` + `rt.emitWorkSettled`) — ZERO manual listener invocation!
-      const settled = await rtHonest.reconcileEndedTask('sess-real-task', { reason: { kind: 'completed' } })
-      assert.equal(settled, true)
-      const liveTaskAfter = runs3.getRunForPrincipal('run_task_live', principal)
-      assert.equal(liveTaskAfter.run.status, 'completed')
-      assert.equal(liveTaskAfter.run.output.text, 'Task finished post-restart')
     } finally {
       runs3.dispose()
       db3.close()

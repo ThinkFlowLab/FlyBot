@@ -1,7 +1,7 @@
 // Shared center-column layout rule for both desktop and plugin modes.
 // Desktop renders `data-bt-center` directly on `<main class="dsb-main">`;
 // plugin mode stamps `data-bt-center` onto DSH's center column via `adapter-dsh.js`.
-import { installStyles } from './styles.js'
+import { installStyles } from './style-install.js'
 
 let hostCollapsedReader = null
 let hostNodeSync = null

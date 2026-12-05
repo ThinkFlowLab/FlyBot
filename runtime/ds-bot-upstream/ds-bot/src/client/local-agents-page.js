@@ -2,11 +2,12 @@
 // profiles for built-in CLIs, and custom ACP agents the user added. A Bot runs
 // on one of these when the user chooses it: on the Create Bot form, or later
 // under Runs on in the Bot's settings.
-import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createElement as h, useEffect, useId, useRef, useState } from 'react'
 import { AgentLogo, shortVersion } from './agent-cards.js'
 import { PlusIcon, TrashIcon } from './icons.js'
 import { call } from './api.js'
-import { t } from './i18n.js'
+import { dateLocale, t } from './i18n.js'
+import { SelectMenu } from './ui/controls.js'
 
 
 function AgentForm({ initial, submit, close }) {
@@ -63,10 +64,15 @@ function ProfileForm({ initial, detected, submit, close }) {
         ? h('label', { className: 'bt-set-field' },
           h('span', null, t('Agent')),
           h('input', { className: 'bt-input', value: detected.find(item => item.route === initial.baseRoute)?.name ?? initial.baseRoute, disabled: true }))
-        : h('label', { className: 'bt-set-field' },
+        : h('div', { className: 'bt-set-field' },
           h('span', null, t('Agent')),
-          h('select', { className: 'bt-select', value: selectedBaseRoute, disabled: saving || detected.length === 0, onChange: event => setBaseRoute(event.target.value) },
-            detected.map(agent => h('option', { key: agent.route, value: agent.route }, agent.name)))),
+          h(SelectMenu, {
+            'aria-label': t('Agent'),
+            value: selectedBaseRoute,
+            disabled: saving || detected.length === 0,
+            options: detected.map(agent => ({ value: agent.route, label: agent.name })),
+            onChange: value => setBaseRoute(value),
+          })),
       h('label', { className: 'bt-set-field' },
         h('span', null, t('Profile name')),
         h('input', { className: 'bt-input', value: name, autoFocus: true, disabled: saving, placeholder: 'Work', maxLength: 32, onChange: event => setName(event.target.value) }))),
@@ -103,7 +109,7 @@ function useCopySignIn(command) {
 // A detected agent's row: logo, name + version, path, and sign-in state. An agent
 // that is already signed in or has no sign-in command of its own shows no Sign in
 // button; when clicked, the copy result is always visible (#1083).
-export function AgentSignInRow({ agent }) {
+export function AgentSignInRow({ agent, quotaAction }) {
   const { copy, message } = useCopySignIn(agent.signIn)
   const version = shortVersion(agent.version)
   const canSignIn = Boolean(agent.signIn) && agent.signedIn !== true
@@ -116,10 +122,71 @@ export function AgentSignInRow({ agent }) {
         version ? h('span', { className: 'bt-la-ver' }, version) : null),
       agent.path ? h('span', { className: 'bt-la-path' }, agent.path) : null,
       message),
-    status !== null || canSignIn ? h('div', { className: 'bt-set-control bt-la-actions' },
+    status !== null || canSignIn || quotaAction ? h('div', { className: 'bt-set-control bt-la-actions' },
       status !== null ? h('span', { className: 'bt-la-state', 'data-state': String(agent.signedIn) },
         h('i', { className: 'bt-cli-dot', 'aria-hidden': true }), status) : null,
-      canSignIn ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', title: t('Copies the sign-in command'), onClick: copy }, t('Sign in')) : null) : null)
+      canSignIn ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', title: t('Copies the sign-in command'), onClick: copy }, t('Sign in')) : null,
+      quotaAction) : null)
+}
+
+function QuotaPanel({ result, loading, refresh, id }) {
+  const locale = dateLocale()
+  const datetime = new Intl.DateTimeFormat(locale, { dateStyle: 'medium', timeStyle: 'short' })
+  const percent = new Intl.NumberFormat(locale, { style: 'percent', maximumSignificantDigits: 3 })
+  const time = (label, at) => h('time', { dateTime: new Date(at).toISOString() }, t(label, { time: datetime.format(at) }))
+  const failed = result?.status === 'error'
+  return h('div', { id, className: 'bt-la-quota', hidden: result === null && !loading },
+    h('div', { className: 'bt-la-quota-head' },
+      h('div', { className: 'bt-set-hint', role: 'status' },
+        loading ? t('Checking quota…')
+          : result?.status === 'unsupported'
+            ? (result.unsupportedReason === 'unavailable' ? t('Quota is unavailable.') : t('Quota is not supported.'))
+            : result?.fetchedAt != null ? time('Last checked: {time}', result.fetchedAt)
+              : null),
+      h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: loading, onClick: refresh },
+        failed ? t('Try again') : t('Refresh quota'))),
+    !loading && failed ? h('div', { className: 'bt-set-hint bt-danger', role: 'alert' }, t('Could not check quota.')) : null,
+    !loading && result?.status === 'ok'
+      ? result.groups.length === 0
+        ? h('div', { className: 'bt-set-hint' }, t('No quota data reported.'))
+        : result.groups.map(({ label, description, windows }, index) => h('div', { key: index, className: 'bt-la-quota-group' },
+            h('h4', { className: 'bt-la-quota-label' }, label ?? t('Unnamed model')),
+            description ? h('div', { className: 'bt-set-hint' }, description) : null,
+            h('ul', { className: 'bt-la-quota-windows' }, windows.map(({ window, remainingFraction, resetAt, disabled }, at) => h('li', { key: at },
+              h('span', null, window === 'weekly' ? t('Weekly quota') : window === '5h' ? t('5-hour quota') : window),
+              h('span', { className: !disabled && remainingFraction === 0 ? 'bt-danger' : undefined },
+                disabled ? t('Quota disabled') : remainingFraction === null ? t('Remaining quota unknown')
+                  : remainingFraction === 0 ? t('Quota exhausted') : t('{percent} remaining', { percent: percent.format(remainingFraction) })),
+              resetAt != null ? h('span', { className: 'bt-set-hint' }, time('Resets: {time}', resetAt)) : null)))))
+      : null)
+}
+
+function AgentQuotaRow({ agent }) {
+  const id = useId()
+  const [result, setResult] = useState(null)
+  const [loading, setLoading] = useState(false)
+  const pending = useRef(false)
+  const open = loading || result !== null
+  const check = async (refresh = false) => {
+    if (pending.current) return
+    pending.current = true
+    setLoading(true)
+    try {
+      setResult(await call('local-agent-quota', { route: agent.route, ...(refresh ? { refresh: true } : {}) }))
+    } catch {
+      setResult({ status: 'error' })
+    } finally {
+      pending.current = false
+      setLoading(false)
+    }
+  }
+  return h('div', null,
+    h(AgentSignInRow, { agent, quotaAction: h('button', {
+      type: 'button', className: 'bt-soft bt-soft-sm', disabled: loading,
+      'aria-controls': id, 'aria-expanded': open,
+      onClick: () => { if (open) setResult(null); else void check() },
+    }, open ? t('Hide quota') : t('View quota')) }),
+    h(QuotaPanel, { result, loading, id, refresh: () => void check(true) }))
 }
 
 function ProfileRow({ profile, armed, disabled = false, onEdit, onRemove, onBlurRemove }) {
@@ -152,7 +219,7 @@ function ProfileRow({ profile, armed, disabled = false, onEdit, onRemove, onBlur
       }, armed ? t('Remove?') : h(TrashIcon))))
 }
 
-export function LocalAgentsPage({ run, Row, readOnly = false }) {
+export function LocalAgentsPage({ run, readOnly = false }) {
   const [view, setView] = useState(null)
   const [editing, setEditing] = useState(null) // 'new' | custom.id | 'profile:new' | 'profile:' + route
   const [armedRemove, setArmedRemove] = useState(null)
@@ -187,7 +254,7 @@ export function LocalAgentsPage({ run, Row, readOnly = false }) {
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: refresh }, t('Refresh'))),
       h('div', { className: 'bt-set-card' },
         view.detected.length === 0 ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No agent CLIs found'))) : null,
-        view.detected.map(agent => h(AgentSignInRow, { key: agent.route, agent, Row })))),
+        view.detected.map(agent => h(agent.supportsQuota === true ? AgentQuotaRow : AgentSignInRow, { key: agent.route, agent })))),
     canAddProfile || profiles.length > 0 ? h('section', { key: 'profiles', className: 'bt-set-section' },
       h('div', { className: 'bt-la-sec-head' },
         h('h3', null, t('Profiles')),

@@ -59,12 +59,16 @@ export const AGENT_BADGES = {
 }
 const CUSTOM = ['AC', 'rose']
 
-export const logoOf = engine => (cliOf(engine) === undefined ? undefined : AGENT_LOGOS[cliOf(engine)])
+export const logoOf = (engine) => {
+  const cli = cliOf(engine)
+  return cli !== undefined && Object.hasOwn(AGENT_LOGOS, cli) ? AGENT_LOGOS[cli] : undefined
+}
 
 export const badgeOf = (engine) => {
   if (typeof engine !== 'string') return undefined
   if (engine.startsWith(CUSTOM_PREFIX)) return CUSTOM
-  return cliOf(engine) === undefined ? undefined : AGENT_BADGES[cliOf(engine)]
+  const cli = cliOf(engine)
+  return cli !== undefined && Object.hasOwn(AGENT_BADGES, cli) ? AGENT_BADGES[cli] : undefined
 }
 
 // A model ref's provider part is a local-agent route when the CLIs serve it.

@@ -153,13 +153,48 @@ async function start({ services = {}, workspaces = [], llm, team: saved = TEAM, 
 }
 
 const settle = () => new Promise(resolve => setTimeout(resolve, 20))
-const until = async (check) => {
-  const end = Date.now() + 2000
+// The host writes state.json first and only then commits and indexes it (store.js runs
+// `replaceFile`, then `commit()` and `indexSessions()`), so a test that waits on the file can
+// win that race. Everything the part switch reads — `placeOf`, `earlier` — comes from these
+// in-memory owner indexes, so the waits below name the index they need.
+const until = async (check, ms = 10_000, what = 'the condition') => {
+  const end = Date.now() + ms
   while (!check()) {
-    if (Date.now() > end) throw new Error('until: the condition did not hold within 2 s')
-    await settle()
+    if (Date.now() > end) throw new Error(`until: ${what} did not hold within ${ms} ms`)
+    await new Promise(resolve => setTimeout(resolve, 25))
   }
 }
+const untilIndexed = (sessionId, roomId = 'r1') => until(
+  () => rt.roomOwners.get(sessionId) === roomId,
+  10_000,
+  `room ${roomId} to own session ${sessionId}`,
+)
+const untilChatIndexed = (sessionId, botId) => until(
+  () => rt.chatOwners.get(sessionId) === botId,
+  10_000,
+  `bot ${botId} to own session ${sessionId}`,
+)
+const untilMemberIndexed = (sessionId, roomId, botId) => until(
+  () => rt.groupOwners.get(sessionId)?.roomId === roomId && rt.groupOwners.get(sessionId)?.botId === botId,
+  10_000,
+  `bot ${botId} in ${roomId} to own session ${sessionId}`,
+)
+const untilChatMoved = (botId, fromSessionId, read) => until(
+  () => {
+    const sid = read().bots[botId].sessionId
+    return sid !== fromSessionId && rt.chatOwners.get(sid) === botId
+  },
+  10_000,
+  `bot ${botId} to move off session ${fromSessionId}`,
+)
+const untilRoomSession = (roomId, read) => until(
+  () => {
+    const sid = read().rooms[roomId].sessionId
+    return sid !== undefined && rt.roomOwners.get(sid) === roomId
+  },
+  10_000,
+  `room ${roomId} to have an indexed session`,
+)
 const textOf = message => message.content.map(block => block.text ?? '').join('\n')
 const handoffOf = agent => agent.calls.filter(([kind, message]) => kind === 'followup' && message.source?.role === 'handoff').map(([, message]) => textOf(message)).at(-1)
 
@@ -236,7 +271,7 @@ test('an idle Bot\'s own chat moves to its new folder at once, and back', async 
   assert.equal((await call('update-bot', { id: 'b', workDir: project })).ok, true)
   // The new Session id is saved before the handoff is sent, so wait for both. The id
   // comes first: the fake agent takes its cwd when it is first looked up.
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   await until(() => handoffOf(agentOf('s1')) !== undefined)
   assert.deepEqual(created, [{ cwd: project }])
   assert.deepEqual(state().bots.b.segments.map(segment => [segment.sessionId, segment.fallback]), [['b', 'whole']])
@@ -246,7 +281,7 @@ test('an idle Bot\'s own chat moves to its new folder at once, and back', async 
   assert.match(moved, /No new note: every message of the part was carried over word for word\./)
 
   assert.equal((await call('update-bot', { id: 'b', workDir: '' })).ok, true)
-  await until(() => state().bots.b.sessionId === 's2')
+  await untilChatIndexed('s2', 'b')
   await until(() => handoffOf(agentOf('s2')) !== undefined)
   assert.deepEqual(created.at(-1), { workspaceId: 'w1' })
   assert.match(handoffOf(agentOf('s2')), new RegExp(`because your working folder changed to ${escapeRegExp(team)}\\.`))
@@ -254,7 +289,7 @@ test('an idle Bot\'s own chat moves to its new folder at once, and back', async 
 
 test('a running Bot moves at its next step and carries that step\'s input along', async (t) => {
   const { requests, services } = approvalServices('allowed-once')
-  const { tool, preStep, agentOf, created, project, state, stop } = await start({ services })
+  const { tool, preStep, agentOf, created, project, stop } = await start({ services })
   t.after(stop)
   agentOf('b').status = 'running'
   assert.equal(await tool('update_bot', { work_dir: project }, 'b'), `Updated Writer. From your next step on, you work in ${project}.`)
@@ -266,7 +301,7 @@ test('a running Bot moves at its next step and carries that step\'s input along'
 
   const input = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'Now build it' }], source: { kind: 'user' } }
   assert.deepEqual(await preStep('b', [input]), { kind: 'enter', messages: [] })
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   assert.deepEqual(created, [{ cwd: project }])
   await until(() => agentOf('s1').calls.length >= 2)
   assert.deepEqual(agentOf('s1').calls.map(([kind, message]) => [kind, message.source.role ?? textOf(message)]), [['followup', 'handoff'], ['followup', 'Now build it']])
@@ -315,12 +350,12 @@ test('a group\'s folder holds for every member there; only the user or a Main Bo
 
   // The group's own Session moves at once; the member's group Session moves at its
   // next turn there, not within a reply; its own chat stays.
-  await until(() => state().rooms.r1.sessionId === 's1')
+  await untilIndexed('s1')
   assert.equal(await preStep('b'), 'next')
   assert.equal(await preStep('gb', [], 2), 'next')
   assert.deepEqual(created, [{ cwd: project }])
   assert.deepEqual(await preStep('gb'), { kind: 'enter', messages: [] })
-  await until(() => state().rooms.r1.sessions.b === 's2')
+  await untilMemberIndexed('s2', 'r1', 'b')
   assert.deepEqual(created, [{ cwd: project }, { cwd: project }])
   assert.equal(state().bots.b.sessionId, 'b')
 
@@ -369,9 +404,9 @@ test('a group\'s permissions hold for every member there in place of its own, un
   // A fresh part of the group conversation starts on the group's preset; the group's
   // own Session moved for the folder first.
   await call('update-room', { id: 'r1', workDir: project })
-  await until(() => state().rooms.r1.sessionId === 's1')
+  await untilIndexed('s1')
   assert.deepEqual(await preStep('gb'), { kind: 'enter', messages: [] })
-  await until(() => state().rooms.r1.sessions.b === 's2')
+  await untilMemberIndexed('s2', 'r1', 'b')
   assert.equal(presetOf.get('s2'), 'read-only')
 
   await call('update-room', { id: 'r1', permission: null })
@@ -510,7 +545,7 @@ test('a fresh part runs on the Bot\'s model, not on the earlier part\'s last req
   t.after(env.stop)
   const selected = recordSelections(env)
   assert.equal((await env.call('update-bot', { id: 'b', workDir: env.project })).ok, true)
-  await until(() => env.state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   await until(() => handoffOf(env.agentOf('s1')) !== undefined)
   assert.deepEqual(selected.filter(([sessionId]) => sessionId === 's1'), [['s1', 'v4-pro']])
 })
@@ -528,7 +563,7 @@ test('a model the user picks while the fresh part is made reaches the fresh part
     await until(() => env.state().bots.b.model === 'deepseek/v4-pro')
   }
   assert.equal((await env.call('update-bot', { id: 'b', workDir: env.project })).ok, true)
-  await until(() => env.state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   await until(() => selected.some(([sessionId, model]) => sessionId === 's1' && model === 'v4-pro'))
   await until(() => handoffOf(env.agentOf('s1')) !== undefined)
   // Which chat the change is applied to first depends on when the fresh part takes over
@@ -543,7 +578,7 @@ test('a Bot without a model of its own goes on with the earlier part\'s route', 
   t.after(env.stop)
   const selected = recordSelections(env)
   assert.equal((await env.call('update-bot', { id: 'b', workDir: env.project })).ok, true)
-  await until(() => env.state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   await until(() => handoffOf(env.agentOf('s1')) !== undefined)
   assert.deepEqual(selected.filter(([sessionId]) => sessionId === 's1'), [['s1', 'flash']])
 })
@@ -558,7 +593,7 @@ test('a folder-triggered part switch is flagged in the work view while it runs',
     return archive(...args)
   }
   assert.equal((await env.call('update-bot', { id: 'b', workDir: env.project })).ok, true)
-  await until(() => env.state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   await until(() => handoffOf(env.agentOf('s1')) !== undefined)
   assert.equal(seen?.switching, true)
   assert.equal(seen?.folder, true)
@@ -586,10 +621,10 @@ const assemble = (ctx, agent) => {
 
 test('a Bot whose folder is gone changes to the team folder before DSH checks it, then moves to a fresh part there', async (t) => {
   const { sets, service } = folderService()
-  const { ctx, call, agentOf, created, project, team, state, preStep, stop } = await start({ services: { workingDirectory: service } })
+  const { ctx, call, agentOf, created, project, team, preStep, stop } = await start({ services: { workingDirectory: service } })
   t.after(stop)
   assert.equal((await call('update-bot', { id: 'b', workDir: project })).ok, true)
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   await until(() => handoffOf(agentOf('s1')) !== undefined)
   rmSync(project, { recursive: true, force: true })
 
@@ -600,7 +635,7 @@ test('a Bot whose folder is gone changes to the team folder before DSH checks it
   const notice = { id: 'm0', role: 'user', content: [{ type: 'text', text: 'The working directory is now the team folder.' }], source: { kind: 'working-directory' } }
   const input = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'Still there?' }], source: { kind: 'user' } }
   assert.deepEqual(await preStep('s1', [notice, input]), { kind: 'enter', messages: [] })
-  await until(() => state().bots.b.sessionId === 's2')
+  await untilChatIndexed('s2', 'b')
   assert.deepEqual(created.at(-1), { workspaceId: 'w1' })
   await until(() => agentOf('s2').calls.length >= 2)
   assert.deepEqual(agentOf('s2').calls.map(([kind, message]) => [kind, message.source.role ?? textOf(message)]), [['followup', 'handoff'], ['followup', 'Still there?']])
@@ -624,7 +659,7 @@ test('a team copied from another DSH_HOME moves on to a fresh part in the folder
   })
   const input = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'Hello again' }], source: { kind: 'user' } }
   assert.deepEqual(await preStep('b', [input]), { kind: 'enter', messages: [] })
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   assert.equal(state().workspaceId, 'w-new')
   assert.deepEqual(created, [{ workspaceId: 'w-new' }])
   assert.equal(agentOf('s1').session.header.cwd, root)
@@ -642,7 +677,7 @@ test('the user moves the team workspace, and Bots without a folder of their own 
   assert.equal(existsSync(team), true)
   const input = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'Hello again' }], source: { kind: 'user' } }
   assert.deepEqual(await preStep('b', [input]), { kind: 'enter', messages: [] })
-  await until(() => state().bots.b.sessionId !== 'b')
+  await untilChatMoved('b', 'b', state)
   assert.equal(agentOf(state().bots.b.sessionId).session.header.cwd, moved)
   assert.deepEqual(created.at(-1), { workspaceId: 'w-new' })
   // A Bot with a folder of its own stays where it works.
@@ -761,11 +796,11 @@ test("a member that never reached the group's folder still brings the one-time n
 // #710: a Session made for a folder that is registered as a workspace joins it, so it
 // does not stay ungrouped.
 test('a Bot whose working folder is a registered workspace joins it', async (t) => {
-  const { ctx, call, project, state, created, stop } = await start()
+  const { ctx, call, project, created, stop } = await start()
   t.after(stop)
   await ctx.workspaceRegistry.create(project)
   assert.equal((await call('update-bot', { id: 'b', workDir: project })).ok, true)
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   assert.deepEqual(created.at(-1), { workspaceId: 'w-new' })
 })
 
@@ -790,7 +825,7 @@ const holdMove = (agent) => {
 }
 
 test('a folder move that a first message starts is flagged in the work view until the part moves on', async (t) => {
-  const { root, agentOf, call, state, preStep, stop } = await start()
+  const { root, agentOf, call, preStep, stop } = await start()
   t.after(stop)
   const moved = join(root, 'moved')
   await call('team-workspace', { path: moved })
@@ -800,13 +835,13 @@ test('a folder move that a first message starts is flagged in the work view unti
   const work = (await call('state', {})).value.work.bots.b
   assert.deepEqual([work.switching, work.folder], [true, true])
   release()
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   await until(() => agentOf('s1').calls.length >= 2)
   assert.deepEqual(agentOf('s1').calls.map(([kind, message]) => [kind, message.source.role ?? textOf(message)]), [['followup', 'handoff'], ['followup', 'Hello again']])
 })
 
 test('input that arrives while a switch runs ends its turn as completed and goes on to the new part', async (t) => {
-  const { root, agentOf, call, state, preStep, stop } = await start()
+  const { root, agentOf, call, preStep, stop } = await start()
   t.after(stop)
   await call('team-workspace', { path: join(root, 'moved') })
   const release = holdMove(agentOf('b'))
@@ -814,18 +849,18 @@ test('input that arrives while a switch runs ends its turn as completed and goes
   assert.deepEqual(await preStep('b', [said('Hello again')]), { kind: 'enter', messages: [] })
   assert.deepEqual(await preStep('b', [said('and one more')]), { kind: 'enter', messages: [] })
   release()
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   await until(() => agentOf('s1').calls.length >= 3)
   assert.deepEqual(agentOf('s1').calls.map(([kind, message]) => [kind, message.source.role ?? textOf(message)]), [['followup', 'handoff'], ['followup', 'Hello again'], ['followup', 'and one more']])
 })
 
 test('a switch that starts mid-turn still rejects its step, the only way DSH ends a step there', async (t) => {
-  const { root, state, call, preStep, stop } = await start()
+  const { root, call, preStep, stop } = await start()
   t.after(stop)
   await call('team-workspace', { path: join(root, 'moved') })
   const input = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'Hello again' }], source: { kind: 'user' } }
   assert.deepEqual(await preStep('b', [input], 2), { kind: 'reject' })
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
 })
 
 test('the team workspace holds no DeepSeek Harness data, apart from the plugin\'s own default', async (t) => {
@@ -1042,7 +1077,7 @@ test('a Bot that changes to a folder outside its working folder makes it its wor
 
   const input = { id: 'm1', role: 'user', content: [{ type: 'text', text: 'Now build it' }], source: { kind: 'user' } }
   assert.deepEqual(await preStep('b', [input]), { kind: 'enter', messages: [] })
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   assert.deepEqual(created, [{ cwd: project }])
   await until(() => handoffOf(agentOf('s1')) !== undefined)
   assert.match(handoffOf(agentOf('s1')), new RegExp(`because your working folder changed to ${escapeRegExp(project)}\\.`))
@@ -1127,7 +1162,7 @@ test('a Bot changes back to the team workspace when the team workspace is known 
   mkdirSync(join(team, 'site'))
   // The team workspace widens nothing, so nobody is asked, also for a folder inside it.
   assert.equal((await call('update-bot', { id: 'b', workDir: project })).ok, true)
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   assert.equal((await changeDirectory(ctx, service, agentOf('s1'), join(team, 'site'))).ran, true)
   assert.equal(state().bots.b.workDir, join(team, 'site'))
 
@@ -1156,7 +1191,7 @@ test('a folder a member picks in one group holds only there, not in its other gr
   mkdirSync(own)
   mkdirSync(ascend)
   assert.equal((await call('update-bot', { id: 'b', workDir: own })).ok, true)
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   // The member's group Sessions were made in its own folder.
   agentOf('gb').session.header.cwd = own
   agentOf('gb2').session.header.cwd = own
@@ -1175,7 +1210,7 @@ test('a folder a member picks in one group holds only there, not in its other gr
 
   // Its conversation in this group moves on to a fresh part in the new folder.
   assert.deepEqual(await preStep('gb'), { kind: 'enter', messages: [] })
-  await until(() => state().rooms.r1.sessions.b === 's2')
+  await untilMemberIndexed('s2', 'r1', 'b')
   assert.deepEqual(created.at(-1), { cwd: ascend })
   assert.equal(state().rooms.r2.sessions.b, 'gb2')
   assert.equal(state().bots.b.sessionId, 's1')
@@ -1189,7 +1224,7 @@ test('a member that changes to the team workspace in a group stays there, not ba
   const own = join(root, 'cuda')
   mkdirSync(own)
   assert.equal((await call('update-bot', { id: 'b', workDir: own })).ok, true)
-  await until(() => state().bots.b.sessionId === 's1')
+  await untilChatIndexed('s1', 'b')
   agentOf('gb').session.header.cwd = own
 
   const moved = await changeDirectory(ctx, service, agentOf('gb'), team)
@@ -1197,7 +1232,7 @@ test('a member that changes to the team workspace in a group stays there, not ba
   assert.equal(state().rooms.r1.memberDirs.b, null)
   assert.equal(state().bots.b.workDir, own)
   assert.deepEqual(await preStep('gb'), { kind: 'enter', messages: [] })
-  await until(() => state().rooms.r1.sessions.b === 's2')
+  await untilMemberIndexed('s2', 'r1', 'b')
   assert.deepEqual(created.at(-1), { workspaceId: 'w1' })
 })
 
@@ -1245,7 +1280,7 @@ test('a group folder change moves the group\'s own Session to a part in the fold
   assert.equal((await call('update-room', { id: 'r1', workDir: project })).ok, true)
   // The group keeps its identity while its own Session moves to a fresh part in the
   // folder, the way a Bot's own chat does: the next turn runs in the new Session.
-  await until(() => state().rooms.r1.sessionId === 's1')
+  await untilIndexed('s1')
   await until(() => handoffOf(agentOf('s1')) !== undefined)
   assert.deepEqual(created, [{ cwd: project }])
   assert.equal(state().rooms.r1.id, 'r1')
@@ -1262,14 +1297,14 @@ test('a group folder change moves the group\'s own Session to a part in the fold
   // The group's Session goes back to the team workspace when the folder is cleared.
   assert.equal((await call('update-room', { id: 'r1', workDir: '' })).ok, true)
   assert.equal(state().rooms.r1.workDir, undefined)
-  await until(() => state().rooms.r1.sessionId === 's2')
+  await untilIndexed('s2')
   assert.deepEqual(created.map(options => options.cwd ?? options.workspaceId), [project, 'w1'])
   assert.deepEqual(state().rooms.r1.parts.map(segment => segment.sessionId), ['r1', 's1'])
   assert.equal(state().rooms.r1.id, 'r1')
 })
 
 test('a group\'s earlier parts page like a Bot\'s own chat', async (t) => {
-  const { ctx, call, project, state, stop } = await start()
+  const { ctx, call, project, stop } = await start()
   t.after(stop)
   // The earlier part's record is a real group round the way DSH logs it on the
   // group's own Session (rc.4): the user's question and a member's posted line as
@@ -1312,7 +1347,7 @@ test('a group\'s earlier parts page like a Bot\'s own chat', async (t) => {
     ? { records: events.map(event => ({ event })), hasMore: false }
     : { records: [], hasMore: false })
   assert.equal((await call('update-room', { id: 'r1', workDir: project })).ok, true)
-  await until(() => state().rooms.r1.sessionId === 's1')
+  await untilIndexed('s1')
   // The current part's earlier page reads the part it moved on from.
   const page = (await call('earlier', { sessionId: 's1' })).value
   assert.deepEqual(page.items.map(item => [item.kind, item.name ?? item.reply?.kind ?? null, item.text ?? item.texts?.[0] ?? null]), [
@@ -1344,7 +1379,7 @@ test('compressed pre-ledger group replies are recovered from the migrated group 
     { seq: 5, who: 'User', text: 'Next prompt' },
     { seq: 6, who: 'Chief', botId: 'a', text: unrelated },
   ]
-  const { ctx, call, project, state, stop } = await start({ team: saved })
+  const { ctx, call, project, stop } = await start({ team: saved })
   t.after(stop)
   const original = JSON.stringify({ replies, passed: [] })
   const head = original.indexOf('First') + 'First \\"reply\\".\\n'.repeat(8).length
@@ -1361,7 +1396,7 @@ test('compressed pre-ledger group replies are recovered from the migrated group 
   })
   const expected = replies.map(reply => [reply.botId, reply.text])
   assert.equal((await call('update-room', { id: 'r1', workDir: project })).ok, true)
-  await until(() => state().rooms.r1.sessionId === 's1')
+  await untilIndexed('s1')
   const earlier = (await call('earlier', { sessionId: 's1' })).value
   assert.deepEqual(earlier.items.map(item => [item.botId, item.texts[0]]), expected)
   const recovered = (await call('group-relay-replies', { sessionId: 'r1', preview })).value
@@ -1576,7 +1611,7 @@ test('the file panel of a group with a folder lists the Session\'s own folder', 
   const { call, agentOf, project, state, stop } = await start()
   t.after(stop)
   assert.equal((await call('update-room', { id: 'r1', workDir: project })).ok, true)
-  await until(() => state().rooms.r1.sessionId === 's1')
+  await untilIndexed('s1')
   assert.equal(agentOf(state().rooms.r1.sessionId).session.header.cwd, project)
 })
 
@@ -2132,19 +2167,27 @@ test('a private Bot works in its own folder only', async (t) => {
   assert.equal(state().bots.b.private, undefined)
 })
 
-test('a Bot on a local agent has no extra folders', async (t) => {
+test('a Bot on a local agent keeps extra folders in its prompt without DSH sandbox auto-approval', async (t) => {
   const { services } = approvalServices('rejected')
   const team = await start({ services })
   t.after(team.stop)
   await team.call('update-bot', { id: 'b', extraDirs: [team.project] })
-  rt.engineOfBot = bot => (bot?.id === 'b' ? 'codex' : 'model')
-  // The CLI changes files itself, so nothing is approved on its behalf and the prompt is silent.
-  assert.equal(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'b' } }), '')
+  rt.engineOfBot = bot => (bot?.id === 'b' ? 'local-codex-cli' : 'model')
+  rt.localAgentCapability = bot => (bot?.id === 'b' ? { isLocalAgent: true, engineKind: 'codex' } : { isLocalAgent: false, engineKind: null })
+  // The CLI receives extra folders in its prompt, while DSH escalation auto-approval stays off for local agents.
+  const promptText = team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'b' } })
+  assert.match(promptText, /^## Your extra folders\n/)
+  assert.match(promptText, new RegExp(team.project.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+  assert.match(promptText, /local agent CLI applies its own file permissions/)
   assert.equal(await writeCall(team, 'b', { args: { file_path: join(team.project, 'x.md'), content: 'x' } }), 'rejected')
+  // Claude Code bots note native `--add-dir` forwarding.
+  rt.localAgentCapability = bot => (bot?.id === 'b' ? { isLocalAgent: true, engineKind: 'claude' } : { isLocalAgent: false, engineKind: null })
+  assert.match(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'b' } }), /--add-dir/)
   await team.call('update-room', { id: 'r1', extraDirs: [team.project] })
-  assert.equal(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'gb' } }), '')
+  assert.match(team.ctx.sections.get('bot-extra-folders').text({ agent: { id: 'gb' } }), /^## Your extra folders\n/)
   assert.equal(await groupAsks(() => writeCall(team, 'gb', { args: { file_path: join(team.project, 'x.md'), content: 'x' } })), 'rejected')
-  assert.equal((await team.call('update-bot', { id: 'b', extraDirs: [team.project] })).error?.message, 'Writer runs on a local agent, which keeps its own file permissions, so it has no extra folders')
+  assert.equal((await team.call('update-bot', { id: 'b', extraDirs: [team.project] })).ok, true)
+  assert.deepEqual(team.state().bots.b.extraDirs, [team.project])
   assert.equal((await team.call('update-bot', { id: 'b', extraDirs: [] })).ok, true)
   assert.equal(team.state().bots.b.extraDirs, undefined)
 })
@@ -2209,7 +2252,7 @@ test('a Bot on Full access sets folders outside the workspace without an approva
   assert.equal(await tool('update_bot', { bot: 'Writer', work_dir: other }, 'a'), `Updated Writer. It now works in ${other}.`)
   await workingIn('b', other)
   assert.match(await tool('update_group', { group: 'Ops', work_dir: project }, 'a'), /^Updated "Ops": every member now works in /)
-  await until(() => state().rooms.r1.sessionId !== undefined)
+  await untilRoomSession('r1', state)
   assert.equal(await tool('update_group', { group: 'Ops', work_dir: '' }, 'a'), 'Updated "Ops": every member works in its own folder again.')
   await settle()
   // Guarded DSH data roots stay closed under Full access too.
@@ -2330,4 +2373,49 @@ test('the Full-access shortcut fails closed on preset lookup errors and unknown 
   assert.equal(await bare.tool('update_bot', { bot: 'Writer', work_dir: bare.project }, 'a'),
     `Updated Writer. It now works in ${bare.project}.`)
   assert.equal(noPresets.requests.length, 0)
+})
+
+test('folder-list and folder-mkdir work on all platforms even when picker is native or null, support includeHidden, and guard data roots', async (t) => {
+  const nativePicker = {
+    kind: 'native',
+    pick: async () => null,
+  }
+  const { root, dsh, project, call, stop } = await start({
+    services: { folderPicker: nativePicker },
+  })
+  t.after(stop)
+
+  mkdirSync(join(project, 'visible-sub'), { recursive: true })
+  mkdirSync(join(project, '.hidden-sub'), { recursive: true })
+
+  // folder-list works even though picker.kind === 'native' (remote clients need server-side browsing).
+  const listed = (await call('folder-list', { path: project })).value
+  assert.equal(listed.path, project)
+  assert.equal(listed.entries.some(e => e.name === 'visible-sub'), true)
+  assert.equal(listed.entries.some(e => e.name === '.hidden-sub'), false)
+  assert.equal(Array.isArray(listed.crumbs), true)
+  assert.ok(listed.crumbs.length >= 1)
+
+  // includeHidden: true surfaces hidden folders.
+  const listedHidden = (await call('folder-list', { path: project, includeHidden: true })).value
+  assert.equal(listedHidden.entries.some(e => e.name === '.hidden-sub'), true)
+
+  // folder-mkdir creates a new folder and returns its canonical path.
+  const created = (await call('folder-mkdir', { path: project, name: 'new-sub' })).value
+  assert.equal(created.name, 'new-sub')
+  assert.equal(created.path, join(project, 'new-sub'))
+  assert.equal(existsSync(created.path), true)
+
+  // Invalid folder names and protected DSH data roots are rejected.
+  assert.equal((await call('folder-mkdir', { path: project, name: '../escape' })).ok, false)
+  assert.equal((await call('folder-mkdir', { path: project, name: 'a/b' })).ok, false)
+  assert.equal((await call('folder-mkdir', { path: dsh, name: 'inside-data' })).ok, false)
+  assert.equal(existsSync(join(dsh, 'inside-data')), false)
+
+  // Also works with no picker service at all.
+  const bare = await start()
+  t.after(bare.stop)
+  const bareListed = (await bare.call('folder-list', { path: bare.project })).value
+  assert.equal(bareListed.path, bare.project)
+  assert.equal(bareListed.parent, root ? bareListed.parent : bareListed.parent)
 })

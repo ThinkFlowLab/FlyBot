@@ -39,11 +39,78 @@ const SESSION_EXPIRED = -14
 // last one repeats while the network stays down, like the poll's own retry.
 const START_RETRY_DELAYS_MS = [250, 1_000, 3_000]
 
+const isOfficialWeixinHost = hostname => /(^|\.)(wechat|weixin)\.qq\.com$/i.test(hostname)
+  || /(^|\.)wechat\.com$/i.test(hostname)
+
+const hasMatchingOrigin = (url, bases) => {
+  for (const raw of bases) {
+    try {
+      if (!raw) continue
+      const candidate = new URL(String(raw))
+      if ((candidate.protocol === 'http:' || candidate.protocol === 'https:')
+        && candidate.username === '' && candidate.password === ''
+        && candidate.origin === url.origin) {
+        return true
+      }
+    } catch {}
+  }
+  return false
+}
+
+// QR login receives a server-supplied `baseurl` that becomes both the API
+// target and a trusted media/upload origin. Never let a compromised or MITM
+// QR endpoint widen that trust boundary onto arbitrary, internal, or
+// downgraded origins: accept only official iLink HTTPS hosts on the default
+// port or an exact origin the user explicitly configured.
+const trustedIlinkBase = (raw, configuredBases = []) => {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (trimmed === '' || trimmed.includes('?') || trimmed.includes('#')) return undefined
+  let url
+  try {
+    url = new URL(trimmed)
+  } catch {
+    return undefined
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+  if (url.username !== '' || url.password !== '') return undefined
+  if (url.search !== '' || url.hash !== '') return undefined
+  const official = isOfficialWeixinHost(url.hostname)
+    && url.protocol === 'https:'
+    && (url.port === '' || url.port === '443')
+  return official || hasMatchingOrigin(url, configuredBases) ? trimmed : undefined
+}
+
+// One trust rule covers every URL the server tells this client to talk to —
+// the upload target in sendImage and the inbound media downloads alike. A
+// configured self-hosted relay or CDN origin is trusted by exact ORIGIN match
+// (scheme + host + port together: a scanned or configured https relay must
+// never satisfy an http media URL, because URL.host strips default ports and
+// a bare host match would silently downgrade https://host to plaintext
+// http://host:80), while production media must come from a known Tencent host
+// over https on the default port. Userinfo never passes either way. Anything
+// else — a bare IP, an internal or metadata endpoint, another scheme or host
+// entirely — is refused, so a malicious or compromised relay cannot turn
+// inbound media fetches into SSRF against the user's network.
+const trustedMediaUrl = (url, customBases) => {
+  // The scheme gate comes before every origin comparison: URL.origin of a
+  // blob:https://host/... URL is the inner https origin, so without it a blob
+  // (or any other scheme nesting an https inner URL) would inherit the trust
+  // of a configured https relay origin it merely embeds.
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return false
+  const allowedCustomOrigin = hasMatchingOrigin(url, customBases)
+  const trustedProdHost = (CDN_HOSTS.has(url.hostname) || isOfficialWeixinHost(url.hostname))
+    && url.protocol === 'https:'
+    && (url.port === '' || url.port === '443')
+  return url.username === '' && url.password === ''
+    && (allowedCustomOrigin || trustedProdHost)
+}
+
 // iLink answers with the bare host (no trailing slash), and the request URL is
 // built by appending a path: normalize to exactly one slash either way.
 const withSlash = value => `${String(value).replace(/\/+$/, '')}/`
-const qrBase = env => withSlash(env.config?.qr ?? env.config?.api ?? QR_BASE)
-const base = (env, fields) => withSlash(fields.baseUrl || env.config?.api || QR_BASE)
+const qrBase = env => withSlash(env.config?.qr ?? env.config?.api ?? env.config?.baseUrl ?? QR_BASE)
+const base = (env, fields) => withSlash(fields.baseUrl || env.config?.api || env.config?.baseUrl || QR_BASE)
 const baseInfo = () => ({ channel_version: 'ds-bot' })
 // iLink identifies the calling client by these two headers on every request.
 const clientHeaders = () => ({
@@ -79,6 +146,7 @@ export default {
       method: 'POST',
       headers: { ...clientHeaders(), 'content-type': 'application/json' },
       body: JSON.stringify({ local_token_list: [] }),
+      redirect: 'error',
     })
     const body = await response.json().catch(() => ({}))
     if (body.qrcode === undefined) throw fail(body.errmsg ?? 'WeChat did not return a code', { permanent: false })
@@ -95,18 +163,32 @@ export default {
     if (held.expiresAt < Date.now()) { logins.delete(String(loginId)); return { status: 'expired' } }
     const response = await env.fetch(`${qrBase(env)}ilink/bot/get_qrcode_status?qrcode=${encodeURIComponent(held.qrcode)}`, {
       headers: clientHeaders(),
+      redirect: 'error',
       signal: AbortSignal.timeout?.(POLL_TIMEOUT_MS) ?? undefined,
     }).catch(() => undefined)
     const body = await response?.json().catch(() => ({})) ?? {}
+    // Re-check that this loginId was not invalidated or consumed by another
+    // concurrent poll while our status request was in flight.
+    if (logins.get(String(loginId)) !== held) return { status: 'expired' }
     const status = String(body.status ?? 'wait')
     if (status === 'expired' || status === 'invalid') { logins.delete(String(loginId)); return { status: 'expired' } }
     if (status === 'scaned' || status === 'scaned_but_redirect' || status === 'binded_redirect') return { status: 'scanned' }
     if (status !== 'confirmed') return { status: 'waiting' }
     logins.delete(String(loginId))
+    const configuredBases = [env.config?.qr, env.config?.api, env.config?.baseUrl]
+    let baseUrl = String(env.config?.api ?? env.config?.qr ?? env.config?.baseUrl ?? QR_BASE)
+    if (body.baseurl !== undefined && body.baseurl !== null && String(body.baseurl).trim() !== '') {
+      const accepted = trustedIlinkBase(typeof body.baseurl === 'string' ? body.baseurl : '', configuredBases)
+      if (accepted === undefined) {
+        env.log?.warn?.('ds-bot im: weixin QR login returned untrusted baseurl %s, rejected', String(body.baseurl))
+        throw fail('WeChat returned an untrusted server address', { permanent: true })
+      }
+      baseUrl = accepted
+    }
     return {
       status: 'done',
       connection: {
-        settings: { baseUrl: String(body.baseurl ?? QR_BASE) },
+        settings: { baseUrl },
         secrets: { token: String(body.bot_token ?? '') },
         account: { id: String(body.ilink_bot_id ?? ''), name: 'WeChat' },
       },
@@ -138,6 +220,10 @@ export default {
     const call = (endpoint, body, timeoutMs, options) =>
       request(env, base(env, fields), fields.token, endpoint, body, timeoutMs, { ...options, signal: stopping.signal })
 
+    // Media URLs may legitimately point at this connection's own relay (the
+    // scanned or manually configured base), even when no global config.api/cdn
+    // override exists: trust it by exact host next to those overrides.
+    const mediaTrustBases = [env.config?.cdn, env.config?.api, env.config?.baseUrl, fields.baseUrl]
     const runtime = () => env.runtime.get()
     const setRuntime = patch => env.runtime.set(patch)
     const contextTokens = () => runtime().contextTokens ?? {}
@@ -167,7 +253,7 @@ export default {
         // Voice items carry their transcript in voice_item.text.
         else if (item.type === 3 && item.voice_item?.text !== undefined) texts.push(String(item.voice_item.text))
         else if (item.type === 2 && item.image_item?.media !== undefined) {
-          const bytes = await downloadMedia(item.image_item.media, item.image_item.aeskey, IMAGE_LIMIT, env, stopping.signal).catch((error) => {
+          const bytes = await downloadMedia(item.image_item.media, item.image_item.aeskey, IMAGE_LIMIT, env, stopping.signal, mediaTrustBases).catch((error) => {
             if (!stopping.signal.aborted) env.log?.warn?.('ds-bot im: weixin image download failed: %s', error?.message ?? error)
             return undefined
           })
@@ -182,7 +268,7 @@ export default {
           const name = String(item.file_item.file_name ?? 'file')
           const bytes = item.file_item.media === undefined
             ? undefined
-            : await downloadMedia(item.file_item.media, item.file_item.aeskey, FILE_LIMIT, env, stopping.signal).catch((error) => {
+            : await downloadMedia(item.file_item.media, item.file_item.aeskey, FILE_LIMIT, env, stopping.signal, mediaTrustBases).catch((error) => {
               if (!stopping.signal.aborted) env.log?.warn?.('ds-bot im: weixin file download failed: %s', error?.message ?? error)
               return undefined
             })
@@ -440,20 +526,10 @@ export default {
           if (error?.permanent === true) throw error
           throw fail('WeChat returned an invalid upload address', { permanent: true })
         }
-        const allowedCustomHost = (() => {
-          for (const raw of [env.config?.cdn, env.config?.api]) {
-            try { if (raw && new URL(String(raw)).host === url.host) return true } catch {}
-          }
-          return false
-        })()
-        const trustedProdHost = (CDN_HOSTS.has(url.hostname)
-          || /(^|\.)(wechat|weixin)\.qq\.com$/i.test(url.hostname)
-          || /(^|\.)wechat\.com$/i.test(url.hostname))
-          && url.protocol === 'https:'
-          && (url.port === '' || url.port === '443')
-        const allowed = url.username === '' && url.password === ''
-          && ((allowedCustomHost && (url.protocol === 'http:' || url.protocol === 'https:')) || trustedProdHost)
-        if (!allowed) {
+        // Uploads may legitimately land on this connection's own relay (the
+        // scanned or manually configured base), so they share the same trust
+        // bases as inbound media — exact origins only, never a host-only match.
+        if (!trustedMediaUrl(url, mediaTrustBases)) {
           throw fail(`Untrusted upload address (${url.hostname})`, { permanent: true })
         }
         const cipher = createCipheriv('aes-128-ecb', aesKey, null)
@@ -650,6 +726,11 @@ async function request(env, baseUrl, token, endpoint, body, timeoutMs = POLL_TIM
         ...(token ? { authorization: `Bearer ${token}`, AuthorizationType: 'ilink_bot_token' } : {}),
       },
       body: JSON.stringify({ ...body, base_info: baseInfo() }),
+      // A compromised or malicious relay must never bounce host requests — the
+      // long poll and getuploadurl alike — onto an internal or metadata address
+      // with a redirect. Redirects are refused outright, exactly like the media
+      // download and upload POST paths already do.
+      redirect: 'error',
       signal: aborted,
     })
   } catch (error) {
@@ -714,13 +795,25 @@ function parseWeixinAesKeys(rawKey, fallbackHex) {
 
 const cdnBase = env => String(env.config?.cdn ?? CDN_BASE).replace(/\/+$/, '')
 
-async function downloadMedia(media, fallbackHex, limit, env, signal) {
+// Inbound media carries server-supplied URLs, so the download is an outbound
+// request the relay can aim anywhere. Before fetching, the URL must pass the
+// same host trust rule as the upload target — a known Tencent CDN host or an
+// explicitly configured relay/CDN origin — with no userinfo, and redirects
+// are refused outright so a trusted host cannot bounce the fetch onto an
+// internal or metadata endpoint. `trustBases` adds the connection's own
+// scanned base URL so self-hosted relays keep working without `config.api`.
+async function downloadMedia(media, fallbackHex, limit, env, signal, trustBases) {
   let url = String(media.full_url ?? media.url ?? '').trim()
   const encryptedCdn = url === '' && Boolean(media.encrypt_query_param)
   if (encryptedCdn) {
     url = `${cdnBase(env)}/download?encrypted_query_param=${encodeURIComponent(String(media.encrypt_query_param))}`
   }
   if (!isHttpUrl(url)) return undefined
+  const parsed = new URL(url)
+  if (!trustedMediaUrl(parsed, trustBases ?? [env.config?.cdn, env.config?.api])) {
+    env.log?.warn?.('ds-bot im: weixin media from untrusted host %s, skipped', parsed.hostname)
+    return undefined
+  }
   const keySpecified = (typeof media.aes_key === 'string' && media.aes_key.trim() !== '')
     || (typeof fallbackHex === 'string' && fallbackHex.trim() !== '')
   const keys = parseWeixinAesKeys(media.aes_key, fallbackHex)
@@ -728,7 +821,7 @@ async function downloadMedia(media, fallbackHex, limit, env, signal) {
     env.log?.warn?.('ds-bot im: weixin media missing valid AES key, skipped')
     return undefined
   }
-  const response = await env.fetch(url, { signal: mediaSignal(signal) })
+  const response = await env.fetch(parsed, { redirect: 'error', signal: mediaSignal(signal) })
   if (!response.ok) {
     await discardBody(response)
     env.log?.warn?.('ds-bot im: weixin media download answered %s', response.status)

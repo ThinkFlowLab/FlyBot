@@ -1,7 +1,8 @@
 // Bridges UI plugin slot registrations (`settings.section`, `settings.section.icon`,
 // `settings.general.item`, `settings.action`) into `SettingsDialog`'s `dsh` prop, and
 // registers the built-in Engine settings pages and Language control through the plugin runtime.
-import { Suspense, createElement as h, useEffect, useMemo, useState } from 'react'
+import { Suspense, createElement as h, useEffect, useMemo, useRef, useState } from 'react'
+import { call } from '../../../ds-bot/src/client/api.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { SelectMenu } from '../../../ds-bot/src/client/select-menu.js'
 import { bustImportUrl } from './import-url.js'
@@ -108,6 +109,72 @@ export function LanguageGeneralItem() {
       })))
 }
 
+function isLoopbackPage() {
+  if (globalThis.dsBotApp) return true
+  const host = globalThis.location?.hostname
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]'
+}
+
+let documentSupportCache = null
+
+/**
+ * Header action inside `SettingsDialog` (`settings.action::open-document`) that opens
+ * the profile's local DSH configuration file in the system editor on loopback pages.
+ */
+export function OpenDocumentAction({ readOnly = false }) {
+  const loopback = isLoopbackPage()
+  const [status, setStatus] = useState(() => (!loopback || readOnly ? 'unavailable' : (documentSupportCache ?? 'loading')))
+  const [opening, setOpening] = useState(false)
+  const [error, setError] = useState(false)
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+
+  useEffect(() => {
+    if (!loopback || readOnly) {
+      setStatus('unavailable')
+      return
+    }
+    if (documentSupportCache === 'ready') {
+      setStatus('ready')
+      return
+    }
+    let cancelled = false
+    void call('engine-settings-list').then((res) => {
+      if (cancelled || !mounted.current) return
+      const ready = Boolean(res?.available && res?.writable && typeof res?.documentPath === 'string' && res.documentPath.trim() !== '')
+      const next = ready ? 'ready' : 'unavailable'
+      documentSupportCache = next
+      setStatus(next)
+    }, () => {
+      if (!cancelled && mounted.current) setStatus('unavailable')
+    })
+    return () => { cancelled = true }
+  }, [loopback, readOnly])
+
+  if (status !== 'ready' || readOnly) return null
+
+  const openDocument = async () => {
+    if (opening) return
+    setOpening(true)
+    setError(false)
+    try {
+      await call('engine-settings-open-file')
+    } catch {
+      if (mounted.current) setError(true)
+    } finally {
+      if (mounted.current) setOpening(false)
+    }
+  }
+
+  return h('div', { className: 'bt-doc-action' },
+    error ? h('span', { className: 'bt-danger bt-set-hint', role: 'alert' }, t('Could not open the settings file')) : null,
+    h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: opening, onClick: () => { void openDocument() } }, t('Open settings file')))
+}
+
 /**
  * Registers the built-in Engine settings sections and General items as a UI plugin.
  * Heavy settings components are lazy-loaded only when the user opens a section, and
@@ -126,6 +193,8 @@ export function registerEngineSettingsPlugin(runtime, { pages, loadEngineSetting
     const LazyEngineDiagnosticsSection = createRetryableLazy(loadWithRetry, mod => mod.EngineDiagnosticsSection)
     const LazyAgentPresetsSection = createRetryableLazy(loadWithRetry, mod => mod.AgentPresetsSettingsPage)
     const LazyArchivedSessionsSection = createRetryableLazy(loadWithRetry, mod => mod.ArchivedSessionsPage)
+    const LazyDefaultPermissionItem = createRetryableLazy(loadWithRetry, mod => mod.DefaultPermissionPresetItem)
+    const LazyNotificationsItem = createRetryableLazy(loadWithRetry, mod => mod.NotificationsRow)
 
     ctx.slot({ name: SETTINGS_SECTION_SLOT, id: 'account', priority: 10, meta: { labelKey: 'Account' } }, LazyAccountSection)
     ctx.slot({ name: SETTINGS_SECTION_SLOT, id: 'web-search', priority: 15, meta: { labelKey: 'Web search' } }, LazyWebSearchSection)
@@ -134,6 +203,9 @@ export function registerEngineSettingsPlugin(runtime, { pages, loadEngineSetting
     ctx.slot({ name: SETTINGS_SECTION_SLOT, id: 'agent-presets', priority: 30, meta: { labelKey: 'Agent presets' } }, LazyAgentPresetsSection)
     ctx.slot({ name: SETTINGS_SECTION_SLOT, id: 'archived-sessions', priority: 40, meta: { labelKey: 'Archived sessions', surface: 'agent' } }, LazyArchivedSessionsSection)
     ctx.slot({ name: SETTINGS_GENERAL_ITEM_SLOT, id: 'language', priority: 1, meta: { sync: true } }, LanguageGeneralItem)
+    ctx.slot({ name: SETTINGS_GENERAL_ITEM_SLOT, id: 'notifications', priority: 5 }, LazyNotificationsItem)
+    ctx.slot({ name: SETTINGS_GENERAL_ITEM_SLOT, id: 'permission', priority: 10 }, LazyDefaultPermissionItem)
+    ctx.slot({ name: SETTINGS_ACTION_SLOT, id: 'open-document', priority: 0, meta: { sync: true } }, OpenDocumentAction)
   })
 }
 
@@ -153,6 +225,7 @@ export function useDshSettingsBridge(registry = defaultSlots, extraProps = {}) {
   const surfaceMode = extraProps.surfaceMode ?? 'bot'
   const localeVersion = extraProps.localeVersion ?? 0
   const onRestoredSession = extraProps.onRestoredSession
+  const onOpenClassicSession = extraProps.onOpenClassicSession
   const onStartPresetCreator = extraProps.onStartPresetCreator
 
   return useMemo(() => {
@@ -201,13 +274,13 @@ export function useDshSettingsBridge(registry = defaultSlots, extraProps = {}) {
             }
             return fallback
           }
-          const merged = { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onStartPresetCreator }
+          const merged = { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onOpenClassicSession, onStartPresetCreator }
           return renderSlotComponent(match, merged, `${name}:${only}`, match.meta?.sync !== true)
         }
         if (list.length === 0) return fallback
         return list.map((entry, idx) => h('span', { key: entry.id ?? idx, className: 'dsb-slot-item' },
-          renderSlotComponent(entry, { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onStartPresetCreator }, `${name}:${entry.id ?? idx}`, entry.meta?.sync !== true)))
+          renderSlotComponent(entry, { ...props, readOnly, surfaceMode, runtime, onRestoredSession, onOpenClassicSession, onStartPresetCreator }, `${name}:${entry.id ?? idx}`, entry.meta?.sync !== true)))
       },
     }
-  }, [sectionEntries, iconEntries, itemEntries, actionEntries, plugins, runtime, readOnly, surfaceMode, localeVersion, onRestoredSession, onStartPresetCreator])
+  }, [sectionEntries, iconEntries, itemEntries, actionEntries, plugins, runtime, readOnly, surfaceMode, localeVersion, onRestoredSession, onOpenClassicSession, onStartPresetCreator])
 }

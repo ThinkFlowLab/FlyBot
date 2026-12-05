@@ -6,7 +6,8 @@ import { createElement as h, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { CheckIcon, ChevronDownIcon, CloseIcon, GripIcon, ImageIcon, PlusIcon, RefreshIcon, SearchIcon, TextIcon, TrashIcon } from './icons.js'
 import { SPRING_SHAPE, reducedMotion, useFlip, useMorph } from './motion.js'
 import { t } from './i18n.js'
-import { SelectMenu } from './select-menu.js'
+import { SelectMenu, Switch } from './ui/controls.js'
+export { Switch }
 
 const SCALE = { k: 1000, m: 1000000 }
 const CAPACITY = /^(\d+(?:\.\d+)?)\s*([kKmM])?$/
@@ -41,12 +42,6 @@ export function shortCapacity(value) {
   if (value % 1024 === 0) return `${value / 1024}K`
   if (value >= SCALE.k) return `${Math.round(value / SCALE.k)}K`
   return String(value)
-}
-
-// The settings switch, drawn here so this page needs nothing from the Bot settings.
-export function Switch({ on, label, disabled, onChange }) {
-  return h('button', { type: 'button', role: 'switch', className: 'bt-switch', 'aria-checked': on, 'aria-label': label, disabled, onClick: () => onChange(!on) },
-    h('span', { className: 'bt-switch-knob', 'aria-hidden': true }))
 }
 
 const LONG_LIST = 12

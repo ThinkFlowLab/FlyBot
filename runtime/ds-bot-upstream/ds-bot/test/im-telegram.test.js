@@ -269,6 +269,21 @@ test('send renders HTML, chunks long text, buttons go on the last chunk', async 
   } finally { await api.close() }
 })
 
+test('send and edit preserve query parameters in Telegram HTML links', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  const chat = { key: '5' }
+  const message = { text: '[docs](https://example.com/?a=1&b=2)' }
+  await handle.send(chat, message)
+  await handle.edit(chat, 7, message)
+  for (const method of ['sendMessage', 'editMessageText']) {
+    const { params } = api.calls.find(call => call.method === method)
+    assert.equal(params.parse_mode, 'HTML')
+    assert.equal(params.text, '<a href="https://example.com/?a=1&amp;b=2">docs</a>')
+  }
+})
+
 test('a chunk Telegram cannot parse goes again as plain text', async () => {
   const api = await fakeApi()
   try {
@@ -278,12 +293,30 @@ test('a chunk Telegram cannot parse goes again as plain text', async () => {
       return { result: { message_id: 7 } }
     }
     const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
-    await handle.send({ key: '5' }, { text: 'plain < enough' })
+    await handle.send({ key: '5' }, { text: '**Run** `**value** < limit`' })
     const sends = api.calls.filter(call => call.method === 'sendMessage')
     assert.equal(sends.length, 2)
+    assert.equal(sends[0].params.text, '<b>Run</b> <code>**value** &lt; limit</code>')
     assert.equal(sends[1].params.parse_mode, undefined, 'resent without a parse mode')
+    assert.equal(sends[1].params.text, 'Run **value** < limit')
     handle.stop()
   } finally { await api.close() }
+})
+
+test('Telegram keeps file link destinations in HTML and in the plain-text retry', async (t) => {
+  const api = await fakeApi()
+  const handle = telegram.connect({ token: 'TOKEN' }, env(api.api), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(async () => { handle.stop(); await api.close() })
+  api.replies.sendMessage = ({ parse_mode }) => parse_mode === 'HTML'
+    ? { error: 400, description: "Bad Request: can't parse entities" }
+    : { result: { message_id: 7 } }
+  const url = 'https://example.invalid/project/__init__.py'
+  await handle.send({ key: '5' }, { text: '*Open* [**module**](' + url + ')' })
+  const sends = api.calls.filter(call => call.method === 'sendMessage')
+  assert.deepEqual(sends.map(({ params }) => [params.parse_mode, params.text]), [
+    ['HTML', '<i>Open</i> <a href="' + url + '"><b>module</b></a>'],
+    [undefined, 'Open module (' + url + ')'],
+  ])
 })
 
 test('429 is honored with retry_after and 409 becomes a status error', async () => {

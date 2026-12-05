@@ -3,6 +3,7 @@
 // section fold writes, persists cold-start prefs, and reports removed chats.
 import { createAvatarRefCache } from '../avatar-refs.js'
 import { language } from '../i18n.js'
+import { deepEqual } from '../sources.js'
 import { indexRoster } from './roster.js'
 import { persistPrefs } from './store.js'
 
@@ -26,6 +27,7 @@ export const LIVE_ROSTER_FIELDS = [
   { key: 'memoryReviews', mode: 'json', fallback: {} },
   { key: 'plugins', mode: 'json', fallback: null },
   { key: 'inbox', mode: 'json', fallback: null },
+  { key: 'botTails', mode: 'json', fallback: {} },
   { key: 'speech', mode: 'boolean', fallback: false },
   { key: 'telemetryPrompt', mode: 'boolean', fallback: false },
   { key: 'releaseNotes', mode: 'json', fallback: null },
@@ -40,7 +42,7 @@ export function diffLiveRosterFields(value, base) {
       if ((incoming ?? null) !== (base[field.key] ?? null)) next[field.key] = incoming
     } else if (field.mode === 'boolean') {
       if (Boolean(incoming) !== Boolean(base[field.key])) next[field.key] = Boolean(incoming)
-    } else if (JSON.stringify(incoming) !== JSON.stringify(base[field.key] ?? field.fallback)) {
+    } else if (!deepEqual(incoming, base[field.key] ?? field.fallback)) {
       next[field.key] = incoming
     }
   }
@@ -80,9 +82,6 @@ export function createTeamPull({
   let avatarIncomplete = false
   let liveKey
   let appliedRosterLiveKey
-  let activityKey = '{}'
-  let workKey = ''
-  let computerKey = '{}'
 
   const pull = async () => {
     const order = ++pulls
@@ -103,26 +102,14 @@ export function createTeamPull({
     if (value.liveKey !== undefined) liveKey = value.liveKey
 
     if (!liveSame) {
-      if (value.activity !== undefined) {
-        const nextActivity = JSON.stringify(value.activity)
-        if (nextActivity !== activityKey) {
-          activityKey = nextActivity
-          activity.set(value.activity)
-        }
+      if (value.activity !== undefined && !deepEqual(value.activity, activity.getSnapshot())) {
+        activity.set(value.activity)
       }
-      if (value.work !== undefined) {
-        const nextWork = JSON.stringify(value.work)
-        if (nextWork !== workKey) {
-          workKey = nextWork
-          work.set(value.work)
-        }
+      if (value.work !== undefined && !deepEqual(value.work, work.getSnapshot())) {
+        work.set(value.work)
       }
-      if (value.computerLive !== undefined) {
-        const nextComputer = JSON.stringify(value.computerLive)
-        if (nextComputer !== computerKey) {
-          computerKey = nextComputer
-          computer.set(value.computerLive)
-        }
+      if (value.computerLive !== undefined && !deepEqual(value.computerLive, computer.getSnapshot())) {
+        computer.set(value.computerLive)
       }
       if (value.memoryNews !== undefined) store.noteMemoryNews(value.memoryNews)
       onLiveValue?.(value)
@@ -166,7 +153,7 @@ export function createTeamPull({
     }
 
     const sections = foldWrites ? foldWrites.reconcile(hydrated.sections, hydrated.revision) : hydrated.sections
-    const indexed = indexRoster({ ...hydrated, sections })
+    const indexed = indexRoster({ ...hydrated, sections }, latest.ready ? latest : null)
     const removed = collectRemovedChatIds(latest, indexed)
     if (removed.length > 0) onChatsRemoved?.(removed, latest, indexed)
 

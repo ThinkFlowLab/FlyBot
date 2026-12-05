@@ -1,9 +1,9 @@
 import { createElement as h, useEffect, useId, useRef, useState } from 'react'
-import { CheckIcon } from './icons.js'
 import { BotAvatar } from './mark.js'
 import { useDockHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
+import { ActionCard, SettledCard } from './ui/card.js'
 import { lookOf } from './characters.js'
 import { inkFill } from './inks.js'
 import { t } from './i18n.js'
@@ -20,13 +20,14 @@ export const LEVELS = [
   ['view', 'View only'],
   ['background', 'Background'],
   ['foreground', 'Foreground'],
+  ['full', 'Full access'],
 ]
 const levelId = bot => LEVELS.some(([id]) => id === bot?.computer?.level) ? bot.computer.level : 'background'
 
 export function LevelPicker({ bot, actions, run, disabled }) {
   const level = levelId(bot)
   return h(SelectMenu, {
-    className: 'bt-level-pick',
+    className: level === 'full' ? 'bt-level-pick bt-level-pick-danger' : 'bt-level-pick',
     'aria-label': t('Computer use level'),
     value: level,
     disabled,
@@ -145,13 +146,13 @@ export function ComputerView({ bot, actions, hooks }) {
 }
 
 // ---- The app-access card: "Allow {bot} to use {app}?" ----
-export function PendingAppAccess({ ask, actions, inline }) {
+export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const [closed, setClosed] = useState(false)
   const busyRef = useRef(false)
   const titleId = useId()
   const keep = useDockHold(ask.sessionId, 'computer-app', ask.id, actions, inline)
   const answer = (choice) => {
-    if (busyRef.current) return
+    if (busyRef.current || readOnly) return
     busyRef.current = true
     keep()
     setClosed(true)
@@ -160,20 +161,28 @@ export function PendingAppAccess({ ask, actions, inline }) {
       actions.reportError?.(error, 'computer')
     }).finally(() => { busyRef.current = false })
   }
-  return h('div', {
-    className: inline ? 'bt-q-inline' : 'bt-q-dock',
-    style: closed ? { display: 'none' } : undefined,
+  const botName = ask.botName ?? t('a Bot')
+  return h(ActionCard, {
+    mode: inline ? 'inline' : 'dock',
+    titleId,
+    hidden: closed,
     onFocusCapture: keep,
     onPointerDownCapture: keep,
-  },
-    h('section', { className: inline ? 'bt-q' : 'bt-q bt-q-raised', role: 'group', 'aria-labelledby': titleId },
-      h('div', { className: 'bt-q-head' },
-        h('div', { className: 'bt-q-text' },
-          h('p', { className: 'bt-q-title', id: titleId }, t('Allow {name} to use {app}?', { name: ask.botName ?? 'a Bot', app: ask.appName })))),
-      h('div', { className: 'bt-q-foot' },
-        h('button', { type: 'button', className: 'bt-q-btn', onClick: () => answer('deny') }, t('Deny')),
-        h('button', { type: 'button', className: 'bt-q-btn', onClick: () => answer('once') }, t('This time')),
-        h('button', { type: 'button', className: 'bt-q-submit', onClick: () => answer('always') }, t('Always')))))
+    title: t('Allow {name} to use {app}?', { name: botName, app: ask.appName }),
+    buttons: [
+      { key: 'deny', label: t('Deny'), variant: 'secondary', disabled: readOnly, onClick: () => answer('deny') },
+      { key: 'once', label: t('This time'), variant: 'secondary', disabled: readOnly, onClick: () => answer('once') },
+      { key: 'always', label: t('Always'), variant: 'primary', disabled: readOnly, onClick: () => answer('always') },
+      {
+        key: 'full',
+        label: t('Full access'),
+        variant: 'danger',
+        disabled: readOnly,
+        title: t('Allow {name} to use all apps without asking', { name: botName }),
+        onClick: () => answer('full'),
+      },
+    ],
+  })
 }
 
 // One line per computer call: the app and the action. A screenshot result adds a
@@ -214,7 +223,7 @@ export function AppAccessCall({ sessionId, callId, roster, actions, heldCards, h
   const ask = hooks.useComputer?.(map => Object.values(map.asks ?? {}).find(item => item.callId === callId))
   if (!bot || ask === undefined || !actions.computerAppAnswer) return h(CellEmpty)
   if (heldCards?.[heldCardKey('computer-app', ask.id)] > 0) return h(CellEmpty)
-  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true })
+  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true, readOnly: Boolean(roster?.readOnly) })
 }
 
 // An app ask docked above the composer of the Bot's own chat: its own-chat
@@ -222,11 +231,12 @@ export function AppAccessCall({ sessionId, callId, roster, actions, heldCards, h
 // island and details panel instead (#1623).
 export function AppAccessDock({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
   const bot = useRoster(value => value.byId[sessionId])
+  const readOnly = useRoster(value => Boolean(value?.readOnly))
   const ask = useComputer?.(map => (bot ? Object.values(map.asks ?? {}).find(item => item.botId === bot.id && item.roomId === undefined) : undefined))
   const drawn = useCards?.(state => ask?.callId !== undefined && state[sessionId]?.[ask.callId] > 0) === true
   const held = useHeldCards?.(state => state[sessionId]?.[heldCardKey('computer-app', ask?.id)] > 0) === true
   if (!bot || ask === undefined || !actions.computerAppAnswer || (drawn && !held)) return null
-  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false })
+  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly })
 }
 
 // ---- The handoff card's computer variant ----
@@ -260,24 +270,24 @@ export function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }
     await actions.computerTakeover(bot.id)
     actions.showDetails?.(sessionId, 'computer')
   }, false)
-  return h('div', {
-    className: inline ? 'bt-q-inline' : 'bt-q-dock',
-    style: closed ? { display: 'none' } : undefined,
+  return h(ActionCard, {
+    mode: inline ? 'inline' : 'dock',
+    className: 'bt-handoff',
+    titleId,
+    hidden: closed,
     onFocusCapture: keep,
     onPointerDownCapture: keep,
-  },
-    h('section', { className: inline ? 'bt-q bt-handoff' : 'bt-q bt-q-raised bt-handoff', role: 'group', 'aria-labelledby': titleId },
-      h('div', { className: 'bt-q-head' },
-        h('div', { className: 'bt-q-text' },
-          h('p', { className: 'bt-q-title', id: titleId }, handoffTitle(hold)),
-          hold.note ? h('div', { className: 'bt-q-detail' }, hold.note) : null,
-          taken ? h('div', { className: 'bt-handoff-state', role: 'status' },
-            h('span', { className: 'bt-handoff-dot', 'aria-hidden': true }),
-            t('You control the computer')) : null)),
-      h('div', { className: 'bt-q-foot' },
-        h('button', { type: 'button', className: 'bt-q-btn', onClick: () => answer('skip') }, t('Skip')),
-        taken ? null : h('button', { type: 'button', className: 'bt-q-btn', onClick: takeOver }, t('Take over')),
-        h('button', { type: 'button', className: 'bt-q-submit', onClick: () => answer('done') }, t("I'm done")))))
+    title: handoffTitle(hold),
+    detail: hold.note || null,
+    headMeta: taken ? h('div', { className: 'bt-handoff-state', role: 'status' },
+      h('span', { className: 'bt-handoff-dot', 'aria-hidden': true }),
+      t('You control the computer')) : null,
+    buttons: [
+      { key: 'skip', label: t('Skip'), variant: 'secondary', onClick: () => answer('skip') },
+      taken ? null : { key: 'takeover', label: t('Take over'), variant: 'secondary', onClick: takeOver },
+      { key: 'done', label: t("I'm done"), variant: 'primary', onClick: () => answer('done') },
+    ],
+  })
 }
 
 export function ComputerHandoffCall({ sessionId, callId, roster, actions, heldCards, hooks }) {
@@ -303,13 +313,13 @@ export function SettledComputerHandoff({ handoff }) {
   const skipped = handoff.outcome === 'skipped'
   const returned = handoff.outcome === 'returned'
   const title = t(HANDOFF_TITLES[handoff.reason] ?? HANDOFF_TITLES.other)
-  return h('div', { className: 'bt-q-inline' },
-    h('div', { className: skipped ? 'bt-q bt-q-settled bt-q-dismissed' : 'bt-q bt-q-settled', role: 'group', 'aria-label': title },
-      h('div', { className: 'bt-q-head' },
-        h('div', { className: 'bt-q-text' }, h('p', { className: 'bt-q-title' }, title)),
-        skipped || returned
-          ? h('span', { className: 'bt-q-badge' }, t(skipped ? 'Skipped' : 'Returned'))
-          : h('span', { className: 'bt-q-check', title: t('Done') }, h(CheckIcon)))))
+  return h(SettledCard, {
+    title,
+    dismissed: skipped,
+    badge: skipped || returned ? h('span', { className: 'bt-q-badge' }, t(skipped ? 'Skipped' : 'Returned')) : null,
+    checked: !skipped && !returned,
+    checkedLabel: t('Done'),
+  })
 }
 
 // ---- The indicator: who is on the computer, with a Stop for each. ----
@@ -350,6 +360,7 @@ export function ComputerIndicator({ useComputer, useRoster, actions }) {
 export const COMPUTER_CSS = `
 .bt-comp-bot{display:inline-flex;align-items:center;gap:8px;min-width:0}
 .bt-sel.bt-level-pick{max-width:200px}
+.bt-sel.bt-level-pick-danger{color:var(--bt-danger);border-color:color-mix(in srgb,var(--bt-danger) 24%,var(--bt-line-2))}
 .bt-perm-state{font-size:13px;color:var(--bt-ink-2);margin-right:8px}
 .bt-perm-state[data-on]{color:var(--bt-green)}
 .bt-cview{display:flex;flex-direction:column;gap:12px}

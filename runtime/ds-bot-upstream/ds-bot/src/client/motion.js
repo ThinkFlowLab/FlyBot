@@ -165,7 +165,7 @@ export function useGlide(key, { axis = 'x', selector = CHOSEN, lead = SPRING_LEA
     // redundant width/height layout writes while an equal-size thumb glides.
     const px = value => `${Math.round(Math.max(0, value) * 100) / 100}px`
     own.current = {
-      key: undefined, syncKey: undefined, axis, node: null, observer: null, thumbNode: null, lastW: '', lastH: '',
+      key: undefined, syncKey: undefined, axis, node: null, observedChosen: null, observer: null, thumbNode: null, lastW: '', lastH: '',
       springs: liveSprings((values) => {
         const knob = thumb.current
         if (!knob) return
@@ -199,6 +199,11 @@ export function useGlide(key, { axis = 'x', selector = CHOSEN, lead = SPRING_LEA
     if (!container || !knob) return
     const currentAxis = own.current.axis
     const chosen = container.querySelector(selector)
+    if (own.current.observer && own.current.observedChosen !== chosen) {
+      if (own.current.observedChosen) own.current.observer.unobserve(own.current.observedChosen)
+      own.current.observedChosen = chosen
+      if (chosen) own.current.observer.observe(chosen)
+    }
     if (!chosen) { knob.dataset.hidden = ''; return }
     const { springs } = own.current
     const before = springs.target()
@@ -262,6 +267,7 @@ export function useGlide(key, { axis = 'x', selector = CHOSEN, lead = SPRING_LEA
     }
     if (node !== state.node) {
       state.observer?.disconnect()
+      state.observedChosen = null
       if (!node) state.springs.stop()
       state.node = node
       state.observer = node && typeof ResizeObserver === 'function' ? new ResizeObserver(() => place(true)) : null
@@ -269,7 +275,7 @@ export function useGlide(key, { axis = 'x', selector = CHOSEN, lead = SPRING_LEA
     }
     place(fresh)
   })
-  useEffect(() => () => { own.current.observer?.disconnect(); own.current.observer = null; own.current.node = null; own.current.springs.stop() }, [])
+  useEffect(() => () => { own.current.observer?.disconnect(); own.current.observer = null; own.current.observedChosen = null; own.current.node = null; own.current.springs.stop() }, [])
   return { box, thumb, sync: () => place(true) }
 }
 
@@ -473,7 +479,7 @@ export function useLinger(value, ms) {
 // Moves keyboard focus through enabled menu items on ArrowDown, ArrowUp, Home and End.
 export function stepMenuFocus(menu, event, trigger) {
   if (!menu || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return false
-  const items = Array.from(menu.querySelectorAll('button[role^="menuitem"]:not(:disabled)'))
+  const items = Array.from(menu.querySelectorAll('button[role^="menuitem"]:not(:disabled), a[role^="menuitem"]:not([aria-disabled="true"]), button[role="switch"]:not(:disabled)'))
   if (items.length === 0) return false
   const target = document.activeElement
   const current = items.indexOf(target)

@@ -7,8 +7,8 @@
 // NOTICE).
 import { chunkMarkdown } from '../format.js'
 import {
-  createChatQueue, detectImageMediaType, discardBody,
-  FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes,
+  createChatQueue, detectImageMediaType, discardBody, fetchTimeoutOf, fetchWithDeadline,
+  FILE_LIMIT, IMAGE_LIMIT, isHttpUrl, mediaSignal, readCappedBytes, readJson,
 } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
 
@@ -18,6 +18,16 @@ const TEXT_LIMIT = 5000
 const SOCKET_TIMEOUT = 30_000
 const IDLE_TIMEOUT = 10 * 60_000
 const SESSION_WEBHOOKS_MAX = 500
+// A passive reply window when the callback names no sessionWebhookExpiredTime:
+// the platform's own deadline is hours long, so this conservative cap only
+// decides when the cached URL is too old to trust as first choice.
+const SESSION_WEBHOOK_FALLBACK_MS = 20 * 60_000
+// The only errcode that means the session webhook itself is dead: HTTP 200
+// with errcode 300001, errmsg "session 不存在" — observed live when the cached
+// session has expired server-side. Anything else (content errors, rate limits)
+// is a verdict about this one reply, not about the webhook, so it must not
+// evict the cached webhook or trigger the OpenAPI fallback.
+const SESSION_WEBHOOK_DEAD_ERRCODE = 300001
 
 const gatewayBase = env => String(env.config?.gateway ?? env.config?.api ?? GATEWAY).replace(/\/+$/, '')
 const oapiBase = env => String(env.config?.oapi ?? env.config?.api ?? OAPI).replace(/\/+$/, '')
@@ -74,18 +84,50 @@ export default {
       try {
         for (const chunk of chunks) {
           if (stopped || stopping.signal.aborted) throw stoppedError()
-          const hook = sessionWebhooks.get(chat.key)
-          if (hook !== undefined && hook.until > Date.now()) {
-            const response = await env.fetch(hook.url, {
+          let hook = sessionWebhooks.get(chat.key)
+          if (hook !== undefined && hook.until <= Date.now()) {
+            sessionWebhooks.delete(chat.key)
+            hook = undefined
+          }
+          if (hook !== undefined) {
+            // fetchWithDeadline keeps the timeout armed across headers and body
+            // while still honoring stopping.signal immediately on stop().
+            const { response, parsed } = await fetchWithDeadline(env.fetch, hook.url, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ msgtype: 'markdown', markdown: { title: chunk.slice(0, 30), text: chunk } }),
               signal: stopping.signal,
-            })
-            const body = await response.json().catch(() => ({}))
-            if (body.errcode !== 0) throw Object.assign(new Error(String(body.errmsg ?? 'DingTalk refused the reply')), { permanent: true })
-            messageId = String(body.processQueryKey ?? messageId ?? '')
-            continue
+            }, async (response, signal) => ({
+              response,
+              parsed: await readJson(response, { allowInvalid: true, signal }),
+            }), fetchTimeoutOf(env))
+            if (!response.ok && (response.status >= 500 || response.status === 429)) {
+              throw new Error(`DingTalk answered ${response.status}`)
+            }
+            if (response.ok && !parsed.ok) {
+              throw new Error(`DingTalk returned an invalid JSON response (HTTP ${response.status})`)
+            }
+            const body = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+            if (body.errcode !== 0) {
+              // Only a definitive dead-session verdict evicts the webhook and
+              // falls through to OpenAPI: DingTalk answered 200 and refused, so
+              // nothing was delivered and the fallback cannot double-send. A
+              // network error or timeout never reaches this branch — the send
+              // may have landed, so it fails retryable instead of retrying
+              // through a second path.
+              if (Number(body.errcode) === SESSION_WEBHOOK_DEAD_ERRCODE) {
+                // Evict only the entry this send used, by identity: a fresher
+                // webhook committed by a newer frame while this request flew
+                // stays — even when the platform reissued the very same URL.
+                if (sessionWebhooks.get(chat.key) === hook) sessionWebhooks.delete(chat.key)
+                env.log?.warn?.('ds-bot im: dingtalk session webhook is dead (%s), falling back to the robot API', String(body.errmsg ?? body.errcode))
+              } else {
+                throw Object.assign(new Error(String(body.errmsg ?? 'DingTalk refused the reply')), { permanent: true })
+              }
+            } else {
+              messageId = String(body.processQueryKey ?? messageId ?? '')
+              continue
+            }
           }
           if (chat.kind === 'direct') {
             const answer = await robot(env, await ensureToken(stopping.signal), clientId, '/v1.0/robot/oToMessages/batchSend', {
@@ -143,7 +185,10 @@ export default {
           if (entry.until <= now) sessionWebhooks.delete(k)
         }
         sessionWebhooks.delete(key)
-        sessionWebhooks.set(key, { url: String(data.sessionWebhook), until: now + 20 * 60_000 })
+        sessionWebhooks.set(key, {
+          url: String(data.sessionWebhook),
+          until: sessionWebhookExpiry(data.sessionWebhookExpiredTime) ?? now + SESSION_WEBHOOK_FALLBACK_MS,
+        })
         while (sessionWebhooks.size > SESSION_WEBHOOKS_MAX) sessionWebhooks.delete(sessionWebhooks.keys().next().value)
       }
       const sender = String(data.senderStaffId ?? data.senderId ?? '')
@@ -233,7 +278,7 @@ export default {
       const gen = ++generation
       let url
       try {
-        const response = await env.fetch(`${gatewayBase(env)}/v1.0/gateway/connections/open`, {
+        url = await fetchWithDeadline(env.fetch, `${gatewayBase(env)}/v1.0/gateway/connections/open`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
@@ -241,18 +286,25 @@ export default {
             ua: 'ds-bot',
             subscriptions: [{ type: 'CALLBACK', topic: '/v1.0/im/bot/messages/get' }],
           }),
-        })
-        if (!response.ok && !(response.status >= 500 || response.status === 429)) {
-          throw Object.assign(new Error(`DingTalk answered ${response.status}`), { permanent: true })
-        }
-        const body = await response.json().catch(() => ({}))
-        if (body.endpoint === undefined) {
-          const error = new Error(String(body.message ?? body.error ?? 'DingTalk refused the connection'))
-          // A 200 that names no endpoint is the platform refusing the app.
-          error.permanent = response.ok
-          throw error
-        }
-        url = `${body.endpoint}?ticket=${body.ticket}`
+          signal: stopping.signal,
+        }, async (response, signal) => {
+          if (!response.ok && !(response.status >= 500 || response.status === 429)) {
+            await discardBody(response)
+            throw Object.assign(new Error(`DingTalk answered ${response.status}`), { permanent: true })
+          }
+          const parsed = await readJson(response, { allowInvalid: true, signal })
+          if (response.ok && !parsed.ok) {
+            throw new Error(`DingTalk returned an invalid JSON response (HTTP ${response.status})`)
+          }
+          const body = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+          if (body.endpoint === undefined) {
+            const error = new Error(String(body.message ?? body.error ?? 'DingTalk refused the connection'))
+            // A 200 that names no endpoint is the platform refusing the app.
+            error.permanent = response.ok
+            throw error
+          }
+          return `${body.endpoint}?ticket=${body.ticket}`
+        }, fetchTimeoutOf(env))
       } catch (error) {
         if (stopped || generation !== gen) return
         if (error?.permanent === true) {
@@ -317,7 +369,7 @@ export default {
       let attempt = 0
       while (!stopped) {
         try {
-          const got = await appToken(fields, env)
+          const got = await appToken(fields, env, stopping.signal)
           token = got.accessToken
           tokenExpiresAt = got.expiresAt
           break
@@ -342,15 +394,22 @@ export default {
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
         const form = new FormData()
         form.append('media', new Blob([bytes], { type: image.mediaType || 'image/png' }), image.name || 'image.png')
-        const sendSignal = mediaSignal(stopping.signal, 30_000)
+        const uploadTimeoutMs = fetchTimeoutOf(env, 30_000)
+        const sendSignal = mediaSignal(stopping.signal, uploadTimeoutMs)
         try {
           if (stopped || stopping.signal.aborted) throw stoppedError()
-          const upResp = await env.fetch(`${oapiBase(env)}/media/upload?access_token=${encodeURIComponent(await ensureToken(sendSignal))}&type=image`, {
+          const { response: upResp, parsed } = await fetchWithDeadline(env.fetch, `${oapiBase(env)}/media/upload?access_token=${encodeURIComponent(await ensureToken(sendSignal))}&type=image`, {
             method: 'POST',
             body: form,
             signal: sendSignal,
-          })
-          const upJson = await upResp.json().catch(() => ({}))
+          }, async (response, signal) => ({
+            response,
+            parsed: await readJson(response, { allowInvalid: true, signal }),
+          }), uploadTimeoutMs)
+          if (upResp.ok && !parsed.ok) {
+            throw new Error(`DingTalk returned an invalid JSON upload response (HTTP ${upResp.status})`)
+          }
+          const upJson = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
           const mediaId = String(upJson?.media_id ?? '')
           if (!upResp.ok || (upJson.errcode !== undefined && upJson.errcode !== 0) || mediaId === '') {
             // Clear cached token on expired/invalid access_token codes so retry fetches a fresh one.
@@ -394,30 +453,56 @@ export default {
 // it expires).
 async function appToken(fields, env, signal) {
   const url = `${oapiBase(env)}/gettoken?appkey=${encodeURIComponent(String(fields.clientId ?? '').trim())}&appsecret=${encodeURIComponent(String(fields.clientSecret ?? '').trim())}`
-  const response = await env.fetch(url, signal !== undefined ? { signal } : undefined)
-  const body = await response.json().catch(() => ({}))
-  if (body.errcode !== 0 || body.access_token === undefined) {
-    const error = new Error(String(body.errmsg ?? 'DingTalk refused these credentials'))
-    // A 5xx or a 429 is the service, not the credentials: retry those.
-    error.permanent = !(response.status >= 500 || response.status === 429)
-    throw error
-  }
-  return { accessToken: body.access_token, expiresAt: Date.now() + Math.max(60, Number(body.expires_in ?? 7200) - 300) * 1000 }
+  return await fetchWithDeadline(env.fetch, url, signal !== undefined ? { signal } : {}, async (response, deadlineSignal) => {
+    const parsed = await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+    if (response.ok && !parsed.ok) {
+      throw new Error(`DingTalk returned an invalid JSON token response (HTTP ${response.status})`)
+    }
+    const body = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+    if (body.errcode !== 0 || body.access_token === undefined) {
+      const error = new Error(String(body.errmsg ?? 'DingTalk refused these credentials'))
+      // A 5xx or a 429 is the service, not the credentials: retry those.
+      error.permanent = !(response.status >= 500 || response.status === 429)
+      throw error
+    }
+    return { accessToken: body.access_token, expiresAt: Date.now() + Math.max(60, Number(body.expires_in ?? 7200) - 300) * 1000 }
+  }, fetchTimeoutOf(env))
 }
 
 async function robot(env, token, clientId, path, body, signal) {
   if (token === undefined) throw Object.assign(new Error('DingTalk has no access token yet'), { permanent: false })
-  const response = await env.fetch(`${gatewayBase(env)}${path}`, {
+  return await fetchWithDeadline(env.fetch, `${gatewayBase(env)}${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-acs-dingtalk-access-token': token },
     body: JSON.stringify(body),
     ...(signal !== undefined ? { signal } : {}),
-  })
-  const json = await response.json().catch(() => ({}))
-  if (!response.ok) {
-    const error = new Error(String(json.message ?? json.errmsg ?? `DingTalk answered ${response.status}`))
-    error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
-    throw error
-  }
-  return json
+  }, async (response, deadlineSignal) => {
+    if (response.status === 204) {
+      await discardBody(response)
+      return {}
+    }
+    const parsed = await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+    if (!response.ok) {
+      const json = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+      const error = new Error(String(json.message ?? json.errmsg ?? `DingTalk answered ${response.status}`))
+      error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+      throw error
+    }
+    if (!parsed.ok || parsed.value === null || typeof parsed.value !== 'object' || Array.isArray(parsed.value)) {
+      throw new Error(`DingTalk returned an invalid JSON response (HTTP ${response.status})`)
+    }
+    return parsed.value
+  }, fetchTimeoutOf(env))
+}
+
+// The callback can carry sessionWebhookExpiredTime, the platform's own deadline
+// for the webhook. Observed frames send it in epoch milliseconds, but the SDKs
+// disagree on units, so a value small enough to be seconds (before the era
+// where the two readings overlap) is scaled up instead of trusted blindly. A
+// deadline already in the past is honored too: the platform just declared this
+// webhook dead, so it must not be trusted for the fallback window.
+function sessionWebhookExpiry(value) {
+  const expiry = Number(value)
+  if (!Number.isFinite(expiry) || expiry <= 0) return undefined
+  return expiry < 1e11 ? expiry * 1000 : expiry
 }

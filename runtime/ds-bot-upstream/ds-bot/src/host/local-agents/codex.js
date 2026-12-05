@@ -2,11 +2,30 @@
 // Each live Session has its own process and resumable thread. Turns stream
 // item notifications back.
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
-import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutable, probeEnv, spawnAgent, terminateChild } from './discover.js'
+import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutableForLaunch, probeEnv, spawnAgent, terminateChild } from './discover.js'
 import { bareToolName, isMetaToolCall, sortEfforts } from './engines.js'
+import { stdioBridgePath } from './mcp-bridge.js'
 
 // The name the loopback MCP server is registered under in each thread's config.
 const MCP_SERVER = 'dsbot'
+
+function teamMcpConfig(mcp) {
+  if (mcp === undefined) return {}
+  // Codex loads ~/.codex/.env after spawning, overriding inherited proxy settings.
+  // Only the bridge to DS Bot bypasses those settings; Codex's other traffic is untouched.
+  const loopback = new URL(mcp.url).hostname
+  return { config: { mcp_servers: { [MCP_SERVER]: {
+    command: process.execPath,
+    args: [stdioBridgePath(), '--no-notification-stream'],
+    env: {
+      ELECTRON_RUN_AS_NODE: '1',
+      DSBOT_MCP_URL: mcp.url,
+      DSBOT_MCP_TOKEN: mcp.token,
+      NO_PROXY: loopback,
+      no_proxy: loopback,
+    },
+  } } } }
+}
 
 export class CodexEngine {
   constructor(route, engine, { findExecutable }) {
@@ -45,7 +64,11 @@ export class CodexEngine {
     // A peer exists before its handshake has finished; other callers wait for it.
     if (this.starting !== undefined) return this.starting
     if (this.peer !== undefined) return this.peer
-    const starting = this.startPeer({ probe })
+    const bin = findEngineExecutableForLaunch(this.engine, this.findExecutable)
+    const starting = bin instanceof Promise ? bin.then(path => {
+      if (this.starting !== starting) throw Object.assign(new Error(`${this.engine.name} closed while starting`), { code: 'LOCAL_AGENT_EXIT' })
+      return this.startPeer({ probe, bin: path })
+    }) : this.startPeer({ probe, bin })
     this.starting = starting
     try {
       return await starting
@@ -54,9 +77,9 @@ export class CodexEngine {
     }
   }
 
-  async startPeer({ probe = false } = {}) {
-    const bin = findEngineExecutable(this.engine, name => this.findExecutable(name))
+  async startPeer({ probe, bin }) {
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
+    this.bin = bin
     const child = spawnAgent(bin, this.engine.args ?? [], {
       env: (probe ? probeEnv : cleanEnv)(this.engine.env ?? {}),
       stdio: ['pipe', 'pipe', 'inherit'],
@@ -250,7 +273,7 @@ export class CodexEngine {
       cwd,
       ...(model && model !== 'default' ? { model } : {}),
       ...(mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' && !review ? 'never' : 'on-request' } : {}),
-      ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
+      ...teamMcpConfig(mcp),
     }
     if (thread.threadId !== undefined) {
       thread.awaitingFirstPrompt = true
@@ -273,7 +296,7 @@ export class CodexEngine {
       }
     }
     const resolvedInstructions = typeof instructions === 'function' ? instructions() : instructions
-    const reply = await peer.request('thread/start', { ...params, ...(resolvedInstructions ? { developerInstructions: resolvedInstructions } : {}), ...(ephemeral ? { ephemeral: true } : {}) }, { timeout: 60_000 })
+    const reply = await peer.request('thread/start', { ...params, ...(resolvedInstructions ? { developerInstructions: resolvedInstructions } : {}), ...(ephemeral ? { ephemeral: true } : {}) }, { timeout: 120_000 })
     thread.threadId = reply?.thread?.id ?? reply?.threadId
     thread.cwd = cwd
     thread.resumed = false
@@ -293,7 +316,7 @@ export class CodexEngine {
       ...(cwd ? { cwd } : {}),
       ...(model && model !== 'default' ? { model } : {}),
       ...(mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' && !review ? 'never' : 'on-request' } : {}),
-      ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
+      ...teamMcpConfig(mcp),
       ...(instructions ? { developerInstructions: instructions } : {}),
       ...(ephemeral ? { ephemeral: true } : {}),
     }

@@ -47,25 +47,69 @@ const harnessRequire = createRequire(`${plugin}/dev/harness/package.json`)
 const { parse } = harnessRequire('yaml')
 const packageFile = (name, file) => harnessRequire.resolve(`${name}/package.json`).replace(/package\.json$/, file)
 
+// defineStore as the engine implements it: state starts at init(), every action mutates a
+// draft of it, and a mutation that changed the state swaps the snapshot and notifies.
+// The mutation logic under test is DSH's own; only this plumbing is a stand-in.
+function fakeDefineStore(spec) {
+  return {
+    create: () => {
+      let snapshot = spec.init()
+      const listeners = new Set()
+      const instance = {
+        getSnapshot: () => snapshot,
+        subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+        actions: {},
+      }
+      for (const [name, mutate] of Object.entries(spec.actions)) {
+        instance.actions[name] = (...args) => {
+          const draft = { ...snapshot }
+          mutate(draft, ...args)
+          if (Object.keys(draft).some(key => draft[key] !== snapshot[key])) {
+            snapshot = draft
+            for (const listener of [...listeners]) listener()
+          }
+        }
+      }
+      return instance
+    },
+  }
+}
+
 // DSH's own settings shell, run as its browser module would: the child slots its
 // `sidebar.settings` entry and its General section declare are the ones DS Bot's seat
-// must declare in its place.
+// must declare in its place, and the seat's registration options carry the store the
+// shell publishes for plugins outside the seat.
 function dshShellDeclarations() {
   const source = readFileSync(packageFile('@deepseek-ai/dsh-client-ui-settings-general', 'lib/client.js'), 'utf8')
   let factory
   runInNewContext(source, { window: { __ModuleLoader__: { load: (row) => { factory = row.factory } } } })
   const stub = () => new Proxy(function () {}, { get: (_, key) => (key === 'then' ? undefined : key === Symbol.toPrimitive ? () => '' : stub()), apply: () => stub(), construct: () => stub() })
-  const module = factory(name => (name === 'react' || name === 'react/jsx-runtime' ? react : stub()))
+  const module = factory((name) => {
+    if (name === 'react' || name === 'react/jsx-runtime') return react
+    if (name === '@deepseek-ai/dsh-client-store') {
+      // defineStore is real so the shell store behaves; the rest of the package stays a stub.
+      return new Proxy({ defineStore: fakeDefineStore }, { get: (target, key) => (key in target ? target[key] : stub()) })
+    }
+    return stub()
+  })
   const children = {}
+  let seat
   const ctx = new Proxy({
-    slots: { inject: (_, fn) => fn(), register: (options) => { Object.assign(children, options.children ?? {}); return () => {} } },
+    slots: {
+      inject: (_, fn) => fn(),
+      register: (options) => {
+        Object.assign(children, options.children ?? {})
+        if (options.name === 'sidebar.settings') seat = options
+        return () => {}
+      },
+    },
     effect: fn => fn(),
     remote: { $host: { isLoopback: false } },
     remoteAccess: { whenAccess: (_, fn) => fn() },
     get: () => undefined,
   }, { get: (target, key) => (key in target ? target[key] : stub()) })
   module.apply(ctx)
-  return children
+  return { children, seat }
 }
 
 // Slots a newer DSH's shell declares than the oldest DSH DS Bot runs on. Declaring one
@@ -79,7 +123,7 @@ test('the seat declares every child slot DSH\'s own settings shell declares, ali
   // Both sides come from their own realms, so the comparison goes through plain data.
   const plain = value => JSON.parse(JSON.stringify(value))
   const ours = plain(shell.SETTINGS_CHILDREN)
-  const dsh = plain(dshShellDeclarations())
+  const dsh = plain(dshShellDeclarations().children)
   for (const [name, spec] of Object.entries(dsh)) assert.deepEqual(ours[name], spec, name)
   assert.deepEqual(Object.keys(ours).filter(name => !(name in dsh) && !NEWER_SLOTS.has(name)), [])
 })
@@ -96,6 +140,9 @@ test('the bundle patch turns off the DSH settings shell row that dsh-web-app mou
 function settingsInstall({ dsh = false, ready = true } = {}) {
   const declared = new Map(ready ? [['sidebar.settings', {}]] : [])
   const entries = new Map()
+  const rows = new Map()
+  const versions = new Map()
+  const listeners = new Map()
   const waits = new Set()
   const held = []
   const activate = (wait) => {
@@ -112,6 +159,10 @@ function settingsInstall({ dsh = false, ready = true } = {}) {
     }
     wait.off = () => { for (const off of offs.reverse()) off() }
   }
+  const bump = (name) => {
+    versions.set(name, (versions.get(name) ?? 0) + 1)
+    for (const listener of [...(listeners.get(name) ?? [])]) listener()
+  }
   const declare = (name, spec) => {
     declared.set(name, spec)
     for (const wait of waits) activate(wait)
@@ -126,11 +177,25 @@ function settingsInstall({ dsh = false, ready = true } = {}) {
         if (declared.has(child)) throw new Error(`duplicate declaration: ${child}`)
       }
       entries.set(id, component)
+      const row = { options, store: options.store, component }
+      if (!rows.has(name)) rows.set(name, [])
+      rows.get(name).push(row)
+      bump(name)
       for (const [child, spec] of Object.entries(children)) declare(child, spec)
       return () => {
         entries.delete(id)
+        const list = rows.get(name)
+        if (list) list.splice(list.indexOf(row), 1)
+        bump(name)
         for (const child of Object.keys(children)) declared.delete(child)
       }
+    },
+    entries: name => [...(rows.get(name) ?? [])],
+    getVersion: name => versions.get(name) ?? 0,
+    subscribe(name, listener) {
+      if (!listeners.has(name)) listeners.set(name, new Set())
+      listeners.get(name).add(listener)
+      return () => listeners.get(name)?.delete(listener)
     },
     inject(name, setup) {
       const wait = { name, setup }
@@ -146,10 +211,24 @@ function settingsInstall({ dsh = false, ready = true } = {}) {
     slots.register({ name: 'settings.trigger' }, dshTrigger)
   }
   const ctx = { slots, get: () => undefined, inject: () => ({ dispose() {} }), effect: (fn) => { const off = fn(); return { dispose: off } } }
+  // ui and actions mirror the real ones (team-core/actions.js): openSettings writes
+  // { page, id }, closeSettings nulls it, both through the same synchronous source.
+  const ui = shell.snapshotStore({ settings: null })
+  const calls = []
+  const actions = {
+    openSettings: (page = 'general', id = null) => {
+      calls.push(['openSettings', page, id])
+      ui.set(state => ({ ...state, settings: { page, id } }))
+    },
+    closeSettings: () => {
+      calls.push(['closeSettings'])
+      ui.set(state => (state.settings ? { ...state, settings: null } : state))
+    },
+  }
   const install = () => shell.installSettingsShell(ctx, {
-    face: () => ({}), actions: {}, ui: { getSnapshot: () => ({}) }, held: { set: value => held.push(value) },
+    face: () => ({}), actions, ui, held: { set: value => held.push(value) },
   })
-  return { entries, declared, held, dshTrigger, dshSeat, install, declare }
+  return { entries, slots, ui, actions, calls, declared, held, dshTrigger, dshSeat, install, declare }
 }
 
 test('an enabled DSH settings shell keeps its trigger and DS Bot installs without a collision (#1245)', () => {
@@ -214,6 +293,310 @@ test('a step\'s openSection lands on DS Bot\'s page for that section', () => {
   assert.deepEqual([...shell.settingsPlace('general')], ['general'])
   assert.deepEqual([...shell.settingsPlace('account')], ['account'])
   assert.deepEqual([...shell.settingsPlace('plugins')], ['dsh', 'plugins'])
+  assert.deepEqual([...shell.settingsPlace('web-search')], ['web-search'])
+  assert.deepEqual([...shell.settingsPlace('engine-diagnostics')], ['plugins', 'diagnostics'])
+})
+
+test('sectionOfRoute reads the section a Settings route shows, as the dialog resolves it', () => {
+  // Merged sections read as themselves on their canonical DS Bot pages.
+  assert.equal(shell.sectionOfRoute('general', null), 'general')
+  assert.equal(shell.sectionOfRoute('account', null), 'account')
+  assert.equal(shell.sectionOfRoute('web-search', null), 'web-search')
+  assert.equal(shell.sectionOfRoute('models', null), 'models')
+  // A dsh page reads as its section; pages of DS Bot's own read as no section.
+  assert.equal(shell.sectionOfRoute('dsh', 'prompt-enhancer'), 'prompt-enhancer')
+  assert.equal(shell.sectionOfRoute('dsh', 'agent-presets:usage'), 'agent-presets')
+  assert.equal(shell.sectionOfRoute('plugins', null), undefined)
+  assert.equal(shell.sectionOfRoute('plugins', 'browser'), undefined)
+  assert.equal(shell.sectionOfRoute('overview', null), undefined)
+  assert.equal(shell.sectionOfRoute('bots', 'some-bot'), undefined)
+  assert.equal(shell.sectionOfRoute('shortcuts', null), undefined)
+  // Merged sections have no dsh page of their own: the dialog falls back to Overview.
+  assert.equal(shell.sectionOfRoute('dsh', 'general'), undefined)
+  assert.equal(shell.sectionOfRoute('dsh', 'models'), undefined)
+  assert.equal(shell.sectionOfRoute('dsh', 'engine-diagnostics'), undefined)
+  // Legacy deep links resolve as the dialog does (settings.js).
+  assert.equal(shell.sectionOfRoute('dsh', 'account'), 'account')
+  assert.equal(shell.sectionOfRoute('dsh', 'web-search'), 'web-search')
+  assert.equal(shell.sectionOfRoute('dsh', 'plugins:web-search'), 'web-search')
+  assert.equal(shell.sectionOfRoute('plugins', 'dsh:web-search'), 'web-search')
+  assert.equal(shell.sectionOfRoute('plugins', 'diagnostics'), 'engine-diagnostics')
+  assert.equal(shell.sectionOfRoute('plugins', 'dsh:shell'), 'engine-diagnostics')
+  assert.equal(shell.sectionOfRoute('dsh', 'plugins:agent-loop'), 'engine-diagnostics')
+  assert.equal(shell.sectionOfRoute('dsh', 'plugins'), 'plugins')
+  assert.equal(shell.sectionOfRoute('plugins', 'dsh'), 'plugins')
+  assert.equal(shell.sectionOfRoute('plugins', 'plugins'), undefined)
+  // When registered sections are supplied, fallbacks mirror SettingsDialog (settings.js):
+  // without standalone web-search, the DeepSeek Services route stays inside Engine plugins;
+  // an unregistered third-party or promoted section falls back to Overview (undefined).
+  const withoutWebSearch = new Set(['plugins', 'account'])
+  assert.equal(shell.sectionOfRoute('dsh', 'plugins:web-search', withoutWebSearch), 'plugins')
+  assert.equal(shell.sectionOfRoute('plugins', 'dsh:web-search', withoutWebSearch), 'plugins')
+  assert.equal(shell.sectionOfRoute('dsh', 'web-search', withoutWebSearch), undefined)
+  assert.equal(shell.sectionOfRoute('web-search', null, withoutWebSearch), undefined)
+  assert.equal(shell.sectionOfRoute('dsh', 'plugins:shell', withoutWebSearch), 'plugins')
+  assert.equal(shell.sectionOfRoute('plugins', 'dsh:shell', withoutWebSearch), 'plugins')
+  assert.equal(shell.sectionOfRoute('plugins', 'diagnostics', withoutWebSearch), undefined)
+  assert.equal(shell.sectionOfRoute('dsh', 'prompt-enhancer', withoutWebSearch), undefined)
+  assert.equal(shell.sectionOfRoute('dsh', 'account', new Set(['plugins'])), undefined)
+  assert.equal(shell.sectionOfRoute('account', null, new Set(['plugins'])), undefined)
+  const withWebSearch = new Set(['plugins', 'web-search', 'prompt-enhancer'])
+  assert.equal(shell.sectionOfRoute('dsh', 'plugins:web-search', withWebSearch), 'web-search')
+  assert.equal(shell.sectionOfRoute('plugins', 'dsh:web-search', withWebSearch), 'web-search')
+  assert.equal(shell.sectionOfRoute('dsh', 'prompt-enhancer', withWebSearch), 'prompt-enhancer')
+})
+
+// Snapshot objects come from the shell's realm, so deep equality copies them here.
+const snap = value => ({ ...value })
+
+const DEFAULT_SECTIONS = ['account', 'general', 'models', 'plugins', 'web-search', 'engine-diagnostics', 'prompt-enhancer', 'agent-presets']
+
+// A rig with the seat installed, as a plugin outside the seat sees it.
+function seatRig(sectionIds = DEFAULT_SECTIONS) {
+  const rig = settingsInstall()
+  const installed = rig.install()
+  const seats = rig.slots.entries('sidebar.settings')
+  assert.equal(seats.length, 1)
+  const store = seats[0].store
+  const offs = new Map()
+  const registerSection = (id) => {
+    const off = rig.slots.register({ name: 'settings.section', id }, () => null)
+    offs.set(id, off)
+    return off
+  }
+  const unregisterSection = (id) => {
+    offs.get(id)?.()
+    offs.delete(id)
+  }
+  for (const id of sectionIds) registerSection(id)
+  return { ...rig, installed, store, registerSection, unregisterSection }
+}
+
+test('DSH\'s own shell publishes a working shell store on the seat, and DS Bot\'s seat matches its contract (#2637)', () => {
+  // The reference contract, extracted from the real dsh-client-ui-settings-general bundle:
+  // a `store` on the seat options whose create() hands the one live shell instance.
+  const { seat } = dshShellDeclarations()
+  assert.ok(seat !== undefined, 'the real shell registers the sidebar.settings seat')
+  assert.equal(typeof seat.store?.create, 'function')
+  const instance = seat.store.create()
+  assert.equal(seat.store.create(), instance, 'create() hands the one shell instance')
+  for (const name of ['getSnapshot', 'subscribe']) assert.equal(typeof instance[name], 'function', name)
+  for (const name of ['open', 'close', 'select', 'openSection']) assert.equal(typeof instance.actions[name], 'function', name)
+  assert.deepEqual(snap(instance.getSnapshot()), { open: false, activeId: undefined })
+  instance.actions.open()
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: undefined })
+  instance.actions.select('plugins')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'plugins' })
+  instance.actions.openSection('general')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'general' })
+  instance.actions.close()
+  assert.deepEqual(snap(instance.getSnapshot()), { open: false, activeId: undefined })
+  // The store DS Bot publishes on the same seat offers the same instance shape.
+  const { store, installed } = seatRig()
+  assert.equal(typeof store?.create, 'function')
+  const ours = store.create()
+  assert.equal(store.create(), ours, 'create() hands the one shell instance')
+  for (const name of ['getSnapshot', 'subscribe']) assert.equal(typeof ours[name], 'function', name)
+  for (const name of ['open', 'close', 'select', 'openSection']) assert.equal(typeof ours.actions[name], 'function', name)
+  assert.deepEqual(snap(ours.getSnapshot()), { open: false, activeId: undefined })
+  installed.dispose()
+})
+
+test('openSection deep-links into a plugin section, a merged page, and is a no-op already there', () => {
+  const { store, ui, calls, installed } = seatRig()
+  const instance = store.create()
+  // A third-party plugin reaches its own section: the dialog opens on the dsh page.
+  instance.actions.openSection('prompt-enhancer')
+  assert.deepEqual(ui.getSnapshot().settings, { page: 'dsh', id: 'prompt-enhancer' })
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  // Merged sections land on DS Bot's page for them.
+  instance.actions.openSection('general')
+  assert.deepEqual(ui.getSnapshot().settings, { page: 'general', id: null })
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'general' })
+  instance.actions.openSection('account')
+  assert.deepEqual(ui.getSnapshot().settings, { page: 'account', id: null })
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'account' })
+  instance.actions.openSection('web-search')
+  assert.deepEqual(ui.getSnapshot().settings, { page: 'web-search', id: null })
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'web-search' })
+  instance.actions.openSection('plugins')
+  assert.deepEqual(ui.getSnapshot().settings, { page: 'dsh', id: 'plugins' })
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'plugins' })
+  // Already there, the action writes nothing again.
+  calls.length = 0
+  instance.actions.openSection('plugins')
+  assert.equal(calls.length, 0)
+  installed.dispose()
+})
+
+test('open raises the dialog on the selection a closed select staged, else on Overview', () => {
+  const { store, ui, installed } = seatRig()
+  const instance = store.create()
+  // Nothing staged: open lands on Overview, which is no section.
+  instance.actions.open()
+  assert.deepEqual(ui.getSnapshot().settings, { page: 'overview', id: null })
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: undefined })
+  instance.actions.close()
+  assert.deepEqual(snap(instance.getSnapshot()), { open: false, activeId: undefined })
+  // A select while the dialog is closed draws nothing and stages the section
+  // (mirroring createSettingsShellStore where select updates activeId while open stays false).
+  instance.actions.select('agent-presets')
+  assert.equal(ui.getSnapshot().settings, null)
+  assert.deepEqual(snap(instance.getSnapshot()), { open: false, activeId: 'agent-presets' })
+  // Closing while closed clears the staged selection too.
+  instance.actions.close()
+  assert.deepEqual(snap(instance.getSnapshot()), { open: false, activeId: undefined })
+  instance.actions.select('agent-presets')
+  instance.actions.open()
+  assert.deepEqual(ui.getSnapshot().settings, { page: 'dsh', id: 'agent-presets' })
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'agent-presets' })
+  // Closing clears the selection: the next open returns to Overview.
+  instance.actions.close()
+  instance.actions.open()
+  assert.deepEqual(ui.getSnapshot().settings, { page: 'overview', id: null })
+  installed.dispose()
+})
+
+test('select on an open dialog switches the section without reopening; empty ids are ignored', () => {
+  const { store, ui, calls, installed } = seatRig()
+  const instance = store.create()
+  instance.actions.openSection('general')
+  assert.deepEqual(ui.getSnapshot().settings, { page: 'general', id: null })
+  instance.actions.select('prompt-enhancer')
+  assert.deepEqual(ui.getSnapshot().settings, { page: 'dsh', id: 'prompt-enhancer' })
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  // Defensive: an empty or non-string id drives nothing, closed or open.
+  calls.length = 0
+  instance.actions.select('')
+  instance.actions.select(null)
+  instance.actions.openSection('')
+  instance.actions.openSection(undefined)
+  instance.actions.close()
+  instance.actions.openSection('')
+  instance.actions.select(undefined)
+  assert.deepEqual(calls, [['closeSettings']])
+  assert.equal(ui.getSnapshot().settings, null)
+  installed.dispose()
+})
+
+test('the snapshot follows the dialog wherever it moves, with a stable reference between changes', () => {
+  const { store, ui, installed } = seatRig()
+  const instance = store.create()
+  let notified = 0
+  const off = instance.subscribe(() => { notified += 1 })
+  const first = instance.getSnapshot()
+  // Unrelated ui churn leaves the snapshot identical: same reference, no notification.
+  ui.set(state => ({ ...state, toast: 'hi' }))
+  assert.equal(instance.getSnapshot(), first)
+  assert.equal(notified, 0)
+  // The user opens Settings by its own trigger.
+  ui.set(state => ({ ...state, settings: { page: 'general', id: null } }))
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'general' })
+  assert.ok(instance.getSnapshot() !== first)
+  assert.equal(notified, 1)
+  // ... moves to a plugin section and to pages of DS Bot's own.
+  ui.set(state => ({ ...state, settings: { page: 'dsh', id: 'prompt-enhancer' } }))
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  ui.set(state => ({ ...state, settings: { page: 'bots', id: 'some-bot' } }))
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: undefined })
+  // A legacy deep link reads as the section the dialog shows.
+  ui.set(state => ({ ...state, settings: { page: 'plugins', id: 'dsh' } }))
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'plugins' })
+  ui.set(state => ({ ...state, settings: { page: 'dsh', id: 'account' } }))
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'account' })
+  // ... and closes it: the selection leaves with the dialog.
+  ui.set(state => ({ ...state, settings: null }))
+  assert.deepEqual(snap(instance.getSnapshot()), { open: false, activeId: undefined })
+  assert.equal(notified, 6)
+  off()
+  ui.set(state => ({ ...state, settings: { page: 'general', id: null } }))
+  assert.equal(notified, 6, 'an unsubscribed listener hears nothing')
+  installed.dispose()
+})
+
+test('disposing the seat unsubscribes the store and its actions go inert with it', () => {
+  const rig = settingsInstall()
+  const installed = rig.install()
+  const offSection = rig.slots.register({ name: 'settings.section', id: 'prompt-enhancer' }, () => null)
+  const store = rig.slots.entries('sidebar.settings')[0].store
+  const instance = store.create()
+  let notified = 0
+  instance.subscribe(() => { notified += 1 })
+  installed.dispose()
+  offSection()
+  rig.ui.set(state => ({ ...state, settings: { page: 'general', id: null } }))
+  assert.equal(notified, 0, 'disposed: no ui or section subscription survives')
+  const snapshot = instance.getSnapshot()
+  instance.actions.openSection('prompt-enhancer')
+  instance.actions.open()
+  assert.equal(rig.ui.getSnapshot().settings.page, 'general', 'disposed actions drive nothing')
+  assert.equal(instance.getSnapshot(), snapshot)
+})
+
+test('a throwing third-party subscriber does not break later subscribers or the ui source', () => {
+  const { store, ui, installed } = seatRig()
+  const instance = store.create()
+  let after = 0
+  let uiAfter = 0
+  instance.subscribe(() => { throw new Error('plugin listener boom') })
+  instance.subscribe(() => { after += 1 })
+  ui.subscribe(() => { uiAfter += 1 })
+  instance.actions.openSection('prompt-enhancer')
+  assert.equal(after, 1)
+  assert.equal(uiAfter, 1)
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  installed.dispose()
+})
+
+test('a fresh install after a dispose publishes a live store again', () => {
+  const rig = settingsInstall()
+  rig.install().dispose()
+  const installed = rig.install()
+  rig.slots.register({ name: 'settings.section', id: 'prompt-enhancer' }, () => null)
+  const store = rig.slots.entries('sidebar.settings')[0].store
+  const instance = store.create()
+  instance.actions.openSection('prompt-enhancer')
+  assert.deepEqual(rig.ui.getSnapshot().settings, { page: 'dsh', id: 'prompt-enhancer' })
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  installed.dispose()
+})
+
+test('the mirror tracks live settings.section registrations for fallback routes and third-party removals', () => {
+  const { store, ui, installed, registerSection, unregisterSection } = seatRig(['plugins', 'prompt-enhancer'])
+  const instance = store.create()
+  const seen = []
+  instance.subscribe(() => { seen.push(snap(instance.getSnapshot())) })
+
+  // Without standalone web-search, the DeepSeek Services route opens Engine plugins.
+  ui.set(state => ({ ...state, settings: { page: 'dsh', id: 'plugins:web-search' } }))
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'plugins' })
+  ui.set(state => ({ ...state, settings: { page: 'plugins', id: 'dsh:web-search' } }))
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'plugins' })
+  assert.equal(seen.length, 1, 'same activeId across both fallback routes emits once')
+
+  // Registering standalone web-search promotes the open route live and notifies subscribers.
+  registerSection('web-search')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'web-search' })
+  assert.equal(seen.length, 2)
+
+  // Unregistering web-search falls back to plugins live.
+  unregisterSection('web-search')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'plugins' })
+  assert.equal(seen.length, 3)
+
+  // Active third-party section: unregistering it makes SettingsDialog fall back to Overview (undefined).
+  instance.actions.openSection('prompt-enhancer')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  unregisterSection('prompt-enhancer')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: undefined })
+  assert.equal(seen.length, 5)
+
+  // Re-registering restores the activeId live.
+  registerSection('prompt-enhancer')
+  assert.deepEqual(snap(instance.getSnapshot()), { open: true, activeId: 'prompt-enhancer' })
+  assert.equal(seen.length, 6)
+
+  installed.dispose()
 })
 
 test('the Desktop update carrier feeds the status, and one action runs at a time', async () => {
@@ -389,8 +772,12 @@ const fakeSlots = () => {
 const installShell = (held) => {
   const slots = fakeSlots()
   const ctx = { slots, get: () => undefined, inject: () => ({ dispose() {} }), effect: (fn) => { const off = fn(); return { dispose: off } } }
-  const ui = { getSnapshot: () => ({}) }
-  const installed = shell.installSettingsShell(ctx, { face: () => ({ actions: {}, hooks: {} }), actions: { closeSettings() {} }, ui, held })
+  const ui = shell.snapshotStore({ settings: null })
+  const actions = {
+    openSettings: (page = 'general', id = null) => ui.set(state => ({ ...state, settings: { page, id } })),
+    closeSettings() { ui.set(state => (state.settings ? { ...state, settings: null } : state)) },
+  }
+  const installed = shell.installSettingsShell(ctx, { face: () => ({ actions: {}, hooks: {} }), actions, ui, held })
   return { slots, installed }
 }
 const heldSource = () => {

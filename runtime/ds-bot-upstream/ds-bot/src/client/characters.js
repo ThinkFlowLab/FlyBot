@@ -1,4 +1,4 @@
-import { INKS, GRADIENTS, isHex, inkFill } from './inks.js'
+import { INKS, GRADIENTS, inkName, isHex, inkFill } from './inks.js'
 import { lruGet, lruSet } from './lru.js'
 
 // -------------------------------------------------------------------------
@@ -162,4 +162,26 @@ export function maskOf(shape) {
   }
   return mask
 }
+let shapeRev = 0
+export const shapeRevision = () => shapeRev
+export const bumpShapeRevision = () => { shapeRev += 1 }
+
 export const DEFAULT_MASK = maskOf(FALLBACK_SHAPE)
+
+/** Standalone SVG for a built-in character with concrete hex fills (no CSS variables). */
+export function characterStandaloneSvg(shape, color, { dark = false, size = 32 } = {}) {
+  const def = SHAPES[shapeId(shape)]
+  const stops = GRADIENTS[color]
+  const gradient = stops
+    ? `<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="18" y1="10" x2="78" y2="92">${stops.map(([offset, value]) => `<stop offset="${offset}" stop-color="${value}"/>`).join('')}</linearGradient>`
+    : ''
+  const fill = stops
+    ? 'url(#g)'
+    : isHex(color)
+      ? color
+      : (INKS[inkName(color)] ?? INKS.gray)[dark ? 1 : 0]
+  const eyes = `<g fill="#000">${def.eyes.map(eyeMarkup).join('').replaceAll('class="bt-eye"', 'fill="#000"')}</g>`
+  const body = `<g mask="url(#m)">${bodyOf(def, fill)}</g>`
+  const wrapped = def.wrap ? `<g transform="${def.wrap}">${body}</g>` : body
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${def.size} ${def.size}"><defs>${gradient}<mask id="m" ${maskBox(def.size)}>${holes(def, eyes)}</mask></defs>${wrapped}</svg>`
+}

@@ -98,12 +98,13 @@ export function install(rt) {
     }
 
     // Requests a Bot made through a card: a secret, a connector, an email to send.
-    const pending = (map, each) => {
+    const pending = (map, each, sessionOf = (_botId, request) => request.sessionId) => {
       for (const [botId, list] of Object.entries(map ?? {})) {
         for (const request of Array.isArray(list) ? list : []) {
-          if (request?.status !== 'pending' || request.id === undefined || request.id === '') continue
-          if (request.sessionId !== undefined && archived(request.sessionId)) continue
-          each(botId, request)
+          if ((request?.status !== 'pending' && request?.answerPending !== true) || request.id === undefined || request.id === '') continue
+          const sessionId = sessionOf(botId, request)
+          if (sessionId !== undefined && archived(sessionId)) continue
+          each(botId, request, sessionId)
         }
       }
     }
@@ -111,10 +112,11 @@ export function install(rt) {
       const owner = ownerOf(request.sessionId)
       return [{ ...owner, botId, sessionId: request.sessionId }, task(owner)]
     }
-    pending(state.secretRequests, (botId, request) => {
-      const [place, extra] = requestPlace(botId, request)
+    pending(state.secretRequests, (botId, request, sessionId) => {
+      if (request.roomId !== undefined && sessionId === undefined) return
+      const [place, extra] = request.roomId === undefined ? requestPlace(botId, request) : [{ botId }, {}]
       add('secret', request.id, request.askedAt, place, { text: clip(request.name), need: request.kind === 'fill' ? 'fill' : 'allow', ...extra })
-    })
+    }, (botId, request) => request.roomId === undefined ? request.sessionId : rt.actionableGroupSecretSession(botId, request))
     pending(state.connectorRequests, (botId, request) => {
       const [place, extra] = requestPlace(botId, request)
       add('connector', request.id, request.askedAt, place, { text: clip(request.name || request.connectorId), connectorId: String(request.connectorId ?? ''), ...extra })

@@ -8,15 +8,18 @@
 //   ds-bot event ...                submit an external untrusted event to POST /v1/events
 //   ds-bot health                   check local API gateway connectivity
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { isLoopbackHost } from '../src/host/api/auth.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DOCTOR_BIN = join(HERE, 'ds-bot-doctor.mjs')
+const MAX_ATTACH_BYTES = 32 * 1024 * 1024
+const MAX_ATTACH_COUNT = 20
+const MULTI_FLAGS = new Set(['attach'])
 
 function desktopDataDir() {
   const home = homedir()
@@ -90,6 +93,14 @@ export function resolveToken({ tokenFile } = {}) {
 function parseFlags(argv) {
   const flags = {}
   const positional = []
+  const setFlag = (name, value) => {
+    if (MULTI_FLAGS.has(name)) {
+      if (!Array.isArray(flags[name])) flags[name] = []
+      flags[name].push(value)
+    } else {
+      flags[name] = value
+    }
+  }
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (!arg.startsWith('--')) {
@@ -98,15 +109,15 @@ function parseFlags(argv) {
     }
     const eq = arg.indexOf('=')
     if (eq > 2) {
-      flags[arg.slice(2, eq)] = arg.slice(eq + 1)
+      setFlag(arg.slice(2, eq), arg.slice(eq + 1))
       continue
     }
     const name = arg.slice(2)
     const next = argv[i + 1]
     if (next === undefined || next.startsWith('--')) {
-      flags[name] = true
+      setFlag(name, true)
     } else {
-      flags[name] = next
+      setFlag(name, next)
       i += 1
     }
   }
@@ -119,13 +130,16 @@ function usage() {
     '',
     'Commands:',
     '  mcp                     Bridge stdio MCP to the local DS Bot API (/mcp)',
-    '  send                    Send a message or background task to a Bot or group',
+    '  send                    Send a message (with optional --attach <path>) to a Bot or group',
     '  bots                    List authorized Bots',
     '  groups                  List authorized group chats',
     '  run <runId>             Inspect or --cancel a Run',
     '  event                   Submit an external event to /v1/events',
     '  health                  Check local API server health',
     '  doctor [--fix]          Diagnose or repair stale DSH package pins',
+    '  repair-session <log> <output>   Write a repaired copy of an offline v4 session log',
+    '  repair-session --check <log>    Run fail-all diagnostics on a v4 session log',
+    '  repair-session --in-place <log> Repair a v4 session log in place after verified backup',
     '',
     'Global options:',
     '  --endpoint <url>        Override base URL (default: auto-discover api-endpoint.json)',
@@ -145,6 +159,34 @@ async function apiRequest({ endpoint, token, method = 'GET', path, body, headers
       ...headers,
     },
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  })
+  const text = await res.text()
+  let parsed = null
+  try { parsed = text ? JSON.parse(text) : null } catch {}
+  if (!res.ok) {
+    const msg = parsed?.error?.message || text || `HTTP ${res.status}`
+    const err = new Error(msg)
+    err.status = res.status
+    err.code = parsed?.error?.code
+    throw err
+  }
+  return parsed
+}
+
+async function uploadAttachment({ endpoint, token, filePath }) {
+  const bytes = readFileSync(filePath)
+  const name = basename(filePath) || 'upload.bin'
+  const asciiName = name.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_') || 'upload.bin'
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/octet-stream',
+    'X-Filename': asciiName,
+    ...(asciiName !== name ? { 'X-Filename-Utf8': encodeURIComponent(name) } : {}),
+  }
+  const res = await fetch(`${endpoint.baseUrl}/v1/uploads`, {
+    method: 'POST',
+    headers,
+    body: bytes,
   })
   const text = await res.text()
   let parsed = null
@@ -270,6 +312,97 @@ export async function main(argv) {
     const result = spawnSync(process.execPath, [DOCTOR_BIN, 'doctor', ...rest], { stdio: 'inherit' })
     return result.status ?? 1
   }
+  if (command === 'repair-session') {
+    let checkOnly = false
+    let inPlace = false
+    let asJson = false
+    const positional = []
+    const repairUsage = [
+      'Usage:',
+      '  ds-bot repair-session <session.v4.jsonl.zstd> <new-output-file> [--json]',
+      '  ds-bot repair-session --check <session.v4.jsonl.zstd> [--json]',
+      '  ds-bot repair-session --in-place <session.v4.jsonl.zstd> [--json]',
+    ].join('\n')
+    for (const arg of rest) {
+      if (arg === '--check' || arg === '--diagnose') checkOnly = true
+      else if (arg === '--in-place') inPlace = true
+      else if (arg === '--json') asJson = true
+      else if (arg.startsWith('--')) {
+        console.error(`Unknown option: ${arg}\n${repairUsage}`)
+        return 2
+      } else {
+        positional.push(arg)
+      }
+    }
+    if (checkOnly && inPlace) {
+      console.error('Cannot combine --check and --in-place.\n' + repairUsage)
+      return 2
+    }
+    if ((checkOnly || inPlace) ? positional.length !== 1 : positional.length !== 2) {
+      console.error(repairUsage)
+      return 2
+    }
+    try {
+      const { checkSessionLog, repairSessionDetailed, summarizeViolations } = await import('./repair-session.mjs')
+      if (checkOnly) {
+        const report = checkSessionLog(positional[0])
+        if (asJson) {
+          console.log(JSON.stringify(report, null, 2))
+        } else if (report.valid) {
+          console.log(`Session is valid (${report.eventCount} event(s)).`)
+        } else {
+          console.error(`Session log has ${report.violations.length} violation(s): ${summarizeViolations(report.violations)}`)
+          for (const v of report.violations) {
+            const loc = v.seq >= 0 ? `seq ${v.seq} (${v.type})` : v.type
+            console.error(`  - [${v.code}] ${loc}: ${v.message}`)
+          }
+          if (report.repairable) {
+            const parts = []
+            if (report.movedBlocks > 0) parts.push(`move ${report.movedBlocks} out-of-turn block(s)`)
+            if (report.droppedOrphanToolResults > 0) parts.push(`drop ${report.droppedOrphanToolResults} orphan tool/result row(s)`)
+            if (report.seqGapFixed) parts.push('renumber seq gaps')
+            console.error(`Repairable (${report.strategy}): ${parts.join(', ') || report.strategy}.`)
+          } else {
+            console.error(`Not automatically repairable: ${report.reason ?? 'unknown reason'}`)
+          }
+        }
+        return report.valid ? 0 : 1
+      }
+      const details = repairSessionDetailed(positional[0], positional[1], { inPlace })
+      if (asJson) {
+        console.log(JSON.stringify(details, null, 2))
+      } else if (!details.repaired) {
+        console.log('Session already loads. No file written.')
+      } else {
+        const actions = []
+        if (details.movedBlocks > 0) actions.push(`Repaired ${details.movedBlocks} out-of-turn block(s)`)
+        if (details.droppedOrphanToolResults > 0) {
+          actions.push(`${actions.length > 0 ? 'and dropped' : 'Dropped'} ${details.droppedOrphanToolResults} orphan tool/result row(s) (${details.droppedCount} event(s) removed, renumbered ${details.eventCountAfter} event(s))`)
+        }
+        if (actions.length === 0) {
+          actions.push(`Repaired session (${details.strategy}, ${details.eventCountAfter} event(s))`)
+        }
+        const suffix = inPlace
+          ? `Original backup saved at ${details.backupPath}.`
+          : 'Original log unchanged.'
+        console.log(`${actions.join(' ')}. ${suffix}`)
+      }
+      return 0
+    } catch (error) {
+      if (asJson) {
+        console.log(JSON.stringify({ repaired: false, error: error.message, violations: error.violations ?? [] }, null, 2))
+      } else {
+        console.error(`Session repair refused: ${error.message}`)
+        if (Array.isArray(error.violations) && error.violations.length > 0) {
+          for (const v of error.violations) {
+            const loc = v.seq >= 0 ? `seq ${v.seq} (${v.type})` : v.type
+            console.error(`  - [${v.code}] ${loc}: ${v.message}`)
+          }
+        }
+      }
+      return 1
+    }
+  }
 
   const { flags, positional } = parseFlags(rest)
   const endpoint = discoverEndpoint({
@@ -336,9 +469,47 @@ export async function main(argv) {
       const bot = typeof flags.bot === 'string' ? flags.bot : undefined
       const group = typeof flags.group === 'string' ? flags.group : undefined
       const text = typeof flags.text === 'string' ? flags.text : ''
-      if ((!bot && !group) || (bot && group) || text.trim() === '') {
-        console.error('ds-bot send: specify --bot <id|name> or --group <id|name>, and --text "..."')
+      const rawAttaches = Array.isArray(flags.attach) ? flags.attach : []
+      if (rawAttaches.some(item => typeof item !== 'string' || item.trim() === '')) {
+        console.error('ds-bot send: --attach requires a file path')
         return 2
+      }
+      const attachPaths = rawAttaches
+      if (attachPaths.length > MAX_ATTACH_COUNT) {
+        console.error(`ds-bot send: at most ${MAX_ATTACH_COUNT} attachments may be sent per message`)
+        return 2
+      }
+      if ((!bot && !group) || (bot && group) || (text.trim() === '' && attachPaths.length === 0)) {
+        console.error('ds-bot send: specify --bot <id|name> or --group <id|name>, and --text "..." or --attach <path>')
+        return 2
+      }
+      let totalAttachBytes = 0
+      for (const filePath of attachPaths) {
+        let info
+        try {
+          info = statSync(filePath)
+        } catch (error) {
+          console.error(`ds-bot send: cannot read attachment "${filePath}": ${error?.message ?? error}`)
+          return 1
+        }
+        if (!info.isFile()) {
+          console.error(`ds-bot send: attachment "${filePath}" is not a regular file`)
+          return 1
+        }
+        if (info.size === 0) {
+          console.error(`ds-bot send: attachment "${filePath}" is empty`)
+          return 1
+        }
+        totalAttachBytes += info.size
+        if (totalAttachBytes > MAX_ATTACH_BYTES) {
+          console.error('ds-bot send: attachments exceed the 32 MiB total limit')
+          return 1
+        }
+      }
+      const attachments = []
+      for (const filePath of attachPaths) {
+        const uploaded = await uploadAttachment({ endpoint, token, filePath })
+        attachments.push({ uploadId: uploaded.uploadId })
       }
       const path = bot
         ? `/v1/bots/${encodeURIComponent(bot)}/messages`
@@ -347,6 +518,7 @@ export async function main(argv) {
       if (typeof flags['idempotency-key'] === 'string') headers['Idempotency-Key'] = flags['idempotency-key']
       const body = {
         text,
+        ...(attachments.length > 0 ? { attachments } : {}),
         ...(bot && flags.task === true ? { mode: 'task' } : {}),
         ...(typeof flags.title === 'string' ? { title: flags.title } : {}),
         ...(group && typeof flags.mentions === 'string' ? { mentions: flags.mentions.split(',').map(s => s.trim()).filter(Boolean) } : {}),

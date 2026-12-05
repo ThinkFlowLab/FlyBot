@@ -109,7 +109,7 @@ function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, la
   const ops = account ? { hooks: { account: { subscribe: () => () => {}, getSnapshot: () => ({ view: account }) } } } : {}
   const actions = {
     resume: async (id) => { calls.push(['resume', id]); if (actions.failResume) throw new Error(actions.failResume) },
-    newPart: async (id, sid) => { calls.push(['newPart', id, sid]); if (actions.failNewPart) throw new Error(actions.failNewPart) },
+    newPart: async (id, sid, options) => { calls.push(options ? ['newPart', id, sid, { ...options }] : ['newPart', id, sid]); if (actions.failNewPart) throw new Error(actions.failNewPart) },
     updateBot: async (id, patch) => { calls.push(['updateBot', id, { ...patch }]); if (actions.failUpdate) throw new Error(actions.failUpdate) },
     signIn: () => calls.push(['signIn']),
     canSignIn: () => signIn,
@@ -373,6 +373,33 @@ test('connection, rate and server failures retry; other codes keep a short line,
   }
 })
 
+test('only a recognized input block offers Start a clean part without retrying the rejected turn', async () => {
+  const code = 'INPUT_CONTENT_BLOCKED'
+  const message = 'data_inspection_failed'
+  const side = cell({
+    code: 'INVALID_REQUEST', message,
+    bot: { failures: { 'chief-part': { turn: 3, code, message } } },
+  })
+  const tree = side.render()
+  assert.match(textOf(tree), /The model service blocked this input\./)
+  const list = side.buttons(tree)
+  assert.deepEqual(labels(list), ['Start a clean part'])
+  assert.equal(list[0].primary, true)
+  list[0].node.props.onClick()
+  await tick()
+  assert.deepEqual(side.calls, [['newPart', 'chief', 'chief-part']])
+
+  for (const other of ['INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED']) {
+    const rejected = cell({ code: other, message })
+    assert.deepEqual(labels(rejected.buttons(rejected.render())), ['Retry'])
+  }
+  const readOnlyPart = cell({ code, bot: { sessionId: 'current', parts: ['chief-part', 'current'] } })
+  assert.deepEqual(labels(readOnlyPart.buttons(readOnlyPart.render())), [])
+  const unsupported = cell({ code })
+  delete unsupported.actions.newPart
+  assert.deepEqual(labels(unsupported.buttons(unsupported.render())), [])
+})
+
 test('CONTEXT_WINDOW_EXCEEDED offers Start a new part as primary recovery action, handles busy/error state, and localizes in Chinese', async () => {
   const side = cell({ code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Prompt is too long' })
   const tree = side.render()
@@ -560,16 +587,16 @@ test('in a Chinese interface every repair card state reads in Chinese, outside T
     },
     getLocale: () => ({ active: 'zh' }),
   })
-  // Text shown to the user, leaving out the Technical details, which keep the raw facts.
+  // Text shown to the user, leaving out Technical details and verbatim provider reasons.
   const shown = (node) => {
     if (node === null || node === undefined || typeof node === 'boolean') return ''
     if (typeof node === 'string' || typeof node === 'number') return String(node)
     if (Array.isArray(node)) return node.map(shown).join(' ')
-    if (node.type === 'details') return ''
+    if (node.type === 'details' || node.props?.['data-provider-reason'] !== undefined) return ''
     return shown(node.props?.children)
   }
   try {
-    const codes = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'TRANSPORT', 'TIMEOUT', 'RATE_LIMIT', 'SERVER', 'NO_ADAPTER', 'INTERRUPTED', 'CONTEXT_WINDOW_EXCEEDED', 'MODEL_SWITCH_COMPACTION_FAILED', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'OTHER']
+    const codes = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'TRANSPORT', 'TIMEOUT', 'RATE_LIMIT', 'SERVER', 'NO_ADAPTER', 'INTERRUPTED', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED', 'REQUEST_TOO_LARGE', 'TOOL_HISTORY_INVALID', 'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT', 'MODEL_SWITCH_COMPACTION_FAILED', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'INVALID_REQUEST', 'OTHER']
     const account = { status: 'credential-stored', links: { topUpUrl: 'https://platform.example/top_up' }, attempt: null }
     for (const code of codes) {
       for (const blocked of [undefined, { code, status: 401, requestId: 'req-1', provider: 'deepseek-official', at: 1 }]) {
@@ -596,4 +623,155 @@ test('a provider that is not in the catalog yet keeps a readable name in the key
   const [card] = walk(side.render(), node => node.props?.model !== undefined)
   assert.equal(card.props.model.provider, 'deepseek-official')
   assert.equal(card.props.model.providerName, 'DeepSeek')
+})
+
+test('INVALID_REQUEST surfaces the extracted provider reason and HTTP status, while AUTH never surfaces provider text', () => {
+  const invalid = cell({
+    code: 'INVALID_REQUEST',
+    message: '400 {"error":{"message":"Unknown parameter: reasoning_effort (request_id: req-9)"}}',
+    bot: { failures: { 'chief-part': { turn: 3, code: 'INVALID_REQUEST', status: 400, requestId: 'req-9', message: '400 {"error":{"message":"Unknown parameter: reasoning_effort (request_id: req-9)"}}' } } },
+  })
+  const invalidTree = invalid.render()
+  assert.equal(textOf(walk(invalidTree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek refused this request (400).')
+  const [reasonNode] = walk(invalidTree, node => node.props?.['data-provider-reason'] !== undefined)
+  assert.equal(textOf(reasonNode), 'Unknown parameter: reasoning_effort')
+
+  const auth = cell({ code: 'AUTH', message: 'Bearer sk-secret-key rejected', blocked: { code: 'AUTH', status: 401, provider: 'deepseek-official', at: 1 } })
+  const authTree = auth.render()
+  assert.equal(walk(authTree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+
+  const http401 = cell({ code: 'HTTP_401', message: 'Bearer sk-secret-http401 rejected', bot: { failures: { 'chief-part': { turn: 3, code: 'HTTP_401', status: 401, message: 'Bearer sk-secret-http401 rejected' } } } })
+  const http401Tree = http401.render()
+  assert.equal(walk(http401Tree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+  assert.equal(http401.tech(http401Tree).some(line => line.includes('sk-secret-http401')), false)
+})
+
+test('REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID, and UNKNOWN_MODEL show clear copy and recovery actions', () => {
+  const large = cell({
+    code: 'REQUEST_TOO_LARGE',
+    bot: { failures: { 'chief-part': { turn: 3, code: 'REQUEST_TOO_LARGE', status: 413, message: '413 Payload Too Large' } } },
+  })
+  const largeTree = large.render()
+  assert.equal(textOf(walk(largeTree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek rejected this request because it is too large (413). Start a new part or send less content.')
+  assert.deepEqual(labels(large.buttons(largeTree)), ['Start a new part', 'Pick another model', 'Retry'])
+
+  const brokenTools = cell({ code: 'TOOL_HISTORY_INVALID', message: '400 tool_use ids were found without tool_result blocks' })
+  const brokenTree = brokenTools.render()
+  assert.equal(textOf(walk(brokenTree, node => node.props?.className === 'bt-fail-text')[0]), 'This conversation has an incomplete tool call in its history. Start a new part to continue.')
+  assert.deepEqual(labels(brokenTools.buttons(brokenTree)), ['Start a new part', 'Retry'])
+
+  const unknownModel = cell({ code: 'UNKNOWN_MODEL', message: 'model_not_found' })
+  assert.deepEqual(labels(unknownModel.buttons(unknownModel.render())), ['Pick another model', 'Retry'])
+})
+
+test('consecutive >= 2 recoverable failures show a clean-part hint and secondary Start a clean part button', async () => {
+  for (const code of ['INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'SERVER']) {
+    const repeated = cell({
+      code,
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code, consecutive: 2, message: 'upstream error' } } },
+    })
+    const tree = repeated.render()
+    const hints = walk(tree, node => node.props?.className === 'bt-fail-hint')
+    assert.equal(hints.length, 1, code)
+    assert.equal(textOf(hints[0]), 'Failed 2 times in a row. Starting a clean part can clear stuck context or upstream blocks.')
+    const list = repeated.buttons(tree)
+    assert.deepEqual(labels(list), ['Retry', 'Start a clean part'], code)
+    assert.equal(list[0].primary, true, `${code} keeps Retry primary`)
+    assert.equal(list[1].primary, false, `${code} keeps Start a clean part secondary`)
+
+    list[1].node.props.onClick()
+    await tick()
+    assert.deepEqual(repeated.calls, [['newPart', 'chief', 'chief-part', { clean: true }]], code)
+
+    // Single failure (consecutive: 1) does not show the hint or button.
+    const single = cell({
+      code,
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code, consecutive: 1, message: 'upstream error' } } },
+    })
+    const singleTree = single.render()
+    assert.equal(walk(singleTree, node => node.props?.className === 'bt-fail-hint').length, 0, code)
+    assert.deepEqual(labels(single.buttons(singleTree)), ['Retry'], code)
+  }
+
+  // Non-recoverable codes (credentials, quota, missing model, config, paused, and 401/402/403 auth/billing statuses) never show the hint/button even when consecutive >= 2.
+  for (const entry of [
+    { code: 'MISSING_CREDENTIAL' },
+    { code: 'INVALID_CREDENTIAL' },
+    { code: 'AUTH' },
+    { code: 'HTTP_401', status: 401 },
+    { code: 'HTTP_403', status: 403 },
+    { code: 'INVALID_REQUEST', status: 401 },
+    { code: 'INVALID_REQUEST', status: 402 },
+    { code: 'INVALID_REQUEST', status: 403 },
+    { code: 'ACCOUNT_SIGN_IN_REQUIRED' },
+    { code: 'ACCOUNT_SIGNED_OUT' },
+    { code: 'ACCOUNT_TOKEN_INVALID' },
+    { code: 'QUOTA' },
+    { code: 'ACCOUNT_QUOTA' },
+    { code: 'LOCAL_AGENT_QUOTA' },
+    { code: 'LOCAL_AGENT_SIGNIN' },
+    { code: 'LOCAL_AGENT_MISSING' },
+    { code: 'NO_ADAPTER' },
+    { code: 'UNKNOWN_MODEL' },
+    { code: 'MODEL_UNSUPPORTED' },
+    { code: 'INVALID_CONFIG' },
+    { code: 'CLIENT_UPGRADE_REQUIRED' },
+    { code: 'TURN_PAUSED_LOOP' },
+    { code: 'TURN_PAUSED_SWITCH_LIMIT' },
+  ]) {
+    const nonRec = cell({
+      code: entry.code,
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code: entry.code, status: entry.status, consecutive: 3 } } },
+    })
+    const tree = nonRec.render()
+    assert.equal(walk(tree, node => node.props?.className === 'bt-fail-hint').length, 0, `${entry.code}:${entry.status ?? ''}`)
+    assert.equal(labels(nonRec.buttons(tree)).includes('Start a clean part'), false, `${entry.code}:${entry.status ?? ''}`)
+  }
+
+  // CONTENT_POLICY with HTTP 403 still shows the consecutive clean-part hint and button.
+  const policy403 = cell({
+    code: 'CONTENT_POLICY',
+    turn: 4,
+    bot: { failures: { 'chief-part': { turn: 4, code: 'CONTENT_POLICY', status: 403, consecutive: 2 } } },
+  })
+  assert.equal(walk(policy403.render(), node => node.props?.className === 'bt-fail-hint').length, 1)
+
+  // Codes that already offer new-part in fixes do not duplicate the button or show the hint.
+  const overflow = cell({
+    code: 'CONTEXT_WINDOW_EXCEEDED',
+    turn: 4,
+    bot: { failures: { 'chief-part': { turn: 4, code: 'CONTEXT_WINDOW_EXCEEDED', consecutive: 3 } } },
+  })
+  const overflowTree = overflow.render()
+  assert.equal(walk(overflowTree, node => node.props?.className === 'bt-fail-hint').length, 0)
+  assert.deepEqual(labels(overflow.buttons(overflowTree)), ['Start a new part', 'Pick another model', 'Retry'])
+
+  // Chinese copy reads cleanly in Chinese.
+  const dicts = new Map()
+  const off = installLocale({
+    register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
+    bind: ns => (key, params) => {
+      const text = dicts.get(`${ns}:zh`)?.[key] ?? key
+      return params ? text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match)) : text
+    },
+    getLocale: () => ({ active: 'zh' }),
+  })
+  try {
+    const zhSide = cell({
+      code: 'SERVER',
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code: 'SERVER', consecutive: 3 } } },
+    })
+    const zhTree = zhSide.render()
+    assert.equal(
+      textOf(walk(zhTree, node => node.props?.className === 'bt-fail-hint')[0]),
+      '已连续失败 3 次。换到全新的一段可清除卡住的上下文或上游拦截。',
+    )
+    assert.deepEqual(labels(zhSide.buttons(zhTree)), ['重试', '换到全新的一段'])
+  } finally {
+    off()
+  }
 })

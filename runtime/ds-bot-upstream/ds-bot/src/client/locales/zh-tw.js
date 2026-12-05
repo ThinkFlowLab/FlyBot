@@ -49,6 +49,7 @@ const PHRASES = [
   ['信息', '資訊'],
   ['复制', '複製'],
   ['恢复', '恢復'],
+  ['修复', '修復'],
   ['复原', '復原'],
   ['重复', '重複'],
   ['回复', '回覆'],
@@ -72,10 +73,27 @@ const HANT = '與專業東丟兩個豐臨為麼義書於雲產僅從倉們優會
 const CHAR_MAP = new Map()
 for (let i = 0; i < HANS.length; i++) CHAR_MAP.set(HANS[i], HANT[i])
 
-// Keys whose Simplified Chinese collides with a different Taiwan UI term:
-// "撤销" means Undo (復原) in edit history, but Revoke (撤銷) for permissions.
 const DICT_OVERRIDES = {
+  // "撤销" means Undo (復原) in edit history, but Revoke (撤銷) for permissions.
   Revoke: '撤銷',
+  'Preview after': '預覽門檻',
+  "View quota": "查看額度",
+  "Hide quota": "收合額度",
+  "Checking quota…": "正在查詢額度…",
+  "Quota is unavailable.": "額度暫時無法使用。",
+  "Quota is not supported.": "不支援查詢額度。",
+  "Last checked: {time}": "上次查詢：{time}",
+  "Refresh quota": "重新整理額度",
+  "Could not check quota.": "無法查詢額度。",
+  "No quota data reported.": "未回傳額度資料。",
+  "Unnamed model": "未命名模型",
+  "Weekly quota": "每週額度",
+  "5-hour quota": "5 小時額度",
+  "Quota disabled": "額度已停用",
+  "Remaining quota unknown": "剩餘額度未知",
+  "Quota exhausted": "額度已用盡",
+  "{percent} remaining": "剩餘 {percent}",
+  "Resets: {time}": "重設時間：{time}",
 }
 
 export function toTraditional(text) {

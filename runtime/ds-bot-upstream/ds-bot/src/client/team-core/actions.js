@@ -193,7 +193,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       ui.set(state => ({ ...state, details: sessionId, view: 'task', task: { botId, taskId }, renaming: false, tab: null, panelYield: yieldTo(state, 'details') }))
     },
     closeTask: () => {
-      ui.set(state => (state.details && state.view === 'task' ? { ...state, view: 'details', task: null, tab: 'tasks' } : { ...state, task: null }))
+      ui.set(state => (state.details && state.view === 'task' ? { ...state, view: 'details', task: null, tab: null } : { ...state, task: null }))
     },
     stopTask: (botId, taskId) => after(call('bot-stop-task', { botId, taskId })),
     sendTask: (botId, taskId, text) => after(call('bot-task-send', { botId, taskId, text })),
@@ -328,11 +328,27 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     removeProvider: provider => after(call('provider-remove', { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
     resume: botId => after(call('resume', { botId })),
-    // Escape hatch when continuous context overflow prevents auto-switching.
-    newPart: (botId, sessionId) => after(call('new-part', { botId, ...(sessionId ? { sessionId } : {}) })),
+    // Escape hatch when continuous context overflow prevents auto-switching, or manual `/new-part`.
+    newPart: (botId, sessionId, options) => after(call('new-part', {
+      botId,
+      ...(sessionId ? { sessionId } : {}),
+      ...(options?.manual ? { manual: true } : {}),
+      ...(options?.clean ? { clean: true } : {}),
+    })),
     folders: () => call('folders'),
     folderPick: () => call('folder-pick'),
-    folderList: path => call('folder-list', { path: path ?? '' }),
+    folderList: (path, options) => call('folder-list', { path: path ?? '', ...(options?.includeHidden ? { includeHidden: true } : {}) }),
+    folderMkdir: (path, name) => call('folder-mkdir', { path: path ?? '', name: name ?? '' }),
+    openExternalUrl: (url) => {
+      const target = typeof url === 'string' ? url.trim() : ''
+      if (!/^https?:\/\//i.test(target)) return
+      if (typeof window !== 'undefined' && typeof window.dsBotApp?.openExternal === 'function') {
+        return window.dsBotApp.openExternal(target)
+      }
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(target, '_blank', 'noopener,noreferrer')
+      }
+    },
     setTeamWorkspace: path => after(call('team-workspace', { path })),
     deleteBot: id => after(call('delete-bot', { id })),
     releasePrivate: id => after(call('private-release', { id })),
@@ -404,19 +420,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       goalCompose: state.approvalOpen === roomId ? state.goalCompose : null,
       taskDeck: state.approvalOpen === roomId ? state.taskDeck : null,
     })),
-    openApproval: roomId => ui.set((state) => {
-      const snap = roster.getSnapshot()
-      const activeSet = new Set(['running', 'waiting_work', 'waiting_approval'])
-      const room = snap.roomsById?.[roomId]
-      const bot = snap.byId?.[roomId]
-      const hasTasks = room
-        ? (room.members ?? []).some(id => (snap.byId?.[id]?.tasks ?? []).some(item => item?.roomId === room.id && activeSet.has(item.status)))
-        : (bot?.tasks ?? []).some(item => !item?.roomId && activeSet.has(item.status))
-      if (hasTasks) {
-        return { ...state, taskDeck: { targetId: roomId, taskId: null, token: Date.now() }, approvalOpen: null, goalOpen: null, goalCompose: null }
-      }
-      return { ...state, approvalOpen: roomId, goalOpen: null, goalCompose: null, taskDeck: null }
-    }),
+    openApproval: roomId => ui.set(state => ({ ...state, approvalOpen: roomId, goalOpen: null, goalCompose: null, taskDeck: null })),
     closeApproval: () => ui.set(state => (state.approvalOpen ? { ...state, approvalOpen: null } : state)),
     // Values go out in these requests and never come back in a response.
     secretSet: payload => after(call('secret-set', payload)),
@@ -499,7 +503,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     roomProgress: roomId => call('room-progress', { roomId }).catch(() => []),
     groupRows: (roomId, from, to, anchor) => call('group-rows', { roomId, from, ...(to === undefined ? {} : { to }), ...(anchor === undefined ? {} : { anchor }) }).catch(() => null),
     groupRelayReplies: (sessionId, preview) => call('group-relay-replies', { sessionId, preview }).catch(() => null),
-    earlier: (sessionId, cursor) => call('earlier', { sessionId, cursor: cursor ?? null }),
+    earlier: (sessionId, cursor, deliverables = false) => call('earlier', { sessionId, cursor: cursor ?? null, ...(deliverables ? { deliverables: true } : {}) }),
     // Hours come back in this browser's time zone, so days start at local midnight.
     usage: () => call('usage', { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
     // The details panel's status line: turns, speed, cache hits and context for one Bot.

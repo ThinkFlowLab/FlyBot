@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path'
 import { replaceFile } from './files.js'
 import { looksLikeKey, looksSecret, writtenIn } from './memory.js'
 import { validateCapabilityName } from './capabilities.js'
+import { BUILTIN_CAPABILITIES } from './catalog-skills.js'
 
 export const LEARNING = {
   minTurnMs: 3 * 60_000,
@@ -285,6 +286,7 @@ export function skillProblem(proposal, { skills, learned, limit = LEARNING.learn
   const existing = Object.hasOwn(skills, name) ? skills[name] : undefined
   if (action === 'create') {
     if (existing !== undefined) return `${name} already exists`
+    if (Object.hasOwn(BUILTIN_CAPABILITIES, name)) return `${name} is a built-in DS Bot capability`
     if (learned.length >= limit) return `the Bot already keeps ${limit} learned skills`
   } else {
     if (existing === undefined || existing.kind !== 'skill' || !learned.includes(name)) return `${name} is not a learned skill of this Bot`
@@ -616,8 +618,9 @@ export function install(rt) {
           if (config.agentsMd !== false) {
             for (const entry of read) {
               try {
-                const agent = await rt.resolveAgent(entry.sessionId)
-                const reported = rt.sessionFolder(agent.session)
+                const reported = rt.readSessionFolder !== undefined
+                  ? await rt.readSessionFolder(entry.sessionId)
+                  : rt.sessionFolder((await rt.resolveAgent(entry.sessionId)).session)
                 if (!reported) continue
                 const folder = await rt.real(reported)
                 try { await rt.workFolder(folder) } catch { continue }
@@ -736,6 +739,15 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id === undefined) return
+    started.delete(id)
+    if (rt.isIdleUnloading?.(id) !== true) noted.delete(id)
+  })
+  ctx.on?.('workspace/session-archived', ({ sessionId }) => {
+    if (typeof sessionId !== 'string') return
+    started.delete(sessionId)
+    noted.delete(sessionId)
+  })
+  rt.onSessionReleased?.((id) => {
     started.delete(id)
     noted.delete(id)
   })

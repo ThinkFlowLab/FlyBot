@@ -298,20 +298,22 @@ test('visibleSidebarTargets mirrors sidebar.js order (Main -> ungrouped -> expan
   assert.deepEqual(classic.map(item => item.id), ['s3', 's2', 's1'])
 })
 
-test('unified shortcut table filters by host and keeps desktop/plugin defaults aligned on Mod+Shift+B', () => {
+test('unified shortcut table filters by host and avoids DSH Desktop browser-panel Mod+Shift+B conflict in plugin mode (#2876)', () => {
   const desktopDefs = shortcutsForHost('desktop')
   const pluginDefs = shortcutsForHost('plugin')
   assert.equal(desktopDefs.length, 26)
   assert.equal(pluginDefs.length, 13)
   assert.equal(pluginDefs.every(def => desktopDefs.includes(def)), true)
 
+  // Standalone DS Bot desktop keeps Mod+Shift+B; plugin mode uses Mod+Alt+Shift+B so
+  // `ds-bot.open-browser` does not collide with DSH Desktop's `botharness.panel.<browser>`.
   const browserDef = desktopDefs.find(def => def.id === 'browser')
   assert.deepEqual(browserDef.defaultBinding, { code: 'KeyB', mod: true, ctrl: false, alt: false, shift: true })
   assert.deepEqual(bindingToDshModifiers(browserDef.defaultBinding), ['primary', 'shift'])
   assert.deepEqual(pluginShortcutDefaults(browserDef), {
-    'desktop:macos': { code: 'KeyB', modifiers: ['primary', 'shift'] },
-    'desktop:windows': { code: 'KeyB', modifiers: ['primary', 'shift'] },
-    'desktop:linux': { code: 'KeyB', modifiers: ['primary', 'shift'] },
+    'desktop:macos': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
+    'desktop:windows': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
+    'desktop:linux': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
     'web:macos': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
     'web:windows': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
   })
@@ -437,9 +439,11 @@ test('visibleSidebarTargets keeps a Bot in place when its open row has no time y
   }
   roster.byId = Object.fromEntries(roster.bots.map(bot => [bot.id, bot]))
   // Opening a conversation can add its row before any message gives it a time.
-  const targets = visibleSidebarTargets(roster, {
-    'bot-new': { retainedBy: { mainView: 1 } },
-    'bot-old': { updatedAt: 200 },
-  })
-  assert.deepEqual(targets.map(item => item.id), ['bot-main', 'bot-new', 'bot-old'])
+  for (const updatedAt of [undefined, 0, -1, Number.NaN, Infinity]) {
+    const targets = visibleSidebarTargets(roster, {
+      'bot-new': { retainedBy: { mainView: 1 }, updatedAt },
+      'bot-old': { updatedAt: 200 },
+    })
+    assert.deepEqual(targets.map(item => item.id), ['bot-main', 'bot-new', 'bot-old'])
+  }
 })

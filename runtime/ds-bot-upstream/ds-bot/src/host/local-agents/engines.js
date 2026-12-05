@@ -7,7 +7,9 @@ import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, posix, resolve, win32 } from 'node:path'
 import { bareToolName, metaToolName, metaToolTextName } from '../../shared/meta-tools.js'
+import { probeAntigravityQuota } from './quota.js'
 import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
+import { isBundledExecutable } from './discover.js'
 
 export const KINDS = ['acp', 'codex', 'claude']
 export const PROFILE_SEPARATOR = '@'
@@ -35,6 +37,8 @@ const QODER_CN_SIGN_IN = { file: ['.qoder-cn', '.auth', 'user'] }
 const CLIS = {
   'devin-cli': {
     name: 'Devin CLI', kind: 'acp', command: 'devin', args: ['acp'], version: ['--version'], signIn: 'devin auth login',
+    // A warm Devin runtime keeps the original MCP bridge even after session/load.
+    sessionPerProcess: true,
     // `devin auth status` fetches remote team settings and can time out offline;
     // `devin auth logout` deletes credentials.toml, which requires top-level `windsurf_api_key`.
     signedIn: {
@@ -77,14 +81,26 @@ const CLIS = {
   'gemini-cli': { name: 'Gemini CLI', kind: 'acp', command: 'gemini', args: ['--acp'], version: ['--version'], signIn: 'gemini', signedIn: { file: ['.gemini', 'oauth_creds.json'] } },
   'antigravity': {
     name: 'Antigravity', kind: 'acp', command: 'agy', args: ['acp'], version: ['--version'], signIn: 'agy acp --login',
-    // macOS stores credentials in Keychain by default; Windows, Linux, and
-    // file-backed setups write ~/.gemini/antigravity-acp/acp_token.json.
+    quota: { minVersion: '1.5.20', probe: probeAntigravityQuota },
+    // Antigravity stores OAuth credentials via go-keyring: macOS Keychain
+    // (`gemini` / `antigravity`) on macOS and Windows Credential Manager
+    // (`gemini:antigravity`) on Windows. When the OS keyring is unavailable or
+    // locked, it falls back to file-backed token storage.
     signedIn: {
       macKeychain: { service: 'gemini', account: 'antigravity' },
       fallback: {
-        platformFile: {
-          default: { path: ['.gemini', 'antigravity-acp', 'acp_token.json'] },
-          stringGroups: [[['refresh_token']]],
+        winCred: { target: 'gemini:antigravity' },
+        fallback: {
+          platformFile: {
+            default: { path: ['.gemini', 'antigravity-cli', 'antigravity-oauth-token'] },
+            stringGroups: [[['refresh_token']], [['token', 'refresh_token']]],
+          },
+          fallback: {
+            platformFile: {
+              default: { path: ['.gemini', 'antigravity-acp', 'acp_token.json'] },
+              stringGroups: [[['refresh_token']], [['token', 'refresh_token']]],
+            },
+          },
         },
       },
     },
@@ -92,18 +108,24 @@ const CLIS = {
     // models.availableModels. The ACP reply can be a partial snapshot while the CLI
     // is still fetching its catalog (#2145), so the probe merges both sources.
     modelsArgs: ['models'],
+    // Dynamic ACP MCP servers in agy hit a 16 KiB eager schema ceiling and hard-
+    // disable tools past the cap (#2212). Keeping tools/list under 13.5 KiB leaves
+    // headroom for Go JSON escaping while exposing deferred tools progressively.
+    mcpSchemaBudget: 13_500,
     cwdPerProcess: true,
+    // A shared agy process can route a session's team tool through another bridge.
+    sessionPerProcess: true,
     modes: {
       'read-only': ['default'],
       'workspace-write': ['accept-edits'],
       'danger-full-access': ['auto'],
     },
   },
-  'opencode': { name: 'OpenCode', kind: 'acp', command: 'opencode', args: ['acp'], version: ['--version'], signIn: 'opencode auth login' },
+  'opencode': { name: 'OpenCode', kind: 'acp', command: 'opencode', args: ['acp'], version: ['--version'], signIn: 'opencode auth login', modelScopedThoughtLevels: true },
   'cline': { name: 'Cline', kind: 'acp', command: 'cline', args: ['--acp'], version: ['--version'], signIn: 'cline auth', env: { CLINE_SESSION_BACKEND_MODE: 'local' } },
   'kilo': { name: 'Kilo CLI', kind: 'acp', command: 'kilo', commands: ['kilo', 'kilocode'], args: ['acp'], version: ['--version'], signIn: 'kilo auth' },
   'goose': { name: 'Goose', kind: 'acp', command: 'goose', args: ['acp'], version: ['--version'], signIn: 'goose configure' },
-  'grok-cli': { name: 'Grok CLI', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok' },
+  'grok-cli': { name: 'Grok CLI', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok', signedIn: { grokAuth: true } },
   'kimi-cli': { name: 'Kimi CLI', kind: 'acp', command: 'kimi', args: ['acp'], version: ['--version'], signIn: 'kimi login' },
   'qwen-code': { name: 'Qwen Code', kind: 'acp', command: 'qwen', args: ['--acp'], version: ['--version'], signIn: 'qwen', signedIn: { file: ['.qwen', 'oauth_creds.json'] } },
   'codebuddy': {
@@ -155,8 +177,11 @@ function quotePowerShellSingle(value) {
 // Isolated profile specs include their config directory environment variable so the user
 // signs into that profile instead of the default global account.
 export function signInFor(spec, path, { platform = process.platform } = {}) {
-  const base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
-  if (!base) return undefined
+  let base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
+  if (!base || (typeof path === 'string' && hasControlChars(path))) return undefined
+  if (platform === 'win32' && isBundledExecutable(spec.command, path)) {
+    base = `& ${quotePowerShellSingle(path)}${base.slice(spec.command.length)}`
+  }
   if (spec?.profile === true && spec.profileEnvKey && spec.profileDir) {
     const key = String(spec.profileEnvKey)
     if (!ENV_KEY_RE.test(key) || hasControlChars(String(spec.profileDir))) return undefined
@@ -548,7 +573,7 @@ export function validateCustom({ name, command, args }) {
 export const MODES = {
   'read-only': { acp: ['ask', 'plan', 'read-only', 'readonly'], claude: 'plan', codex: 'read-only' },
   'workspace-write': { acp: ['accept-edits', 'accept_edits', 'acceptEdits'], claude: 'acceptEdits', codex: 'workspace-write' },
-  'danger-full-access': { acp: ['bypass', 'bypassPermissions', 'bypass-permissions', 'yolo', 'full-access', 'auto-approve'], claude: 'bypassPermissions', codex: 'danger-full-access' },
+  'danger-full-access': { acp: ['bypass', 'bypassPermissions', 'bypass-permissions', 'yolo', 'full-access', 'auto-approve', 'full_access'], claude: 'bypassPermissions', codex: 'danger-full-access' },
 }
 export const acpMode = (preset, advertised, modes) => {
   const wanted = modes?.[preset] ?? MODES[preset]?.acp ?? []

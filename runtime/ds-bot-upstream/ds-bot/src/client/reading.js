@@ -56,16 +56,22 @@ export function readingBand(scroller) {
   return { top: top + GAP, bottom: box.bottom - composer, left: box.left, right: box.right }
 }
 
+const snapPx = (value) => {
+  const dpr = typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1
+  return Math.round(value * dpr) / dpr
+}
+
 // Where the pill goes for a reply at `rect`, or null when the reply's start is in view,
 // the reply fits the band, or too little of it is left below the pill. `above`, the rect
 // of the "N new messages ↑" pill at the same height, moves this one under it when the
 // two would meet.
 export function pillPlace(rect, band, above) {
+  if (band.bottom <= band.top || (Number.isFinite(band.right) && band.right <= band.left)) return null
   if (rect.height <= band.bottom - band.top) return null
   const left = Math.max(rect.left, band.left + GAP)
   const top = above && above.left < left + MAX_WIDTH && above.right > left && above.bottom > band.top ? above.bottom + GAP : band.top
   if (rect.top >= band.top - GAP || rect.bottom < top + PILL + TAIL) return null
-  return { top: Math.round(top), left: Math.round(left) }
+  return { top: snapPx(top), left: snapPx(left) }
 }
 
 // Whether a reply `height` tall follows the scroll. Three quarters of the band is enough:
@@ -73,13 +79,44 @@ export function pillPlace(rect, band, above) {
 // here to say so.
 export const fillsBand = (height, band) => height > (band.bottom - band.top) * 0.75
 
-// Replies are many and few are long, so one observer watches every reply's size, and the
-// scroller's for the band they are measured against; only a long reply follows the scroll.
+function maxWidthFor(place, band) {
+  if (!place || !Number.isFinite(band.right)) return undefined
+  return Math.max(120, Math.min(MAX_WIDTH, Math.floor(band.right - place.left - GAP)))
+}
+
+function applyPlace(node, place) {
+  if (!node || !place) return
+  const top = `${place.top}px`
+  const left = `${place.left}px`
+  if (node.style.top !== top) node.style.top = top
+  if (node.style.left !== left) node.style.left = left
+  const maxWidth = place.maxWidth === undefined ? '' : `${place.maxWidth}px`
+  if (node.style.maxWidth !== maxWidth) node.style.maxWidth = maxWidth
+  if (node.style.getPropertyValue('--bt-reading-max-w') !== maxWidth) {
+    if (maxWidth) node.style.setProperty('--bt-reading-max-w', maxWidth)
+    else node.style.removeProperty('--bt-reading-max-w')
+  }
+}
+
+function placeStyle(place) {
+  if (!place) return undefined
+  if (place.maxWidth === undefined) return { top: place.top, left: place.left }
+  return { top: place.top, left: place.left, maxWidth: place.maxWidth, '--bt-reading-max-w': `${place.maxWidth}px` }
+}
+
+// Replies are many and few are long, so one observer watches every reply's size and
+// every scroll container's size. Only a long reply follows scroll and layout changes;
+// ResizeObserver fires after layout and before paint, so updating active pill geometry
+// synchronously there keeps the pill locked to the chat column during sidebar/panel
+// drags and transitions with zero frame lag.
 let sizes = null
 const sized = new WeakMap()
-function watchSize(node, onSize) {
-  if (typeof ResizeObserver !== 'function') return () => {}
-  sizes ??= new ResizeObserver((entries) => {
+const sizeRefs = new WeakMap()
+const watchedScrollerOf = new WeakMap()
+
+function ensureSizeObserver() {
+  if (sizes || typeof ResizeObserver !== 'function') return sizes
+  sizes = new ResizeObserver((entries) => {
     const bands = new Map()
     const bandOf = (scroller) => {
       let band = bands.get(scroller)
@@ -89,30 +126,92 @@ function watchSize(node, onSize) {
       }
       return band
     }
-    for (const entry of entries) sized.get(entry.target)?.forEach(listener => listener(bandOf))
+    const dirtyScrollers = new Set()
+    for (const entry of entries) {
+      const target = entry.target
+      sized.get(target)?.forEach(listener => listener(bandOf))
+      if (followers.has(target)) dirtyScrollers.add(target)
+      const scroller = watchedScrollerOf.get(target)
+      if (scroller && followers.has(scroller)) dirtyScrollers.add(scroller)
+    }
+    if (dirtyScrollers.size > 0) {
+      measureScrollers(dirtyScrollers, bands)
+      if (frame !== 0) {
+        let allMeasured = true
+        for (const scroller of followers.keys()) {
+          if (!dirtyScrollers.has(scroller)) { allMeasured = false; break }
+        }
+        if (allMeasured) {
+          cancelAnimationFrame(frame)
+          frame = 0
+        }
+      }
+    }
   })
-  const listeners = sized.get(node) ?? new Set()
-  sized.set(node, listeners)
-  listeners.add(onSize)
-  if (listeners.size === 1) sizes.observe(node)
+  return sizes
+}
+
+function retainObserved(node) {
+  const observer = ensureSizeObserver()
+  if (!observer) return () => {}
+  const next = (sizeRefs.get(node) ?? 0) + 1
+  sizeRefs.set(node, next)
+  if (next === 1) observer.observe(node)
+  let released = false
   return () => {
-    listeners.delete(onSize)
-    if (listeners.size === 0) { sized.delete(node); sizes.unobserve(node) }
+    if (released) return
+    released = true
+    const count = (sizeRefs.get(node) ?? 0) - 1
+    if (count > 0) { sizeRefs.set(node, count); return }
+    sizeRefs.delete(node)
+    observer.unobserve(node)
   }
 }
 
-// Long replies share scroll listeners and measure their band once per frame.
+function watchSize(node, onSize, ownerScroller) {
+  if (typeof ResizeObserver !== 'function') return () => {}
+  const listeners = sized.get(node) ?? new Set()
+  sized.set(node, listeners)
+  listeners.add(onSize)
+  if (ownerScroller) watchedScrollerOf.set(node, ownerScroller)
+  const release = retainObserved(node)
+  return () => {
+    listeners.delete(onSize)
+    if (listeners.size === 0) {
+      sized.delete(node)
+      watchedScrollerOf.delete(node)
+    }
+    release()
+  }
+}
+
+// Long replies share scroll/resize listeners and measure their band once per frame.
+// All layout reads complete before any DOM writes so multiple long replies never
+// interleave reads and writes.
 const followers = new Map()
+const scrollerReleases = new Map()
 let frame = 0
-function measureScroll() {
-  frame = 0
+function measureScrollers(targets, precomputedBands) {
   const news = document.querySelector('.bt-news[data-direction=up]')?.getBoundingClientRect()
-  for (const [scroller, listeners] of followers) {
-    const band = readingBand(scroller)
-    listeners.forEach(listener => {
-      try { listener(band, news) } catch (error) { reportError(error) }
+  const commits = []
+  for (const scroller of targets) {
+    const listeners = followers.get(scroller)
+    if (!listeners || listeners.size === 0) continue
+    const band = precomputedBands?.get(scroller) ?? readingBand(scroller)
+    listeners.forEach((listener) => {
+      try {
+        const commit = listener(band, news)
+        if (typeof commit === 'function') commits.push(commit)
+      } catch (error) { reportError(error) }
     })
   }
+  for (const commit of commits) {
+    try { commit() } catch (error) { reportError(error) }
+  }
+}
+function measureScroll() {
+  frame = 0
+  measureScrollers(followers.keys())
 }
 function scheduleScroll() {
   if (!frame) frame = requestAnimationFrame(measureScroll)
@@ -122,13 +221,18 @@ export function followScroll(scroller, onFrame) {
   const listeners = followers.get(scroller) ?? new Set()
   followers.set(scroller, listeners)
   listeners.add(onFrame)
-  if (listeners.size === 1) scroller.addEventListener('scroll', scheduleScroll, { passive: true })
+  if (listeners.size === 1) {
+    scroller.addEventListener('scroll', scheduleScroll, { passive: true })
+    scrollerReleases.set(scroller, retainObserved(scroller))
+  }
   scheduleScroll()
   return () => {
     listeners.delete(onFrame)
     if (listeners.size === 0) {
       followers.delete(scroller)
       scroller.removeEventListener('scroll', scheduleScroll)
+      scrollerReleases.get(scroller)?.()
+      scrollerReleases.delete(scroller)
     }
     if (followers.size === 0) {
       window.removeEventListener('resize', scheduleScroll)
@@ -140,39 +244,78 @@ export function followScroll(scroller, onFrame) {
 
 const glide = (scroller, by) => scroller.scrollTo({ top: Math.max(0, scroller.scrollTop + by), behavior: reducedMotion() ? 'auto' : 'smooth' })
 
+function sameOutline(a, b) {
+  if (a === b) return true
+  if (!a || !b || a.length !== b.length) return false
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index].text !== b[index].text || a[index].depth !== b[index].depth) return false
+  }
+  return true
+}
+
 // The pill for the reply in `box`; `active` is false while it streams or is folded.
 export function ReplyGuide({ box, active }) {
   const [scroller, setScroller] = useState(null)
   const [long, setLong] = useState(false)
+  // React state tracks presence, active section index, and outline content; continuous
+  // geometry (top, left, maxWidth) updates the pill element directly so sidebar
+  // and panel resizes stay frame-locked without per-pixel re-renders.
   const [view, setView] = useState(null)
   const [menu, setMenu] = useState(false)
+  const pill = useRef(null)
+  const placeRef = useRef(null)
   const pop = useRef(null)
   const trigger = useRef(null)
-  const cachedHeadings = useRef(null)
+  const headingsRef = useRef([])
   useEffect(() => {
     const node = box.current
     if (active && node) syncHostAncestors(node)
     const own = active && node ? node.closest('[data-bt-scroll]') : null
     setScroller(own)
-    if (!own) { setLong(false); cachedHeadings.current = null; return undefined }
+    if (!own) { setLong(false); headingsRef.current = []; return undefined }
     const check = (bandOf) => setLong(fillsBand(node.getBoundingClientRect().height, bandOf ? bandOf(own) : readingBand(own)))
-    const stops = [watchSize(node, check), watchSize(own, check)]
+    const stops = [watchSize(node, check, own), watchSize(own, check)]
     return () => stops.forEach(stop => stop())
   }, [active])
   useEffect(() => {
-    if (!long || !scroller) { setView(null); cachedHeadings.current = null; return undefined }
+    if (!long || !scroller) { setView(null); headingsRef.current = []; return undefined }
     return followScroll(scroller, (band, news) => {
       const node = box.current
-      if (!node) return
+      if (!node) return undefined
       const place = pillPlace(node.getBoundingClientRect(), band, news)
       const headings = place ? headingsIn(node) : []
-      cachedHeadings.current = place ? { node, headings, outline: outlineOf(headings) } : null
+      const outline = place ? outlineOf(headings) : []
       const current = sectionAt(headings.map(heading => heading.getBoundingClientRect().top), place ? place.top + PILL + SLACK : 0)
-      const maxWidth = place && Number.isFinite(band.right) ? Math.max(120, Math.min(MAX_WIDTH, Math.round(band.right - place.left - GAP))) : undefined
-      const next = place && { ...place, current, maxWidth }
-      setView(prev => (prev && next && Object.keys(next).every(key => prev[key] === next[key]) ? prev : next))
+      const nextPlace = place ? { top: place.top, left: place.left, maxWidth: maxWidthFor(place, band) } : null
+      const nextView = place ? { current, outline } : null
+      return () => {
+        headingsRef.current = headings
+        if (nextPlace) {
+          placeRef.current = nextPlace
+          applyPlace(pill.current, nextPlace)
+        }
+        setView(prev => (prev && nextView && prev.current === nextView.current && sameOutline(prev.outline, nextView.outline) ? prev : nextView))
+      }
     })
   }, [long, scroller])
+  const activePill = view !== null
+  useEffect(() => {
+    const node = box.current
+    if (!long || !scroller || !activePill || !node || typeof MutationObserver !== 'function') return undefined
+    const syncOutline = () => {
+      const headings = headingsIn(node)
+      headingsRef.current = headings
+      const nextOutline = outlineOf(headings)
+      const top = placeRef.current?.top ?? readingBand(scroller).top
+      const nextCurrent = sectionAt(headings.map(heading => heading.getBoundingClientRect().top), top + PILL + SLACK)
+      setView(prev => (prev && (prev.current !== nextCurrent || !sameOutline(prev.outline, nextOutline))
+        ? { current: nextCurrent, outline: nextOutline }
+        : prev))
+    }
+    const observer = new MutationObserver(syncOutline)
+    observer.observe(node, { childList: true, subtree: true, characterData: true })
+    return () => observer.disconnect()
+  }, [long, scroller, activePill])
   useEffect(() => { if (view === null) setMenu(false) }, [view === null])
   useEffect(() => {
     if (!menu) return undefined
@@ -192,23 +335,26 @@ export function ReplyGuide({ box, active }) {
     if (menu) (pop.current?.querySelector('[aria-current=true]') ?? pop.current?.querySelector('button'))?.focus()
   }, [menu])
   const [shown, leaving] = useLinger(view, 120)
+  useLayoutEffect(() => {
+    if (shown) applyPlace(pill.current, placeRef.current)
+  })
   if (!shown || !scroller) return null
-  const cached = cachedHeadings.current
-  const cache = cached && cached.node === box.current && cached.headings.every(el => el.isConnected) ? cached : null
-  const headings = cache ? cache.headings : (box.current ? headingsIn(box.current) : [])
-  const outline = cache ? cache.outline : outlineOf(headings)
+  const liveHeadings = box.current ? headingsIn(box.current) : headingsRef.current
+  const outline = box.current ? outlineOf(liveHeadings) : (shown.outline ?? [])
   const toStart = () => {
     setMenu(false)
     if (box.current) glide(scroller, box.current.getBoundingClientRect().top - readingBand(scroller).top + GAP)
   }
   const toSection = (index) => {
     setMenu(false)
+    const headings = box.current ? headingsIn(box.current) : headingsRef.current
     const heading = headings[index]
+    const top = placeRef.current?.top ?? readingBand(scroller).top
     // The heading lands under the pill, which stays while the reader is inside the reply.
-    if (heading) glide(scroller, heading.getBoundingClientRect().top - shown.top - PILL - GAP)
+    if (heading) glide(scroller, heading.getBoundingClientRect().top - top - PILL - GAP)
   }
   const label = outline[shown.current]?.text ?? t('Contents')
-  return createPortal(h('div', { className: 'bt-reading', 'data-leaving': leaving || undefined, style: { top: shown.top, left: shown.left, maxWidth: shown.maxWidth } },
+  return createPortal(h('div', { ref: pill, className: 'bt-reading', 'data-leaving': leaving || undefined, style: placeStyle(placeRef.current) },
     outline.length === 0
       ? h('button', { type: 'button', className: 'bt-reading-start', onClick: toStart }, h(ArrowUpIcon), t('Start of reply'))
       : [

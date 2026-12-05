@@ -4,6 +4,7 @@
 // suppresses completion notices. Human cancellation passes `'cancelled by the user'`,
 // matching `@deepseek-ai/dsh-api-job-controller`.
 import { serviceOf } from './services.js'
+import { streamVaultText } from './secrets.js'
 
 const SESSION_ID = /^[\w-]{1,128}$/
 const MAX_JOB_ID = 256
@@ -109,8 +110,19 @@ export function install(rt) {
   }, 'ds-bot: background jobs')
 
   async function jobEndpoint(name, body = {}) {
+    await rt.load()
+    await rt.loadSecrets()
     attachEvents()
     const jobs = serviceOf(ctx, 'jobs')
+    const projectJob = (sessionId, job) => {
+      const view = cleanJobView(job)
+      const mask = rt.groupVaultMask?.(sessionId)
+      if (view === null || mask === undefined) return view
+      const { spillPaths: _spillPaths, ...output } = view.output
+      return { ...view, label: mask(view.label), output,
+        ...(view.detail === undefined ? {} : { detail: mask(view.detail) }),
+        ...(view.progress === undefined ? {} : { progress: mask(view.progress) }) }
+    }
 
     if (name === 'list') {
       const sessionId = cleanSessionId(body.sessionId)
@@ -118,7 +130,7 @@ export function install(rt) {
       const list = jobs.list(sessionId)
       return {
         available: true,
-        jobs: (Array.isArray(list) ? list : []).map(cleanJobView).filter(Boolean),
+        jobs: (Array.isArray(list) ? list : []).map(job => projectJob(sessionId, job)).filter(Boolean),
       }
     }
 
@@ -141,10 +153,12 @@ export function install(rt) {
         throw notFound(String(error?.message ?? error))
       }
       if (!current) throw notFound('Job not found')
-      const cursor = from ?? (Number.isFinite(current?.output?.earliest) ? current.output.earliest : 0)
+      const earliest = Number.isFinite(current?.output?.earliest) ? current.output.earliest : 0
+      const cursor = from ?? earliest
+      const mask = rt.groupVaultMask?.(sessionId)
       let read
       try {
-        read = jobs.readAt(jobId, cursor, sessionId)
+        read = jobs.readAt(jobId, mask === undefined ? cursor : earliest, sessionId)
       } catch (error) {
         throw notFound(String(error?.message ?? error))
       }
@@ -152,12 +166,20 @@ export function install(rt) {
       const refreshed = (() => {
         try { return jobs.get(jobId, sessionId) } catch { return current }
       })()
-      const chunks = Array.isArray(read?.chunks) ? read.chunks : []
+      const project = mask === undefined ? undefined : streamVaultText(() => mask)
+      let missing = earliest > 0 || read.lossy === true
+      const chunks = (Array.isArray(read?.chunks) ? read.chunks : []).flatMap(chunk => {
+        if (project === undefined) return [chunk]
+        missing ||= chunk.gapBefore === true
+        const text = missing ? '[output withheld: earlier text unavailable]'
+          : project({ type: 'text-delta', index: 0, text: chunk.text ?? '' }).text
+        return chunk.at + Buffer.byteLength(chunk.text ?? '') <= cursor ? [] : [{ ...chunk, text }]
+      })
       return {
-        job: cleanJobView(refreshed),
+        job: projectJob(sessionId, refreshed),
         from: cursor,
         next: Number.isFinite(read?.next) ? read.next : cursor,
-        lossy: read?.lossy === true,
+        lossy: read.lossy === true || cursor < earliest,
         text: chunksText(chunks),
         chunks: chunks.map(chunk => ({
           at: Number.isFinite(chunk?.at) ? chunk.at : 0,
@@ -189,7 +211,7 @@ export function install(rt) {
       })()
       return {
         outcome,
-        job: cleanJobView(updated),
+        job: projectJob(sessionId, updated),
       }
     }
 

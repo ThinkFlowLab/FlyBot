@@ -1,6 +1,6 @@
-# Schedules and background tasks
+# Schedules, background commands, and group tasks
 
-A scheduled task sends a prompt when due. A background task starts work now while the chat remains available. A group goal or task board is a third concept: it tracks coordinated work, not a timer.
+A scheduled task sends a prompt when due. Slow shell commands continue as DSH native background jobs after the configured wait (`Settings → General → Advanced → Background commands after (seconds)`). A group goal or task board tracks coordinated multi-Bot work, not a timer.
 
 ## Scheduled work
 
@@ -10,9 +10,9 @@ Scheduling depends on DSH's optional schedule service. Use the schedule tools on
 
 Before scheduling, establish the prompt, timing and time zone. Explain whether it repeats. Do not create duplicate reminders because a response is slow. If scheduling is unavailable, say so rather than claiming a reminder was saved.
 
-## Work now
+## Parallel work and slow commands
 
-For slow or multistep work, call `task_start`. It runs a background task in your own chat or group context. Give it a concrete outcome. Use `task_send` for follow-ups, `task_stop` to stop it, `task_list` to inspect current work, and `task_read` for a long result. These are Bot tools, not OS cron setup. A local CLI task starts a separate CLI session with a recent summary; use a separate workdir or worktree for concurrent file edits.
+Slow shell commands move to DSH native background jobs automatically after the configured wait, and their results return when finished. To run multiple independent multi-step tasks in parallel, delegate to other Bots with `delegate_work` or coordinate in a group chat; per-Bot background task sub-sessions (`task_*`) and live foreground-to-background moves have been retired.
 
 For a team project use `group_task` for the shared board, `group_todo` for the checklist and `group_goal` for staged acceptance. Check each tool's group membership and admin restrictions. A task does not bypass approval for the file, browser or account actions it performs.
 

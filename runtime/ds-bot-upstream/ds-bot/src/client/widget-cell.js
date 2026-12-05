@@ -1,5 +1,4 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
-import { MarkdownText } from './dsh-primitives.js'
 import { CellEmpty } from './cell-empty.js'
 import { ChevronDownIcon } from './icons.js'
 import { t } from './i18n.js'
@@ -9,21 +8,13 @@ import { useDockHold } from './card-hold.js'
 import { SettledHandoff } from './handoff-card.js'
 import { SettledComputerHandoff } from './computer.js'
 import { heldCardKey } from './sources.js'
-import { WidgetCard, ViewUi, DEEP_VIEW_CSS, WidgetView as CoreWidgetView, ViewMenuList as CoreViewMenuList } from 'deep-view/react'
+import { DEEP_VIEW_CSS } from 'deep-view/react'
 import { asText, checkShownView, choiceValue, inputDefault, resolve, viewInputs, viewScope } from 'deep-view/core'
+import { wrapCellBoundary } from './error-boundary.js'
+import { ViewCard, ViewMenuList, WidgetView } from './view-card.js'
 
-// The core components draw with the host's labels: the submit keeps ds-bot's
-// wording, the rest resolve through ds-bot's dictionary.
-const viewT = (key, params) => (key === 'Send' ? t('Send to Bot') : t(key, params))
-const VIEW_UI = { t: viewT, Markdown: MarkdownText }
-const Card = props => h(ViewUi.Provider, { value: VIEW_UI }, h(WidgetCard, props))
-// The show_view card, for the other request cards (connector, mail) to draw on.
-export const ViewCard = Card
-const withUi = Component => props => h(ViewUi.Provider, { value: VIEW_UI }, h(Component, props))
-
-// Direct renders (tests, history) still see ds-bot's labels.
-export const WidgetView = withUi(CoreWidgetView)
-export const ViewMenuList = withUi(CoreViewMenuList)
+const Card = ViewCard
+export { ViewCard, ViewMenuList, WidgetView }
 
 function walkView(node, visit) {
   if (node === null || typeof node !== 'object') return
@@ -157,6 +148,7 @@ export function SettledView({ id, title, view, answer = null, closed }) {
     ref: cardRef,
     className: summary.answered ? 'bt-q bt-q-settled bt-q-answered bt-view-settled' : 'bt-q bt-q-settled bt-q-dismissed bt-view-settled',
     'data-open': fold.open ? '' : undefined,
+    'data-folding': fold.leaving ? '' : undefined,
     'data-expandable': hasDetail ? '' : undefined,
     role: 'group',
     'aria-label': prompt,
@@ -194,9 +186,10 @@ export function PendingView({ sessionId, view, actions, inline, bare = false }) 
     hold()
     busyRef.current = true
     setBusy(true)
-    void Promise.resolve().then(make).then(() => { if (settle) setAnswered(view.id) }, () => {
+    void Promise.resolve().then(make).then(() => { if (settle) setAnswered(view.id) }, (failure) => {
       onFail?.()
       setAnswered(null)
+      actions?.reportError?.(failure, 'view')
     }).finally(() => {
       busyRef.current = false
       setBusy(false)
@@ -284,12 +277,19 @@ export function WidgetDock({ sessionId, useRoster, useCards, useHeldCards, actio
   }, [sessionId, view?.id, visible])
   if (!visible) {
     if (view === undefined && exiting) {
-      return h('div', { className: 'bt-q-dock', 'data-leaving': '' },
-        h(Card, { key: exiting.id, title: exiting.title ?? '', view: exiting.view, busy: true, raised: true }))
+      return wrapCellBoundary(
+        h('div', { className: 'bt-q-dock', 'data-leaving': '' },
+          h(Card, { key: exiting.id, title: exiting.title ?? '', view: exiting.view, busy: true, raised: true })),
+        { name: 'show_view', resetKey: `${sessionId}:${exiting.id}:leaving`, raised: true, actions },
+      )
     }
     return null
   }
-  return h(PendingView, { key: JSON.stringify([sessionId, view.id]), sessionId, view, actions, inline: false })
+  const key = JSON.stringify([sessionId, view.id])
+  return wrapCellBoundary(
+    h(PendingView, { key, sessionId, view, actions, inline: false }),
+    { name: 'show_view', resetKey: key, raised: true, actions },
+  )
 }
 
 // An answered view rides on the reply message itself: the settled card, read-only.
@@ -344,8 +344,10 @@ body{
 --dv-ink-cyan:var(--bt-ink-cyan);--dv-ink-magenta:var(--bt-ink-magenta)}
 .bt-q-inline .dv-view{margin:0;width:100%;max-width:min(100%,max(calc(var(--bt-msg-w,.8) * 100%),560px));order:0}
 .bt-q-inline .dv-q{margin:0;max-width:min(550px,86%);order:0}
+.bt-q-inline>.dv-view-bare{gap:12px;--dv-q-edge:color-mix(in srgb,var(--dv-ink) 10%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 8%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 5%,transparent);background:var(--dv-card);box-shadow:var(--bt-btn-shadow),inset 0 0 0 1px var(--dv-q-edge);border-radius:16px;padding:14px 16px;box-sizing:border-box;font-family:var(--bt-font)}
+body[data-ds-dark-theme] .bt-q-inline>.dv-view-bare{--dv-q-edge:color-mix(in srgb,var(--dv-ink) 16%,transparent);--dv-q-rule:color-mix(in srgb,var(--dv-ink) 12%,transparent);--dv-q-rule-2:color-mix(in srgb,var(--dv-ink) 8%,transparent)}
+@media (max-width:640px){.bt-q-inline>.dv-view-bare{padding:12px 14px}}
 body[data-bt-layout=flat] .bt-q-inline .dv-view,body[data-bt-layout=flat] .bt-q-inline .bt-view-settled{max-width:calc(var(--bt-flat-w,1) * 100%)}
-.bt-q-inline:has(>.dv-view-bare){margin:8px 0 12px}
 .bt-q-expand>.dv-view{padding:0;margin:0;max-width:none;background:none;box-shadow:none;border-radius:0;animation:none}
 /* A standalone settled ViewCard keeps only the chosen rows, each under its card letter
    (a counter, since the core draws no letters on a settled card). Inside an expanded

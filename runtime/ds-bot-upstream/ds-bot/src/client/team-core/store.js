@@ -13,7 +13,7 @@ const NO_WORK = { bots: {}, approvals: [] }
 
 const CACHED_PREF_KEYS = [
   'theme', 'accent', 'motion', 'layout', 'effects',
-  'width', 'flatWidth', 'thinking', 'defaultBotModel', 'enterToSend', 'runningEnter',
+  'width', 'flatWidth', 'thinking', 'defaultBotModel', 'defaultBotPreset', 'enterToSend', 'runningEnter',
 ]
 
 export function readSavedPrefs(storage = globalThis.localStorage) {
@@ -29,8 +29,12 @@ export function persistPrefs(prefs, storage = globalThis.localStorage) {
   if (!prefs || typeof prefs !== 'object') return
   const out = {}
   for (const key of CACHED_PREF_KEYS) out[key] = prefs[key]
+  const mode = prefs.appearance?.mode
+  if (mode === 'light' || mode === 'dark') out.appearance = { mode }
+  const serialized = JSON.stringify(out)
   try {
-    storage?.setItem?.(STORAGE.prefs, JSON.stringify(out))
+    if (storage?.getItem?.(STORAGE.prefs) === serialized) return
+    storage?.setItem?.(STORAGE.prefs, serialized)
   } catch { /* storage unavailable */ }
 }
 

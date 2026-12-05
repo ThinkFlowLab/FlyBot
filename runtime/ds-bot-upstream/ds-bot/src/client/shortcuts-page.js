@@ -183,6 +183,7 @@ export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, R
       { id: 'fixed:stop-esc', label: t('Stop generating'), caps: ['Esc', 'Esc'] },
       { id: 'fixed:approval-allow', label: t('Allow approval (card focused)'), caps: ['Enter'] },
       { id: 'fixed:approval-reject', label: t('Reject approval (card focused)'), caps: ['Esc'] },
+      { id: 'fixed:close-active', label: t('Close active tab or overlay'), caps: [modCap, 'W'] },
       { id: 'fixed:escape', label: t('Close dialog or menu'), caps: ['Esc'] },
     ]
     if (!wanted) return all

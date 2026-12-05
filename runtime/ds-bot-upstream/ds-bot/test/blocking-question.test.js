@@ -3,6 +3,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { Context } from '@deepseek-ai/cordis'
+import { createScope } from '@deepseek-ai/dsh-scope'
+import SystemPrompt, { renderContextSections, renderContextSnapshot } from '@deepseek-ai/dsh-system-prompt'
+import * as nativeToolExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import * as subagentControl from '@deepseek-ai/dsh-tool-subagent-control'
+import { ToolsService } from '@deepseek-ai/dsh-tools'
 import * as time from '@deepseek-ai/dsh-util-time'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
@@ -328,10 +334,17 @@ test('Bot Sessions filter the hidden tools and their guidance out of the prompt 
   // Fei2411/DS-Bot#973: Agent Teams' Team Lead guidance goes too.
   const team = await hostAssemble({}, { agent: chief }, async () => ({
     sections: [{ name: 'bot-identity' }, { name: 'team:policy' }, { name: 'tool:spawn_teammate' }],
-    contexts: [],
+    contexts: [{ name: 'subagent:identity', text: 'You are the root agent. Your name is "lead".' }, { name: 'team:identity', text: 'lead' }, { name: 'working-directory', text: '/work' }],
     variables: {},
   }))
   assert.deepEqual(team.sections.map(section => section.name), ['bot-identity'])
+  assert.deepEqual(team.contexts.map(entry => entry.name), ['working-directory'])
+  // Plain Sessions keep DSH's subagent:identity context untouched.
+  const plainContexts = {
+    sections: [{ name: 'team:policy' }],
+    contexts: [{ name: 'subagent:identity', text: 'You are the root agent. Your name is "lead".' }],
+  }
+  assert.equal(await hostAssemble({}, { agent: plain }, async () => plainContexts), plainContexts)
   // The computer-use filter keeps everything but the provider's own sections.
   const computer = await filters[0].listener({}, {}, async () => ({
     sections: [{ name: 'bot-identity' }, { name: 'computer-use:dsh-cua' }],
@@ -388,4 +401,117 @@ test('a Bot schedules only into its own chat', async (t) => {
   }
   assert.equal(guard('schedule_create', 'writer', { target: 'this_session' }), undefined)
   assert.equal(guard('schedule_edit', 'writer', { id: 's1', action: 'delete' }), undefined)
+})
+
+// Fei-Craft/DS-Bot#2795: DSH's tool-subagent-control registers a required
+// `subagent:identity` runtime context ("Your name is \"lead\".") that lands
+// after the user's kickoff message. Bot Sessions shadow it on their own scope
+// so both assemble() and refreshContext() omit it, while plain DSH Sessions
+// keep it and plugin teardown lifts the shadow cleanly.
+test('Bot Sessions shadow DSH required subagent:identity in assemble and refreshContext (#2795)', async (t) => {
+  const root = new Context()
+  await root.plugin(SystemPrompt)
+  await root.plugin(ToolsService)
+  await root.plugin(nativeToolExecutor)
+  root.provide('subagents', { namesOf: () => ({ self: 'lead', parent: undefined }) })
+  root.provide('agents', {})
+  await root.plugin(subagentControl)
+  t.after(() => root.fiber.dispose())
+
+  let loopCtx
+  await root.inject(['tools', 'systemPrompt'], (injected) => { loopCtx = injected })
+
+  root.systemPrompt.context({
+    name: 'working-directory',
+    order: root.systemPrompt.getContextOrder('WORKING_DIRECTORY'),
+    interpolate: false,
+    text: () => 'Working directory: /tmp/work',
+  })
+
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-subagent-identity-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team()))
+
+  const makeAgent = (id) => {
+    const agent = { id, session: { id } }
+    const scope = createScope(loopCtx, agent)
+    t.after(() => scope.dispose())
+    agent.ctx = scope.ctx
+    return agent
+  }
+
+  const ctx = fakeContext({ services: { systemPrompt: root.systemPrompt } })
+  // Forward ds-bot's host-level system-prompt/assemble listener onto the real Cordis root
+  // so late-attached Sessions exercise both the waterfall filter and scoped shadowing.
+  const originalOn = ctx.on
+  ctx.on = (event, listener) => {
+    const offFake = originalOn(event, listener)
+    const offRoot = event === 'system-prompt/assemble' ? root.on(event, listener) : undefined
+    if (offRoot !== undefined) ctx.effect(() => offRoot, `root listener ${event}`)
+    return () => { offRoot?.(); offFake?.() }
+  }
+  Object.assign(ctx, {
+    llm: {
+      listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
+      listModels: async () => [{ id: 'deepseek-v4-flash' }],
+      resolveModelInfo: async () => ({}),
+    },
+    workspaceRegistry: {
+      get: () => undefined,
+      resolveByPath: async () => undefined,
+      create: async path => ({ id: 'w1', path }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: 'new1' }),
+      resolveAgent: async id => ({ agent: makeAgent(id) }),
+      selectModel: async () => {},
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const rt = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  await rt.load()
+
+  const chief = makeAgent('chief')
+  const writer = makeAgent('writer')
+  const roomWriter = makeAgent('room-writer')
+  const plain = makeAgent('plain')
+
+  // Normal path: agent/created (or resolveAgent) runs hideBotUnusedTools before assemble().
+  rt.hideBotUnusedTools(chief)
+  // Idempotent on repeat calls (no duplicate-context throw).
+  rt.hideBotUnusedTools(chief)
+  rt.hideBotUnusedTools(roomWriter)
+  rt.hideBotUnusedTools(plain)
+
+  for (const botAgent of [chief, roomWriter]) {
+    const assembled = await root.systemPrompt.assemble({ agent: botAgent, scope: botAgent })
+    const refreshed = root.systemPrompt.refreshContext(assembled, { agent: botAgent, scope: botAgent })
+    for (const stage of [assembled, refreshed]) {
+      const names = renderContextSections(stage).map(section => section.name)
+      assert.deepEqual(names, ['working-directory'])
+      assert.equal(renderContextSnapshot(stage).includes('"lead"'), false)
+    }
+  }
+
+  // Late-attach path: writer enters assemble() before hideBotUnusedTools() has run.
+  const lateAssembled = await root.systemPrompt.assemble({ agent: writer, scope: writer })
+  const lateRefreshed = root.systemPrompt.refreshContext(lateAssembled, { agent: writer, scope: writer })
+  for (const stage of [lateAssembled, lateRefreshed]) {
+    const names = renderContextSections(stage).map(section => section.name)
+    assert.deepEqual(names, ['working-directory'])
+    assert.equal(renderContextSnapshot(stage).includes('"lead"'), false)
+  }
+
+  // Plain DSH Session still receives DSH's required subagent:identity context.
+  const plainAssembled = await root.systemPrompt.assemble({ agent: plain, scope: plain })
+  const plainRefreshed = root.systemPrompt.refreshContext(plainAssembled, { agent: plain, scope: plain })
+  assert.deepEqual(renderContextSections(plainAssembled).map(section => section.name), ['working-directory', 'subagent:identity'])
+  assert.match(renderContextSnapshot(plainRefreshed), /Your name is "lead"/)
+
+  // Plugin teardown disposes the scoped shadow cleanly so reload does not collide.
+  await ctx.dispose()
+  const afterDispose = await root.systemPrompt.assemble({ agent: chief, scope: chief })
+  assert.match(renderContextSnapshot(afterDispose), /Your name is "lead"/)
 })

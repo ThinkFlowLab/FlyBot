@@ -16,6 +16,7 @@ import {
 } from './icons.js'
 import { Segmented } from './motion.js'
 import { hostText, language, t } from './i18n.js'
+import { DelayedLoading } from './delayed-loading.js'
 
 const PREVIEW_COUNT = 6
 
@@ -413,7 +414,9 @@ function PluginDetailView({ plugin, bots, managerAvailable, busyId, readOnly, on
           : h(PluginAction, { plugin, managerAvailable, busyId, readOnly, onActivateSlot, onInstall, onToggle, onCopy, onConsent })),
       plugin.error && !plugin.consentRequired ? h('div', { className: 'bt-plg-detail-err', role: 'alert' }, hostText(plugin.error)) : null),
     plugin.consentRequired ? h('div', { className: 'bt-plg-banner', 'data-tone': 'warn', role: 'alert' },
-      h('span', null, t('This plugin changed since it was approved — its capabilities, execution tier, executable entry, content, or placement. It stays stopped until you approve the plugin exactly as it is now.')),
+      h('span', null, plugin.error
+        ? hostText(plugin.error)
+        : t('This plugin changed since it was approved — its capabilities, execution tier, executable entry, content, or placement. It stays stopped until you approve the plugin exactly as it is now.')),
       h('div', { className: 'bt-plg-banner-actions' },
         h('button', {
           type: 'button',
@@ -660,9 +663,9 @@ function InstalledSummary({ plugins, count, onClick }) {
     h(ChevronRightIcon))
 }
 
-export function PluginsPage({ roster, actions, Section, Row, initialFilter = null, openEnginePlugins = null, engineDiagnostics = null, ownWindow = Boolean(globalThis.dsBotApp) }) {
-  const [view, setView] = useState(null)
-  const [loading, setLoading] = useState(true)
+export function PluginsPage({ roster, actions, Section, Row, initialFilter = null, openEnginePlugins = null, engineDiagnostics = null, ownWindow = Boolean(globalThis.dsBotApp), viewCache }) {
+  const [view, setView] = useState(() => viewCache?.current ?? null)
+  const [loading, setLoading] = useState(view === null)
   const [error, setError] = useState('')
   const [pendingApproval, setPendingApproval] = useState(null)
   const [subview, setSubview] = useState(null) // null | 'add' | 'installed' | { plugin: id }
@@ -674,12 +677,17 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
   const aliveRef = useRef(true)
   const seqRef = useRef(0)
   const busySeqRef = useRef(0)
-  const hasViewRef = useRef(false)
+  const hasViewRef = useRef(view !== null)
   const busyRef = useRef(false)
   busyRef.current = busyId !== null
   const readOnly = Boolean(roster?.readOnly)
   const livePluginsKey = JSON.stringify(roster?.plugins ?? null)
   const lastLiveKeyRef = useRef(livePluginsKey)
+  const receiveView = useCallback((next) => {
+    hasViewRef.current = true
+    if (viewCache) viewCache.current = next
+    setView(next)
+  }, [viewCache])
 
   useEffect(() => {
     aliveRef.current = true
@@ -705,10 +713,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
     return Promise.resolve(refresh && actions.pluginsCatalogRefresh ? actions.pluginsCatalogRefresh() : actions.pluginsList(refresh))
       .then((next) => {
         if (!aliveRef.current || seq !== seqRef.current) return
-        if (next) {
-          hasViewRef.current = true
-          setView(next)
-        }
+        if (next) receiveView(next)
       })
       .catch((failure) => {
         if (!aliveRef.current || seq !== seqRef.current) return
@@ -719,7 +724,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
         setLoading(false)
         setRefreshing(false)
       })
-  }, [actions])
+  }, [actions, receiveView])
 
   useEffect(() => { void load(false) }, [load])
 
@@ -740,8 +745,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
         if (!aliveRef.current || seq !== seqRef.current) return res
         const nextView = res?.view ?? (res?.plugins ? res : null)
         if (nextView) {
-          hasViewRef.current = true
-          setView(nextView)
+          receiveView(nextView)
         } else {
           return load(false).then(() => res)
         }
@@ -968,7 +972,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
     : generalDiscover.slice(0, PREVIEW_COUNT)
   const hasMoreDiscover = !searching && category === 'all' && !showAllDiscover && generalDiscover.length > PREVIEW_COUNT
 
-  return h('div', { className: 'bt-plugins-page' },
+  return h('div', { className: 'bt-plugins-page', 'aria-busy': loading || undefined },
     banners,
     h('div', { className: 'bt-plg-bar' },
       h('label', { className: 'bt-plg-search' },
@@ -1013,7 +1017,7 @@ export function PluginsPage({ roster, actions, Section, Row, initialFilter = nul
         onClick: openEnginePlugins,
       }, t('Engine plugins'), h(ChevronRightIcon)) : null),
     loading && !view
-      ? h('p', { className: 'bt-plg-empty' }, t('Loading…'))
+      ? h(DelayedLoading, null, h('p', { className: 'bt-plg-empty' }, t('Loading…')))
       : [
         showBrowserSection ? h('section', { key: 'browser-slot', className: 'bt-plg-section bt-plg-browser-sec' },
           h('div', { className: 'bt-plg-sec-head' },

@@ -361,6 +361,9 @@ export function install(rt) {
     if (endpoint === 'approval-answer' && payload?.choice === 'always') {
       return { code: 'bot/refused', message: 'Always allow is available on the computer', details: {} }
     }
+    if (endpoint === 'computer-app-answer' && payload?.answer === 'full') {
+      return { code: 'bot/refused', message: 'Full access is available on the computer', details: {} }
+    }
     if (endpoint === 'image' && hasParentArg(payload)) {
       return device.kind !== 'phone'
         ? BROWSER_DENIED

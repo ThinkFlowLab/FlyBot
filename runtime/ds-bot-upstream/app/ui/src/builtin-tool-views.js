@@ -35,18 +35,21 @@ import {
 } from './subagent-job-tool-views.js'
 import { CodeSection, argSummary, formatArgs, formatResult, formatToolDuration, isInteractiveOpenFile } from './tool-card.js'
 import {
+  DetailsRows,
   MiniCopy,
   ToolCardShell,
   compact,
   errorLineOf,
+  hasSpillNotice,
   parseExitStatus,
   readArgText,
   readArgValue,
   safeWebHref,
   shortPath,
 } from './tool-view-shared.js'
+import { AskQuestionToolView, EXTRA_BUILTIN_VIEWS, parseAskQuestionState } from './dsh-extra-tool-views.js'
 
-export { buildDiffHunks, computeLineDiff, parseExitStatus, safeWebHref, shortPath }
+export { AskQuestionToolView, buildDiffHunks, computeLineDiff, hasSpillNotice, parseAskQuestionState, parseExitStatus, safeWebHref, shortPath }
 
 export const BUILTIN_TOOL_PRIORITY = 100
 
@@ -248,22 +251,34 @@ function ShellToolView({ block, cwd, phase, useDisclosure, openFile, sessionId, 
   }
 
   const description = readArgText(block, 'description')
-  const nonZero = parsed !== null && ('signal' in parsed || parsed.exitCode !== 0)
+  const shellCwd = (typeof block?.meta?.cwd === 'string' && block.meta.cwd.trim() !== '' ? block.meta.cwd.trim() : '')
+    || readArgText(block, 'workdir')
+  const displayShellCwd = shellCwd ? shortPath(shellCwd, cwd) : ''
+  const spilled = phase === 'result' && hasSpillNotice(rawResult)
+  const hasExplicitExit = /\n\[(?:exit code: (?:-?\d+|null)|killed by signal: [^\]\n]+)\]$/.test(rawResult)
+  const spilledExitUnknown = spilled && !hasExplicitExit
+  const nonZero = parsed !== null && !spilledExitUnknown && ('signal' in parsed || parsed.exitCode !== 0)
   const isError = phase === 'result' && (block?.isError === true || nonZero)
   const errLine = errorLineOf(block, block?.isError === true)
   const duration = formatToolDuration(block, phase)
   const badges = []
+  if (displayShellCwd && displayShellCwd !== '.') {
+    badges.push(h('span', { key: 'cwd', className: 'dsb-tool-pill', title: shellCwd }, compact(displayShellCwd, 32)))
+  }
   if (bgJobId || runInBg) {
     badges.push(h('span', { key: 'bg', className: 'dsb-tool-pill' }, t('In background')))
   }
-  if (parsed && 'signal' in parsed) {
+  if (spilledExitUnknown) {
+    badges.push(h('span', { key: 'spill', className: 'dsb-tool-pill', 'data-tone': 'warn' }, t('Truncated')))
+  } else if (parsed && 'signal' in parsed) {
     badges.push(h('span', { key: 'sig', className: 'dsb-tool-pill', 'data-tone': 'danger' }, t('signal {signal}', { signal: parsed.signal })))
   } else if (parsed && parsed.exitCode !== 0) {
-    badges.push(h('span', { key: 'exit', className: 'dsb-tool-pill', 'data-tone': 'danger' }, t('exit {code}', { code: parsed.exitCode })))
+    badges.push(h('span', { key: 'exit', className: 'dsb-tool-pill', 'data-tone': 'danger' },
+      parsed.exitCode === null ? t('exit null') : t('exit {code}', { code: parsed.exitCode })))
   }
   const summary = description ? compact(description) : (command ? compact(`$ ${command}`) : '')
   const bodyText = parsed ? parsed.body : ''
-  const hasBody = command !== '' || bodyText !== '' || errLine !== '' || bgJobId !== ''
+  const hasBody = command !== '' || bodyText !== '' || errLine !== '' || bgJobId !== '' || shellCwd !== ''
 
   return h(ToolCardShell, {
     icon: TerminalIcon,
@@ -278,6 +293,7 @@ function ShellToolView({ block, cwd, phase, useDisclosure, openFile, sessionId, 
     onToggle: disclosure.toggle,
     hasBody,
   },
+  shellCwd !== '' ? h(DetailsRows, { rows: [{ label: t('Working directory'), value: displayShellCwd || shellCwd, title: shellCwd, mono: true }] }) : null,
   command !== '' ? h(CodeSection, { label: t('Command'), text: command }) : null,
   errLine !== '' ? h('div', { className: 'dsb-tool-errline', role: 'status' }, errLine) : null,
   bgJobId !== '' && sessionId
@@ -720,6 +736,15 @@ function DiffToolView({ toolName, block, cwd, phase, useDisclosure, openFile, se
     : ''
 
   const badges = []
+  if (phase === 'preparing') {
+    const rawArgs = typeof block?.argsRaw === 'string' && block.argsRaw !== ''
+      ? block.argsRaw
+      : (typeof block?.call?.argsRaw === 'string' ? block.call.argsRaw : '')
+    if (rawArgs.length > 0) {
+      const kb = Math.max(1, Math.round(rawArgs.length / 1024))
+      badges.push(h('span', { key: 'prep-size', className: 'dsb-tool-pill', 'data-preparing-size': '' }, `${kb}KB`))
+    }
+  }
   if (meta?.operation === 'create') badges.push(h('span', { key: 'op', className: 'dsb-tool-pill', 'data-tone': 'ok' }, t('Created')))
   if (meta?.stopped) badges.push(h('span', { key: 'stop', className: 'dsb-tool-pill', 'data-tone': 'warn' }, t('Stopped')))
   if (totals.added > 0) badges.push(h('span', { key: 'add', className: 'dsb-diff-plus' }, `+${totals.added}`))
@@ -926,6 +951,15 @@ function WebFetchToolView({ block, phase, useDisclosure }) {
   const rawResult = phase === 'result' ? formatResult(block) : ''
   const errLine = errorLineOf(block, isError)
   const hasBody = safe !== null || rawResult !== '' || errLine !== ''
+  const headerAction = safe
+    ? h('a', {
+      className: 'dsb-tool-action dsb-web-head-link',
+      href: safe.href,
+      target: '_blank',
+      rel: 'noopener noreferrer',
+      title: safe.href,
+    }, t('Open'))
+    : null
 
   return h(ToolCardShell, {
     icon: GlobeIcon,
@@ -933,6 +967,7 @@ function WebFetchToolView({ block, phase, useDisclosure }) {
     summary: safe ? compact(safe.display) : compact(url),
     summaryTitle: url || undefined,
     badges,
+    headerAction,
     phase,
     isError,
     duration: formatToolDuration(block, phase),
@@ -1080,11 +1115,40 @@ function makeSimpleToolView({ icon, label, summaryOf }) {
   }
 }
 
-const SkillToolView = makeSimpleToolView({
-  icon: BlocksIcon,
-  label: 'Skill',
-  summaryOf: block => compact(readArgText(block, 'name', 'skill') || argSummary(block?.args)),
-})
+function SkillToolView({ block, phase, useDisclosure }) {
+  const disclosure = useDisclosure()
+  const isError = phase === 'result' && block?.isError === true
+  const skillName = readArgText(block, 'name', 'skill') || argSummary(block?.args)
+  const skillArgs = readArgText(block, 'args', 'arguments', 'input')
+  const rawResult = useMemo(() => (phase === 'result' ? formatResult(block) : ''), [phase, block])
+  const errLine = errorLineOf(block, isError)
+  const badges = []
+  if (phase === 'result' && !isError && rawResult !== '') {
+    badges.push(h('span', { key: 'loaded', className: 'dsb-tool-pill', 'data-tone': 'ok' }, t('Loaded')))
+  }
+  const details = [
+    skillName ? { label: t('Skill'), value: skillName, mono: true } : null,
+    skillArgs ? { label: t('Arguments'), value: skillArgs } : null,
+  ].filter(Boolean)
+  const hasBody = rawResult !== '' || errLine !== '' || skillArgs !== ''
+
+  return h(ToolCardShell, {
+    icon: BlocksIcon,
+    label: t('Skill'),
+    summary: compact(skillName),
+    summaryTitle: skillName || undefined,
+    badges,
+    phase,
+    isError,
+    duration: formatToolDuration(block, phase),
+    expanded: disclosure.expanded,
+    onToggle: disclosure.toggle,
+    hasBody,
+  },
+  errLine !== '' ? h('div', { className: 'dsb-tool-errline', role: 'status' }, errLine) : null,
+  h(DetailsRows, { rows: details }),
+  rawResult !== '' ? h(CodeSection, { label: isError ? t('Error') : t('Instructions'), text: rawResult, error: isError }) : null)
+}
 
 const WorkingDirectoryToolView = makeSimpleToolView({
   icon: FolderIcon,
@@ -1119,6 +1183,7 @@ const BUILTIN_VIEWS = [
   ['computer_handoff', ComputerToolView],
   ...JOB_TOOL_NAMES.map(name => [name, JobToolView]),
   ...SUBAGENT_TOOL_NAMES.map(name => [name, SubagentToolView]),
+  ...EXTRA_BUILTIN_VIEWS,
 ]
 
 /**

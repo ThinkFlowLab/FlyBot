@@ -1,16 +1,25 @@
 // The window's own versions of the DSH interface primitives the Bot views draw with (see
 // ds-bot/src/client/dsh-primitives.js and vite.config.js).
 import { Fragment, createContext, createElement as h, isValidElement, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import Markdown from 'react-markdown'
+import { jsx, jsxs } from 'react/jsx-runtime'
+import { toJsxRuntime } from 'hast-util-to-jsx-runtime'
+import { urlAttributes } from 'html-url-attributes'
 import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
+import remarkParse from 'remark-parse'
+import remarkRehype from 'remark-rehype'
+import { unified } from 'unified'
+import { visit } from 'unist-util-visit'
+import { VFile } from 'vfile'
+import { t } from '../../../ds-bot/src/client/i18n.js'
 import { splitMarkdownBlocks } from '../../../ds-bot/src/client/markdown-blocks.js'
+import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
 import { MENTION_ORIGIN } from '../../../ds-bot/src/client/text.js'
-import { ArchiveIcon, DownloadIcon, GearIcon, PersonIcon, SlidersIcon, SpinnerIcon, StackIcon } from '../../../ds-bot/src/client/icons.js'
+import { ArchiveIcon, CloseIcon, DownloadIcon, GearIcon, PersonIcon, SlidersIcon, SpinnerIcon, StackIcon } from '../../../ds-bot/src/client/icons.js'
 import { renderHighlightedBlock, useHighlightedCode } from './code-highlight.js'
 import { FileRefChip, isInlineCodeFilePath, matchFileMention, parseLocalFileHref, remarkFileReferences } from './file-references.js'
 import { fileSizeText } from './image-cache.js'
-import { MarkdownImage, MarkdownImageSession, isLocalMarkdownImage } from './markdown-image.js'
+import { MarkdownImage, MarkdownImageSession, isLocalMarkdownImage, normalizeMarkdownImageContext } from './markdown-image.js'
 import { MathExpression, escapeCurrencyDollars, normalizeMathDelimiters, remarkCjkFriendlyStrong, remarkGuardCurrencyMath, serializeMathCopySelection } from './math-render.js'
 
 // Official DeepSeek Harness FishLogo geometry (@deepseek-ai/dsh-client-ui-primitives).
@@ -67,8 +76,113 @@ export const writeClipboard = text => (navigator.clipboard === undefined
   : navigator.clipboard.writeText(text).then(() => true, () => fallbackCopy(text)))
 
 const REMARK_GFM = [remarkGfm, { singleTilde: false }]
+const FAST_BASE_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong]
+const FAST_LINKED_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong, remarkFileReferences]
 const BASE_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong, remarkMath, remarkGuardCurrencyMath]
 const LINKED_PLUGINS = [REMARK_GFM, remarkCjkFriendlyStrong, remarkMath, remarkGuardCurrencyMath, remarkFileReferences]
+const MAYBE_MATH_RE = /[$]|\\[\(\[]/
+const MAYBE_FILE_REF_RE = /[./\\:]/
+const PLAIN_SINGLE_PARAGRAPH_RE = /^[^*_`~#[\]()<>|$\\!\n\r&+-]+$/
+const PLAIN_URL_RE = /(?:https?:|www\.)/i
+const PLAIN_INDENT_OR_LIST_RE = /^(?: {4}| {0,3}\t|\s*\d+[.)](?:\s|$))/
+
+// Pre-frozen singleton unified() processors + bounded HAST LRU cache.
+// `react-markdown` rebuilds unified().use(remarkParse)...use(remarkRehype) on every single
+// component render; reusing frozen processors + caching settled HAST trees cuts Markdown CPU
+// by 3-5x on cold boot and chat switches with identical JSX output.
+const REMARK_REHYPE_OPTS = { allowDangerousHtml: true }
+const processorByPlugins = new WeakMap()
+const pluginKeyByRef = new Map([
+  [FAST_BASE_PLUGINS, 'fb'],
+  [FAST_LINKED_PLUGINS, 'fl'],
+  [BASE_PLUGINS, 'b'],
+  [LINKED_PLUGINS, 'l'],
+])
+const urlTransformKeyByRef = new WeakMap()
+let nextUrlTransformId = 0
+const MAX_HAST_CACHE = 256
+const MAX_CACHED_MD_LEN = 12_000
+const hastCache = new Map()
+
+function getMarkdownProcessor(remarkPlugins) {
+  let proc = processorByPlugins.get(remarkPlugins)
+  if (proc === undefined) {
+    proc = unified()
+      .use(remarkParse)
+      .use(remarkPlugins)
+      .use(remarkRehype, REMARK_REHYPE_OPTS)
+      .freeze()
+    processorByPlugins.set(remarkPlugins, proc)
+  }
+  return proc
+}
+
+function getUrlTransformKey(fn) {
+  let key = urlTransformKeyByRef.get(fn)
+  if (key === undefined) {
+    key = `u${nextUrlTransformId += 1}`
+    urlTransformKeyByRef.set(fn, key)
+  }
+  return key
+}
+
+function sanitizeHast(tree, urlTransform) {
+  visit(tree, (node, index, parent) => {
+    if (node.type === 'raw' && parent && typeof index === 'number') {
+      parent.children[index] = { type: 'text', value: node.value }
+      return index
+    }
+    if (node.type === 'element') {
+      for (const key in urlAttributes) {
+        if (Object.hasOwn(urlAttributes, key) && Object.hasOwn(node.properties, key)) {
+          const test = urlAttributes[key]
+          if (test === null || test.includes(node.tagName)) {
+            node.properties[key] = urlTransform(String(node.properties[key] || ''), key, node)
+          }
+        }
+      }
+    }
+    return undefined
+  })
+  return tree
+}
+
+function renderMarkdownHast(source, { remarkPlugins, components, urlTransform, cacheable = true }) {
+  const text = typeof source === 'string' ? source : ''
+  const useCache = cacheable && text.length <= MAX_CACHED_MD_LEN
+  const pKey = pluginKeyByRef.get(remarkPlugins) ?? 'x'
+  const cacheKey = useCache ? `${pKey}\0${getUrlTransformKey(urlTransform)}\0${text}` : ''
+  let tree
+  if (useCache && hastCache.has(cacheKey)) {
+    tree = hastCache.get(cacheKey)
+    hastCache.delete(cacheKey)
+    hastCache.set(cacheKey, tree)
+  } else {
+    const proc = getMarkdownProcessor(remarkPlugins)
+    const file = new VFile(text)
+    tree = sanitizeHast(proc.runSync(proc.parse(file), file), urlTransform)
+    if (useCache) {
+      hastCache.set(cacheKey, tree)
+      if (hastCache.size > MAX_HAST_CACHE) {
+        const oldest = hastCache.keys().next().value
+        if (oldest !== undefined) hastCache.delete(oldest)
+      }
+    }
+  }
+  return toJsxRuntime(tree, {
+    Fragment,
+    components,
+    ignoreInvalidStyle: true,
+    jsx,
+    jsxs,
+    passKeys: true,
+    passNode: true,
+  })
+}
+
+function FastMarkdown({ remarkPlugins, components, urlTransform, cacheable = true, children }) {
+  return renderMarkdownHast(children, { remarkPlugins, components, urlTransform, cacheable })
+}
 
 const InPreContext = createContext(false)
 const InLinkContext = createContext(false)
@@ -268,6 +382,7 @@ function extractFenceMeta(children) {
 
 function CodeBlock({ children, labels, startLine }) {
   const [copied, setCopied] = useState(false)
+  const [wrapped, setWrapped] = useState(false)
   const block = useRef(null)
   const tailState = useContext(StreamingTailContext)
   const { className, rawLang, isMath, codeText } = extractFenceMeta(children)
@@ -291,15 +406,39 @@ function CodeBlock({ children, labels, startLine }) {
     })
   }
   const langLabel = rawLang ? rawLang.toLowerCase() : ''
-  return h('div', { className: 'md-code', 'data-has-lang': langLabel ? '' : undefined },
+  const wrapLabel = wrapped ? t('Disable word wrap') : t('Wrap lines')
+  return h('div', { className: 'md-code', 'data-has-lang': langLabel ? '' : undefined, 'data-wrap': wrapped ? '' : undefined },
     h('div', { className: 'md-code-bar' },
       langLabel ? h('span', { className: 'md-code-lang' }, langLabel) : null,
-      h('button', { type: 'button', className: 'md-copy', onClick: copy }, copied ? labels?.code?.copiedLabel : labels?.code?.copyLabel)),
+      h('div', { className: 'md-code-actions' },
+        h('button', {
+          type: 'button',
+          className: 'md-wrap',
+          'aria-pressed': wrapped,
+          'aria-label': wrapLabel,
+          title: wrapLabel,
+          onClick: () => setWrapped(value => !value),
+        }, t('Wrap')),
+        h('button', { type: 'button', className: 'md-copy', onClick: copy }, copied ? (labels?.code?.copiedLabel ?? t('Copied')) : (labels?.code?.copyLabel ?? t('Copy'))))),
     h(InPreContext.Provider, { value: true },
       h('pre', { ref: block },
         highlighted !== null
           ? h('code', { className: className ? `${className} hljs` : 'hljs' }, renderHighlightedBlock(highlighted))
           : children)))
+}
+
+const INLINE_CODE_URL_RE = /^https?:\/\/[^\s<>"]+$/i
+
+function parseInlineCodeUrl(raw) {
+  if (typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (!INLINE_CODE_URL_RE.test(trimmed)) return null
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null
+  } catch {
+    return null
+  }
 }
 
 function InlineCode({ className, children, onOpenFile, onRevealFolder, fileMentions, ...rest }) {
@@ -310,11 +449,22 @@ function InlineCode({ className, children, onOpenFile, onRevealFolder, fileMenti
   if (!inPre && cls.split(/\s+/).includes('math-inline')) {
     return h(MathExpression, { tex: text, display: false })
   }
+  if (!inPre && !inLink) {
+    const codeUrl = parseInlineCodeUrl(text)
+    if (codeUrl !== null) {
+      return h('a', {
+        href: codeUrl,
+        target: '_blank',
+        rel: 'noopener noreferrer',
+        className: 'dsb-code-url',
+      }, h('code', { className, ...rest }, children))
+    }
+  }
   if (!inPre && !inLink && (typeof onOpenFile === 'function' || typeof onRevealFolder === 'function')) {
     const mention = matchFileMention(text, fileMentions)
     if (mention) {
       return h(FileRefChip, {
-        target: { path: mention.path, line: mention.line ?? null, isDir: mention.isDir === true, display: mention.display ?? mention.path },
+        target: { path: mention.path, line: mention.line ?? null, endLine: mention.endLine ?? null, isDir: mention.isDir === true, display: mention.display ?? mention.path },
         label: text,
         title: mention.path,
         onOpenFile: mention.open ? () => mention.open() : onOpenFile,
@@ -337,16 +487,22 @@ function InlineCode({ className, children, onOpenFile, onRevealFolder, fileMenti
   return h('code', { className, ...rest }, children)
 }
 
-// Links open outside the window; mention links stay for the chat's own click handler;
-// local file/folder links open in the workspace right panel.
+function MarkdownImg(props) {
+  return h(MarkdownImage, { ...props, inLink: useContext(InLinkContext) })
+}
+
+// External http(s) links open outside the window; in-page hash anchors (including GFM
+// footnotes), mailto: links, and Bot mention links stay in-page; local file/folder links
+// open in the workspace right panel.
 const elements = ({ labels, onOpenFile, onRevealFolder, fileMentions }) => ({
-  img: function MarkdownImg(props) { return h(MarkdownImage, { ...props, inLink: useContext(InLinkContext) }) },
+  img: MarkdownImg,
   a: ({ node: _node, children, ...props }) => {
-    if (props.href?.startsWith(MENTION_ORIGIN)) {
+    const href = typeof props.href === 'string' ? props.href.trim() : ''
+    if (href.startsWith(MENTION_ORIGIN) || href.startsWith('#')) {
       return h(InLinkContext.Provider, { value: true }, h('a', props, children))
     }
     if (typeof onOpenFile === 'function' || typeof onRevealFolder === 'function') {
-      const local = parseLocalFileHref(props.href)
+      const local = parseLocalFileHref(href)
       if (local) {
         const label = plainChildrenText(children).trim()
         return h(FileRefChip, {
@@ -358,32 +514,42 @@ const elements = ({ labels, onOpenFile, onRevealFolder, fileMentions }) => ({
         })
       }
     }
-    return h(InLinkContext.Provider, { value: true }, h('a', { ...props, target: '_blank', rel: 'noreferrer' }, children))
+    if (/^https?:/i.test(href)) {
+      return h(InLinkContext.Provider, { value: true }, h('a', { ...props, target: '_blank', rel: 'noopener noreferrer' }, children))
+    }
+    return h(InLinkContext.Provider, { value: true }, h('a', props, children))
   },
+  table: ({ node: _node, children, ...props }) => h('div', { className: 'md-table-wrap', tabIndex: 0 }, h('table', props, children)),
   pre: ({ node, children }) => h(CodeBlock, { labels, startLine: node?.position?.start?.line }, children),
   code: ({ node: _node, ...props }) => h(InlineCode, { ...props, onOpenFile, onRevealFolder, fileMentions }),
 })
 
 const SAFE_URL_PROTOCOL_RE = /^(https?|ircs?|mailto|xmpp)$/i
 
-// Matches react-markdown's `defaultUrlTransform` without requiring a named import
-// (test harnesses replace `react-markdown` with a default-export-only stub).
-function defaultSafeUrlTransform(value) {
+// Allowlists explicit safe schemes and in-page `#` anchors (including GFM footnotes).
+// Non-file relative link paths are stripped rather than navigating to broken `http://127.0.0.1/...` tabs,
+// while `<img src>` preserves protocol-relative network URLs and local image paths for `MarkdownImage`.
+function defaultSafeUrlTransform(value, key, node) {
   if (typeof value !== 'string') return ''
-  const colon = value.indexOf(':')
-  const questionMark = value.indexOf('?')
-  const numberSign = value.indexOf('#')
-  const slash = value.indexOf('/')
+  const trimmed = value.trim()
+  if (trimmed === '') return ''
+  if (key === 'src' && node?.tagName === 'img') {
+    if (trimmed.startsWith('//') || isLocalMarkdownImage(trimmed)) return trimmed
+  }
+  if (trimmed.startsWith('#')) return trimmed
+  const colon = trimmed.indexOf(':')
+  if (colon === -1) return ''
+  const questionMark = trimmed.indexOf('?')
+  const numberSign = trimmed.indexOf('#')
+  const slash = trimmed.indexOf('/')
   if (
-    colon === -1
-    || (slash !== -1 && colon > slash)
+    (slash !== -1 && colon > slash)
     || (questionMark !== -1 && colon > questionMark)
     || (numberSign !== -1 && colon > numberSign)
-    || SAFE_URL_PROTOCOL_RE.test(value.slice(0, colon))
   ) {
-    return value
+    return ''
   }
-  return ''
+  return SAFE_URL_PROTOCOL_RE.test(trimmed.slice(0, colon)) ? trimmed : ''
 }
 
 // Preserves recognized local file/folder destinations (prose `dsb-file://`, `file://`,
@@ -394,7 +560,7 @@ export function markdownUrlTransform(url, key, node) {
   if (typeof url === 'string' && key === 'href' && (!node || node.tagName === 'a') && parseLocalFileHref(url) !== null) {
     return url
   }
-  return defaultSafeUrlTransform(url)
+  return defaultSafeUrlTransform(url, key, node)
 }
 
 const withWorkspaceImages = transform => (url, key, node) => (
@@ -403,7 +569,18 @@ const withWorkspaceImages = transform => (url, key, node) => (
 const workspaceImageUrlTransform = withWorkspaceImages(defaultSafeUrlTransform)
 const linkedWorkspaceImageUrlTransform = withWorkspaceImages(markdownUrlTransform)
 
-const preprocessMarkdown = text => escapeCurrencyDollars(normalizeMathDelimiters(text ?? ''))
+const preprocessMarkdown = (text) => {
+  const raw = text ?? ''
+  if (!MAYBE_MATH_RE.test(raw)) return raw
+  return escapeCurrencyDollars(normalizeMathDelimiters(raw))
+}
+
+function selectRemarkPlugins(text, linkFiles) {
+  const hasMath = MAYBE_MATH_RE.test(text)
+  const needsFileRefs = linkFiles && MAYBE_FILE_REF_RE.test(text)
+  if (hasMath) return needsFileRefs ? LINKED_PLUGINS : BASE_PLUGINS
+  return needsFileRefs ? FAST_LINKED_PLUGINS : FAST_BASE_PLUGINS
+}
 
 // A closed block of a streaming reply. Once the splitter has closed it, later chunks
 // cannot change what it means, so the memo holds for the rest of the stream and the
@@ -411,9 +588,10 @@ const preprocessMarkdown = text => escapeCurrencyDollars(normalizeMathDelimiters
 // The Fragment keeps the block's elements flat inside the one outer `.md_markdown`
 // wrapper: the DOM a settled full parse would produce is the same, so nothing jumps
 // when streaming completes.
-const StaticMarkdownBlock = memo(function StaticMarkdownBlock({ text, components, remarkPlugins, urlTransform }) {
+const StaticMarkdownBlock = memo(function StaticMarkdownBlock({ text, components, linkFiles, urlTransform }) {
   const source = useMemo(() => preprocessMarkdown(text), [text])
-  return h(Fragment, null, h(Markdown, { remarkPlugins, components, urlTransform }, source))
+  const remarkPlugins = useMemo(() => selectRemarkPlugins(source, linkFiles), [source, linkFiles])
+  return h(Fragment, null, h(FastMarkdown, { remarkPlugins, components, urlTransform, cacheable: true }, source))
 })
 
 // Short replies cost little enough that splitting them is not worth the extra elements.
@@ -424,10 +602,17 @@ const STREAM_SPLIT_MIN = 512
 const DESKTOP_SPLIT_OPTIONS = { allowDuplicateHeadings: true }
 
 // The class keeps the `_markdown` stem that the Bot views' styles give DSH's Markdown.
-export function MarkdownText({ text, labels, variant, streaming = false, onOpenFile, onRevealFolder, fileMentions }) {
+export function MarkdownText({ text, labels, variant, streaming = false, onOpenFile, onRevealFolder, fileMentions, sessionId, botId, imageBaseDir }) {
   const linkFiles = typeof onOpenFile === 'function' || typeof onRevealFolder === 'function'
-  const workspaceImages = Boolean(useContext(MarkdownImageSession))
-  const remarkPlugins = linkFiles ? LINKED_PLUGINS : BASE_PLUGINS
+  const outerImageCtx = normalizeMarkdownImageContext(useContext(MarkdownImageSession))
+  const resolvedSessionId = outerImageCtx?.sessionId ?? (typeof sessionId === 'string' && sessionId.trim() !== '' ? sessionId.trim() : null)
+  const resolvedBotId = outerImageCtx?.botId ?? (typeof botId === 'string' && botId.trim() !== '' ? botId.trim() : undefined)
+  const resolvedBaseDir = outerImageCtx?.baseDir ?? (typeof imageBaseDir === 'string' && imageBaseDir.trim() !== '' ? imageBaseDir.trim() : undefined)
+  const imageCtx = useMemo(
+    () => (resolvedSessionId ? { sessionId: resolvedSessionId, botId: resolvedBotId, baseDir: resolvedBaseDir } : null),
+    [resolvedSessionId, resolvedBotId, resolvedBaseDir],
+  )
+  const workspaceImages = imageCtx !== null
   const urlTransform = workspaceImages
     ? (linkFiles ? linkedWorkspaceImageUrlTransform : workspaceImageUrlTransform)
     : (linkFiles ? markdownUrlTransform : defaultSafeUrlTransform)
@@ -444,12 +629,22 @@ export function MarkdownText({ text, labels, variant, streaming = false, onOpenF
     event.preventDefault()
   }, [])
   const raw = text ?? ''
+  const isPlainParagraph = !streaming
+    && raw.length > 0
+    && raw.length <= 2000
+    && raw.trim().length > 0
+    && PLAIN_SINGLE_PARAGRAPH_RE.test(raw)
+    && !PLAIN_URL_RE.test(raw)
+    && !raw.includes('@')
+    && !PLAIN_INDENT_OR_LIST_RE.test(raw)
+    && !(linkFiles && MAYBE_FILE_REF_RE.test(raw))
   // Incremental prefix cache: while a reply grows monotonically, closed blocks stay intact
   // and only the unclosed suffix is scanned, keeping per-chunk split cost O(|tail|). Also
   // keeps the split mounted across the `streaming: true -> false` transition so finishing a
   // long reply does not unmount and re-parse every closed block at once.
   const splitCacheRef = useRef({ closedBlocks: [], closedPrefix: '', lastClosedInListOrIndent: false, wasSplit: false })
   const blocks = useMemo(() => {
+    if (isPlainParagraph) return null
     const cache = splitCacheRef.current
     const canKeepSettledSplit = !streaming && cache.wasSplit && cache.closedPrefix !== '' && raw.startsWith(cache.closedPrefix)
     if ((!streaming && !canKeepSettledSplit) || raw.length <= STREAM_SPLIT_MIN) {
@@ -507,28 +702,44 @@ export function MarkdownText({ text, labels, variant, streaming = false, onOpenF
     }
     cache.wasSplit = nextBlocks !== null && nextBlocks.length >= 2
     return nextBlocks
-  }, [streaming, raw])
+  }, [isPlainParagraph, streaming, raw])
   const split = blocks !== null && blocks.length >= 2
   const tailRaw = split ? blocks.at(-1) : raw
   const tailState = useMemo(() => {
+    if (isPlainParagraph) return { source: raw, unclosedFenceLine: null, unclosedMathLine: null }
     const processed = preprocessMarkdown(tailRaw)
     return streaming ? inspectStreamingTail(processed) : { source: processed, unclosedFenceLine: null, unclosedMathLine: null }
-  }, [tailRaw, streaming])
+  }, [isPlainParagraph, raw, tailRaw, streaming])
+  const tailRemarkPlugins = useMemo(
+    () => (isPlainParagraph ? FAST_BASE_PLUGINS : selectRemarkPlugins(tailState.source, linkFiles)),
+    [isPlainParagraph, tailState.source, linkFiles],
+  )
   const tailKey = split ? blocks.length - 1 : 'tail'
-  const tailNode = streaming
-    ? h(StreamingTailContext.Provider, { key: tailKey, value: tailState },
-      h(Markdown, { remarkPlugins, components, urlTransform }, tailState.source))
-    : (split
-      ? h(StaticMarkdownBlock, { key: tailKey, text: tailRaw, components, remarkPlugins, urlTransform })
-      : h(Markdown, { remarkPlugins, components, urlTransform }, tailState.source))
+  const tailNode = isPlainParagraph
+    ? h('p', null, raw.trim())
+    : streaming
+      ? h(StreamingTailContext.Provider, { key: tailKey, value: tailState },
+        h(FastMarkdown, { remarkPlugins: tailRemarkPlugins, components, urlTransform, cacheable: false }, tailState.source))
+      : (split
+        ? h(StaticMarkdownBlock, { key: tailKey, text: tailRaw, components, linkFiles, urlTransform })
+        : h(FastMarkdown, { remarkPlugins: tailRemarkPlugins, components, urlTransform, cacheable: true }, tailState.source))
 
-  return h('div', { className: variant === 'compact' ? 'md_markdown bt-md md-compact' : 'md_markdown bt-md', onCopy },
+  const content = h('div', { className: variant === 'compact' ? 'md_markdown bt-md md-compact' : 'md_markdown bt-md', onCopy },
     split
       ? [
-        ...blocks.slice(0, -1).map((block, index) => h(StaticMarkdownBlock, { key: index, text: block, components, remarkPlugins, urlTransform })),
+        ...blocks.slice(0, -1).map((block, index) => h(StaticMarkdownBlock, { key: index, text: block, components, linkFiles, urlTransform })),
         tailNode,
       ]
       : tailNode)
+
+  const needsProvider = imageCtx !== null && (
+    outerImageCtx?.sessionId !== imageCtx.sessionId
+    || outerImageCtx?.botId !== imageCtx.botId
+    || outerImageCtx?.baseDir !== imageCtx.baseDir
+  )
+  return needsProvider
+    ? h(MarkdownImageSession.Provider, { value: imageCtx }, content)
+    : content
 }
 
 // Settings icons, drawn by DS Bot (ds-bot/src/client/icons.js). DSH's take a `size`.
@@ -543,18 +754,78 @@ export const IconAgentPresetOutlineMedium = sized(StackIcon)
 export const IconDownloadOutlineRegular = sized(DownloadIcon)
 export const IconLoadingOutlineRegular = sized(SpinnerIcon)
 
+// Accessible body-portaled dialog matching `@deepseek-ai/dsh-client-ui-primitives` `Modal`.
+export function Modal({
+  open,
+  onClose,
+  title,
+  closeLabel,
+  description,
+  children,
+  footer,
+  className,
+  contentClassName,
+  onKeyDownCapture,
+  headless = false,
+  backdropBlur = true,
+  shortcutModal,
+  tone,
+}) {
+  const dialogRef = useRef(null)
+  const active = Boolean(open)
+  if (!active) return null
+
+  const closeText = closeLabel || t('Close')
+  const dialogClass = ['dsb-modal-dialog', !headless && tone === 'warning' ? 'is-warning' : '', className].filter(Boolean).join(' ')
+  const contentClass = ['dsb-modal-content', contentClassName].filter(Boolean).join(' ')
+
+  return h(Dialog, {
+    open: active,
+    portal: true,
+    focusTrap: true,
+    autoFocus: false,
+    dialogRef,
+    label: title,
+    maskClassName: 'dsb-modal-layer',
+    scrimClassName: 'dsb-modal-mask',
+    scrimStyle: backdropBlur ? undefined : { backdropFilter: 'none', WebkitBackdropFilter: 'none' },
+    className: dialogClass,
+    dataAttrs: shortcutModal !== undefined ? { 'data-shortcut-modal': shortcutModal } : null,
+    onKeyDownCapture,
+    onClose,
+  },
+  headless
+    ? children
+    : h(Fragment, null,
+      h('div', { className: contentClass },
+        h('div', { className: 'dsb-modal-header' },
+          h('h2', { className: 'dsb-modal-title' }, title),
+          h('button', {
+            type: 'button',
+            className: 'bt-icon-btn dsb-modal-close',
+            'aria-label': closeText,
+            title: closeText,
+            onClick: () => onClose?.(),
+          }, h(CloseIcon))),
+        description !== undefined && description !== ''
+          ? h('p', { className: 'dsb-modal-desc' }, description)
+          : null,
+        children !== undefined ? h('div', { className: 'dsb-modal-body' }, children) : null),
+      footer !== undefined ? h('div', { className: 'dsb-modal-footer' }, footer) : null))
+}
+
+export { JsonBlock } from './json-block.js'
+
 // Only DSH's own settings rows use these (settings-preferences.js, settings-shell.js); the
 // window has none of them, so nothing asks for them here. They stay so the names resolve.
 export const RiskConfirmation = () => null
 export const Button = () => null
 export const ConnectionIndicator = () => null
-export const Modal = () => null
 export const Tooltip = () => null
 
 // A user message's files: the extension and the size, written out. Exported as undefined
 // so shared `user-message.js` cleanly takes its own fallback paths with zero Vite warnings.
 export const projectUserText = undefined
 export const FileTypeIcon = undefined
-export const JsonBlock = undefined
 export const fileExtension = name => /\.([^./\\]+)$/.exec(String(name ?? ''))?.[1] ?? ''
 export { fileSizeText }

@@ -47,7 +47,7 @@ const mod = run(outputFiles[0].text)
 const render = (component, props) => {
   current = { index: 0, slots: [], effects: [] }
   const tree = mod[component](props)
-  return tree
+  return tree && typeof tree.type === 'function' && tree.type.name === 'ActionCard' ? tree.type(tree.props) : tree
 }
 const texts = (node, found = []) => {
   if (typeof node === 'string' || typeof node === 'number') found.push(String(node))
@@ -66,11 +66,29 @@ const buttons = (node, found = []) => {
   return found
 }
 
-test('the app-access card orders its buttons Deny, This time, Always', () => {
-  const actions = { computerAppAnswer: async () => true }
+test('the app-access card orders its buttons Deny, This time, Always, Full access', () => {
+  const answered = []
+  const actions = { computerAppAnswer: async (id, choice) => { answered.push([id, choice]); return true } }
   const ask = { id: 'a1', sessionId: 'w1', botName: 'Writer', appName: 'Notes' }
   const tree = render('PendingAppAccess', { ask, actions, inline: true })
-  assert.deepEqual(buttons(tree), ['Deny', 'This time', 'Always'])
+  const findButtons = (node, list = []) => {
+    if (Array.isArray(node)) node.forEach(item => findButtons(item, list))
+    else if (node && typeof node === 'object') {
+      if (node.type === 'button') list.push(node)
+      if (node.props?.children) findButtons(node.props.children, list)
+    }
+    return list
+  }
+  const rendered = findButtons(tree)
+  assert.deepEqual(rendered.map(btn => texts(btn.props?.children).join('')), ['Deny', 'This time', 'Always', 'Full access'])
+  const fullBtn = rendered.find(btn => texts(btn.props?.children).join('') === 'Full access')
+  assert.ok(fullBtn)
+  assert.match(fullBtn.props.className, /bt-card-btn-danger/)
+  fullBtn.props.onClick()
+  assert.deepEqual(answered, [['a1', 'full']])
+  const roTree = render('PendingAppAccess', { ask, actions, inline: true, readOnly: true })
+  const roBtns = findButtons(roTree)
+  assert.equal(roBtns.every(btn => btn.props?.disabled === true), true)
 })
 
 test('AppAccessDock in a Bot own chat skips group-session asks and shows own-chat asks (#1623)', () => {

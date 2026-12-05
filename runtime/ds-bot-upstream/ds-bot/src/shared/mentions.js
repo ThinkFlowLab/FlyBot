@@ -70,3 +70,32 @@ export function mentionSpans(text, bots, { references = [] } = {}) {
   }
   return spans
 }
+
+// Resolve historical spelling against the Bot that held it when the message
+// was written. The span still carries that Bot's stable id and current profile.
+export function historicalMentionSpans(text, bots, time, options) {
+  if (!Number.isFinite(time)) return mentionSpans(text, bots, options)
+  const names = []
+  for (const bot of bots) {
+    if (!bot || (Number.isFinite(bot.createdAt) && bot.createdAt > time)) continue
+    const prior = bot.mentionNames?.find(entry => time < entry.until)
+    names.push(prior ? { name: prior.name, bot } : { name: bot.name, bot })
+  }
+  return mentionSpans(text, names, options).map(span => (span.bot ? { ...span, bot: span.bot.bot, renamed: span.bot.name !== span.bot.bot.name } : span))
+}
+
+export const captureMentionRefs = (text, bots, options) => mentionSpans(text, bots, options)
+  .flatMap(({ start, end, bot }) => bot ? [{ start, end, botId: bot.id }] : [])
+
+export const sliceMentionRefs = (refs, start, end) => refs?.flatMap(ref =>
+  ref.start >= start && ref.end <= end ? [{ ...ref, start: ref.start - start, end: ref.end - start }] : [])
+
+export function resolvedMentionSpans(text, bots, time, { references = [], refs } = {}) {
+  if (refs === undefined) return historicalMentionSpans(text, bots, time, { references })
+  const skip = referenceSpans(text, references)
+  return refs.flatMap(({ start, end, botId }) => {
+    if (end > text.length || text[start] !== '@' || overlaps(skip, start, end)) return []
+    const bot = bots.find(item => item?.id === botId)
+    return bot ? [{ start, end, bot, renamed: true }] : []
+  })
+}

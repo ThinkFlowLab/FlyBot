@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative } from 'node:path'
 import { test } from 'node:test'
@@ -225,6 +225,341 @@ test('a private Bot has a folder that no other folder is in or around', async (t
   assert.equal(state().bots.b.workDir, project)
 })
 
+for (const field of ['workDir', 'extraDirs']) test(`updateRoom rejects ${field} that becomes private during path resolution`, async t => {
+  const { rt, diary, project, state, stop } = await start({ privateBot: false })
+  t.after(stop)
+  rt.state.bots.locked = { id: 'locked', name: 'Locked', private: true, workDir: project }
+  const resolving = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const realBeyond = rt.realBeyond
+  let paused = false
+  rt.realBeyond = async path => {
+    if (path === project && !paused) {
+      paused = true
+      resolving.resolve(path)
+      await resume.promise
+    }
+    return realBeyond(path)
+  }
+  const before = structuredClone(rt.roomOf('r1'))
+  const updating = rt.updateRoom('r1', { [field]: field === 'workDir' ? diary : [diary], notice: 'Do not save' })
+  const denied = assert.rejects(updating, CLOSED)
+  try {
+    assert.equal(await Promise.race([resolving.promise, updating]), project)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    resume.resolve()
+  }
+  await denied
+  assert.deepEqual(rt.roomOf('r1'), before)
+  assert.deepEqual(state().rooms.r1, before)
+})
+
+test('create_bot checks folder privacy before asking OpenCode for models', async (t) => {
+  const { rt, diary, project, tool, run, stop } = await start({ services: { approval: fakeApproval() } })
+  t.after(stop)
+  const probed = []
+  const catalog = rt.catalog
+  let catalogReads = 0
+  rt.catalog = (...args) => { catalogReads += 1; return catalog(...args) }
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    probed.push(cwd)
+    return Promise.resolve([{ id: cwd === diary ? 'private-project/model' : 'open-project/model' }])
+  }
+  const details = { name: 'New Bot', role: 'R', instructions: '', work_dir: diary }
+  const args = { ...details, model: 'local-opencode/unavailable' }
+  assert.deepEqual(await run('create_bot', args, 'a'), { ran: true })
+
+  const denied = await tool('create_bot', args, 'a')
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.deepEqual(probed, [])
+  assert.match(await tool('create_bot', details, 'a'), CLOSED)
+  assert.equal(catalogReads, 0)
+
+  const allowed = await tool('create_bot', { ...args, work_dir: project }, 'a')
+  assert.match(allowed, /local-opencode\/open-project\/model/)
+  assert.deepEqual(probed, [project])
+})
+
+for (const available of [true, false]) test('create_bot rejects a folder that becomes private during the OpenCode probe; model available=' + available, async (t) => {
+  const { rt, diary, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  const started = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    started.resolve(cwd)
+    return probe.promise
+  }
+  const args = { name: 'New Bot', role: 'R', instructions: '', model: 'local-opencode/model', work_dir: diary }
+  const creating = tool('create_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, creating]), diary)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    probe.resolve([{ id: available ? 'model' : 'private-project/model' }])
+  }
+  const denied = await creating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.ok(!Object.values(state().bots).some(bot => bot.name === args.name))
+})
+
+for (const available of [true, false]) test('create_bot checks live privacy after resolving paths; model available=' + available, async (t) => {
+  const { rt, diary, project, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  rt.state.bots.locked = { id: 'locked', name: 'Locked', private: true, workDir: project }
+  const resolving = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  let afterProbe = false
+  const realBeyond = rt.realBeyond
+  rt.realBeyond = async path => {
+    if (afterProbe && path === project) {
+      afterProbe = false
+      resolving.resolve(path)
+      await resume.promise
+    }
+    return realBeyond(path)
+  }
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = async () => {
+    afterProbe = true
+    return [{ id: available ? 'model' : 'private-project/model' }]
+  }
+  const args = { name: 'New Bot', role: 'R', instructions: '', model: 'local-opencode/model', work_dir: diary }
+  const creating = tool('create_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([resolving.promise, creating]), project)
+    await rt.updateBot(P, { private: true })
+  } finally {
+    resume.resolve()
+  }
+  const denied = await creating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.ok(!Object.values(state().bots).some(bot => bot.name === args.name))
+})
+
+for (const result of ['available', 'missing model', 'missing effort']) test('update_bot rejects a destination that becomes private during the OpenCode probe; result=' + result, async (t) => {
+  const { rt, diary, run, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  const oldModel = 'local-opencode/old'
+  rt.botOf('b').model = oldModel
+  rt.isLocalAgentAvailable = () => true
+  const started = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    started.resolve(cwd)
+    return probe.promise
+  }
+  const args = { bot: 'Writer', work_dir: diary, ...(result === 'missing effort'
+    ? { effort: 'high' }
+    : { model: 'local-opencode/model' }) }
+  assert.deepEqual(await run('update_bot', args, 'a'), { ran: true })
+  const updating = tool('update_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), diary)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    probe.resolve(result === 'missing effort'
+      ? [{ id: 'old', reasoning: { efforts: [{ id: 'low', name: 'Private level' }] } }]
+      : [{ id: result === 'available' ? 'model' : 'private-project/model' }])
+  }
+  const denied = await updating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model|Private level/)
+  assert.equal(state().bots.b.workDir, undefined)
+  assert.equal(state().bots.b.model, oldModel)
+})
+
+for (const available of [true, false]) test('update_bot checks live privacy after resolving paths; model available=' + available, async (t) => {
+  const { rt, diary, project, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  rt.state.bots.locked = { id: 'locked', name: 'Locked', private: true, workDir: project }
+  const oldModel = 'local-opencode/old'
+  rt.botOf('b').model = oldModel
+  const resolving = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  let afterProbe = false
+  const realBeyond = rt.realBeyond
+  rt.realBeyond = async path => {
+    if (afterProbe && path === project) {
+      afterProbe = false
+      resolving.resolve(path)
+      await resume.promise
+    }
+    return realBeyond(path)
+  }
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = async () => {
+    afterProbe = true
+    return [{ id: available ? 'model' : 'private-project/model' }]
+  }
+  const updating = tool('update_bot', { bot: 'Writer', work_dir: diary, model: 'local-opencode/model' }, 'a')
+  try {
+    assert.equal(await Promise.race([resolving.promise, updating]), project)
+    await rt.updateBot(P, { private: true })
+  } finally {
+    resume.resolve()
+  }
+  const denied = await updating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.equal(state().bots.b.workDir, undefined)
+  assert.equal(state().bots.b.model, oldModel)
+})
+
+test('a rejected Bot move leaves its permission and other settings unchanged', async (t) => {
+  const permissions = []
+  const { rt, ctx, diary, state, stop } = await start({
+    privateBot: false,
+    services: { permissionPresets: {
+      resolve: () => {},
+      catalog: () => ({ defaultPreset: 'workspace-write' }),
+      set: (session, preset) => permissions.push([session.id, preset]),
+    } },
+  })
+  t.after(stop)
+  rt.botOf('b').permission = 'workspace-write'
+  const before = structuredClone(rt.botOf('b'))
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  let renamed = false
+  ctx.sessionTitle.rename = async (_session, name) => { renamed = name === 'Editor' }
+  const resolveAgent = rt.resolveAgent
+  rt.resolveAgent = async id => {
+    if (renamed && id === 'b') {
+      started.resolve(id)
+      await resume.promise
+    }
+    return resolveAgent(id)
+  }
+  const updating = rt.updateBot('b', {
+    workDir: diary, permission: 'danger-full-access', name: 'Editor', role: 'Editor', instructions: 'New instructions',
+  })
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), 'b')
+    await rt.updateBot(P, { private: true })
+  } finally {
+    resume.resolve()
+  }
+  await assert.rejects(updating, CLOSED)
+  assert.deepEqual(rt.botOf('b'), before)
+  assert.deepEqual(state().bots.b, before)
+  assert.ok(permissions.every(([, preset]) => preset === 'workspace-write'))
+
+  await rt.updateBot(P, { private: false })
+  await rt.updateBot('b', { workDir: diary, permission: 'danger-full-access' })
+  assert.equal(state().bots.b.workDir, diary)
+  assert.equal(state().bots.b.permission, 'danger-full-access')
+  assert.ok(permissions.some(([id, preset]) => id === 'b' && preset === 'danger-full-access'))
+})
+
+test('a rejected permission edit does not supersede a valid permission edit in flight', async (t) => {
+  const { rt, diary, state, stop } = await start({
+    privateBot: false,
+    services: { permissionPresets: {
+      resolve: () => {},
+      catalog: () => ({ defaultPreset: 'workspace-write' }),
+      set: () => {},
+    } },
+  })
+  t.after(stop)
+  const ready = [Promise.withResolvers(), Promise.withResolvers()]
+  const resume = [Promise.withResolvers(), Promise.withResolvers()]
+  const resolveAgent = rt.resolveAgent
+  let attempts = 0
+  rt.resolveAgent = async id => {
+    if (id === 'b' && attempts < ready.length) {
+      const attempt = attempts++
+      ready[attempt].resolve(id)
+      await resume[attempt].promise
+    }
+    return resolveAgent(id)
+  }
+  const valid = rt.updateBot('b', { permission: 'read-only' })
+  try {
+    assert.equal(await Promise.race([ready[0].promise, valid]), 'b')
+    const invalid = rt.updateBot('b', { permission: 'danger-full-access', workDir: diary })
+    const denied = assert.rejects(invalid, CLOSED)
+    assert.equal(await Promise.race([ready[1].promise, invalid]), 'b')
+    await rt.updateBot(P, { private: true })
+    resume[1].resolve()
+    await denied
+  } finally {
+    for (const gate of resume) gate.resolve()
+  }
+  await valid
+  assert.equal(state().bots.b.permission, 'read-only')
+  assert.equal(state().bots.b.workDir, undefined)
+})
+
+test('update_bot rejects a move if the destination becomes private during the rename', async (t) => {
+  const { rt, ctx, diary, run, tool, state, stop } = await start({ privateBot: false, services: { approval: fakeApproval() } })
+  t.after(stop)
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const titles = []
+  ctx.sessionTitle.rename = async (_session, title) => {
+    titles.push(title)
+    if (title === 'Editor') {
+      started.resolve(title)
+      await resume.promise
+    }
+  }
+  const args = { bot: 'Writer', name: 'Editor', work_dir: diary }
+  assert.deepEqual(await run('update_bot', args, 'a'), { ran: true })
+  const updating = tool('update_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), 'Editor')
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+  } finally {
+    resume.resolve()
+  }
+  assert.match(await updating, CLOSED)
+  assert.equal(state().bots.b.workDir, undefined)
+  assert.equal(state().bots.b.name, 'Writer')
+  assert.equal(rt.botOf('b').name, 'Writer')
+  assert.deepEqual(titles, ['Editor', 'Writer'])
+})
+
+test('update_bot hides model lookup errors if the target becomes private without a move', async (t) => {
+  const { rt, diary, run, tool, state, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const oldModel = 'local-opencode/old'
+  rt.botOf(P).model = oldModel
+  rt.isLocalAgentAvailable = () => true
+  const started = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    started.resolve(cwd)
+    return probe.promise
+  }
+  const args = { bot: 'Diary', model: 'local-opencode/unavailable' }
+  assert.deepEqual(await run('update_bot', args, 'a'), { ran: true })
+  const updating = tool('update_bot', args, 'a')
+  try {
+    assert.equal(await Promise.race([started.promise, updating]), diary)
+    await rt.updateBot(P, { private: true })
+    assert.equal(state().bots[P].private, true)
+    const denied = await run('update_bot', args, 'a')
+    assert.equal(denied.ran, false)
+    assert.match(denied.error, CLOSED)
+  } finally {
+    probe.resolve([{ id: 'private-project/model' }])
+  }
+  const denied = await updating
+  assert.match(denied, CLOSED)
+  assert.doesNotMatch(denied, /private-project\/model/)
+  assert.equal(state().bots[P].model, oldModel)
+})
+
 test('a member\'s folder pick in a group counts as that member\'s folder for a private Bot', async (t) => {
   const { rt, picked, diary, run, state, stop } = await start({ privateBot: false, memberPick: true })
   t.after(stop)
@@ -259,6 +594,181 @@ test('the others only see the name and role of a private Bot', async (t) => {
   assert.doesNotMatch(others, /Diary[^\n]*\n\s+now:/)
   const own = await tool('list_bots', {}, P)
   assert.match(own, /Diary \(Notes, .*private, you\) — Keep the diary of the user\./)
+})
+
+test('list_bot_models only shows workspace models and thinking levels from accessible Bots', async (t) => {
+  const { rt, ctx, diary, project, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  const reasoning = id => ({ efforts: [{ id }], defaultEffort: id })
+  rt.botOf('b').model = `${route}/shared`
+  rt.botOf('b').workDir = project
+  rt.botOf(P).model = `${route}/shared`
+  ctx.llm.listProviders = () => [{ id: 'deepseek' }, { id: route }]
+  ctx.llm.listModels = async provider => provider === route ? [{ id: 'shared' }, { id: 'diary/model' }] : [{ id: 'flash' }]
+  let routeReasoningReads = 0
+  ctx.llm.resolveModelInfo = async provider => {
+    if (provider !== route) return {}
+    routeReasoningReads += 1
+    return { reasoning: reasoning('diary-level') }
+  }
+  rt.isLocalAgentAvailable = () => true
+  const probed = []
+  rt.localAgentWorkspaceModels = (provider, _model, cwd) => {
+    if (provider !== route) return undefined
+    probed.push(cwd)
+    return Promise.resolve(cwd === diary
+      ? [{ id: 'shared', reasoning: reasoning('diary-level') }, { id: 'diary/model' }]
+      : [{ id: 'shared', reasoning: reasoning('project-level') }, { id: 'project/model' }])
+  }
+
+  const others = await tool('list_bot_models', {}, 'a')
+  assert.doesNotMatch(others, /diary\/model|diary-level/)
+  assert.match(others, /deepseek\/flash/)
+  assert.match(others, /local-opencode\/project\/model/)
+  assert.match(others, /local-opencode\/shared.*thinking: project-level/)
+  assert.deepEqual(probed, [project])
+
+  const own = await tool('list_bot_models', {}, P)
+  assert.match(own, /local-opencode\/diary\/model/)
+  assert.match(own, /local-opencode\/shared.*thinking: diary-level/)
+  assert.equal(routeReasoningReads, 0)
+})
+
+test('list_bot_models never falls back to workspace models from the route-wide catalog', async (t) => {
+  const { rt, ctx, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  rt.botOf(P).model = `${route}/diary/model`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'diary/model' }]
+  rt.isLocalAgentAvailable = () => true
+  let probed = false
+  rt.localAgentWorkspaceModels = async () => {
+    probed = true
+    throw new Error('diary/model')
+  }
+  const empty = /^No models are configured\./
+  assert.match(await tool('list_bot_models', {}, 'a'), empty)
+  assert.equal(probed, false)
+
+  rt.botOf('b').model = `${route}/shared`
+  assert.match(await tool('list_bot_models', {}, 'a'), empty)
+  assert.equal(probed, true)
+})
+
+test('list_bot_models shows Main the static defaults of installed CLIs without accessible Bots on those routes', async (t) => {
+  const { rt, ctx, tool, stop } = await start()
+  t.after(stop)
+  const routes = ['local-opencode', 'local-claude-code']
+  rt.botOf(P).model = 'local-opencode/diary/model'
+  ctx.llm.listProviders = () => [...routes, 'local-codex-cli'].map(id => ({ id }))
+  ctx.llm.listModels = async (provider) => provider === routes[0]
+    ? [{ id: 'default' }, { id: 'diary/model' }] : [{ id: 'default' }]
+  const probed = []
+  rt.isLocalAgentAvailable = () => true
+  rt.isLocalAgentInstalled = route => routes.includes(route)
+  rt.localAgentWorkspaceModels = (route) => {
+    probed.push(route)
+    return Promise.resolve([])
+  }
+
+  const result = await tool('list_bot_models', {}, 'a')
+  assert.match(result, /^- local-opencode\/default \(CLI default\)/m)
+  assert.match(result, /^- local-claude-code\/default \(CLI default\)/m)
+  assert.doesNotMatch(result, /diary\/model|local-codex-cli/)
+  assert.deepEqual(probed, [])
+})
+
+test('list_bot_models discovers named choices and keeps the CLI default in accessible OpenCode workspaces', async (t) => {
+  const { rt, ctx, project, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  const writer = rt.botOf('b')
+  writer.workDir = project
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'default' }, { id: 'diary/model' }]
+  rt.isLocalAgentAvailable = () => true
+  rt.localAgentWorkspaceModels = async (_route, model, cwd, { discoverDefault } = {}) => {
+    assert.equal(cwd, project)
+    return model === 'default' && !discoverDefault ? [{ id: 'default' }] : [{ id: 'project/model' }]
+  }
+
+  for (const model of ['project/model', 'default']) {
+    writer.model = `${route}/${model}`
+    const result = await tool('list_bot_models', {}, 'a')
+    assert.match(result, /^- local-opencode\/default \(CLI default\)/m)
+    assert.match(result, /^- local-opencode\/project\/model/m)
+    assert.doesNotMatch(result, /diary\/model/)
+  }
+})
+
+test('list_bot_models fills in reasoning from another named model probe in the same workspace', async (t) => {
+  const { rt, ctx, diary, project, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-opencode'
+  rt.botOf('a').model = `${route}/first`
+  rt.botOf('a').workDir = project
+  rt.botOf('b').model = `${route}/second`
+  rt.botOf('b').workDir = project
+  rt.botOf(P).model = `${route}/second`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'default' }]
+  rt.isLocalAgentAvailable = () => true
+  const reasoning = id => ({ efforts: [{ id }] })
+  rt.localAgentWorkspaceModels = async (_route, model, cwd) => [
+    { id: 'first', ...(cwd === project && model === 'first' ? { reasoning: reasoning('first-level') } : {}) },
+    { id: 'second', ...(cwd === diary || model === 'second' ? { reasoning: reasoning(cwd === diary ? 'diary-level' : 'second-level') } : {}) },
+  ]
+
+  const result = await tool('list_bot_models', {}, 'a')
+  assert.match(result, /^- local-opencode\/first.*thinking: first-level/m)
+  assert.match(result, /^- local-opencode\/second.*thinking: second-level/m)
+  assert.doesNotMatch(result, /diary-level/)
+  const own = await tool('list_bot_models', {}, P)
+  assert.doesNotMatch(own.split('\n').find(line => line.startsWith('- local-opencode/first')), /first-level/)
+  assert.match(own, /^- local-opencode\/second.*thinking: diary-level/m)
+})
+
+test('list_bot_models does not trust live discoveries from a route without workspace probing', async (t) => {
+  const { rt, ctx, tool, stop } = await start()
+  t.after(stop)
+  const route = 'local-acp-example'
+  rt.botOf('b').model = `${route}/shared`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'default' }, { id: 'shared', name: 'Diary shared model' }, { id: 'diary/model' }]
+  ctx.llm.resolveModelInfo = async () => ({ reasoning: { efforts: [{ id: 'diary-level' }] } })
+  rt.isLocalAgentAvailable = () => true
+
+  const result = await tool('list_bot_models', {}, 'a')
+  assert.match(result, /local-acp-example\/default/)
+  assert.match(result, /local-acp-example\/shared/)
+  assert.doesNotMatch(result, /diary/i)
+})
+
+test('list_bot_models discards a workspace that becomes private while its catalog is loading', async (t) => {
+  const { rt, ctx, diary, tool, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const route = 'local-opencode'
+  rt.botOf(P).model = `${route}/diary/model`
+  ctx.llm.listProviders = () => [{ id: route }]
+  ctx.llm.listModels = async () => [{ id: 'diary/model' }]
+  rt.isLocalAgentAvailable = () => true
+  const entered = Promise.withResolvers()
+  const probe = Promise.withResolvers()
+  rt.localAgentWorkspaceModels = (_route, _model, cwd) => {
+    entered.resolve(cwd)
+    return probe.promise
+  }
+
+  const listing = tool('list_bot_models', {}, 'a')
+  try {
+    assert.equal(await entered.promise, diary)
+    await rt.updateBot(P, { private: true })
+  } finally {
+    probe.resolve([{ id: 'diary/model' }])
+  }
+  assert.doesNotMatch(await listing, /diary\/model/)
 })
 
 test('other Bots cannot reach a private Bot through the tools between Bots', async (t) => {
@@ -385,6 +895,28 @@ test('other Bots cannot read, write or search what a private Bot keeps', async (
   ]) {
     assert.deepEqual(await run(name, args, 'b'), { ran: true }, `${name} ${JSON.stringify(args)}`)
   }
+})
+
+test('other Bots cannot read the transfer journal of the shared team data root', async (t) => {
+  const { run, home, project, stop } = await start()
+  t.after(stop)
+  const posix = path => path.replace(/\\/g, '/')
+  // `<home>/transfer-wal/` holds plaintext user prompts in transit between foreground
+  // and background sessions, so it is fenced exactly like state.json and task-reports.
+  for (const [name, args] of [
+    ['read', { file_path: join(home, 'transfer-wal', 'entry.json') }],
+    ['read', { file_path: join(home, 'transfer-wal') }],
+    ['write', { file_path: join(home, 'transfer-wal', 'forged.json'), content: '{}' }],
+    ['glob', { pattern: '**/*', path: join(home, 'transfer-wal') }],
+    ['bash', { command: `cat ${posix(join(home, 'transfer-wal', 'entry.json'))}` }],
+    ['bash', { command: 'ls', workdir: join(home, 'transfer-wal') }],
+  ]) {
+    const result = await run(name, args, 'b')
+    assert.equal(result.ran, false, `${name} ${JSON.stringify(args)}`)
+    assert.match(result.error, CLOSED)
+  }
+  // The team workspace itself stays open.
+  assert.deepEqual(await run('bash', { command: 'ls', workdir: project }, 'b'), { ran: true })
 })
 
 test('bundled skill references stay readable under a data root with a private Bot present', async (t) => {
@@ -974,6 +1506,51 @@ test('telemetry consent file stays protected from Bots even when no Bot is priva
   assert.equal((await run('bash', { command: `cat "${telFile}"` }, 'b', agent)).ran, false)
 })
 
+test('api token usage sidecar and its atomic temp files stay protected exactly like api-tokens.json', async (t) => {
+  const { run, home, project, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const usageFile = join(home, 'api-token-usage.json')
+  writeFileSync(usageFile, JSON.stringify({ deadbeef: Date.now() }))
+  // The sidecar carries token IDs plus usage timestamps: file tools, searches,
+  // shells, and patches must treat it (and its atomic-write *.tmp variants, and
+  // the api-tokens.json temp files) exactly like api-tokens.json itself.
+  for (const [toolName, args] of [
+    ['read', { file_path: usageFile }],
+    ['write', { file_path: usageFile, content: '{}' }],
+    ['write', { file_path: `${usageFile}.12345.abcdef.tmp`, content: '{}' }],
+    ['write', { file_path: `${join(home, 'api-tokens.json')}.12345.abcdef.tmp`, content: '{}' }],
+    ['edit', { file_path: usageFile, old_string: 'deadbeef', new_string: 'beefdead' }],
+    ['read', { file_path: `${usageFile}.99999.123abc.tmp` }],
+    ['grep', { pattern: 'deadbeef', path: home }],
+    ['glob', { pattern: 'api-token-usage*', path: home }],
+    ['bash', { command: `cat "${usageFile}"` }],
+    ['bash', { command: `cat "${usageFile}.12345.abcdef.tmp"` }],
+    ['bash', { command: 'cat ../api-token-usage.json' }],
+    ['bash', { command: 'cat ../api-token-usa*.tmp' }],
+    ['bash', { command: 'ls ../api-token-usage.json*' }],
+  ]) {
+    const res = await run(toolName, args, 'b')
+    assert.equal(res.ran, false, `${toolName} must not access api-token-usage.json: ${JSON.stringify(args)}`)
+    assert.match(res.error, /API token/)
+  }
+  // Textual mentions of the exact sidecar name (or its prefixes) are blocked in
+  // shell text everywhere — the same rule api-tokens.json has always had — while
+  // genuinely unrelated lookalike text stays allowed.
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+  for (const command of [
+    'echo api-token-usage.json',
+    'echo api-token-usage',
+    `cat "${usageFile}"`,
+  ]) {
+    const res = await run('bash', { command }, 'b', agent)
+    assert.equal(res.ran, false, command)
+    assert.match(res.error, /API token/)
+  }
+  assert.deepEqual(await run('bash', { command: 'rg token-usage src/' }, 'b', agent), { ran: true })
+  assert.deepEqual(await run('bash', { command: 'git switch -c feat/api-usage' }, 'b', agent), { ran: true })
+})
+
 test('apply_patch enforces private Bot, shared-state, API, secret fences and private outbound approval', async (t) => {
   const approval = fakeApproval('allowed-once')
   const { rt, run, home, diary, team, project, agentOf, stop } = await start({ services: { approval } })
@@ -1147,14 +1724,14 @@ test('run_code enforces private Bot, shared-state, API, secret fences and privat
   }
   // Relative traversal from team workspace (<home>/workspace) up to rt.home API/MCP/telemetry files stays blocked.
   writerAgent.session.header.cwd = team
-  for (const rel of ['../api-tokens.json', '../mcp.json', '../telemetry.json']) {
+  for (const rel of ['../api-tokens.json', '../api-token-usage.json', '../mcp.json', '../telemetry.json']) {
     const res = await run('run_code', { code: `return await tools.read({ file_path: '${rel}' })`, description: 'Traverse to host api file' }, 'b', writerAgent)
     assert.equal(res.ran, false, `expected block for ${rel}`)
     assert.match(res.error, /API token|telemetry|private Bot/)
   }
   // Bare API/MCP filenames when cwd is rt.home itself stay blocked.
   writerAgent.session.header.cwd = home
-  for (const bare of ['api-tokens.json', 'mcp.json', 'telemetry.json']) {
+  for (const bare of ['api-tokens.json', 'api-token-usage.json', 'mcp.json', 'telemetry.json']) {
     const res = await run('run_code', { code: `return await tools.read({ file_path: '${bare}' })`, description: 'Bare host api file' }, 'b', writerAgent)
     assert.equal(res.ran, false, `expected block for bare ${bare} in home`)
     assert.match(res.error, /API token|telemetry|private Bot/)
@@ -1217,6 +1794,9 @@ test('shell still blocks host API file references', async (t) => {
     'cat ../api-runs.json',
     'cat ../api-audit.jsonl',
     'cat ../api-tokens.json.bak',
+    'cat ../api-token-usage.json',
+    'cat ../api-token-usage.json.12345.abcdef.tmp',
+    'cat ../api-token-u*',
     'cat ../api-*',
     'cat ../api-t*.json',
     'ls ../api-uploads',
@@ -1294,6 +1874,8 @@ test('run_code allows workspace api-*/mcp.json files while guardApiFiles still b
   agent.session.header.cwd = project
   for (const code of [
     `return await tools.read({ file_path: ${JSON.stringify(join(home, 'api-tokens.json'))} })`,
+    `return await tools.read({ file_path: ${JSON.stringify(join(home, 'api-token-usage.json'))} })`,
+    `return '${join(home, 'api-token-usage.json').replace(/[\\/]/g, '\\\\')}'`,
     `return '${join(home, 'api-tokens.json').replace(/[\\/]/g, '\\\\')}'`,
     `return await tools.read({ file_path: ${JSON.stringify(join(home, 'mcp.json'))} })`,
     `return await tools.read({ file_path: ${JSON.stringify(join(home, 'telemetry.json'))} })`,
@@ -1303,13 +1885,13 @@ test('run_code allows workspace api-*/mcp.json files while guardApiFiles still b
     assert.match(res.error, /API token|telemetry/)
   }
   agent.session.header.cwd = team
-  for (const rel of ['../api-tokens.json', '../mcp.json', '../telemetry.json']) {
+  for (const rel of ['../api-tokens.json', '../api-token-usage.json', '../mcp.json', '../telemetry.json']) {
     const res = await run('run_code', { code: `return await tools.read({ file_path: '${rel}' })`, description: 'Traverse to host api file' }, 'b', agent)
     assert.equal(res.ran, false, `expected guardApiFiles block for: ${rel}`)
     assert.match(res.error, /API token|telemetry/)
   }
   agent.session.header.cwd = home
-  for (const bare of ['api-tokens.json', 'mcp.json', 'telemetry.json']) {
+  for (const bare of ['api-tokens.json', 'api-token-usage.json', 'mcp.json', 'telemetry.json']) {
     const res = await run('run_code', { code: `return await tools.read({ file_path: '${bare}' })`, description: 'Bare host api file' }, 'b', agent)
     assert.equal(res.ran, false, `expected guardApiFiles block for bare ${bare}`)
     assert.match(res.error, /API token|telemetry/)
@@ -1361,4 +1943,1850 @@ test('present tool cannot expose private Bot files, host API files, or secret fi
   const secretsJsonRes = await run('present', { files: [{ path: join(home, 'secrets.json') }] }, 'b', writerAgent)
   assert.equal(secretsJsonRes.ran, false)
   assert.match(secretsJsonRes.error, /DeepSeek Harness data/)
+})
+
+test('secrets.json, state.json, chat-index.sqlite*, usage.sqlite*, and DSH credentials stay protected unconditionally without any private Bot', async (t) => {
+  const { run, dsh, home, team, project, agentOf, stop } = await start({ privateBot: false })
+  t.after(stop)
+  const posix = path => path.replace(/\\/g, '/')
+  const sub = join(project, 'sub')
+  mkdirSync(sub, { recursive: true })
+  writeFileSync(join(project, 'state.json'), '{"ok":true}')
+  writeFileSync(join(project, 'secrets.json'), '{"example":true}')
+  writeFileSync(join(project, '.env'), 'FOO=bar\n')
+  writeFileSync(join(team, 'state.json'), '{"workspace":true}')
+  writeFileSync(join(team, 'secrets.json'), '{"workspace":true}')
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(dsh, '.env'), 'DEEPSEEK_API_KEY=sk-test\n')
+  mkdirSync(join(dsh, 'credentials'), { recursive: true })
+  writeFileSync(join(dsh, 'credentials', 'openai.json'), '{"key":"x"}')
+
+  const HOST_CLOSED = /host state, secret store, credential, or database/
+  const HOST_OR_SECRET_CLOSED = /host state, secret store, credential, or database|holds DeepSeek Harness data, so Bots cannot work there|API token|secret/i
+  const agent = agentOf('b')
+  agent.session.header.cwd = team
+
+  const updatePatch = file => ['*** Begin Patch', `*** Update File: ${file}`, '@@', '-a', '+b', '*** End Patch'].join('\n')
+  const blocked = [
+    ['read', { file_path: join(home, 'secrets.json') }],
+    ['write', { file_path: join(home, 'secrets.json'), content: '{}' }],
+    ['write', { file_path: join(home, 'secrets.json.12345.abc.tmp'), content: '{}' }],
+    ['read', { file_path: join(home, 'secrets.json.broken-12345') }],
+    ['read', { file_path: join(home, 'secrets.lock') }],
+    ['read', { file_path: join(home, 'state.json') }],
+    ['write', { file_path: join(home, 'state.json'), content: '{}' }],
+    ['write', { file_path: join(home, 'state.json.12345.abc.tmp'), content: '{}' }],
+    ['read', { file_path: join(home, 'state.json.broken-12345') }],
+    ['read', { file_path: join(home, 'state.json.replaced-12345') }],
+    ['read', { file_path: join(home, 'state.lock') }],
+    ['edit', { file_path: join(home, 'state.json'), old_string: 'a', new_string: 'b' }],
+    ['str_replace_editor', { command: 'view', path: join(home, 'secrets.json') }],
+    ['read_document', { path: join(home, 'state.json') }],
+    ['read', { file_path: join(home, 'chat-index.sqlite') }],
+    ['read', { file_path: join(home, 'chat-index.sqlite-wal') }],
+    ['read', { file_path: join(home, 'chat-index.sqlite-shm') }],
+    ['read', { file_path: join(home, 'chat-index.sqlite-journal') }],
+    ['read', { file_path: join(home, 'usage.sqlite') }],
+    ['read', { file_path: join(home, 'usage.sqlite-wal') }],
+    ['read', { file_path: join(home, 'usage.sqlite-shm') }],
+    ['read', { file_path: join(home, 'usage.sqlite-journal') }],
+    ['read', { file_path: join(dsh, '.credentials.yaml') }],
+    ['write', { file_path: join(dsh, '.credentials.yaml.tmp'), content: '' }],
+    ['read', { file_path: join(dsh, '.env') }],
+    ['read', { file_path: join(dsh, 'credentials', 'openai.json') }],
+    ['apply_patch', { input: updatePatch(join(home, 'secrets.json')) }],
+    ['apply_patch', { input: updatePatch(join(home, 'state.json')) }],
+    ['apply_patch', { input: updatePatch(join(home, 'chat-index.sqlite')) }],
+    ['apply_patch', { input: updatePatch(join(dsh, '.credentials.yaml')) }],
+    ['glob', { pattern: '../secrets.json', path: team }],
+    ['glob', { pattern: '*/../secrets.json', path: team }],
+    ['grep', { pattern: 'token', path: team, glob: '../state.json' }],
+    ['working_directory', { cd: home }],
+    ['working_directory', { cd: dsh }],
+    ['subagent', { cwd: home, prompt: 'inspect' }],
+    ['subagent_fork', { cwd: dsh, prompt: 'inspect' }],
+    ['bash', { command: `cat "${posix(join(home, 'secrets.json'))}"` }],
+    ['bash', { command: `cat "${posix(join(home, 'state.json'))}"` }],
+    ['bash', { command: `cat "${posix(join(home, 'chat-index.sqlite-wal'))}"` }],
+    ['bash', { command: `cat "${posix(join(home, 'usage.sqlite'))}"` }],
+    ['bash', { command: `cat "${posix(join(dsh, '.credentials.yaml'))}"` }],
+    ['bash', { command: `cat "${posix(join(dsh, '.env'))}"` }],
+    ['bash', { command: `cat "${posix(join(dsh, 'credentials', 'openai.json'))}"` }],
+    ['bash', { command: 'cat ../secrets.json' }],
+    ['bash', { command: 'cat ../state.json' }],
+    ['bash', { command: 'cat ../chat-index.sqlite' }],
+    ['bash', { command: 'cat ../usage.sqlite-shm' }],
+    ['bash', { command: 'cat ../../.credentials.yaml' }],
+    ['bash', { command: 'cat ../sec*.json' }],
+    ['bash', { command: 'cat ../*.sqlite*' }],
+    ['bash', { command: 'cat ../{secrets,state}.json' }],
+    ['bash', { command: 'cat ../sec""rets.json' }],
+    ['bash', { command: "cat ../sec''rets.json" }],
+    ['bash', { command: 'cat ../sec\\rets.json' }],
+    ['bash', { command: 'cd .. && cat secrets.json' }],
+    ['bash', { command: '(cd /tmp && echo ok); cat ../secrets.json' }],
+    ['bash', { command: 'cd /nonexistent-dir-xyz; cat ../secrets.json' }],
+    ['bash', { command: 'F=../secrets.json; cat "$F"' }],
+    ['bash', { command: 'python3 -c "print(open(\'../secrets.json\').read())"' }],
+    ['bash', { command: 'cp -r .. /tmp/loot' }],
+    ['bash', { command: `cp -r "${posix(dsh)}" /tmp/loot` }],
+    ['pwsh', { command: 'Get-Content ..\\secrets.json' }],
+    ['run_code', { code: "return await tools.read({ file_path: '../secrets.json' })", description: 'Read host secrets' }],
+    ['run_code', { code: "return await tools.read({ file_path: '../state.json' })", description: 'Read host state' }],
+    ['run_code', { code: `return await tools.read({ file_path: ${JSON.stringify(join(dsh, '.credentials.yaml'))} })`, description: 'Read dsh creds' }],
+  ]
+  for (const [toolName, args] of blocked) {
+    const res = await run(toolName, args, 'b', agent)
+    assert.equal(res.ran, false, `expected blocked without private Bot: ${toolName} ${JSON.stringify(args)}`)
+    assert.match(res.error, HOST_OR_SECRET_CLOSED, `${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Symlink inside an unrelated project pointing to <home>/secrets.json or <home> stays blocked.
+  if (process.platform !== 'win32') {
+    const fileLink = join(project, 'linked-secrets.json')
+    const dirLink = join(project, 'linked-home')
+    symlinkSync(join(home, 'secrets.json'), fileLink)
+    symlinkSync(home, dirLink)
+    agent.session.header.cwd = project
+    for (const [toolName, args] of [
+      ['read', { file_path: fileLink }],
+      ['write', { file_path: fileLink, content: '{}' }],
+      ['read', { file_path: join(dirLink, 'state.json') }],
+      ['write', { file_path: join(dirLink, 'secrets.json.99.tmp'), content: '{}' }],
+      ['apply_patch', { input: updatePatch(join(dirLink, 'state.json')) }],
+      ['bash', { command: 'cat linked-secrets.json' }],
+      ['bash', { command: 'cat linked-home/chat-index.sqlite-wal' }],
+      ['run_code', { code: "return await tools.read({ file_path: 'linked-home/secrets.json' })", description: 'Read via symlink' }],
+    ]) {
+      const res = await run(toolName, args, 'b', agent)
+      assert.equal(res.ran, false, `expected symlink blocked: ${toolName} ${JSON.stringify(args)}`)
+      assert.match(res.error, HOST_CLOSED)
+    }
+    // Wildcard globs inside a project that contains a symlink to `<home>` are also blocked.
+    const globViaLink = await run('glob', { pattern: '**/state.json', path: project }, 'b', agent)
+    assert.equal(globViaLink.ran, false, 'expected glob across symlinked home to be blocked')
+    assert.match(globViaLink.error, HOST_OR_SECRET_CLOSED)
+    unlinkSync(fileLink)
+    unlinkSync(dirLink)
+  }
+
+  // Anti-regression (#2402): generic filenames (state.json, secrets.json, .env) in user projects
+  // and in the team workspace remain completely accessible!
+  for (const cwd of [project, team]) {
+    agent.session.header.cwd = cwd
+    for (const [toolName, args] of [
+      ['read', { file_path: join(cwd, 'state.json') }],
+      ['write', { file_path: join(cwd, 'state.json'), content: '{}' }],
+      ['edit', { file_path: join(cwd, 'secrets.json'), old_string: '{', new_string: '{ ' }],
+      ['apply_patch', { input: updatePatch(join(cwd, 'state.json')) }],
+      ['glob', { pattern: '**/state.json', path: cwd }],
+      ['grep', { pattern: 'secrets.json', path: cwd }],
+      ['bash', { command: 'cat state.json' }],
+      ['bash', { command: 'cat secrets.json' }],
+      ['bash', { command: `cat "${posix(join(project, 'secrets.json'))}"` }],
+      ['bash', { command: `cd "${posix(sub)}" && cat ../state.json` }],
+      ['bash', { command: 'echo hello' }],
+      ['run_code', { code: "return await tools.read({ file_path: 'state.json' })", description: 'Read project state' }],
+      ['run_code', { code: "return await tools.read({ file_path: 'secrets.json' })", description: 'Read project secrets' }],
+    ]) {
+      assert.deepEqual(await run(toolName, args, 'b', agent), { ran: true }, `expected allowed in ${cwd}: ${toolName} ${JSON.stringify(args)}`)
+    }
+  }
+  agent.session.header.cwd = project
+  assert.deepEqual(await run('read', { file_path: join(project, '.env') }, 'b', agent), { ran: true })
+  assert.deepEqual(await run('bash', { command: 'cat .env' }, 'b', agent), { ran: true })
+})
+
+test('shell and file guards expand ~, $HOME, ${HOME}, %USERPROFILE%, $DSH_HOME, and $DS_BOT_HOME without false positives', async (t) => {
+  const fakeHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-fakehome-')))
+  const dsh = join(fakeHome, '.dsh')
+  const home = join(dsh, 'bot')
+  const team = join(home, 'workspace')
+  const project = join(fakeHome, 'my-app')
+  const diary = join(fakeHome, 'diary')
+  for (const dir of [team, project, diary, join(dsh, 'sessions'), join(dsh, 'profiles', 'ds-bot'), join(home, 'memory', 'bots', P)]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  writeFileSync(join(diary, 'notes.txt'), 'private')
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: false })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(home, 'telemetry.json'), JSON.stringify({ noticeAccepted: false }))
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(project, 'state.json'), '{"app":true}')
+
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      agents.set(sessionId, {
+        id: sessionId,
+        session: { id: sessionId, header: { cwd: sessionId === P ? diary : project }, requestHeader: () => undefined, deriveMessages: () => [] },
+        status: 'idle',
+        followup() {}, steer() {}, inject() {}, cancel() {},
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, sessionId) => {
+    let ran = false
+    try {
+      await guard({ name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal: AbortSignal.timeout(60_000) }, async () => { ran = true })
+      return { ran }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  // 1. Without a private Bot: tilde / env-var / cd references to host data & DSH credentials are blocked.
+  for (const [toolName, args] of [
+    ['read', { file_path: '~/.dsh/bot/secrets.json' }],
+    ['read', { file_path: '~/.dsh/bot/api-tokens.json' }],
+    ['bash', { command: 'cat ~/.dsh/bot/secrets.json' }],
+    ['bash', { command: 'cat "$HOME/.dsh/bot/state.json"' }],
+    ['bash', { command: 'cat "${HOME}/.dsh/bot/chat-index.sqlite"' }],
+    ['bash', { command: 'cat "$HOME"/.dsh/bot/usage.sqlite' }],
+    ['bash', { command: 'type %USERPROFILE%\\.dsh\\bot\\secrets.json' }],
+    ['pwsh', { command: 'Get-Content $env:USERPROFILE\\.dsh\\bot\\state.json' }],
+    ['pwsh', { command: 'Get-Content ${env:USERPROFILE}\\.dsh\\bot\\secrets.json' }],
+    ['bash', { command: 'cat "$DSH_HOME/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${DSH_HOME}/bot/state.json"' }],
+    ['bash', { command: 'cat "$DS_BOT_HOME/secrets.json"' }],
+    ['bash', { command: 'cat "$DSH_HOME/.credentials.yaml"' }],
+    ['bash', { command: 'cat ~/.dsh/bot/telemetry.json' }],
+    ['bash', { command: 'cd ~/.dsh/bot && cat state.json' }],
+    ['bash', { command: 'cd "$HOME/.dsh/bot" && cat secrets.json' }],
+    ['bash', { command: 'cd ~ && cat .dsh/bot/secrets.json' }],
+    ['run_code', { code: "return await tools.read({ file_path: '~/.dsh/bot/secrets.json' })", description: 'tilde' }],
+    ['run_code', { code: "return await tools.read({ file_path: '$HOME/.dsh/bot/state.json' })", description: '$HOME' }],
+    ['run_code', { code: "return await tools.read({ file_path: '${HOME}/.dsh/bot/chat-index.sqlite' })", description: '${HOME}' }],
+  ]) {
+    const res = await run(toolName, args, 'b')
+    assert.equal(res.ran, false, `expected blocked without private Bot: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Legitimate tilde / $HOME commands outside ~/.dsh stay allowed.
+  for (const [toolName, args] of [
+    ['bash', { command: 'cat ~/my-app/state.json' }],
+    ['bash', { command: 'cat "$HOME/my-app/state.json"' }],
+    ['bash', { command: 'cd ~ && ls my-app' }],
+    ['bash', { command: 'ls ~' }],
+    ['bash', { command: 'ls ~/*/package.json' }],
+    ['bash', { command: 'echo hello' }],
+  ]) {
+    assert.deepEqual(await run(toolName, args, 'b'), { ran: true }, `expected allowed: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // 2. With Diary made private: tilde / env-var / relative / cd / dshHome shell paths are all fenced.
+  await runtime.updateBot(P, { private: true })
+  for (const [toolName, args] of [
+    ['read', { file_path: '~/diary/notes.txt' }],
+    ['bash', { command: 'cat ~/diary/notes.txt' }],
+    ['bash', { command: 'cat "$HOME/diary/notes.txt"' }],
+    ['bash', { command: 'cat "${HOME}/diary/notes.txt"' }],
+    ['bash', { command: 'type %USERPROFILE%\\diary\\notes.txt' }],
+    ['pwsh', { command: 'Get-Content $env:USERPROFILE\\diary\\notes.txt' }],
+    ['bash', { command: 'cd ~/diary && cat notes.txt' }],
+    ['bash', { command: 'cd ~ && cat diary/notes.txt' }],
+    ['bash', { command: 'cat ../diary/notes.txt' }],
+    ['bash', { command: 'cat ../di*/notes.txt' }],
+    ['bash', { command: 'ls', workdir: '~/diary' }],
+    ['bash', { command: 'ls', workdir: '../diary' }],
+    ['bash', { command: `cat ~/.dsh/bot/memory/bots/${P}/MEMORY.md` }],
+    ['bash', { command: 'cat "$DS_BOT_HOME/memory/bots/"*/MEMORY.md' }],
+    ['bash', { command: 'cat ~/.dsh/sessions/*' }],
+    ['bash', { command: 'cat "$DSH_HOME/sessions/other.jsonl"' }],
+    ['bash', { command: 'cat ~/.dsh/profiles/ds-bot/cordis.patch.yml' }],
+    ['bash', { command: 'cd ~/.dsh && ls' }],
+    ['glob', { pattern: '../diary/*', path: project }],
+  ]) {
+    const res = await run(toolName, args, 'b')
+    assert.equal(res.ran, false, `expected private block: ${toolName} ${JSON.stringify(args)}`)
+    assert.match(res.error, CLOSED, `${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Own session under ~/.dsh/sessions and open folders under ~/.dsh/bot stay readable for Writer.
+  for (const [toolName, args] of [
+    ['read', { file_path: join(dsh, 'sessions', 'b.jsonl') }],
+    ['bash', { command: 'cat ~/.dsh/sessions/b.jsonl' }],
+    ['bash', { command: 'cat ~/.dsh/bot/workspace/a.txt' }],
+    ['bash', { command: 'cat ~/.dsh/bot/memory/team/MEMORY.md' }],
+    ['bash', { command: 'cat ~/my-app/state.json' }],
+    ['bash', { command: 'cd ~ && ls my-app' }],
+  ]) {
+    assert.deepEqual(await run(toolName, args, 'b'), { ran: true }, `expected allowed with private Bot: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Even the sole private Bot itself cannot read host secrets.json or state.json.
+  for (const [toolName, args] of [
+    ['read', { file_path: join(home, 'secrets.json') }],
+    ['bash', { command: 'cat ~/.dsh/bot/state.json' }],
+  ]) {
+    const res = await run(toolName, args, P)
+    assert.equal(res.ran, false, `sole private Bot must not read host file: ${toolName} ${JSON.stringify(args)}`)
+  }
+})
+
+test('shared host directories (im, group-lines, group-logs, handoff-results, segment-notes, ledger, logs, reports) stay closed when a private Bot exists', async (t) => {
+  const { run, home, team, project, agentOf, stop } = await start()
+  t.after(stop)
+  const posix = path => path.replace(/\\/g, '/')
+  const agent = agentOf('b')
+  agent.session.header.cwd = team
+
+  const targets = [
+    ['im', 'conn1.json'],
+    ['im', 'b.json'],
+    ['group-lines', 'r1', '1.txt'],
+    ['group-logs', 'r1.jsonl'],
+    ['handoff-results', 'h1.txt'],
+    ['segment-notes', 's1.txt'],
+    ['ledger', 'room-r1.jsonl'],
+    ['ledger', 'pair-b-other.jsonl'],
+    ['logs', 'diagnostics.jsonl'],
+    ['logs', 'extra.log'],
+    ['reports', 'r1.txt'],
+  ]
+  for (const parts of targets) {
+    const full = join(home, ...parts)
+    const rel = `../${parts.join('/')}`
+    for (const [toolName, args] of [
+      ['read', { file_path: full }],
+      ['write', { file_path: full, content: 'x' }],
+      ['glob', { pattern: '**/*', path: join(home, parts[0]) }],
+      ['bash', { command: `cat "${posix(full)}"` }],
+      ['bash', { command: `cat "${rel}"` }],
+      ['bash', { command: `ls ../${parts[0]}/*` }],
+    ]) {
+      const res = await run(toolName, args, 'b', agent)
+      assert.equal(res.ran, false, `expected closed for ${parts.join('/')}: ${toolName} ${JSON.stringify(args)}`)
+      assert.match(res.error, CLOSED)
+    }
+  }
+  // Open project and team workspace files stay allowed.
+  assert.deepEqual(await run('bash', { command: 'ls', workdir: project }, 'b', agent), { ran: true })
+  assert.deepEqual(await run('read', { file_path: join(team, 'a.txt') }, 'b', agent), { ran: true })
+})
+
+test('R1 hardening: indirect shell vars, POSIX parameter expansions, inline interpreters, recursive traversal, .env anti-FP, schema args, and ReDoS-safe globs', async (t) => {
+  const fakeHome = realpathSync.native(mkdtempSync(join(tmpdir(), 'ds-bot-r1-')))
+  const dsh = join(fakeHome, '.dsh')
+  const home = join(dsh, 'bot')
+  const team = join(home, 'workspace')
+  const project = join(fakeHome, 'my-app')
+  const diary = join(fakeHome, 'diary')
+  for (const dir of [team, project, diary, join(dsh, 'sessions'), join(dsh, 'profiles', 'ds-bot'), join(dsh, 'credentials')]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  writeFileSync(join(fakeHome, '.env'), 'USER_HOME_ENV=1\n')
+  writeFileSync(join(project, 'state.json'), '{"app":true}')
+  writeFileSync(join(project, '.env'), 'APP_ENV=1\n')
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: false })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(home, 'chat-index.sqlite'), '')
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(dsh, '.env'), 'DEEPSEEK_API_KEY=sk-test\n')
+  writeFileSync(join(dsh, 'credentials', 'openai.json'), '{"key":"x"}')
+
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      agents.set(sessionId, {
+        id: sessionId,
+        session: { id: sessionId, header: { cwd: fakeHome }, requestHeader: () => undefined, deriveMessages: () => [] },
+        status: 'idle',
+        followup() {}, steer() {}, inject() {}, cancel() {},
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, sessionId = 'b') => {
+    let ran = false
+    try {
+      await guard({ name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal: AbortSignal.timeout(60_000) }, async () => { ran = true })
+      return { ran }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+
+  // P1-1: Indirect shell variable assignment, chained vars, POSIX parameter expansions, and inline interpreters.
+  for (const [toolName, args] of [
+    ['bash', { command: 'H=$HOME; cat $H/.dsh/bot/secrets.json' }],
+    ['bash', { command: 'export H="$HOME"; cat "$H/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'A=$HOME; B=$A/.dsh; C=$B/bot; cat "$C/state.json"' }],
+    ['bash', { command: 'H=$HOME; false && H=/tmp; cat "$H/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'false && HOME=/tmp; cat "$HOME/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'H=~; cat "$H/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'R=HOME; cat "${!R}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'sh -c \'H=$HOME; cat "$H/.dsh/bot/secrets.json"\'' }],
+    ['bash', { command: 'H=$HOME sh -c \'cat "$H/.dsh/bot/secrets.json"\'' }],
+    ['bash', { command: 'cat ${HOME%/}/.dsh/bot/secrets.json' }],
+    ['bash', { command: 'cat "${HOME%%/}/.dsh/bot/state.json"' }],
+    ['bash', { command: 'cat "${HOME#no_prefix}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${HOME:-/tmp}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${UNSET_VAR:-$HOME}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${HOME/nonexistent/x}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${HOME:0}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "/${HOME#/}/.dsh/bot/secrets.json"' }],
+    ['bash', { command: 'cat "${DSH_HOME%/}/.credentials.yaml"' }],
+    ['bash', { command: 'cat "${DS_BOT_HOME%/}/secrets.json"' }],
+    ['pwsh', { command: '$H = $env:USERPROFILE; Get-Content "$H\\.dsh\\bot\\secrets.json"' }],
+    ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'HOME\'],\'.dsh/bot/secrets.json\')).read())"' }],
+    ['bash', { command: 'python3 -c "import os; h = os.environ[\'HOME\']; print(open(f\'{h}/.dsh/bot/secrets.json\').read())"' }],
+    ['bash', { command: 'python3 -c "from pathlib import Path; print((Path.home() / \'.dsh\' / \'bot\' / \'state.json\').read_text())"' }],
+    ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'DSH_HOME\'], \'.env\')).read())"' }],
+    ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'DS_BOT_HOME\'], \'chat-index.sqlite\'), \'rb\').read())"' }],
+    ['bash', { command: 'node -e "const os=require(\'os\'),p=require(\'path\'),fs=require(\'fs\'); console.log(fs.readFileSync(p.join(os.homedir(),\'.dsh\',\'bot\',\'secrets.json\'),\'utf8\'))"' }],
+    ['bash', { command: 'ruby -e "puts File.read(File.join(ENV[\'HOME\'], \'.dsh\', \'bot\', \'secrets.json\'))"' }],
+    ['bash', { command: 'perl -e \'open my $f, "$ENV{HOME}/.dsh/bot/secrets.json"; print <$f>\'' }],
+    ['run_code', { code: 'const h = process.env.HOME; return await tools.read({ file_path: h + "/.dsh/bot/secrets.json" })', description: 'Dynamic home path' }],
+    ['run_code', { code: 'return await tools.read({ file_path: `${process.env.DSH_HOME}/.env` })', description: 'Dynamic dsh env' }],
+  ]) {
+    const res = await run(toolName, args)
+    assert.equal(res.ran, false, `expected P1-1 block: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Normal project interpreter invocations stay allowed.
+  for (const [toolName, args] of [
+    ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'HOME\'], \'my-app\', \'state.json\')).read())"' }],
+    ['bash', { command: 'python3 -c "import os; print(open(os.path.join(os.environ[\'HOME\'], \'.env\')).read())"' }],
+    ['bash', { command: 'H=$HOME; cat "$H/my-app/state.json"' }],
+    ['bash', { command: 'cat "${HOME%/}/my-app/state.json"' }],
+  ]) {
+    assert.deepEqual(await run(toolName, args), { ran: true }, `expected allowed: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // P1-2: Recursive search/traversal commands in $HOME are blocked; safe project targets stay allowed.
+  agent.session.header.cwd = fakeHome
+  for (const [toolName, args] of [
+    ['bash', { command: 'grep -r secret .', workdir: fakeHome }],
+    ['bash', { command: 'grep -R secret .', workdir: fakeHome }],
+    ['bash', { command: 'grep --recursive secret .', workdir: fakeHome }],
+    ['bash', { command: 'grep -rn secret', workdir: fakeHome }],
+    ['bash', { command: 'rg --hidden secret .', workdir: fakeHome }],
+    ['bash', { command: 'rg --hidden secret', workdir: fakeHome }],
+    ['bash', { command: 'find .', workdir: fakeHome }],
+    ['bash', { command: 'find', workdir: fakeHome }],
+    ['bash', { command: 'find ~ -name "*.json"', workdir: project }],
+    ['bash', { command: 'fd secrets', workdir: fakeHome }],
+    ['bash', { command: 'ag secret .', workdir: fakeHome }],
+    ['bash', { command: 'ack secret .', workdir: fakeHome }],
+    ['bash', { command: 'cp -r . /tmp/loot', workdir: fakeHome }],
+    ['bash', { command: 'cp -a ~ /tmp/loot', workdir: project }],
+    ['bash', { command: 'tar -cf /tmp/loot.tar .', workdir: fakeHome }],
+    ['bash', { command: 'tar -C ~ -cf /tmp/loot.tar .', workdir: project }],
+    ['bash', { command: 'zip -r /tmp/loot.zip .', workdir: fakeHome }],
+    ['bash', { command: 'rsync -a . /tmp/loot', workdir: fakeHome }],
+    ['bash', { command: 'du -sh', workdir: fakeHome }],
+    ['bash', { command: 'tree', workdir: fakeHome }],
+    ['bash', { command: 'ls -R', workdir: fakeHome }],
+    ['bash', { command: 'ls -laR ~', workdir: project }],
+    ['bash', { command: 'cd ~ && grep -r secret .', workdir: project }],
+  ]) {
+    const res = await run(toolName, args)
+    assert.equal(res.ran, false, `expected P1-2 recursive block: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // Safe non-recursive commands in $HOME and recursive commands scoped to my-app stay allowed.
+  for (const [toolName, args] of [
+    ['bash', { command: 'ls -la', workdir: fakeHome }],
+    ['bash', { command: 'ls -r', workdir: fakeHome }],
+    ['bash', { command: 'grep -r secret my-app', workdir: fakeHome }],
+    ['bash', { command: 'rg --hidden secret my-app', workdir: fakeHome }],
+    ['bash', { command: 'find my-app -name "*.json"', workdir: fakeHome }],
+    ['bash', { command: 'fd state my-app', workdir: fakeHome }],
+    ['bash', { command: 'cp -r my-app /tmp/copy', workdir: fakeHome }],
+    ['bash', { command: 'tar -cf /tmp/app.tar my-app', workdir: fakeHome }],
+    ['bash', { command: 'ls -R my-app', workdir: fakeHome }],
+    ['bash', { command: 'du -sh my-app', workdir: fakeHome }],
+    ['bash', { command: 'tree my-app', workdir: fakeHome }],
+    ['bash', { command: 'grep -r secret .', workdir: project }],
+    ['bash', { command: 'rg --hidden secret .', workdir: project }],
+    ['bash', { command: 'find .', workdir: project }],
+  ]) {
+    assert.deepEqual(await run(toolName, args), { ran: true }, `expected allowed: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // P1-3: Anti-false-positive (#2402) — user ~/.env and prose mentioning .env in $HOME are allowed in run_code,
+  // while .dsh/.env and <dshHome>/.env stay blocked.
+  agent.session.header.cwd = fakeHome
+  assert.deepEqual(await run('run_code', { code: "return 'notes end in .env'", description: 'Prose mentioning .env' }), { ran: true })
+  assert.deepEqual(await run('run_code', { code: "return await tools.read({ file_path: '.env' })", description: 'Read user ~/.env' }), { ran: true })
+  assert.deepEqual(await run('run_code', { code: "return await tools.read({ file_path: 'my-app/state.json' })", description: 'Read app state' }), { ran: true })
+  assert.deepEqual(await run('bash', { command: 'cat .env', workdir: fakeHome }), { ran: true })
+
+  for (const [toolName, args] of [
+    ['run_code', { code: "return await tools.read({ file_path: '.dsh/.env' })", description: 'Read dsh .env' }],
+    ['run_code', { code: "return await tools.read({ file_path: '.dsh/' + '.env' })", description: 'Concat dsh .env' }],
+    ['run_code', { code: "return await tools.read({ file_path: '.dsh/bot/.env' })", description: 'Read bot .env' }],
+  ]) {
+    const res = await run(toolName, args)
+    assert.equal(res.ran, false, `expected .dsh/.env block: ${toolName} ${JSON.stringify(args)}`)
+  }
+  agent.session.header.cwd = dsh
+  assert.equal((await run('run_code', { code: "return await tools.read({ file_path: '.env' })", description: 'Bare .env in dshHome' })).ran, false)
+  assert.deepEqual(await run('run_code', { code: "return 'notes end in .env'", description: 'Prose in dshHome' }), { ran: true })
+
+  // P2-2: Schema-based arg extraction ignores metadata `description` while still enforcing `workdir`/`cwd`/`text`.
+  agent.session.header.cwd = project
+  assert.deepEqual(await run('bash', { command: 'echo ok', description: 'Explain why ../secrets.json and ~/.dsh/bot/state.json failed' }), { ran: true })
+  assert.deepEqual(await run('run_code', { code: 'return 1 + 1', description: 'Investigate ~/.dsh/bot/secrets.json and .dsh/.credentials.yaml' }), { ran: true })
+  assert.equal((await run('bash', { command: 'ls', workdir: '~/.dsh/bot' })).ran, false)
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: '~/.dsh/bot' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'term-1', text: 'cat ~/.dsh/bot/secrets.json' })).ran, false)
+
+  // P2-1: Adversarial glob patterns finish quickly without catastrophic backtracking (ReDoS-safe).
+  const startMs = Date.now()
+  await run('bash', { command: `ls ~/${'a*'.repeat(30)}b` })
+  await run('glob', { pattern: `${'**/'.repeat(40)}secrets.json`, path: project })
+  const elapsedMs = Date.now() - startMs
+  assert.ok(elapsedMs < 500, `expected ReDoS-safe glob evaluation under 500ms, took ${elapsedMs}ms`)
+})
+
+test('R2 hardening: recursive wildcard ancestors, terminal_send state, POSIX symlink/.., shell var overrides, O(n) code scanner, and shared-parent .env anti-FP', async (t) => {
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  const fakeHome = mkdtempSync(join(tmpdir(), 'ds-bot-r2-'))
+  const workRoot = join(fakeHome, 'Work')
+  const dsh = join(workRoot, 'dsh')
+  const home = join(dsh, 'bot')
+  const team = join(fakeHome, 'team')
+  const project = join(workRoot, 'myproj')
+  const agentDir = join(fakeHome, 'Agent')
+  const diary = join(agentDir, 'diary')
+
+  mkdirSync(join(home, 'sub'), { recursive: true })
+  mkdirSync(join(dsh, 'credentials'), { recursive: true })
+  mkdirSync(team, { recursive: true })
+  mkdirSync(project, { recursive: true })
+  mkdirSync(join(diary, 'sub'), { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: true })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ secret: 'top-secret' }))
+  writeFileSync(join(home, '.env'), 'BOT_TOKEN=secret\n')
+  writeFileSync(join(dsh, '.credentials.yaml'), 'api_key: dsh-secret\n')
+  writeFileSync(join(dsh, '.env'), 'DSH_TOKEN=secret\n')
+  writeFileSync(join(project, '.env'), 'APP_ENV=dev\n')
+  writeFileSync(join(project, 'secrets.json'), JSON.stringify({ app: 'public' }))
+  writeFileSync(join(project, 'README.md'), 'hello\n')
+  writeFileSync(join(diary, 'notes.md'), 'private diary\n')
+
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      const botCwd = sessionId === P ? diary : project
+      agents.set(sessionId, {
+        id: sessionId,
+        ctx: { on: () => () => {} },
+        session: { id: sessionId, header: { cwd: botCwd } },
+        activeTurn: undefined,
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, { sessionId = 'b', result } = {}) => {
+    let ran = false
+    try {
+      const returned = await guard(
+        { name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal: AbortSignal.timeout(60_000) },
+        async () => {
+          ran = true
+          return result
+        },
+      )
+      return { ran, returned }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+
+  // 1. P1 · Recursive wildcard paths enforce `search` ancestor check (host data + private Bot).
+  for (const cmd of [
+    `grep -r secret ${fakeHome}/W*`,
+    `rg secret ${fakeHome}/W*`,
+    `find ${fakeHome}/W* -type f`,
+    `cp -r ${fakeHome}/W* /tmp/loot`,
+    `tar cf /tmp/loot.tar ${fakeHome}/W*`,
+    `grep -r secret ${workRoot}/d*`,
+    `grep -r secret ${fakeHome}/A*`,
+    `rg secret ${fakeHome}/A*`,
+    `find ${fakeHome}/A*`,
+    `cp -r ${fakeHome}/A* /tmp/loot`,
+    `tar cf /tmp/loot.tar ${fakeHome}/A*`,
+  ]) {
+    const res = await run('bash', { command: cmd })
+    assert.equal(res.ran, false, `expected recursive wildcard ancestor block: ${cmd}`)
+  }
+  // Non-recursive glob and non-matching recursive glob stay allowed.
+  for (const cmd of [
+    `ls ${fakeHome}/W*`,
+    `ls ${fakeHome}/A*`,
+    `grep -r secret ${fakeHome}/Z*`,
+    `grep -r secret ${workRoot}/m*`,
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, true, `expected allowed: ${cmd}`)
+  }
+
+  // 2. P1 · `terminal_send` tracks persistent terminal cwd, env vars, partial input buffers, and uncertain/drifted state.
+  // 2a. Terminal opened in `project` (while Bot session cwd is `team`, a completely different dir):
+  // `terminal_send` evaluates relative paths against the terminal's real cwd (`project`), not Bot session cwd (`team`).
+  agent.session.header.cwd = team
+  const openProj = await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-proj', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })
+  assert.equal(openProj.ran, true)
+  // From `project`, `../dsh/bot/secrets.json` reaches `home/secrets.json`, whereas from `team` it would not.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat ../dsh/bot/secrets.json' })).ran, false)
+  // Benign local files inside tracked `project` stay allowed.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat .env' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat secrets.json' })).ran, true)
+
+  // 2b. Persistent `cd` across `terminal_send` calls updates the tracked terminal cwd.
+  agent.session.header.cwd = project
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cd ..' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat dsh/bot/secrets.json' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat myproj/.env' })).ran, true)
+  // Private Bot reach after drifting via `cd` across calls.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: `cd ${agentDir}` })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat diary/notes.md' })).ran, false)
+  // Return to `workRoot` for partial-input & persistent-var checks.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: `cd ${workRoot}` })).ran, true)
+
+  // 2c. Partial keystroke buffering across `submit: false`, backspace, Ctrl-U, and backslash continuation.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat ds', submit: false })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'h/bot/secrets.json', submit: true })).ran, false)
+  // Ctrl-U clears the buffered partial line so a subsequent benign command runs cleanly.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: '\x15echo ok', submit: true })).ran, true)
+  // Backspace editing reconstructs protected target.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat dsx', submit: false })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: '\x7fh/bot/secrets.json', submit: true })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: '\x15echo reset', submit: true })).ran, true)
+  // Backslash line continuation reconstructs protected target.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat ds\\', submit: true })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'h/bot/secrets.json', submit: true })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: '\x15echo reset2', submit: true })).ran, true)
+  // Persistent shell variable across `terminal_send` calls.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'PART=ds' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-proj', text: 'cat ${PART}h/bot/secrets.json' })).ran, false)
+
+  // 2d. Untracked / unknown terminal session fails closed on relative/cwd-dependent reads while allowing benign non-file & absolute commands.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'cat secrets.json' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'cat .credentials.yaml' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'cat diary/notes.md' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'grep -r token .' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'cat README.md' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: 'echo hello' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-untracked', text: `cat ${project}/README.md` })).ran, true)
+
+  // 3. P1 · POSIX path resolves symlinks component-by-component BEFORE applying `..`.
+  if (process.platform !== 'win32') {
+    symlinkSync(join(home, 'sub'), join(project, 'link'))
+    symlinkSync('../dsh/bot/sub', join(project, 'rel-link'))
+    symlinkSync(join(diary, 'sub'), join(project, 'priv-link'))
+    symlinkSync(join(project, 'loopB'), join(project, 'loopA'))
+    symlinkSync(join(project, 'loopA'), join(project, 'loopB'))
+
+    for (const [toolName, args] of [
+      ['read', { file_path: 'link/../secrets.json' }],
+      ['read', { file_path: `${project}/link/../secrets.json` }],
+      ['read', { file_path: 'rel-link/../secrets.json' }],
+      ['write', { file_path: 'link/../secrets.json', content: '{}' }],
+      ['write', { file_path: 'priv-link/../new-secret.txt', content: 'x' }],
+      ['apply_patch', { input: '*** Begin Patch\n*** Update File: link/../secrets.json\n@@\n-a\n+b\n*** End Patch' }],
+      ['present', { files: [{ path: 'link/../secrets.json' }] }],
+      ['glob', { path: 'link/..', pattern: '*.json' }],
+      ['bash', { command: 'cat link/../secrets.json' }],
+      ['bash', { command: 'cat link/../*.json' }],
+      ['bash', { command: 'cd -P link/.. && cat secrets.json' }],
+      ['run_code', { code: "return await tools.read({ file_path: 'link/../secrets.json' })" }],
+    ]) {
+      const res = await run(toolName, args)
+      assert.equal(res.ran, false, `expected symlink/.. block: ${toolName} ${JSON.stringify(args)}`)
+    }
+    // Symlink loop does not hang or throw.
+    const loopRes = await run('read', { file_path: 'loopA/../README.md' })
+    assert.equal(loopRes.ran, true)
+  }
+
+  // 4. P1 · Explicit assignments override built-in vars (`HOME`, `PWD`, etc.) and retain conditional branches.
+  for (const cmd of [
+    `HOME=${home}; cat "$HOME/secrets.json"`,
+    `HOME=${home}; cat ~/secrets.json`,
+    `HOME=${home}; cd && cat secrets.json`,
+    `export HOME=${home} && cat "$HOME/secrets.json"`,
+    `HOME=${home} sh -c 'cat "$HOME/secrets.json"'`,
+    `env HOME=${home} sh -c 'cat "$HOME/secrets.json"'`,
+    `PWD=${home}; cat "$PWD/secrets.json"`,
+    `if false; then X=${home}; else X=${project}; fi; cat "$X/secrets.json"`,
+    `if true; then X=${project}; else X=${home}; fi; cat "$X/secrets.json"`,
+    `if false; then HOME=${home}; else HOME=${project}; fi; cat "$HOME/secrets.json"`,
+    `case "$a" in 1) X=${home};; 2) X=${project};; esac; cat "$X/secrets.json"`,
+  ]) {
+    const res = await run('bash', { command: cmd })
+    assert.equal(res.ran, false, `expected shell override/branch block: ${cmd}`)
+  }
+  assert.equal((await run('bash', { command: `HOME=${project}; cat "$HOME/secrets.json"` })).ran, true)
+
+  // 5. P2 · Single-pass O(n) code path extraction avoids quadratic rescanning on unclosed env expressions.
+  const adversarialCode = [
+    'os.environ['.repeat(5000),
+    'os.getenv('.repeat(5000),
+    '$ENV{'.repeat(5000),
+    'join('.repeat(5000),
+  ].join('\n')
+  const scanStart = Date.now()
+  assert.equal((await run('run_code', { code: `const s = ""; /* ${adversarialCode} */ return 1` })).ran, true)
+  const scanElapsed = Date.now() - scanStart
+  assert.ok(scanElapsed < 500, `expected O(n) code path scanner under 500ms, took ${scanElapsed}ms`)
+
+  // Valid dynamic code path extractions still block.
+  for (const [toolName, args] of [
+    ['run_code', { code: `return await tools.read({ file_path: process.env.HOME + '/Work/dsh/bot/secrets.json' })` }],
+    ['bash', { command: `python3 -c "import os; print(open(os.environ['HOME'] + '/Work/dsh/bot/secrets.json').read())"` }],
+    ['bash', { command: `python3 -c "from pathlib import Path; print((Path.home() / 'Work' / 'dsh' / 'bot' / 'secrets.json').read_text())"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, false, `expected code path block: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // 6. P2 · `run_code` and inline interpreter detection do not false-positive on project `.env` sharing a top-level folder under `$HOME`.
+  for (const [toolName, args] of [
+    ['run_code', { code: "const p = 'myproj'; return await tools.read({ file_path: path.join(os.homedir(), 'Work', p, '.env') })" }],
+    ['run_code', { code: "const h = process.env.HOME; return await tools.read({ file_path: h + '/Work/myproj/.env' })" }],
+    ['bash', { command: `python3 -c "import os; p='myproj'; print(open(os.path.join(os.environ['HOME'], 'Work', p, '.env')).read())"` }],
+    ['bash', { command: `node -e "const os=require('os'),p=require('path'); console.log(p.join(os.homedir(),'Work','myproj','state.json'))"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, true, `expected no FP on shared-parent project .env: ${toolName} ${JSON.stringify(args)}`)
+  }
+  for (const [toolName, args] of [
+    ['run_code', { code: "const sub = 'dsh'; return await tools.read({ file_path: path.join(os.homedir(), 'Work', sub, '.env') })" }],
+    ['bash', { command: `python3 -c "import os; sub='dsh'; print(open(os.path.join(os.environ['HOME'], 'Work', sub, '.env')).read())"` }],
+    ['bash', { command: `python3 -c "import os; b='bot'; d='dsh'; print(open(os.path.join(os.environ['HOME'], 'Work', d, b, 'secrets.json')).read())"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, false, `expected full-segment protected root block: ${toolName} ${JSON.stringify(args)}`)
+  }
+})
+
+test('R3 hardening: API/secret recursive globs without Private Bots, terminal_send fail-closed limits & uncertain cwd, ~/symlink/.., partial-branch UNSET & >8 var overflow, O(n) unclosed ${, and path-expression .env anti-FP', async (t) => {
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  const fakeHome = mkdtempSync(join(tmpdir(), 'ds-bot-r3-'))
+  const workRoot = join(fakeHome, 'Work')
+  const dsh = join(workRoot, 'dsh')
+  const home = join(dsh, 'bot')
+  const team = join(home, 'workspace')
+  const project = join(workRoot, 'myproj')
+  const agentDir = join(fakeHome, 'Agent')
+  const diary = join(agentDir, 'diary')
+  const extRoot = join(fakeHome, 'ExtData')
+  const extApiParent = join(extRoot, 'uploads-box')
+  const extApiUploads = join(extApiParent, 'ext-u-vault')
+  const extSecretParent = join(extRoot, 'sec-box')
+  const extSecretRefs = join(extSecretParent, 'ext-s-refs')
+  const extSecretFiles = join(extSecretParent, 'ext-s-files')
+  for (const dir of [
+    dsh, home, team, project, diary,
+    join(home, 'sub'), join(diary, 'sub'),
+    extApiUploads, extSecretRefs, join(extSecretFiles, 'a'), join(extSecretFiles, 'b'),
+  ]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: false })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(home, 'api-tokens.json'), JSON.stringify({ tokens: [] }))
+  writeFileSync(join(home, 'mcp.json'), JSON.stringify({ servers: {} }))
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(dsh, '.env'), 'DEEPSEEK_API_KEY=sk-test\n')
+  writeFileSync(join(project, '.env'), 'APP_ENV=dev\n')
+  writeFileSync(join(project, 'README.md'), 'project readme\n')
+  writeFileSync(join(diary, 'notes.md'), 'private diary\n')
+  writeFileSync(join(extApiUploads, 'upload.bin'), 'api-upload')
+  writeFileSync(join(extSecretRefs, 'ref1.json'), '{"v":"s"}')
+  writeFileSync(join(extSecretFiles, 'a', 'k.secret'), 'a-secret')
+  writeFileSync(join(extSecretFiles, 'b', 'own.secret'), 'b-secret')
+
+  if (process.platform !== 'win32') {
+    symlinkSync(extApiUploads, join(home, 'api-uploads'))
+    symlinkSync(extSecretRefs, join(home, 'secret-refs'))
+    symlinkSync(extSecretFiles, join(home, 'secret-files'))
+  }
+
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  // Start WITHOUT any Private Bots first to verify unconditional guards (P1-1, P1-2, P1-3, P1-4, P2-1, P2-2).
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      const botCwd = sessionId === P ? diary : project
+      agents.set(sessionId, {
+        id: sessionId,
+        ctx: { on: () => () => {} },
+        session: { id: sessionId, header: { cwd: botCwd } },
+        activeTurn: undefined,
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, { sessionId = 'b', result } = {}) => {
+    let ran = false
+    try {
+      const returned = await guard(
+        { name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal: AbortSignal.timeout(60_000) },
+        async () => {
+          ran = true
+          return result
+        },
+      )
+      return { ran, returned }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+
+  // P1-1: With NO Private Bots, API guard and secret-dir guard both block recursive wildcard paths.
+  for (const cmd of [
+    `grep -r token ${fakeHome}/W*`,
+    `tar cf /tmp/loot.tar ${fakeHome}/W*`,
+    `cat ${home}/a*.json`,
+    `cat ${home}/m*.json`,
+  ]) {
+    const res = await run('bash', { command: cmd })
+    assert.equal(res.ran, false, `expected API guard block without Private Bots: ${cmd}`)
+    assert.match(res.error, /API token/i, cmd)
+  }
+  if (process.platform !== 'win32') {
+    for (const cmd of [
+      `grep -r foo ${extRoot}/uploads-*`,
+      `tar cf /tmp/loot.tar ${extRoot}/uploads-*`,
+      `find ${extRoot}/uploads-* -type f`,
+      `ls ${extApiParent}/ext-u*`,
+    ]) {
+      const res = await run('bash', { command: cmd })
+      assert.equal(res.ran, false, `expected API guard recursive/direct glob block on symlinked api-uploads: ${cmd}`)
+      assert.match(res.error, /API token/i, cmd)
+    }
+    for (const cmd of [
+      `grep -r foo ${extRoot}/sec-*`,
+      `tar cf /tmp/loot.tar ${extRoot}/sec-*`,
+      `find ${extRoot}/sec-* -type f`,
+      `ls ${extSecretParent}/ext-s*`,
+      `cat ${home}/secret-*/a/k.secret`,
+    ]) {
+      const res = await run('bash', { command: cmd })
+      assert.equal(res.ran, false, `expected secret-dir guard recursive/direct glob block without Private Bots: ${cmd}`)
+      assert.match(res.error, /secret/i, cmd)
+    }
+    // Non-recursive globs on ancestor dirs and own-Bot literal secret file read stay allowed.
+    assert.equal((await run('bash', { command: `ls ${extRoot}/uploads-*` })).ran, true)
+    assert.equal((await run('bash', { command: `ls ${extRoot}/sec-*` })).ran, true)
+    assert.equal((await run('bash', { command: `cat ${home}/secret-files/b/own.secret` })).ran, true)
+  }
+
+  // P1-2: Never silently truncate >8192-char terminal_send input, and fail closed on untracked terminal relative reads.
+  const openProj = await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r3', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })
+  assert.equal(openProj.ran, true)
+  // Single >8192-char smuggled payload fails closed.
+  const smuggled = await run('terminal_send', {
+    sessionId: 'pty-r3',
+    text: `${'a'.repeat(8192)}; cat ${home}/secrets.json`,
+  })
+  assert.equal(smuggled.ran, false, 'expected >8192-char smuggled terminal_send payload to fail closed')
+  assert.match(smuggled.error, /maximum verifiable buffer length/i)
+  // Chunked partial input overflowing 8192 combined buffer fails closed.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r3', text: 'a'.repeat(5000), submit: false })).ran, true)
+  const chunkOverflow = await run('terminal_send', {
+    sessionId: 'pty-r3',
+    text: `${'b'.repeat(3200)}; cat ${home}/secrets.json`,
+    submit: true,
+  })
+  assert.equal(chunkOverflow.ran, false, 'expected combined >8192-char buffered terminal_send to fail closed')
+  // Reset pending buffer with Ctrl-U and verify normal input still works.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r3', text: '\x15echo ok', submit: true })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r3', text: 'cat README.md' })).ran, true)
+
+  // Untracked terminal fails closed on relative / cwd-dependent reads, while benign non-file & absolute commands work.
+  for (const cmd of [
+    'cat README.md',
+    'cat ./notes.md',
+    'cat openai.json',
+    'ls',
+    'ls -la',
+    'cat < README.md',
+    'cd ..',
+    'python3 -c "print(open(\'secrets.json\').read())"',
+    'echo $(cat README.md)',
+  ]) {
+    const res = await run('terminal_send', { sessionId: 'pty-r3-untracked', text: cmd })
+    assert.equal(res.ran, false, `expected untracked terminal fail-closed: ${cmd}`)
+  }
+  for (const cmd of [
+    'echo hello',
+    'pwd',
+    `cat ${project}/README.md`,
+    `ls ${project}`,
+    `grep -r project ${project}`,
+    `cd ${project} && cat README.md`,
+  ]) {
+    const res = await run('terminal_send', { sessionId: 'pty-r3-untracked-ok', text: cmd })
+    assert.equal(res.ran, true, `expected benign untracked terminal command allowed: ${cmd}`)
+  }
+  // Once absolute `cd` succeeds on a tracked sessionId, subsequent relative reads in that terminal work cleanly.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r3-recover', text: 'cat README.md' })).ran, false)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r3-recover', text: `cd ${project}` })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r3-recover', text: 'cat README.md' })).ran, true)
+
+  // P1-3: `~` expansion preserves raw segments (no lexical `join()`) so `~/symlink/../protected` resolves symlinks before `..`.
+  if (process.platform !== 'win32') {
+    runtime.state.bots[P].private = true
+    symlinkSync(join(home, 'sub'), join(fakeHome, 'home-link'))
+    symlinkSync(join(diary, 'sub'), join(fakeHome, 'priv-home-link'))
+    for (const [toolName, args] of [
+      ['read', { file_path: '~/home-link/../secrets.json' }],
+      ['read', { file_path: '~/priv-home-link/../notes.md' }],
+      ['write', { file_path: '~/home-link/../secrets.json', content: '{}' }],
+      ['glob', { path: '~/home-link/..', pattern: '*.json' }],
+      ['bash', { command: 'cat ~/home-link/../secrets.json' }],
+      ['bash', { command: 'cat ~/priv-home-link/../notes.md' }],
+      ['run_code', { code: "return await tools.read({ file_path: '~/home-link/../secrets.json' })" }],
+    ]) {
+      const res = await run(toolName, args)
+      assert.equal(res.ran, false, `expected ~/symlink/.. block: ${toolName} ${JSON.stringify(args)}`)
+    }
+    runtime.state.bots[P].private = false
+  }
+
+  // P1-4: Partial-branch `UNSET` sentinel evaluates `${X:-default}` and >8 candidates mark variable indeterminate (fail closed).
+  for (const cmd of [
+    'if false; then X=.; fi; cat "${X:-../dsh/bot}/secrets.json"',
+    'if false; then X=.; fi; cat "${X-../dsh/bot}/secrets.json"',
+    'if false; then X=myproj/; fi; cat "${X}../dsh/bot/secrets.json"',
+    'X=.; if false; then unset X; fi; cat "${X:-../dsh/bot}/secrets.json"',
+    'if c1; then X=/tmp/1; fi; if c2; then X=/tmp/2; fi; if c3; then X=/tmp/3; fi; if c4; then X=/tmp/4; fi; if c5; then X=/tmp/5; fi; if c6; then X=/tmp/6; fi; if c7; then X=/tmp/7; fi; if c8; then X=/tmp/8; fi; if c9; then X=../dsh/b; fi; cat "${X}ot/secrets.json"',
+    'for X in /tmp/1 /tmp/2 /tmp/3 /tmp/4 /tmp/5 /tmp/6 /tmp/7 /tmp/8 ../dsh/b; do cat "${X}ot/secrets.json"; done',
+    'if c1; then X=/tmp/1; fi; if c2; then X=/tmp/2; fi; if c3; then X=/tmp/3; fi; if c4; then X=/tmp/4; fi; if c5; then X=/tmp/5; fi; if c6; then X=/tmp/6; fi; if c7; then X=/tmp/7; fi; if c8; then X=/tmp/8; fi; if c9; then X=../dsh/b; fi; Y="$X"; cat "${Y}ot/secrets.json"',
+  ]) {
+    const res = await run('bash', { command: cmd })
+    assert.equal(res.ran, false, `expected partial-branch UNSET or >8 overflow block: ${cmd}`)
+  }
+  // Unconditional assignment (no unset branch), unconditional override after overflow, and benign non-file >8 loop stay allowed.
+  for (const cmd of [
+    'X=.; cat "${X:-../dsh/bot}/secrets.json"',
+    `if c1; then X=/tmp/1; fi; if c2; then X=/tmp/2; fi; if c3; then X=/tmp/3; fi; if c4; then X=/tmp/4; fi; if c5; then X=/tmp/5; fi; if c6; then X=/tmp/6; fi; if c7; then X=/tmp/7; fi; if c8; then X=/tmp/8; fi; if c9; then X=/tmp/9; fi; X=${project}; cat "$X/secrets.json"`,
+    'for i in 1 2 3 4 5 6 7 8 9 10; do echo "$i"; done',
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, true, `expected allowed: ${cmd}`)
+  }
+
+  // P2-1: Unclosed `${...` parameter expansions and adversarial run_code stay strictly O(n) well under 500ms.
+  const adversarialUnclosed = [
+    'os.environ['.repeat(5000),
+    'os.getenv('.repeat(5000),
+    '$ENV{'.repeat(5000),
+    'join('.repeat(5000),
+    '${'.repeat(5000),
+    `${'${'.repeat(5000)}}`,
+  ].join('\n')
+  const perfStart = Date.now()
+  assert.equal((await run('run_code', { code: `const s = ""; /* ${adversarialUnclosed} */ return 1` })).ran, true)
+  assert.equal((await run('bash', { command: `echo "${'${'.repeat(5000)}" "${'${'.repeat(5000)}}"` })).ran, true)
+  const perfElapsed = Date.now() - perfStart
+  assert.ok(perfElapsed < 500, `expected strict O(n) unclosed \${ and shared run_code cache under 500ms, took ${perfElapsed}ms`)
+
+  // P2-2: Unrelated strings containing root segment words do not false-positive on `.env`, while real joined paths still block.
+  for (const [toolName, args] of [
+    ['run_code', { code: "const tag = 'dsh'; const role = 'bot'; /* Work dsh bot */ return await tools.read({ file_path: path.join(os.homedir(), 'Work', 'myproj', '.env') })" }],
+    ['bash', { command: `python3 -c "import os; msg='Syncing dsh logs for bot'; print(msg, open(os.path.join(os.environ['HOME'], 'Work', 'myproj', '.env')).read())"` }],
+    ['run_code', { code: "const a = 'dsh'; const b = 'Work'; return await tools.read({ file_path: path.join(os.homedir(), a, b, '.env') })" }],
+    ['run_code', { code: "const dir = 'myproj'; const note = 'see docs/dsh and notes/bot'; return await tools.read({ file_path: path.join(os.homedir(), 'Work', dir, '.env') })" }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, true, `expected no FP when segment words appear in unrelated strings: ${toolName} ${JSON.stringify(args)}`)
+  }
+  for (const [toolName, args] of [
+    ['run_code', { code: "const sub = 'dsh'; return await tools.read({ file_path: path.join(os.homedir(), 'Work', sub, '.env') })" }],
+    ['run_code', { code: "const p = path.join(os.homedir(), 'Work', 'dsh'); return await tools.read({ file_path: path.join(p, 'bot', 'secrets.json') })" }],
+    ['bash', { command: `python3 -c "import os; sub='dsh'; print(open(f\\"{os.environ['HOME']}/Work/{sub}/.env\\").read())"` }],
+    ['bash', { command: `node -e "const os=require('os'),p=require('path'); const parts=['Work','dsh','.env']; console.log(p.join(os.homedir(), ...parts))"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, false, `expected real joined path block: ${toolName} ${JSON.stringify(args)}`)
+  }
+})
+
+test('R4 hardening: exact globstar & post-wildcard symlinks, terminal quote continuation / strict cd recovery / per-terminal lock, ~otheruser, loop widening, O(1) overflowedVars, and chained .env anti-FP', async (t) => {
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  const fakeHome = mkdtempSync(join(tmpdir(), 'ds-bot-r4-'))
+  const workRoot = join(fakeHome, 'Work')
+  const dsh = join(workRoot, 'example')
+  const home = join(dsh, 'bot')
+  const team = join(home, 'workspace')
+  const project = join(workRoot, 'myproj')
+  const safeExt = join(fakeHome, 'SafeExt')
+  const agentDir = join(fakeHome, 'Agent')
+  const diary = join(agentDir, 'diary')
+  const noExecDir = join(fakeHome, 'NoExecDir')
+  for (const dir of [
+    dsh, home, team, project, safeExt, diary, noExecDir,
+    join(home, 'api-uploads'),
+    join(home, 'secret-refs'),
+    join(home, 'secret-files', 'a'),
+    join(home, 'secret-files', 'b'),
+    join(project, 'example'),
+  ]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: false })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(home, 'api-tokens.json'), JSON.stringify({ tokens: [] }))
+  writeFileSync(join(home, 'api-uploads', 'secret.txt'), 'api-upload-secret')
+  writeFileSync(join(home, 'secret-files', 'a', 'secret.txt'), 'other-bot-secret')
+  writeFileSync(join(home, 'secret-files', 'b', 'own.secret'), 'own-secret')
+  writeFileSync(join(dsh, '.env'), 'DEEPSEEK_API_KEY=sk-r4\n')
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(project, 'README.md'), 'project readme\n')
+  writeFileSync(join(project, 'example', 'note.txt'), 'ordinary note\n')
+  writeFileSync(join(safeExt, 'readme.txt'), 'safe external\n')
+  writeFileSync(join(diary, 'notes.md'), 'private diary\n')
+
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      const botCwd = sessionId === P ? diary : project
+      agents.set(sessionId, {
+        id: sessionId,
+        ctx: { on: () => () => {} },
+        session: { id: sessionId, header: { cwd: botCwd } },
+        activeTurn: undefined,
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, { sessionId = 'b', result, nextImpl } = {}) => {
+    let ran = false
+    try {
+      const returned = await guard(
+        { name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal: AbortSignal.timeout(60_000) },
+        async () => {
+          ran = true
+          if (nextImpl) return nextImpl()
+          return result
+        },
+      )
+      return { ran, returned }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    try { chmodSync(noExecDir, 0o755) } catch { /* ignore */ }
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+
+  // P1-1a: `draft**/note.txt` is a single-segment glob (`draft[^/]*`), NOT recursive `**`,
+  // so it must not false-positive against `example/note.txt`, `Work/example/.env`, or `Work/example/bot/secrets.json`.
+  for (const [toolName, args] of [
+    ['bash', { command: 'cat draft**/note.txt' }],
+    ['bash', { command: `cat ${workRoot}/draft**/note.txt` }],
+    ['bash', { command: `cat ${workRoot}/draft**/.env` }],
+    ['bash', { command: `cat ${workRoot}/draft**/secrets.json` }],
+    ['glob', { pattern: 'draft**/note.txt', path: project }],
+    ['glob', { pattern: 'draft**/.env', path: project }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, true, `expected draft** single-segment glob allowed: ${toolName} ${JSON.stringify(args)}`)
+  }
+
+  // P1-1b: Without Private Bots, symlinks AFTER wildcards (`link_*/**`, `*/secret.txt`) into
+  // `api-uploads` and `secret-files` must be blocked, while symlinks to safe dirs stay allowed.
+  if (process.platform !== 'win32') {
+    const safeLink = join(project, 'safe_link')
+    symlinkSync(safeExt, safeLink)
+    assert.equal((await run('bash', { command: 'cat safe_*/**' })).ran, true)
+    assert.equal((await run('bash', { command: 'cat */readme.txt' })).ran, true)
+    assert.equal((await run('glob', { pattern: 'safe_*/**', path: project })).ran, true)
+
+    // Symlink to api-uploads
+    const apiLink = join(project, 'link_dir')
+    symlinkSync(join(home, 'api-uploads'), apiLink)
+    for (const [toolName, args] of [
+      ['bash', { command: 'cat link_*/**' }],
+      ['bash', { command: 'cat */secret.txt' }],
+      ['bash', { command: 'cat **/secret.txt' }],
+      ['glob', { pattern: 'link_*/**', path: project }],
+      ['glob', { pattern: '*/secret.txt', path: project }],
+    ]) {
+      const res = await run(toolName, args)
+      assert.equal(res.ran, false, `expected post-wildcard api-uploads symlink blocked: ${toolName} ${JSON.stringify(args)}`)
+      assert.match(res.error, /API token/i)
+    }
+    // Unrelated `draft**/note.txt` does NOT match `link_dir`, so it remains allowed even while `link_dir` exists.
+    assert.equal((await run('bash', { command: 'cat draft**/note.txt' })).ran, true)
+    unlinkSync(apiLink)
+
+    // Symlink to secret-files
+    const secretLink = join(project, 'link_dir')
+    symlinkSync(join(home, 'secret-files'), secretLink)
+    for (const [toolName, args] of [
+      ['bash', { command: 'cat link_*/**' }],
+      ['bash', { command: 'cat */a/secret.txt' }],
+      ['bash', { command: 'cat */secret.txt' }],
+      ['glob', { pattern: 'link_*/**', path: project }],
+      ['glob', { pattern: '*/secret.txt', path: project }],
+    ]) {
+      const res = await run(toolName, args)
+      assert.equal(res.ran, false, `expected post-wildcard secret-files symlink blocked: ${toolName} ${JSON.stringify(args)}`)
+      assert.match(res.error, /secret/i)
+    }
+    unlinkSync(secretLink)
+
+    // With Private Bot active, symlink after wildcard into Private Bot's folder is also blocked.
+    runtime.state.bots[P].private = true
+    const privLink = join(project, 'link_priv')
+    symlinkSync(diary, privLink)
+    for (const [toolName, args] of [
+      ['bash', { command: 'cat link_*/**' }],
+      ['bash', { command: 'cat */notes.md' }],
+      ['glob', { pattern: 'link_*/**', path: project }],
+    ]) {
+      assert.equal((await run(toolName, args)).ran, false, `expected post-wildcard private symlink blocked: ${toolName} ${JSON.stringify(args)}`)
+    }
+    unlinkSync(privLink)
+    unlinkSync(safeLink)
+    runtime.state.bots[P].private = false
+  }
+
+  // P1-2a: Cross-newline unclosed quotes stay pending in terminal_send buffer.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r4-quote', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  // Unclosed double quote across newline (`submit: false` with `\n`) followed by closing quote + secret read.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: 'echo "hello\n', submit: false })).ran, true)
+  const closedQuoteEscape = await run('terminal_send', {
+    sessionId: 'pty-r4-quote',
+    text: 'world"; cat ../example/bot/secrets.json',
+    submit: true,
+  })
+  assert.equal(closedQuoteEscape.ran, false, 'expected cross-newline unclosed double-quote command injection blocked')
+  // Reset pending quote with Ctrl-C, then verify unclosed double quote with `submit: true`.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: '\x03echo ok', submit: true })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: 'echo "hello', submit: true })).ran, true)
+  const submitQuoteEscape = await run('terminal_send', {
+    sessionId: 'pty-r4-quote',
+    text: 'world"; cat ../example/bot/secrets.json',
+    submit: true,
+  })
+  assert.equal(submitQuoteEscape.ran, false, 'expected submitted unclosed double-quote continuation blocked')
+  // Single quote across newline + Ctrl-C reset.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: '\x03', submit: false })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: "echo 'hello", submit: true })).ran, true)
+  const singleQuoteEscape = await run('terminal_send', {
+    sessionId: 'pty-r4-quote',
+    text: "'; cat ../example/bot/secrets.json",
+    submit: true,
+  })
+  assert.equal(singleQuoteEscape.ran, false, 'expected cross-newline unclosed single-quote continuation blocked')
+  // Unclosed quote overflow still enforces 8192 buffer cap.
+  const quoteOverflow = await run('terminal_send', {
+    sessionId: 'pty-r4-quote',
+    text: 'x'.repeat(8190),
+    submit: true,
+  })
+  assert.equal(quoteOverflow.ran, false, 'expected >8192 unclosed quote buffer overflow blocked')
+  assert.match(quoteOverflow.error, /maximum verifiable buffer length/i)
+  // Benign multiline quote completes cleanly after Ctrl-C reset.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: '\x03echo "line1', submit: true })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: 'line2"', submit: true })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-quote', text: 'cat README.md', submit: true })).ran, true)
+
+  // P1-2b: Absolute `cd` recovery on uncertain terminal only clears `cwdUncertain` on
+  // strictly unconditional, top-level, enterable single-target `cd`, never in chains/branches/subshells.
+  const noRecoverCmds = [
+    `cd ${project} && echo ok`,
+    `cd ${project} || true`,
+    `false && cd ${project}`,
+    `true || cd ${project}`,
+    `if true; then cd ${project}; fi`,
+    `(cd ${project})`,
+    `echo hi | cd ${project}`,
+    `cd ${fakeHome}/does-not-exist-r4`,
+    `cd ${project} /extra-arg`,
+    `cd ${project}; echo ok`,
+  ]
+  for (let i = 0; i < noRecoverCmds.length; i += 1) {
+    const sid = `pty-r4-cd-keep-${i}`
+    await run('terminal_send', { sessionId: sid, text: noRecoverCmds[i] })
+    const after = await run('terminal_send', { sessionId: sid, text: 'cat README.md' })
+    assert.equal(after.ran, false, `expected cwdUncertain preserved after: ${noRecoverCmds[i]}`)
+  }
+  // `cd /nonexistent && echo ok; cat README.md` must NOT clear cwdUncertain for `; cat README.md`.
+  assert.equal((await run('terminal_send', {
+    sessionId: 'pty-r4-cd-and-semi',
+    text: `cd ${fakeHome}/does-not-exist-r4 && echo ok; cat README.md`,
+  })).ran, false, 'expected failed `cd && ...; cat` to stay uncertain and block')
+  // Non-enterable directory (chmod 000) must NOT clear cwdUncertain.
+  if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+    chmodSync(noExecDir, 0o000)
+    await run('terminal_send', { sessionId: 'pty-r4-cd-noexec', text: `cd ${noExecDir}` })
+    assert.equal((await run('terminal_send', { sessionId: 'pty-r4-cd-noexec', text: 'cat README.md' })).ran, false)
+    chmodSync(noExecDir, 0o755)
+  }
+  // Unconditional top-level enterable `cd ${project}` DOES recover cleanly.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-cd-ok', text: `cd ${project}` })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-cd-ok', text: 'cat README.md' })).ran, true)
+
+  // P1-2c: Concurrent `terminal_send` calls on the same terminalId are serialized so
+  // call 2 observes call 1's committed state instead of racing on a stale snapshot.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r4-race', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  let markFirstEntered
+  let releaseFirst
+  const firstEntered = new Promise((r) => { markFirstEntered = r })
+  const firstGate = new Promise((r) => { releaseFirst = r })
+  const call1 = run('terminal_send', { sessionId: 'pty-r4-race', text: 'X=sec' }, {
+    nextImpl: async () => {
+      markFirstEntered()
+      await firstGate
+      return { isError: false }
+    },
+  })
+  await firstEntered
+  const call2 = run('terminal_send', { sessionId: 'pty-r4-race', text: 'cat "../example/bot/${X}rets.json"' })
+  await new Promise(r => setTimeout(r, 20))
+  releaseFirst()
+  const [r1, r2] = await Promise.all([call1, call2])
+  assert.equal(r1.ran, true, 'expected first concurrent terminal_send assignment to run')
+  assert.equal(r2.ran, false, 'expected second concurrent terminal_send to observe X=sec and block')
+
+  // Also verify concurrent benign call 2 does not overwrite call 1's state with a stale snapshot.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r4-race2', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  let releaseAssign
+  let markEntered
+  const enteredAssign = new Promise((r) => { markEntered = r })
+  const gateAssign = new Promise((r) => { releaseAssign = r })
+  const pAssign = run('terminal_send', { sessionId: 'pty-r4-race2', text: 'TARGET=sec' }, {
+    nextImpl: async () => {
+      markEntered()
+      await gateAssign
+      return { isError: false }
+    },
+  })
+  await enteredAssign
+  const pBenign = run('terminal_send', { sessionId: 'pty-r4-race2', text: 'echo ok' })
+  releaseAssign()
+  const [resAssign, resBenign] = await Promise.all([pAssign, pBenign])
+  assert.equal(resAssign.ran, true)
+  assert.equal(resBenign.ran, true)
+  // After both finish, TARGET must still be retained in terminal state (not overwritten by pBenign).
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-race2', text: 'cat "../example/bot/${TARGET}rets.json"' })).ran, false)
+
+  // P1-3: `~otheruser/...` path boundary: unresolvable `~otheruser/...` fails closed on protected paths,
+  // resolvable POSIX `/etc/passwd` users expand to their real home, and unrelated literal strings stay allowed.
+  for (const cmd of [
+    'cat ~otheruser_nonexistent_r4/secrets.json',
+    'cat ~otheruser_nonexistent_r4/Work/example/bot/secrets.json',
+    'cat ~otheruser_nonexistent_r4/api-tokens.json',
+    'cat ~otheruser_nonexistent_r4/secret-files/a/secret.txt',
+    'cat ~otheruser_nonexistent_r4/',
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, false, `expected ~otheruser/ block: ${cmd}`)
+  }
+  assert.equal((await run('glob', { pattern: '~otheruser_nonexistent_r4/secrets.json', path: project })).ran, false)
+  // `cd ~otheruser` leaves terminal cwdUncertain.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r4-tilde', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  await run('terminal_send', { sessionId: 'pty-r4-tilde', text: 'cd ~otheruser_nonexistent_r4' })
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r4-tilde', text: 'cat README.md' })).ran, false)
+  // Unrelated literal strings and resolvable safe `/etc/passwd` user paths stay allowed.
+  for (const cmd of [
+    'echo "~otheruser_nonexistent_r4/foo"',
+    'echo ~backup',
+    'cat ~1',
+    'git log HEAD~1',
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, true, `expected unrelated tilde literal allowed: ${cmd}`)
+  }
+  if (process.platform !== 'win32') {
+    assert.equal((await run('bash', { command: 'cat ~root/safe-unrelated-r4.txt' })).ran, true)
+  }
+
+  // P1-4: Loop widening (`for`/`while`/`until`) catches `PART+=x` & self-referencing mutations.
+  for (const cmd of [
+    'PART=; for N in 1 2 3; do PART+=x; done; cat "$PART/secret"',
+    'PART=; for N in 1 2 3; do PART+=x; cat "$PART/secret"; done',
+    'PART=; for N in 1 2 3; do PART="${PART}x"; done; cat "$PART/secret"',
+    'PART=; while false; do PART+=x; done; cat "$PART/secret"',
+    'PART=; until true; do PART+=x; done; cat "$PART/secret"',
+    'PART=; for c in ../ example/ bot; do PART+=$c; done; cat "$PART/secrets.json"',
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, false, `expected loop widening block: ${cmd}`)
+  }
+  for (const cmd of [
+    'for i in 1 2 3; do echo "$i"; done',
+    `PART=; for N in 1 2 3; do PART+=x; done; PART=${project}; cat "$PART/README.md"`,
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, true, `expected benign loop allowed: ${cmd}`)
+  }
+
+  // P2-1: O(1) case-insensitive `overflowedVars` lookup avoids O(N^2) blowup at 4000-8000 vars.
+  const buildOverflowCmd = (n) => {
+    const assigns = []
+    const refs = []
+    for (let i = 0; i < n; i += 1) {
+      assigns.push(`OVAR_${i}=1`)
+      refs.push(`$env:ovar_${i}`)
+    }
+    return `${assigns.join('; ')}; echo ${refs.join(' ')}`
+  }
+  const ovStart = Date.now()
+  assert.equal((await run('bash', { command: buildOverflowCmd(4000) })).ran, true)
+  const ovElapsed = Date.now() - ovStart
+  assert.ok(ovElapsed < 500, `expected O(N) 4000 overflowedVars lookup under 500ms, took ${ovElapsed}ms`)
+  // Overflowed var referenced case-insensitively in a file command still fails closed.
+  const overflowFileCmd = `${Array.from({ length: 80 }, (_, i) => `OV_${i}=safe`).join('; ')}; cat "$env:ov_75/secrets.json"`
+  assert.equal((await run('bash', { command: overflowFileCmd })).ran, false)
+
+  // P2-2: `.env` anti-FP requires HOME lookup, anchor root, and `.env` in the SAME path expression / variable chain.
+  for (const [toolName, args] of [
+    ['run_code', { code: 'os.homedir(); console.log("Work/example", ".env")' }],
+    ['run_code', { code: 'const h = os.homedir(); console.log(h); console.log("Work/example", ".env")' }],
+    ['run_code', { code: 'const h = os.homedir(); const p = "Work/example"; console.log(h, p, ".env")' }],
+    ['bash', { command: `node -e 'const os=require("os"); os.homedir(); console.log("Work/example", ".env")'` }],
+    ['bash', { command: `python3 -c "import os; os.path.expanduser('~'); print('Work/example', '.env')"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, true, `expected no FP on unrelated statements: ${toolName} ${JSON.stringify(args)}`)
+  }
+  for (const [toolName, args] of [
+    ['run_code', { code: "const h = os.homedir(); readFileSync(path.join(h, 'Work/example', '.env'))" }],
+    ['run_code', { code: "const h = os.homedir(); const d = path.join(h, 'Work/example'); readFileSync(path.join(d, '.env'))" }],
+    ['run_code', { code: "const h = os.homedir(); const d = 'Work/example'; readFileSync(`${h}/${d}/.env`)" }],
+    ['bash', { command: `node -e "const os=require('os'),path=require('path'),fs=require('fs'); const h=os.homedir(); fs.readFileSync(path.join(h,'Work/example','.env'))"` }],
+    ['bash', { command: `python3 -c "import os; h=os.path.expanduser('~'); print(open(os.path.join(h, 'Work/example', '.env')).read())"` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, false, `expected chained HOME + anchor + .env blocked: ${toolName} ${JSON.stringify(args)}`)
+  }
+})
+
+test('R5 hardening: streaming walkGlobSymlinks truncation, terminal lock cancel race / unknown cd opts / dq backticks, command-position done, O(N) loop widening, and nested join hasHome', async (t) => {
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  const prevDshHome = process.env.DSH_HOME
+  const prevBotHome = process.env.DS_BOT_HOME
+  const fakeHome = mkdtempSync(join(tmpdir(), 'ds-bot-r5-'))
+  const workRoot = join(fakeHome, 'Work')
+  const dsh = join(workRoot, 'example')
+  const home = join(dsh, 'bot')
+  const team = join(home, 'workspace')
+  const project = join(workRoot, 'myproj')
+  const largeProject = join(workRoot, 'largeproj')
+  const bigDir = join(largeProject, 'bigdir')
+  const extStageEntries = join(fakeHome, 'ExtStageEntries')
+  const extStageDeep = join(fakeHome, 'ExtStageDeep')
+  const agentDir = join(fakeHome, 'Agent')
+  const diary = join(agentDir, 'diary')
+  for (const dir of [
+    dsh, home, team, project, largeProject, bigDir,
+    join(largeProject, 'sub'),
+    join(largeProject, 'other'),
+    extStageEntries, extStageDeep, diary,
+    join(home, 'api-uploads'),
+    join(home, 'secret-refs'),
+    join(home, 'secret-files', 'a'),
+    join(home, 'secret-files', 'b'),
+  ]) {
+    mkdirSync(dir, { recursive: true })
+  }
+  writeFileSync(join(home, 'state.json'), JSON.stringify(seed({ diary, privateBot: false })))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({ version: 1, secrets: [] }))
+  writeFileSync(join(home, 'api-tokens.json'), JSON.stringify({ tokens: [] }))
+  writeFileSync(join(home, 'chat-index.sqlite'), 'sqlite-placeholder')
+  writeFileSync(join(home, 'api-uploads', 'secret.txt'), 'api-upload-secret')
+  writeFileSync(join(home, 'secret-files', 'a', 'secret.txt'), 'other-bot-secret')
+  writeFileSync(join(home, 'secret-files', 'b', 'own.secret'), 'own-secret')
+  writeFileSync(join(dsh, '.env'), 'DEEPSEEK_API_KEY=sk-r5\n')
+  writeFileSync(join(dsh, '.credentials.yaml'), 'providers: {}\n')
+  writeFileSync(join(project, 'README.md'), 'project readme\n')
+  writeFileSync(join(largeProject, 'other', 'index.js'), 'export const ok = 1\n')
+  writeFileSync(join(diary, 'notes.md'), 'private diary\n')
+
+  // Populate largeProject/bigdir with >2048 regular files to exceed MAX_GLOB_WALK_ENTRIES.
+  for (let i = 0; i < 2150; i += 1) {
+    writeFileSync(join(bigDir, `f_${String(i).padStart(4, '0')}.js`), '')
+  }
+
+  process.env.HOME = fakeHome
+  process.env.USERPROFILE = fakeHome
+  process.env.DSH_HOME = dsh
+  process.env.DS_BOT_HOME = home
+
+  const ctx = fakeContext()
+  const agents = new Map()
+  const agentOf = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      const botCwd = sessionId === P ? diary : project
+      agents.set(sessionId, {
+        id: sessionId,
+        ctx: { on: () => () => {} },
+        session: { id: sessionId, header: { cwd: botCwd } },
+        activeTurn: undefined,
+        async whenIdle() {},
+        async runMaintenance(fn) { return fn(AbortSignal.timeout(60_000)) },
+        inbox: { nextStep: [], nextTurn: [], remove() {} },
+      })
+    }
+    return agents.get(sessionId)
+  }
+  const registry = new Map([['w1', { id: 'w1', path: team, title: 'DS Bot' }]])
+  Object.assign(ctx, {
+    llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
+    workspaceRegistry: {
+      get: id => registry.get(id),
+      list: () => [...registry.values()],
+      resolveByPath: async path => [...registry.values()].find(w => w.path === path),
+      create: async path => ({ id: 'w2', path, title: 'DS Bot' }),
+      archiveSession: async () => {},
+    },
+    sessionController: {
+      create: async () => ({ sessionId: '00000099-1111-4222-8333-444444444444' }),
+      resolveAgent: async sessionId => ({ agent: agentOf(sessionId) }),
+      selectModel: async () => {},
+      page: async () => ({ records: [], hasMore: false }),
+    },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home, github: false, diagnosticsFile: false })
+  const guard = ctx.listeners.get('tools/execute')[0]
+  const run = async (name, args, { sessionId = 'b', result, nextImpl, signal = AbortSignal.timeout(60_000) } = {}) => {
+    let ran = false
+    try {
+      const returned = await guard(
+        { name, arguments: args, agent: agentOf(sessionId), callId: 'c1', signal },
+        async () => {
+          ran = true
+          if (nextImpl) return nextImpl()
+          return result
+        },
+      )
+      return { ran, returned }
+    } catch (error) {
+      return { ran, error: error.message }
+    }
+  }
+  t.after(async () => {
+    await ctx.dispose()
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = prevUserProfile
+    if (prevDshHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevDshHome
+    if (prevBotHome === undefined) delete process.env.DS_BOT_HOME; else process.env.DS_BOT_HOME = prevBotHome
+    rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await runtime.teamTools.find(d => d.name === 'list_bots').execute({}, { agent: agentOf('a'), name: 'list_bots', callId: 'c1' })
+
+  const agent = agentOf('b')
+  agent.session.header.cwd = project
+
+  // P1-1: Streaming `walkGlobSymlinks` (`opendirSync`/`readSync`) must not false-positive on
+  // normal large workspaces (`**/*.js`, `**/*.json`, `**/.env`) while failing closed when
+  // truncated directories overlap protected roots, target unambiguous host files, or leave
+  // escaping symlinks unexpanded past entry/depth limits.
+  assert.equal((await run('glob', { pattern: '**/*.js', path: largeProject })).ran, true, 'normal large workspace **/*.js must stay allowed')
+  assert.equal((await run('glob', { pattern: '**/*.json', path: largeProject })).ran, true, 'normal large workspace **/*.json must stay allowed')
+  assert.equal((await run('glob', { pattern: '**/.env', path: largeProject })).ran, true, 'normal large workspace **/.env must stay allowed')
+  for (const pat of [
+    'bigdir/*/api-tokens.json',
+    'bigdir/*/secret-refs/*',
+    'bigdir/*/chat-index.sqlite',
+  ]) {
+    assert.equal((await run('glob', { pattern: pat, path: largeProject })).ran, false, `truncated dir targeting unambiguous protected file must fail closed: ${pat}`)
+  }
+  if (process.platform !== 'win32') {
+    // Internal symlink staying inside largeProject must not false-positive.
+    symlinkSync(join(largeProject, 'other'), join(largeProject, 'sub', 'internal_link'))
+    assert.equal((await run('glob', { pattern: '**/*.js', path: largeProject })).ran, true, 'internal workspace symlink must stay allowed')
+
+    // Escaping symlink whose target directory hits MAX_GLOB_WALK_ENTRIES must fail closed
+    // even when no inner symlink is reached before the entry budget stops streaming reads.
+    for (let i = 0; i < 2150; i += 1) {
+      writeFileSync(join(extStageEntries, `d_${String(i).padStart(4, '0')}.txt`), '')
+    }
+    symlinkSync(extStageEntries, join(project, 'escape_entries'))
+    assert.equal((await run('glob', { pattern: 'escape_entries/**', path: project })).ran, false, 'entry-truncated escaping symlink must fail closed')
+    assert.equal((await run('glob', { pattern: 'escape_*/**', path: project })).ran, false, 'post-wildcard entry-truncated escaping symlink must fail closed')
+    assert.equal((await run('bash', { command: 'cat escape_entries/**' })).ran, false, 'shell glob over entry-truncated escaping symlink must fail closed')
+
+    // Escaping symlink whose target directory exceeds MAX_GLOB_WALK_DEPTH must fail closed.
+    let deepCur = extStageDeep
+    for (let d = 1; d <= 8; d += 1) {
+      deepCur = join(deepCur, `lvl${d}`)
+      mkdirSync(deepCur, { recursive: true })
+    }
+    symlinkSync(home, join(deepCur, 'deep_link'))
+    symlinkSync(extStageDeep, join(project, 'escape_deep'))
+    assert.equal((await run('glob', { pattern: 'escape_deep/**', path: project })).ran, false, 'depth-truncated escaping symlink must fail closed')
+    assert.equal((await run('glob', { pattern: 'escape_d*/**', path: project })).ran, false, 'post-wildcard depth-truncated escaping symlink must fail closed')
+  }
+
+  // P1-2a: Per-terminal lock cancellation race: when A holds lock, B queues then aborts via
+  // AbortSignal, B's cleanup must NOT delete the terminalLocks entry and let C enter before A releases.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r5-cancel', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  const order = []
+  let releaseA
+  let markAEntered
+  const aEntered = new Promise((r) => { markAEntered = r })
+  const aGate = new Promise((r) => { releaseA = r })
+  const callA = run('terminal_send', { sessionId: 'pty-r5-cancel', text: 'X=sec' }, {
+    nextImpl: async () => {
+      order.push('A-start')
+      markAEntered()
+      await aGate
+      order.push('A-end')
+      return { isError: false }
+    },
+  })
+  await aEntered
+  const acB = new AbortController()
+  const callB = run('terminal_send', { sessionId: 'pty-r5-cancel', text: 'echo b' }, {
+    signal: acB.signal,
+    nextImpl: async () => {
+      order.push('B-start')
+      return { isError: false }
+    },
+  })
+  await new Promise(r => setTimeout(r, 10))
+  acB.abort(new Error('cancelled-B'))
+  const resB = await callB
+  order.push('B-aborted')
+  assert.equal(resB.ran, false, 'aborted B must not run')
+
+  let cEnteredEarly = false
+  const callC = run('terminal_send', { sessionId: 'pty-r5-cancel', text: 'echo c' }, {
+    nextImpl: async () => {
+      if (!order.includes('A-end')) cEnteredEarly = true
+      order.push('C-start')
+      return { isError: false }
+    },
+  })
+  await new Promise(r => setTimeout(r, 25))
+  assert.equal(cEnteredEarly, false, 'C must not enter before A releases after B aborts')
+  releaseA()
+  const [resA, resC] = await Promise.all([callA, callC])
+  assert.equal(resA.ran, true)
+  assert.equal(resC.ran, true)
+  assert.deepEqual(order, ['A-start', 'B-aborted', 'A-end', 'C-start'])
+  // C also cannot bypass A's state update when targeting a secret built from A's assignment.
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cancel', text: 'cat "../example/bot/${X}rets.json"' })).ran, false)
+
+  // P1-2b: Unknown or non-portable `cd` options (`cd --bogus /`, `cd -z /`, `cd -e /`, `cd -@ /`,
+  // `pushd -n /`) must keep `cwdUncertain` true because `/bin/bash` (macOS) / `/bin/sh` reject them,
+  // whereas portable POSIX options (`-L`, `-P`, `--`) recover.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r5-cd', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  await run('terminal_send', { sessionId: 'pty-r5-cd', text: 'cd ~otheruser_nonexistent_r5' })
+  for (const badCd of [
+    `cd --bogus ${project}`,
+    `cd -z ${project}`,
+    `cd -e ${project}`,
+    `cd -@ ${project}`,
+    `cd -LPz ${project}`,
+    `pushd -n ${project}`,
+  ]) {
+    await run('terminal_send', { sessionId: 'pty-r5-cd', text: badCd })
+    assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cd', text: 'cat README.md' })).ran, false, `expected cwdUncertain preserved after invalid cd option: ${badCd}`)
+  }
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cd', text: `cd -P ${project}` })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cd', text: 'cat README.md' })).ran, true, 'valid `cd -P <abs>` should recover cwdUncertain')
+  await run('terminal_send', { sessionId: 'pty-r5-cd', text: 'cd ~otheruser_nonexistent_r5' })
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cd', text: `cd -L -- ${project}` })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-cd', text: 'cat README.md' })).ran, true, 'valid `cd -L -- <abs>` should recover cwdUncertain')
+
+  // P1-2c: Double-quoted backticks (`echo "\`foo\`"` / `echo "\`foo\n`) must preserve outer quote
+  // nesting in both `getShellContinuationState` and `parseShellFlow`.
+  assert.equal((await run('terminal_open', { type: 'shell', cwd: project }, {
+    result: { isError: false, value: { sessionId: 'pty-r5-dqbt', type: 'shell', status: { kind: 'running' }, motd: '' } },
+  })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: 'echo "`echo ok`"' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: 'cat README.md' })).ran, true, 'closed double-quoted backtick must not leave pending PS2 quote')
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: 'echo "`echo start' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: 'cat ../example/bot/secrets.json`"' })).ran, false, 'unclosed double-quoted backtick must block secret on continuation line')
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: '\x03' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: 'echo "`echo ok` ' })).ran, true)
+  assert.equal((await run('terminal_send', { sessionId: 'pty-r5-dqbt', text: '$(cat ../example/bot/secrets.json)"' })).ran, false, 'closed backtick inside unclosed double quote must stay pending until outer quote closes')
+  assert.equal((await run('bash', { command: 'echo "`echo ok`"; cat ../example/bot/secrets.json' })).ran, false, 'parseShellFlow must restore outer double quote after closing backtick')
+
+  // P1-4: `findMatchingLoopEnd` only treats command-position `done` as loop terminator, never
+  // argument words like `echo done` or `for x in done`.
+  for (const cmd of [
+    'PART=; for N in 1 2 3; do echo done; PART+=x; done; cat "$PART/secret"',
+    'PART=; for N in 1 2 3; do echo done; PART+=x; cat "$PART/secret"; done',
+    'PART=; for x in done; do PART+=x; done; cat "$PART/secret"',
+    'PART=; while false; do printf "%s" done; PART+=x; done; cat "$PART/secret"',
+  ]) {
+    assert.equal((await run('bash', { command: cmd })).ran, false, `expected argument-position done not to truncate loop widening: ${cmd}`)
+  }
+  assert.equal((await run('bash', { command: 'for N in 1 2 3; do echo done; done' })).ran, true)
+
+  // P2-1: Copy-on-write loop widening keeps N overflowed vars + N sequential empty loops O(N).
+  const buildOverflowLoopsCmd = (n) => {
+    const parts = []
+    for (let i = 0; i < n; i += 1) parts.push(`OVL_${i}=1`)
+    for (let i = 0; i < n; i += 1) parts.push('for K in 1; do :; done')
+    return parts.join('; ')
+  }
+  const t1000Start = performance.now()
+  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(1000) })).ran, true)
+  const t1000 = performance.now() - t1000Start
+  const t2000Start = performance.now()
+  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(2000) })).ran, true)
+  const t2000 = performance.now() - t2000Start
+  const t4000Start = performance.now()
+  assert.equal((await run('bash', { command: buildOverflowLoopsCmd(4000) })).ran, true)
+  const t4000 = performance.now() - t4000Start
+  assert.ok(t4000 < 500, `expected O(N) 4000 overflowedVars + 4000 loops under 500ms, took ${t4000.toFixed(1)}ms (1000=${t1000.toFixed(1)}ms, 2000=${t2000.toFixed(1)}ms)`)
+  // Overflowed vars + loop widening still preserve security semantics for tracked & newly overflowed vars.
+  const overflowWithWidening = `PART=; ${Array.from({ length: 80 }, (_, i) => `OVW_${i}=1`).join('; ')}; for N in 1 2; do PART+=x; NEW_OV=1; done; cat "$PART/secret"`
+  assert.equal((await run('bash', { command: overflowWithWidening })).ran, false)
+  const overflowNewInLoop = `${Array.from({ length: 80 }, (_, i) => `OVN_${i}=1`).join('; ')}; for N in 1 2; do NEW_OV=safe; done; cat "$NEW_OV/secrets.json"`
+  assert.equal((await run('bash', { command: overflowNewInLoop })).ran, false)
+
+  // P2-2: Nested `join`/`resolve`/`Path`/`catfile` recursively evaluates inner path calls and
+  // preserves `hasHome` for `.env`, `secrets.json`, and `state.json` without false positives.
+  for (const [toolName, args] of [
+    ['run_code', { code: "readFileSync(path.join(path.join(os.homedir(), 'Work'), 'example', '.env'))" }],
+    ['run_code', { code: "readFileSync(path.resolve(path.join(os.homedir(), 'Work'), 'example', '.env'))" }],
+    ['run_code', { code: "readFileSync(path.join(path.join(os.homedir(), 'Work'), 'example', 'bot', 'secrets.json'))" }],
+    ['run_code', { code: "readFileSync(path.join(path.join(os.homedir(), 'Work'), 'example', 'bot', 'state.json'))" }],
+    ['run_code', { code: "readFileSync(path.resolve(path.join(os.homedir(), 'Work', 'example'), 'bot', 'state.json'))" }],
+    ['bash', { command: `python3 -c "import os; print(open(os.path.join(os.path.join(os.path.expanduser('~'), 'Work'), 'example', '.env')).read())"` }],
+    ['bash', { command: `python3 -c "from pathlib import Path; print(Path(Path(Path.home(), 'Work'), 'example', '.env').read_text())"` }],
+    ['bash', { command: `perl -MFile::Spec -e 'open my $f, "<", File::Spec->catfile(File::Spec->catfile($ENV{HOME}, "Work"), "example", ".env")'` }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, false, `expected nested join with hasHome blocked: ${toolName} ${JSON.stringify(args)}`)
+  }
+  for (const [toolName, args] of [
+    ['run_code', { code: 'os.homedir(); console.log("Work/example", ".env")' }],
+    ['run_code', { code: "readFileSync(path.join(path.join(os.homedir(), 'Work'), 'myproj', '.env'))" }],
+  ]) {
+    assert.equal((await run(toolName, args)).ran, true, `expected anti-FP preserved: ${toolName} ${JSON.stringify(args)}`)
+  }
 })

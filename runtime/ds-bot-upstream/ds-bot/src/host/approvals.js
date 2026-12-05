@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { isAbsolute, sep } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { cleanText } from './diagnostics.js'
-import { REFERENCE_KIND, REPLY_KIND } from './constants.js'
+import { REFERENCE_KIND, REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
 import { ReviewError, copyFor, reviewApproval, reviewContext, reviewError, reviewSessionIds, reverifyInspections, REVIEW_TIMEOUT_MS } from './approval-review.js'
 import { isFileTool, resolveFileTargets } from './native-targets.js'
 import { ESCALATION } from './extra-folders.js'
@@ -38,7 +38,7 @@ async function nativeEvidence(ctx, exec) {
     const cwd = typeof sessionCwd === 'string' && isAbsolute(sessionCwd) ? sessionCwd : undefined
     return { ...evidence, ...(targets === undefined ? {} : { targets }), ...(cwd === undefined ? {} : { sessionCwd: cwd, cwd }) }
   }
-  if (!['bash', 'pwsh'].includes(exec.name)) return evidence
+  if (!['bash', 'pwsh', VAULT_SHELL_TOOL].includes(exec.name)) return evidence
   const directories = ctx.get?.('workingDirectory')
   const shell = ctx.get?.('shell')
   const fs = ctx.get?.('fs')
@@ -95,6 +95,16 @@ function extractDiagnosticOperand(command) {
 export function install(rt) {
   const { ctx } = rt
   const pending = new Map()
+  // Bounded in-process record of privacy approval IDs so post-settlement lookups
+  // (e.g. scrubbing legacy IM `a:` cards on settle) stay fail-closed even without coordDb.
+  const recentPrivacyIds = new Set()
+  const rememberPrivacyId = (id) => {
+    if (recentPrivacyIds.size >= 256) {
+      const oldest = recentPrivacyIds.values().next().value
+      if (oldest !== undefined) recentPrivacyIds.delete(oldest)
+    }
+    recentPrivacyIds.add(id)
+  }
   const executions = new Map()
   const actionScope = new AsyncLocalStorage()
   const approvalListeners = new Set()
@@ -326,9 +336,10 @@ export function install(rt) {
   // rewrite it. Cancellation, a human answering first, or a late model reply
   // therefore cannot overwrite the terminal state the audit shows.
   async function record(entry, decision) {
+    const vaultShell = entry.roomId !== undefined && entry.tool === VAULT_SHELL_TOOL
     const item = {
       id: entry.id, botId: entry.botId, ...(entry.roomId ? { roomId: entry.roomId } : {}),
-      tool: entry.tool, at: Date.now(), outcome: decision.decision, reason: clean(decision.reason ?? copyFor(decision.reasonCode)),
+      tool: entry.tool, at: Date.now(), outcome: decision.decision, reason: clean((vaultShell ? undefined : rt.redactGroupVault?.(entry.ownerSessionId, decision.reason) ?? decision.reason) ?? copyFor(decision.reasonCode)),
       ...(decision.reasonCode ? { reasonCode: decision.reasonCode } : {}),
       ...(decision.riskLevel ? { riskLevel: decision.riskLevel } : {}),
       ...(decision.authorization ? { authorization: decision.authorization } : {}),
@@ -351,7 +362,7 @@ export function install(rt) {
     if (request.signal?.aborted) return 'cancelled'
     const captured = executions.get(keyOf(request.agent, request.callId))
     const execution = captured?.evidence.tool === request.toolName ? captured.evidence : undefined
-    const nativeShell = ['bash', 'pwsh'].includes(request.toolName)
+    const nativeShell = ['bash', 'pwsh', VAULT_SHELL_TOOL].includes(request.toolName)
     // Privacy guards can ask before the shell itself; their payload still needs its execution scope.
     const evidence = explicit && nativeShell ? { ...explicit, execution } : explicit ?? execution
     // The drift re-check exists only where the capture kept its producer: the
@@ -364,16 +375,20 @@ export function install(rt) {
     const original = request.signal
     const linked = new AbortController()
     const reviewer = new AbortController()
-    const displayReason = cleanDisplayReason(request.displayReason)
+    const vaultShell = owner.roomId !== undefined && request.toolName === VAULT_SHELL_TOOL
+    const sanitize = value => rt.redactGroupVault?.(owner.ownerSessionId, value) ?? value
+    const displayReason = vaultShell ? undefined : cleanDisplayReason(sanitize(request.displayReason))
+    const privacy = request.privacy === true || explicit?.kind === 'privacy'
+    if (privacy) rememberPrivacyId(id)
     const entry = {
       id, sessionId: owner.sessionId, ownerSessionId: owner.ownerSessionId, lineageSessionIds: owner.lineageSessionIds,
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
       ...(owner.roomId ? { roomId: owner.roomId } : {}),
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
-      tool: String(request.toolName ?? ''), reason: String(request.reason ?? '').slice(0, 500),
+      tool: String(request.toolName ?? ''), reason: vaultShell ? 'Run a vault command with approval.' : sanitize(String(request.reason ?? '')).slice(0, 500),
       ...(displayReason ? { displayReason } : {}),
-      ...(request.privacy === true ? { privacy: true } : {}),
-      detail: rt.callDetail?.(owner.sessionId, request.callId) ?? {}, at: Date.now(),
+      ...(privacy ? { privacy: true } : {}),
+      detail: vaultShell ? {} : sanitize(rt.callDetail?.(owner.sessionId, request.callId, owner.ownerSessionId)) ?? {}, at: Date.now(),
     }
     const automatic = enabled(owner)
     if (automatic) entry.review = { status: 'reviewing' }
@@ -473,7 +488,7 @@ export function install(rt) {
       // classic sessions, and subagent child sessions stay strictly one-time.
       if (owner.botId !== undefined
         && owner.sessionId === owner.ownerSessionId
-        && request.privacy !== true
+        && !privacy
         && !explicit
         && !entry.alwaysAllow
         && FILE_ESCALATION_TOOLS.has(entry.tool)
@@ -600,12 +615,17 @@ export function install(rt) {
   const approvalById = id => pending.get(String(id ?? ''))
   const approvalReviewsView = () => rt.state.approvalReviews ?? []
   const waitsForApproval = (sessionId) => {
-    if ([...pending.values()].some(entry => entry.sessionId === sessionId)) return true
+    if ([...pending.values()].some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))) return true
     if (rt.readOnly?.() !== undefined) {
-      return readOnlyCoordApprovals().some(entry => entry.sessionId === sessionId)
+      return readOnlyCoordApprovals().some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))
     }
     return false
   }
+  const hasPendingApproval = sessionId => [...pending.values()].some(
+    entry => entry.sessionId === sessionId
+      || entry.ownerSessionId === sessionId
+      || entry.lineageSessionIds?.includes(sessionId),
+  )
   function answerApproval(id, choice) {
     const key = String(id ?? '')
     const entry = pending.get(key)
@@ -721,15 +741,18 @@ export function install(rt) {
   const onApproval = listener => { approvalListeners.add(listener); return () => approvalListeners.delete(listener) }
   const isPrivacyApproval = (id) => {
     const key = String(id ?? '')
-    if (pending.get(key)?.privacy === true) return true
+    if (key === '') return false
+    if (pending.get(key)?.privacy === true || recentPrivacyIds.has(key)) return true
     const db = readableCoordDb()
     if (!db) return false
     try {
-      const wait = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${key}`, limit: 1 })[0]
+      // Check all wait statuses (open, resolved, cancelled) so legacy IM `a:` cards
+      // settled on desktop or before upgrade are still recognized and scrubbed.
+      const wait = db.listWaits({ kind: 'approval', targetId: `approval:${key}`, limit: 1 })[0]
       return wait?.meta?.privacy === true
     } catch {
       return false
     }
   }
-  Object.assign(rt, { approvalsView, approvalById, approvalReviewsView, waitsForApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval, isPrivacyApproval })
+  Object.assign(rt, { approvalsView, approvalById, approvalReviewsView, waitsForApproval, hasPendingApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval, isPrivacyApproval })
 }

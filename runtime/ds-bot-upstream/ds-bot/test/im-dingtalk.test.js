@@ -21,7 +21,9 @@ async function fakeDingtalk() {
     }
     let body = ''
     req.on('data', chunk => { body += chunk })
-    req.on('end', () => {
+    // Async so a test can hold a webhook answer back with `hook.gate` while it
+    // pushes fresher frames: the shape a slow-but-real session endpoint has.
+    req.on('end', async () => {
       const params = JSON.parse(body || '{}')
       calls.push({ method: req.method, path: req.url, params })
       if (req.url.startsWith('/gettoken')) {
@@ -35,8 +37,9 @@ async function fakeDingtalk() {
         return
       }
       if (req.url.startsWith('/webhook/')) {
+        if (webhook.gate !== undefined) await webhook.gate
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ errcode: 0, processQueryKey: 'q1' }))
+        res.end(JSON.stringify(webhook.answer ?? { errcode: 0, processQueryKey: 'q1' }))
         return
       }
       const answer = replies[req.url] ?? { result: { processQueryKey: 'q2' } }
@@ -56,9 +59,11 @@ async function fakeDingtalk() {
     },
   })
   await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+  const webhook = { url: `http://127.0.0.1:${http.address().port}/webhook/s1`, answer: undefined, gate: undefined }
   return {
     api: `http://127.0.0.1:${http.address().port}`,
-    webhook: `http://127.0.0.1:${http.address().port}/webhook/s1`,
+    webhook: webhook.url,
+    hook: webhook,
     calls, packets, acks, replies, media,
     sockets: wss.sockets,
     push: (ws, packet) => ws.send(JSON.stringify(packet)),
@@ -366,4 +371,210 @@ test('DingTalk stop aborts in-flight send with stopped=true', async (t) => {
   handle.stop()
   await assert.rejects(() => sending, (err) => err?.stopped === true)
   assert.equal(sendAborted, true)
+})
+
+test('a dead session webhook (errcode 300001) is evicted and the reply falls back to the robot API once', async (t) => {
+  // Locally the webhook still looks fresh, but DingTalk answers HTTP 200 with
+  // errcode 300001 "session 不存在" — the verdict it gives an expired or invalid
+  // session. That refusal is definitive: nothing was delivered, so the OpenAPI
+  // fallback cannot double-send, and the dead webhook must not be tried again.
+  const fake = await fakeDingtalk()
+  fake.hook.answer = { errcode: 300001, errmsg: 'session 不存在' }
+  const messages = []
+  const handle = dingtalk.connect(FIELDS, env(fake), { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, callback({ conversationType: '1', senderStaffId: 'u1', text: { content: 'hi' }, msgtype: 'text', msgId: 'm1', sessionWebhook: fake.webhook }, 'cb1'))
+  await until(() => messages.length === 1)
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'answer' })
+  const webhooks = fake.calls.filter(call => call.path.startsWith('/webhook/'))
+  const robots = fake.calls.filter(call => call.path === '/v1.0/robot/oToMessages/batchSend')
+  assert.equal(webhooks.length, 1, 'the cached webhook is tried once')
+  assert.equal(robots.length, 1, 'the reply falls back to the robot API exactly once')
+  assert.deepEqual(robots[0].params.userIds, ['u1'])
+  // The dead webhook was evicted: the next send goes straight to the robot API.
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'answer two' })
+  assert.equal(fake.calls.filter(call => call.path.startsWith('/webhook/')).length, 1, 'the dead webhook is not retried')
+  assert.equal(fake.calls.filter(call => call.path === '/v1.0/robot/oToMessages/batchSend').length, 2)
+  // A fresh sessionWebhook for the same chat is trusted again.
+  fake.hook.answer = undefined
+  fake.push(ws, callback({ conversationType: '1', senderStaffId: 'u1', text: { content: 'back' }, msgtype: 'text', msgId: 'm2', sessionWebhook: fake.webhook }, 'cb2'))
+  await until(() => messages.length === 2)
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'answer three' })
+  assert.equal(fake.calls.filter(call => call.path.startsWith('/webhook/')).length, 2, 'a fresh webhook is used again')
+})
+
+test('other webhook refusals stay permanent and do not evict the webhook or fall back', async (t) => {
+  // A content or rate-limit verdict is about this one reply, not the webhook:
+  // no eviction, no OpenAPI detour, and the error stays permanent.
+  const fake = await fakeDingtalk()
+  fake.hook.answer = { errcode: 310000, errmsg: 'keywords not in content' }
+  const messages = []
+  const handle = dingtalk.connect(FIELDS, env(fake), { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, callback({ conversationType: '1', senderStaffId: 'u1', text: { content: 'hi' }, msgtype: 'text', msgId: 'm1', sessionWebhook: fake.webhook }, 'cb1'))
+  await until(() => messages.length === 1)
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'answer' }),
+    error => error?.permanent === true && error?.stopped !== true,
+  )
+  assert.equal(fake.calls.some(call => call.path === '/v1.0/robot/oToMessages/batchSend'), false, 'no fallback on a content refusal')
+  // The webhook was not evicted: the next send still prefers it.
+  fake.hook.answer = undefined
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'answer two' })
+  assert.equal(fake.calls.filter(call => call.path.startsWith('/webhook/')).length, 2, 'the webhook is still the first choice')
+})
+
+test('a network failure on the session webhook never double-sends through the fallback', async (t) => {
+  // The request may already have reached DingTalk when the connection dies, so
+  // a network error must fail the send retryable instead of trying the robot
+  // API behind its back — otherwise one answer lands twice.
+  const fake = await fakeDingtalk()
+  const base = env(fake)
+  const fetch = async (url, init) => {
+    if (String(url).includes('/webhook/')) throw new TypeError('fetch failed')
+    return base.fetch(url, init)
+  }
+  const messages = []
+  const handle = dingtalk.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, callback({ conversationType: '1', senderStaffId: 'u1', text: { content: 'hi' }, msgtype: 'text', msgId: 'm1', sessionWebhook: fake.webhook }, 'cb1'))
+  await until(() => messages.length === 1)
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'answer' }),
+    error => error?.permanent !== true && error?.stopped !== true,
+  )
+  assert.equal(fake.calls.some(call => call.path === '/v1.0/robot/oToMessages/batchSend'), false, 'no fallback on a network error')
+})
+
+test('the callback sessionWebhookExpiredTime is honored as the webhook deadline', async (t) => {
+  const fake = await fakeDingtalk()
+  const messages = []
+  const handle = dingtalk.connect(FIELDS, env(fake), { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // A deadline an hour out, in milliseconds: the webhook is used even though
+  // the conservative local fallback window would only trust it for 20 minutes.
+  const futureMs = Date.now() + 60 * 60_000
+  fake.push(ws, callback({ conversationType: '1', senderStaffId: 'u1', text: { content: 'hi' }, msgtype: 'text', msgId: 'm1', sessionWebhook: fake.webhook, sessionWebhookExpiredTime: futureMs }, 'cb1'))
+  await until(() => messages.length === 1)
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'answer' })
+  assert.ok(fake.calls.some(call => call.path.startsWith('/webhook/')), 'a live webhook is used')
+  // A deadline in the past: the webhook is dead on arrival and the send goes
+  // straight to the robot API without wasting a request on it.
+  fake.push(ws, callback({ conversationType: '1', senderStaffId: 'u2', text: { content: 'hi' }, msgtype: 'text', msgId: 'm2', sessionWebhook: fake.webhook, sessionWebhookExpiredTime: Date.now() - 1000 }, 'cb2'))
+  await until(() => messages.length === 2)
+  const before = fake.calls.filter(call => call.path.startsWith('/webhook/')).length
+  await handle.send({ key: 'u2', kind: 'direct' }, { text: 'answer' })
+  assert.equal(fake.calls.filter(call => call.path.startsWith('/webhook/')).length, before, 'an expired webhook is never posted to')
+  assert.ok(fake.calls.some(call => call.path === '/v1.0/robot/oToMessages/batchSend' && JSON.stringify(call.params.userIds) === '["u2"]'), 'the reply uses the robot API')
+  // SDKs disagree on the unit: a value small enough to be seconds is scaled.
+  const futureSeconds = Math.floor((Date.now() + 60 * 60_000) / 1000)
+  fake.push(ws, callback({ conversationType: '1', senderStaffId: 'u3', text: { content: 'hi' }, msgtype: 'text', msgId: 'm3', sessionWebhook: fake.webhook, sessionWebhookExpiredTime: futureSeconds }, 'cb3'))
+  await until(() => messages.length === 3)
+  // Count the webhook posts before and after this send: `some` would pass on
+  // u1's earlier post alone even if the seconds deadline scaled to the past.
+  const beforeU3 = fake.calls.filter(call => call.path.startsWith('/webhook/')).length
+  await handle.send({ key: 'u3', kind: 'direct' }, { text: 'answer' })
+  assert.equal(fake.calls.filter(call => call.path.startsWith('/webhook/')).length, beforeU3 + 1, 'a seconds-unit deadline still counts as live')
+  assert.equal(fake.calls.some(call => call.path === '/v1.0/robot/oToMessages/batchSend' && JSON.stringify(call.params.userIds) === '["u3"]'), false, 'a live seconds-unit webhook is never bypassed for the robot API')
+})
+
+test('a fresher webhook committed during an in-flight dead-session verdict survives, even reusing the same URL', async (t) => {
+  // The eviction after errcode 300001 must target the exact cache entry this
+  // send used. DingTalk can reissue the very same webhook URL on a newer
+  // frame: comparing by URL alone evicted the fresh entry too, and every later
+  // send fell back to the robot API until the next frame arrived.
+  const fake = await fakeDingtalk()
+  fake.hook.answer = { errcode: 300001, errmsg: 'session 不存在' }
+  let releaseAnswer
+  fake.hook.gate = new Promise(resolve => { releaseAnswer = resolve })
+  const messages = []
+  const handle = dingtalk.connect(FIELDS, env(fake), { onMessage: async msg => { messages.push(msg) }, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, callback({ conversationType: '1', senderStaffId: 'u1', text: { content: 'hi' }, msgtype: 'text', msgId: 'm1', sessionWebhook: fake.webhook }, 'cb1'))
+  await until(() => messages.length === 1)
+  const first = handle.send({ key: 'u1', kind: 'direct' }, { text: 'answer' })
+  await until(() => fake.calls.some(call => call.path.startsWith('/webhook/')))
+  // While the dead-session answer is still in flight, a newer frame commits a
+  // fresh webhook for the same chat — with the very same URL.
+  fake.push(ws, callback({ conversationType: '1', senderStaffId: 'u1', text: { content: 'again' }, msgtype: 'text', msgId: 'm2', sessionWebhook: fake.webhook }, 'cb2'))
+  await until(() => messages.length === 2)
+  fake.hook.gate = undefined
+  releaseAnswer()
+  await first
+  // The in-flight send fell back to the robot API once, as designed…
+  assert.equal(fake.calls.filter(call => call.path === '/v1.0/robot/oToMessages/batchSend' && JSON.stringify(call.params.userIds) === '["u1"]').length, 1)
+  // …but the fresher webhook entry survived the eviction, so the next send
+  // uses the webhook again instead of bypassing it.
+  fake.hook.answer = undefined
+  const webhooksBefore = fake.calls.filter(call => call.path.startsWith('/webhook/')).length
+  const robotsBefore = fake.calls.filter(call => call.path === '/v1.0/robot/oToMessages/batchSend').length
+  await handle.send({ key: 'u1', kind: 'direct' }, { text: 'answer two' })
+  assert.equal(fake.calls.filter(call => call.path.startsWith('/webhook/')).length, webhooksBefore + 1, 'the renewed webhook survives the dead verdict on the entry it replaced')
+  assert.equal(fake.calls.filter(call => call.path === '/v1.0/robot/oToMessages/batchSend').length, robotsBefore, 'no robot fallback for the renewed webhook')
+})
+
+test('DingTalk OpenAPI HTTP 200 truncated or empty JSON rejects instead of returning empty messageId success', async (t) => {
+  let mode = 'truncated'
+  const wss = await fakeWsServer({ onSocket() {} })
+  const server = createServer((req, res) => {
+    if (req.url?.startsWith('/gettoken')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ errcode: 0, access_token: 'dt-tok', expires_in: 7200 }))
+      return
+    }
+    if (req.url === '/v1.0/gateway/connections/open') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ endpoint: wss.url, ticket: 'tk1' }))
+      return
+    }
+    if (mode === 'truncated') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"processQueryKey":"q-trunc')
+      return
+    }
+    if (mode === 'empty200') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('')
+      return
+    }
+    res.writeHead(204)
+    res.end()
+  })
+  t.after(() => { wss.close(); server.closeAllConnections?.(); server.close() })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${server.address().port}`
+  const handle = dingtalk.connect(FIELDS, {
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    config: { api, gateway: api, oapi: api },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn() {} },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => handle.stop())
+  await until(() => wss.sockets[0])
+
+  // Direct batchSend HTTP 200 with truncated JSON must reject (not resolve with empty messageId).
+  await assert.rejects(
+    () => handle.send({ key: 'u9', kind: 'direct' }, { text: 'hello' }),
+    error => /invalid JSON/i.test(error.message) && error.permanent !== true && error.stopped !== true,
+  )
+  // Group send HTTP 200 with truncated JSON must also reject.
+  await assert.rejects(
+    () => handle.send({ key: 'g9', kind: 'group' }, { text: 'hello group' }),
+    error => /invalid JSON/i.test(error.message) && error.permanent !== true && error.stopped !== true,
+  )
+  // HTTP 200 with empty body must reject too.
+  mode = 'empty200'
+  await assert.rejects(
+    () => handle.send({ key: 'u9', kind: 'direct' }, { text: 'empty' }),
+    error => /invalid JSON/i.test(error.message) && error.permanent !== true,
+  )
+  // Valid HTTP 204 No Content still succeeds cleanly.
+  mode = 'noContent204'
+  assert.deepEqual(await handle.send({ key: 'u9', kind: 'direct' }, { text: 'ok 204' }), { messageId: '' })
 })

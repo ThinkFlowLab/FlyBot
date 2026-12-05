@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { createRuntime } from '../index.js'
 import slack from '../src/host/im/platforms/slack.js'
+import { fakeContext } from './fake-ctx.js'
 import { fakeWsServer } from './fake-ws.js'
 
 // A fake Slack: the Web API answers from `replies`, apps.connections.open hands
@@ -23,8 +28,15 @@ async function fakeSlack() {
       if (answer === undefined && method === 'apps.connections.open') answer = { result: { ok: true, url: wss.url } }
       if (typeof answer === 'function') answer = answer(params)
       if (answer === undefined) answer = { result: { ok: true, ts: '1700.1' } }
+      // A `raw` answer plays an edge proxy or an outage: any status, any body,
+      // HTML or empty instead of the JSON Slack's API itself would return.
+      if (answer.raw !== undefined) {
+        res.writeHead(answer.status ?? 200, { 'content-type': 'text/html', ...answer.headers })
+        res.end(answer.raw)
+        return
+      }
       if (answer.error) {
-        res.writeHead(200, { 'content-type': 'application/json' })
+        res.writeHead(200, { 'content-type': 'application/json', ...answer.headers })
         res.end(JSON.stringify({ ok: false, error: answer.error }))
         return
       }
@@ -45,6 +57,7 @@ async function fakeSlack() {
   await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
   return {
     api: `http://127.0.0.1:${http.address().port}`,
+    wsUrl: wss.url,
     calls, replies, packets, acks,
     sockets: wss.sockets,
     push: (ws, packet) => ws.send(JSON.stringify(packet)),
@@ -431,4 +444,449 @@ test('a one-line fenced snippet does not turn the text after it into code', asyn
     assert.ok(body.length <= 3000, `section text is ${body.length} characters`)
     assert.ok(!body.split('\n').some(line => line.trim() === '```'), 'no section carries a fence line the text never opened')
   }
+})
+
+// -------------------------------------------------------- transient failures
+// An outage at Slack or an edge proxy used to kill the connection for good:
+// `apps.connections.open` failures were read from the error string alone, so a
+// bare `HTTP 502` was marked permanent, no reconnect was ever scheduled, and the
+// send queue dropped its retries the same way. These tests pin the contract:
+// transient HTTP statuses and Slack's transient error codes retry and recover,
+// while genuine verdicts like invalid_auth stay permanent.
+
+// apps.connections.open answers `failure` once, then hands out the socket URL.
+const flakyOpen = (fake, failure) => {
+  let opened = 0
+  fake.replies['apps.connections.open'] = () => {
+    opened += 1
+    if (opened === 1) return failure
+    return { result: { ok: true, url: fake.wsUrl } }
+  }
+  return () => opened
+}
+
+test('a 502 HTML page from apps.connections.open is retried and the socket recovers', async (t) => {
+  const fake = await fakeSlack()
+  const opened = flakyOpen(fake, { status: 502, raw: '<html><body>Bad Gateway</body></html>' })
+  const statuses = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  assert.ok(ws !== undefined, 'the socket connects after the transient 502')
+  await until(() => opened() >= 2)
+  assert.ok(opened() >= 2, 'apps.connections.open was retried')
+  await until(() => statuses.some(status => status.state === 'ready'))
+  assert.ok(statuses.some(status => status.state === 'error'), 'the outage was reported while it lasted')
+})
+
+test('a 429 with Retry-After from apps.connections.open is retried and recovers', async (t) => {
+  const fake = await fakeSlack()
+  const opened = flakyOpen(fake, { status: 429, raw: '{"ok":false,"error":"ratelimited"}', headers: { 'retry-after': '1', 'content-type': 'application/json' } })
+  const statuses = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  assert.ok(ws !== undefined, 'the socket connects after the rate limit')
+  assert.ok(opened() >= 2, 'apps.connections.open was retried')
+  await until(() => statuses.some(status => status.state === 'ready'))
+})
+
+test('transient Slack error codes from apps.connections.open are retried and recover', async () => {
+  for (const code of ['ratelimited', 'service_unavailable', 'request_timeout', 'fatal_error', 'internal_error']) {
+    const fake = await fakeSlack()
+    const opened = flakyOpen(fake, { error: code })
+    const statuses = []
+    const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+    try {
+      const ws = await until(() => fake.sockets[0])
+      assert.ok(ws !== undefined, `the socket connects after ${code}`)
+      assert.ok(opened() >= 2, `apps.connections.open was retried after ${code}`)
+      await until(() => statuses.some(status => status.state === 'ready'))
+    } finally {
+      handle.stop()
+      await fake.close()
+    }
+  }
+})
+
+test('invalid_auth from apps.connections.open stays permanent and never reconnects', async (t) => {
+  const fake = await fakeSlack()
+  let opened = 0
+  fake.replies['apps.connections.open'] = () => { opened += 1; return { error: 'invalid_auth' } }
+  const statuses = []
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => statuses.some(status => status.state === 'error'))
+  // A wrongly retryable verdict would fire the first backoff after 250 ms.
+  await new Promise(done => setTimeout(done, 600))
+  assert.equal(opened, 1, 'apps.connections.open is not retried for a permanent failure')
+  assert.equal(fake.sockets.length, 0, 'no socket is opened')
+})
+
+test('a WebSocket constructor that throws once is retried like any transient failure', async (t) => {
+  const fake = await fakeSlack()
+  let constructions = 0
+  class FlakySocket extends globalThis.WebSocket {
+    constructor(url) {
+      constructions += 1
+      if (constructions === 1) throw new Error('fixture: constructor refused')
+      super(url)
+    }
+  }
+  const environment = { ...env(fake), WebSocket: FlakySocket }
+  const statuses = []
+  const handle = slack.connect(FIELDS, environment, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  assert.ok(ws !== undefined, 'the socket connects once the constructor stops throwing')
+  assert.ok(constructions >= 2, 'the constructor was retried')
+  assert.ok(statuses.some(status => status.state === 'error' && /could not open a socket/.test(status.error ?? '')), 'the throw was reported')
+  await until(() => statuses.some(status => status.state === 'ready'))
+})
+
+// Runs `act` against one faked API failure and hands back the error it throws.
+const captureFailure = async (fake, method, answer, act) => {
+  fake.replies[method] = answer
+  try {
+    await act()
+    return undefined
+  } catch (error) {
+    return error
+  } finally {
+    delete fake.replies[method]
+  }
+}
+
+test('transient send and edit failures are retryable, genuine ones stay permanent', async (t) => {
+  const fake = await fakeSlack()
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  const send = () => handle.send({ key: 'D1', kind: 'direct' }, { text: 'hello' })
+  const edit = () => handle.edit({ key: 'D1', kind: 'direct' }, '9.9', { text: 'done' })
+  const acts = [['chat.postMessage', send], ['chat.update', edit]]
+  for (const [label, answer] of [
+    ['a 502 HTML page', { status: 502, raw: '<html><body>Bad Gateway</body></html>' }],
+    ['a 503 empty body', { status: 503, raw: '' }],
+    ['a 408 timeout', { status: 408, raw: '' }],
+    ['a ratelimited error', { error: 'ratelimited' }],
+    ['a service_unavailable error', { error: 'service_unavailable' }],
+    ['a request_timeout error', { error: 'request_timeout' }],
+    ['an internal_error', { error: 'internal_error' }],
+  ]) {
+    for (const [method, act] of acts) {
+      const error = await captureFailure(fake, method, answer, act)
+      assert.ok(error instanceof Error, `${label} on ${method} throws`)
+      assert.equal(error.permanent, false, `${label} on ${method} is retryable`)
+      if (answer.status === 408) {
+        // failClass in im/index.js reads any 4xx status except 429 as permanent
+        // on its own, so a retryable 408 must not carry one.
+        assert.equal(error.status, undefined, 'a retryable 408 carries no status failClass would read as permanent')
+      } else if (typeof answer.status === 'number') {
+        assert.equal(error.status, answer.status, `${label} on ${method} keeps its status`)
+      }
+    }
+  }
+  for (const [label, answer] of [
+    ['channel_not_found', { error: 'channel_not_found' }],
+    ['invalid_auth', { error: 'invalid_auth' }],
+    ['not_in_channel', { error: 'not_in_channel' }],
+    ['an HTTP 404', { status: 404, raw: 'not found' }],
+  ]) {
+    for (const [method, act] of acts) {
+      const error = await captureFailure(fake, method, answer, act)
+      assert.ok(error instanceof Error, `${label} on ${method} throws`)
+      assert.equal(error.permanent, true, `${label} on ${method} is permanent`)
+    }
+  }
+})
+
+test('a 429 keeps its Retry-After hint and stays retryable', async (t) => {
+  const fake = await fakeSlack()
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  const error = await captureFailure(fake, 'chat.postMessage',
+    { status: 429, raw: '{"ok":false,"error":"ratelimited"}', headers: { 'retry-after': '2', 'content-type': 'application/json' } },
+    () => handle.send({ key: 'D1', kind: 'direct' }, { text: 'hello' }))
+  assert.ok(error instanceof Error, 'the send throws')
+  assert.equal(error.permanent, false, 'a 429 is retryable')
+  assert.equal(error.retryAfter, 2, 'the Retry-After hint survives in seconds')
+  assert.equal(error.status, 429, 'the status is kept')
+})
+
+test('a rate limit without a Retry-After header is still retryable', async (t) => {
+  const fake = await fakeSlack()
+  const handle = slack.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  const error = await captureFailure(fake, 'chat.update',
+    { status: 429, raw: '' },
+    () => handle.edit({ key: 'D1', kind: 'direct' }, '9.9', { text: 'done' }))
+  assert.ok(error instanceof Error, 'the edit throws')
+  assert.equal(error.permanent, false, 'a bare 429 is retryable')
+  assert.equal(error.retryAfter, undefined, 'no hint without the header')
+})
+
+test('stop() aborts an in-flight chat.postMessage (headers or stalled body) and never reports success', async (t) => {
+  const stalledSockets = new Set()
+  let postEntered
+  let postHeadersFlushed = new Promise(resolve => { postEntered = resolve })
+  const server = createServer((req, res) => {
+    const method = req.url?.slice(1) ?? ''
+    if (method === 'auth.test') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, user_id: 'U81', user: 'fakebot' }))
+      return
+    }
+    if (method === 'apps.connections.open') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, url: wss.url }))
+      return
+    }
+    if (method === 'chat.postMessage') {
+      stalledSockets.add(res.socket)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.flushHeaders()
+      postEntered()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  const wss = await fakeWsServer({
+    onSocket(ws) { ws.send(JSON.stringify({ type: 'hello' })) },
+  })
+  t.after(() => {
+    for (const sock of stalledSockets) { try { sock.destroy() } catch { /* down */ } }
+    wss.close()
+    server.closeAllConnections?.()
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${server.address().port}`
+  const handle = slack.connect(FIELDS, {
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    config: { api },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn() {} },
+  }, { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => handle.stop())
+  await until(() => wss.sockets[0])
+
+  const sending = handle.send({ key: 'D1', kind: 'direct' }, { text: 'abort me' })
+  await postHeadersFlushed
+  const stoppedAt = Date.now()
+  handle.stop()
+  await assert.rejects(
+    sending,
+    error => /stopped before delivery/i.test(error?.message ?? '') && error?.stopped !== true && error?.permanent !== true && error?.unknown !== true,
+  )
+  assert.ok(Date.now() - stoppedAt < 1_000, 'stop() aborted the stalled chat.postMessage immediately')
+
+  // A send invoked after stop() rejects immediately with stopped=true without touching the wire.
+  await assert.rejects(() => handle.send({ key: 'D1', kind: 'direct' }, { text: 'after stop' }), error => error?.stopped === true)
+})
+
+test('saving settings (im-update) while Slack send stalls on a 503 body preserves the reply for the new connection', async (t) => {
+  const stalledSockets = new Set()
+  const delivered = []
+  let markStalled503
+  const stalled503Started = new Promise(resolve => { markStalled503 = resolve })
+  const wss = await fakeWsServer({
+    onSocket(ws) {
+      ws.send(JSON.stringify({ type: 'hello' }))
+    },
+  })
+  const http = createServer((req, res) => {
+    let body = ''
+    req.on('data', chunk => { body += chunk })
+    req.on('end', () => {
+      const method = req.url?.slice(1) ?? ''
+      if (method === 'auth.test') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, user_id: 'U81', user: 'fakebot' }))
+        return
+      }
+      if (method === 'apps.connections.open') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, url: wss.url }))
+        return
+      }
+      if (method === 'chat.postMessage') {
+        if (req.headers.authorization === 'Bearer xoxb-1') {
+          stalledSockets.add(res.socket)
+          res.writeHead(503, { 'content-type': 'application/json' })
+          res.write('{"ok":false,')
+          res.flushHeaders()
+          markStalled503()
+          return
+        }
+        const params = JSON.parse(body || '{}')
+        delivered.push({ auth: req.headers.authorization, text: params.text, channel: params.channel })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, ts: `1700.${delivered.length}` }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+    })
+  })
+  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${http.address().port}`
+  const home = mkdtempSync(join(tmpdir(), 'dsb-im-slack-handoff-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['a'],
+    bots: { a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 } },
+    rooms: {}, agents: {}, exchanges: [], exchangeTurns: {}, questions: {}, prefs: {}, revision: 0,
+  }))
+  const ctx = fakeContext()
+  const prompts = []
+  Object.assign(ctx, {
+    llm: { listProviders: () => [] },
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async () => ({ id: 'w1' }), archiveSession: async () => {} },
+    sessionController: {
+      prompt: async (request) => { prompts.push(request); return { ok: true } },
+      resolveAgent: async sessionId => ({
+        id: sessionId,
+        session: { id: sessionId, requestHeader: () => undefined },
+        followup() {}, steer() {}, cancel() {},
+        inbox: { nextStep: [], nextTurn: [], remove: () => false },
+        async whenIdle() {},
+      }),
+      selectModel: async () => {},
+    },
+    sessions: { flush: async () => {} },
+  })
+  const rt = createRuntime(ctx, { home, im: { slack: { api } } })
+  t.after(async () => {
+    for (const sock of stalledSockets) { try { sock.destroy() } catch { /* down */ } }
+    await ctx.dispose()
+    wss.close()
+    http.closeAllConnections?.()
+    http.close()
+    rmSync(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+  })
+
+  const conn = await rt.imEndpoint('im-add', { platform: 'slack', botId: 'a', fields: { appToken: 'xapp-1', botToken: 'xoxb-1' } })
+  rt.state.im.connections[conn.id].paired.push({ id: 'U1', name: 'U1', at: 1 })
+  await rt.save()
+  const ws1 = await until(() => wss.sockets[0])
+  await until(() => rt.imStatusView()[conn.id]?.state === 'ready')
+
+  // Inbound DM claims channel D1 on bot a.
+  ws1.send(JSON.stringify(envelope({ type: 'message', channel_type: 'im', channel: 'D1', user: 'U1', text: 'hi', ts: '1700.0' })))
+  await until(() => prompts.length === 1)
+  const reqId1 = prompts[0].requestId
+  const emitEvent = (sessionId, type, data) => {
+    for (const listener of ctx.listeners.get('session/event') ?? []) {
+      if (listener.length >= 2) listener({ id: sessionId }, { type, data, time: Date.now() })
+    }
+  }
+  emitEvent('a', 'turn/start', { turn: 1 })
+  emitEvent('a', 'user/message', { source: { kind: 'user', rpcId: reqId1 }, content: [{ type: 'text', text: 'hi' }] })
+  emitEvent('a', 'assistant/message', { message: { content: [{ type: 'text', text: 'preserve me across settings save' }] } })
+  emitEvent('a', 'turn/end', { turn: 1 })
+
+  // Old Slack connection receives 503 headers and stalls reading the body.
+  await stalled503Started
+
+  // Saving settings via im-update triggers stop() on the old connection and
+  // connects the replacement with the updated bot token.
+  const handoffStarted = Date.now()
+  await rt.imEndpoint('im-update', { id: conn.id, fields: { botToken: 'xoxb-2' } })
+  await until(() => wss.sockets[1])
+  await rt.imWhenIdle()
+
+  // The interrupted 503 send must be preserved (error state awaiting retry),
+  // NEVER dropped as `stopped: true`.
+  assert.equal(rt.imStatusView()[conn.id]?.state, 'error', 'undelivered 503 reply is retained instead of dropped')
+  assert.equal(delivered.length, 0)
+
+  // Retrying delivers the preserved reply cleanly through the new Slack connection.
+  await rt.imEndpoint('im-retry', { id: conn.id })
+  await until(() => delivered.some(item => item.text === 'preserve me across settings save') && rt.imStatusView()[conn.id]?.state === 'ready')
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].auth, 'Bearer xoxb-2', 'preserved reply delivered by the restarted Slack connection')
+  assert.ok(Date.now() - handoffStarted < 3_000, 'settings-save handoff completed promptly without waiting on the old 503 body')
+})
+
+test('stop() during a stalled HTTP 200 body on chat.postMessage or files.completeUploadExternal marks unknown to prevent duplicates', async (t) => {
+  const stalled = []
+  let post200Started
+  const post200Ready = new Promise(resolve => { post200Started = resolve })
+  let img200Started
+  const img200Ready = new Promise(resolve => { img200Started = resolve })
+  const server = createServer((req, res) => {
+    if (req.url === '/chat.postMessage') {
+      stalled.push(res.socket)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.write('{"ok":')
+      res.flushHeaders()
+      post200Started()
+      return
+    }
+    if (req.url === '/files.getUploadURLExternal') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ok: true, file_id: 'F-DUP', upload_url: `http://127.0.0.1:${server.address().port}/upload` }))
+      return
+    }
+    if (req.url === '/upload') {
+      res.writeHead(200)
+      res.end('ok')
+      return
+    }
+    if (req.url === '/files.completeUploadExternal') {
+      stalled.push(res.socket)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.write('{"ok":')
+      res.flushHeaders()
+      img200Started()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true }))
+  })
+  t.after(() => {
+    for (const sock of stalled) { try { sock.destroy() } catch { /* down */ } }
+    server.closeAllConnections?.()
+    server.close()
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const api = `http://127.0.0.1:${server.address().port}`
+
+  let post200HeadArrived
+  const post200Head = new Promise(resolve => { post200HeadArrived = resolve })
+  let img200HeadArrived
+  const img200Head = new Promise(resolve => { img200HeadArrived = resolve })
+  const observingFetch = async (url, init) => {
+    const res = await globalThis.fetch(url, init)
+    if (String(url).endsWith('/chat.postMessage')) post200HeadArrived()
+    if (String(url).endsWith('/files.completeUploadExternal')) img200HeadArrived()
+    return res
+  }
+
+  const h1 = slack.connect(
+    { appToken: 'xapp-1', botToken: 'xoxb-1' },
+    { fetch: observingFetch, WebSocket: globalThis.WebSocket, config: { api, fetchTimeoutMs: 5_000 }, log: { warn() {} } },
+    { onStatus() {}, onMessage() {}, onAction() {} },
+  )
+  t.after(() => h1.stop())
+  const textPromise = h1.send({ key: 'D1', kind: 'direct' }, { text: 'no duplicate text' })
+  await Promise.all([post200Ready, post200Head])
+  h1.stop()
+  await assert.rejects(textPromise, error => error?.unknown === true && error?.stopped !== true)
+
+  const h2 = slack.connect(
+    { appToken: 'xapp-1', botToken: 'xoxb-1' },
+    { fetch: observingFetch, WebSocket: globalThis.WebSocket, config: { api, fetchTimeoutMs: 5_000 }, log: { warn() {} } },
+    { onStatus() {}, onMessage() {}, onAction() {} },
+  )
+  t.after(() => h2.stop())
+  const imgPromise = h2.sendImage({ key: 'D1', kind: 'direct' }, { data: Buffer.from([0x89, 0x50, 0x4e, 0x47]), name: 'a.png', mediaType: 'image/png' })
+  await Promise.all([img200Ready, img200Head])
+  h2.stop()
+  await assert.rejects(imgPromise, error => error?.unknown === true && error?.stopped !== true)
 })

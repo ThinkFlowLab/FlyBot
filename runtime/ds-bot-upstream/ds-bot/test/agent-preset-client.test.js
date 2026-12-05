@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createPayload } from '../src/client/bot-draft.js'
-import { createReader, defaultPreset, normalizePresets, presetHint, presetRows, presetState, presetUpdate } from '../src/client/agent-preset.js'
+import { createReader, defaultPreset, normalizeDefault, normalizePresets, presetHint, presetRows, presetState, presetUpdate } from '../src/client/agent-preset.js'
 import { DICTIONARY, ensureLocale, hostText, installLocale, t } from '../src/client/i18n.js'
 
 await ensureLocale('zh')
@@ -31,7 +31,7 @@ test('the profile directory is the only source of presets', () => {
 test('the picker offers the default first and every preset the profile serves', () => {
   const rows = presetRows(null, directory)
   assert.deepEqual(rows.map(row => row.id), [null, 'standard', 'ptc', 'writer'])
-  assert.equal(rows[0].name, 'Default (Standard)')
+  assert.equal(rows[0].name, 'DS Bot default (Standard)')
   assert.equal(rows[0].disabled, false)
   // The directory names the presets; nothing else is offered.
   assert.deepEqual(rows.slice(1).map(row => row.name), ['Standard', 'PTC', 'Writer'])
@@ -49,28 +49,103 @@ test('a broken preset stays in the list, disabled, with its reason', () => {
   assert.equal(rows2[1].description, 'This preset cannot start.')
 })
 
-test('the default follows the directory: the standard preset, or the DSH default', () => {
-  // The profile serves a usable standard: the default is that one.
+test('the default uses dsBotDefault metadata and handles fallback, error, null effective, and older hosts', () => {
+  // Normal success: Standard is usable (even when OPS (PTC) is DSH's new-task default).
+  const normal = {
+    id: 'standard', name: 'Standard',
+    effective: { id: 'standard', name: 'Standard', usable: true },
+  }
+  assert.deepEqual(defaultPreset([{ id: 'standard', name: 'Standard' }, { id: 'ops-ptc', name: 'OPS (PTC)' }], normal), {
+    name: 'DS Bot default (Standard)', description: 'The standard agent preset', fallback: false, error: false,
+  })
+  // Fallback: Standard cannot start, effective is a different usable preset.
+  const fallback = {
+    id: 'standard', name: 'Standard',
+    effective: { id: 'ops-ptc', name: 'OPS (PTC)', usable: true },
+    fallbackReason: 'Missing service',
+  }
+  const fallbackCatalog = [{ id: 'standard', name: 'Standard', broken: 'Missing service' }, { id: 'ops-ptc', name: 'OPS (PTC)' }]
+  assert.deepEqual(defaultPreset(fallbackCatalog, fallback), {
+    name: 'DS Bot default (Standard)',
+    description: 'Using OPS (PTC) because Standard is unavailable (Missing service).',
+    fallback: true,
+    error: false,
+  })
+  // Fallback without fallbackReason still names the effective preset.
+  assert.deepEqual(defaultPreset(fallbackCatalog, { ...fallback, fallbackReason: undefined }), {
+    name: 'DS Bot default (Standard)',
+    description: 'Using OPS (PTC) because Standard is unavailable.',
+    fallback: true,
+    error: false,
+  })
+  // Do not select the fallback's own row when the Bot is on default; explicit picks stay explicit.
+  assert.equal(presetState(undefined, fallbackCatalog, fallback).id, null)
+  assert.equal(presetState('ops-ptc', fallbackCatalog, fallback).id, 'ops-ptc')
+  assert.equal(presetState('standard', fallbackCatalog, fallback).id, 'standard')
+  assert.equal(presetRows(undefined, fallbackCatalog, fallback)[0].id, null)
+  assert.equal(presetRows(undefined, fallbackCatalog, fallback)[0].name, 'DS Bot default (Standard)')
+  assert.equal(presetRows(undefined, fallbackCatalog, fallback)[0].description, 'Using OPS (PTC) because Standard is unavailable (Missing service).')
+
+  // Unusable effective fallback: show context-neutral error (no "in its settings" in Create Bot) and never claim the Bot uses it.
+  const unusable = {
+    id: 'standard', name: 'Standard',
+    effective: {
+      id: 'research', name: 'Research', usable: false,
+      problem: 'The default agent preset "research" cannot be used for a Bot: DS Bot needs the Bot\'s own prompt, which this preset replaces. Choose a preset for the Bot in its settings.',
+    },
+    fallbackReason: 'Standard is not available in this DeepSeek Harness',
+  }
+  assert.deepEqual(defaultPreset([{ id: 'research', name: 'Research' }], unusable), {
+    name: 'DS Bot default (Standard)',
+    description: 'The default agent preset (Research) cannot be used for a Bot (DS Bot needs the Bot\'s own prompt, which this preset replaces). Pick another one.',
+    fallback: false,
+    error: true,
+  })
+  assert.equal(presetState(undefined, [{ id: 'research', name: 'Research' }], unusable).error, true)
+  assert.equal(presetRows(undefined, [{ id: 'research', name: 'Research' }], unusable)[0].error, true)
+
+  // effective === null: host cannot verify/name a preset; don't guess a name, show fallbackReason.
+  const unknown = {
+    id: 'standard', name: 'Standard',
+    effective: null,
+    fallbackReason: 'Standard is not available in this DeepSeek Harness',
+  }
+  assert.deepEqual(defaultPreset([], unknown), {
+    name: 'DS Bot default (Standard)',
+    description: 'Standard is unavailable (Standard is not available in this DeepSeek Harness); DeepSeek Harness will choose the preset.',
+    fallback: true,
+    error: false,
+  })
+  assert.deepEqual(defaultPreset([], { ...unknown, fallbackReason: undefined }), {
+    name: 'DS Bot default (Standard)',
+    description: 'Standard is unavailable; DeepSeek Harness will choose the preset.',
+    fallback: true,
+    error: false,
+  })
+
+  // Older host without dsBotDefault: Standard usable vs missing/broken (keep dev's generic copy; never claim DSH will choose).
   assert.deepEqual(defaultPreset([{ id: 'standard', name: 'Standard' }]), {
-    name: 'Default (Standard)', description: 'The standard agent preset',
+    name: 'DS Bot default (Standard)', description: 'The standard agent preset', fallback: false, error: false,
   })
-  // Without it the host leaves the choice to DeepSeek Harness, and the name says so.
   assert.deepEqual(defaultPreset([{ id: 'ptc', name: 'PTC' }]), {
-    name: 'Default (DSH default)', description: 'The default for new tasks in DeepSeek Harness.',
+    name: 'Default (DSH default)', description: 'The default for new tasks in DeepSeek Harness.', fallback: false, error: false,
   })
-  // A standard that cannot start is no standard.
-  assert.equal(defaultPreset([{ id: 'standard', name: 'Standard', broken: 'failed to start' }]).name, 'Default (DSH default)')
+  assert.deepEqual(defaultPreset([{ id: 'standard', name: 'Standard', broken: 'failed to start' }]), {
+    name: 'Default (DSH default)', description: 'The default for new tasks in DeepSeek Harness.', fallback: false, error: false,
+  })
+
   // A directory that has not loaded yet promises neither.
-  assert.deepEqual(defaultPreset(null), { name: 'Default', description: undefined })
+  assert.deepEqual(defaultPreset(null), { name: 'Default', description: undefined, fallback: false, error: false })
   assert.equal(presetState(undefined, null).name, 'Default')
   assert.equal(presetState(undefined, []).name, 'Default (DSH default)')
+  assert.equal(normalizeDefault(undefined), null)
 })
 
 test('the default stays a choice, so a Bot can go back to the old behaviour', () => {
   const rows = presetRows('ptc', directory)
   const fallback = rows.find(row => row.id === null)
   assert.equal(fallback.disabled, false)
-  assert.equal(fallback.name, 'Default (Standard)')
+  assert.equal(fallback.name, 'DS Bot default (Standard)')
 })
 
 test('a saved preset the profile no longer serves is shown as missing, not replaced', () => {
@@ -95,7 +170,9 @@ test('a directory that has not loaded yet is not called missing', () => {
 })
 
 test('a Bot without a saved preset runs on the default', () => {
-  assert.deepEqual(presetState(undefined, directory), { id: null, name: 'Default (Standard)', missing: false, broken: undefined, pending: false })
+  assert.deepEqual(presetState(undefined, directory), {
+    id: null, name: 'DS Bot default (Standard)', description: 'The standard agent preset', missing: false, broken: undefined, pending: false, error: false,
+  })
   assert.equal(presetState('', directory).id, null)
 })
 
@@ -108,13 +185,16 @@ test('the Bot hint follows the directory it is given', () => {
     'This preset cannot start (failed to start). Pick another one.')
   assert.equal(presetHint({}, served, ''), 'The standard agent preset')
   assert.equal(presetHint({}, [{ id: 'ptc', name: 'PTC' }], ''), 'The default for new tasks in DeepSeek Harness.')
+  assert.equal(presetHint({}, [{ id: 'standard', name: 'Standard', broken: 'Missing service' }, { id: 'ops-ptc', name: 'OPS (PTC)' }], '', {
+    id: 'standard', name: 'Standard', effective: { id: 'ops-ptc', name: 'OPS (PTC)', usable: true }, fallbackReason: 'Missing service',
+  }), 'Using OPS (PTC) because Standard is unavailable (Missing service).')
   assert.equal(presetHint({ agentPreset: 'ptc' }, [{ id: 'ptc', name: 'PTC' }], ''), 'Applies from the next conversation segment.')
 })
 
 test('a create sends only the preset the user picked', () => {
   const look = { shape: 'star', color: 'blue' }
   assert.equal('agentPreset' in createPayload({ name: 'A', look }), false)
-  assert.equal('agentPreset' in createPayload({ name: 'A', look, agentPreset: null }), false)
+  assert.equal(createPayload({ name: 'A', look, agentPreset: null }).agentPreset, null)
   assert.equal(createPayload({ name: 'A', look, agentPreset: 'ptc' }).agentPreset, 'ptc')
   const grouped = createPayload({ name: 'A', look, agentPreset: 'ptc', sectionId: 'research', ownLook: true })
   assert.equal(grouped.agentPreset, 'ptc')
@@ -129,14 +209,23 @@ test('an update clears the choice with null and sends nothing when it did not ch
   assert.equal(presetUpdate('', 'ptc'), null)
 })
 
-test('an older answer never overwrites a newer one', async () => {
+test('an older answer never overwrites a newer one and reader keeps dsBotDefault metadata', async () => {
   const pending = []
   const reader = createReader(() => new Promise(resolve => pending.push(resolve)))
   const first = reader()
   const second = reader()
   // The newer answer lands first, and it is the one that counts.
-  pending[1]({ presets: [{ id: 'ptc', name: 'PTC' }] })
-  assert.deepEqual(await second, { presets: [{ id: 'ptc', name: 'PTC', description: undefined, broken: undefined }], error: '' })
+  const dsBotDefault = {
+    id: 'standard', name: 'Standard',
+    effective: { id: 'ptc', name: 'PTC', usable: true },
+    fallbackReason: 'Missing service',
+  }
+  pending[1]({ presets: [{ id: 'ptc', name: 'PTC' }], dsBotDefault })
+  assert.deepEqual(await second, {
+    presets: [{ id: 'ptc', name: 'PTC', description: undefined, broken: undefined }],
+    dsBotDefault: { ...dsBotDefault, effective: { ...dsBotDefault.effective, problem: undefined } },
+    error: '',
+  })
   // The older one lands afterwards and is dropped.
   pending[0]({ presets: [{ id: 'standard', name: 'Standard' }] })
   assert.equal(await first, undefined)
@@ -144,7 +233,7 @@ test('an older answer never overwrites a newer one', async () => {
 
 test('a reader that fails brings the failure, not an empty directory', async () => {
   const reader = createReader(async () => { throw new Error('Could not reach DSH.') })
-  assert.deepEqual(await reader(), { presets: null, error: 'Could not reach DSH.' })
+  assert.deepEqual(await reader(), { presets: null, dsBotDefault: null, error: 'Could not reach DSH.' })
 })
 
 test('the copy for the Agent preset picker is translated', () => {
@@ -152,10 +241,15 @@ test('the copy for the Agent preset picker is translated', () => {
     'Agent preset',
     'Agent preset: {preset}',
     'Default',
-    'Default (Standard)',
-    'Default (DSH default)',
+    'DS Bot default ({name})',
     'The standard agent preset',
-    'The default for new tasks in DeepSeek Harness.',
+    'Using {name} because Standard is unavailable.',
+    'Using {name} because Standard is unavailable ({reason}).',
+    'Standard is unavailable; DeepSeek Harness will choose the preset.',
+    'Standard is unavailable ({reason}); DeepSeek Harness will choose the preset.',
+    'The default agent preset cannot be used for a Bot. Pick another one.',
+    'The default agent preset ({name}) cannot be used for a Bot ({reason}). Pick another one.',
+    'Standard is not available in this DeepSeek Harness',
     'Missing preset',
     'This preset cannot start.',
     'This preset cannot start ({reason}). Pick another one.',
@@ -179,9 +273,21 @@ test('the host errors about a preset are translated where the interface shows th
   }
   const off = installLocale(locale)
   try {
-    assert.equal(t('Default (Standard)'), '默认（标准）')
-    assert.equal(t('Default (DSH default)'), '默认（DSH 默认）')
+    assert.equal(t('DS Bot default ({name})', { name: t('Standard') }), 'DS Bot 默认（标准）')
+    assert.equal(t('Using {name} because Standard is unavailable ({reason}).', { name: 'OPS (PTC)', reason: 'Missing service' }),
+      '标准预设不可用（Missing service），当前改用 OPS (PTC)。')
     assert.equal(t('The preset list could not be loaded.'), '无法加载预设列表。')
+    assert.equal(hostText('Standard is not available in this DeepSeek Harness'), '当前 DeepSeek Harness 中没有标准预设')
+    // Unusable fallback translates both the wrapper and the embedded host reason, with no settings-only wording.
+    const zhUnusable = defaultPreset([{ id: 'research', name: 'Research' }], {
+      id: 'standard', name: 'Standard',
+      effective: {
+        id: 'research', name: 'Research', usable: false,
+        problem: 'The default agent preset "research" cannot be used for a Bot: DS Bot needs the Bot\'s own prompt, which this preset replaces. Choose a preset for the Bot in its settings.',
+      },
+    })
+    assert.equal(zhUnusable.description, '默认 Agent 预设（Research）不能用于 Bot（这个预设会覆盖 Bot 的身份和指令，无法用于 Bot）。请换一个。')
+    assert.doesNotMatch(zhUnusable.description, /DS Bot needs|settings|设置/)
     assert.equal(hostText('The agent preset "gone" is not available in this DeepSeek Harness. Pick another preset in the Bot\'s settings.'),
       '这个 Agent 预设「gone」在当前 DeepSeek Harness 中不可用。请在 Bot 设置里换一个预设。')
     assert.equal(hostText('The agent preset "ptc" cannot run: failed to start. Pick another preset in the Bot\'s settings.'),

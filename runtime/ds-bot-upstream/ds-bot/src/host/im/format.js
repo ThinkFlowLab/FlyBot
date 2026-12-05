@@ -3,6 +3,10 @@
 // platform's per-message limit without breaking inside a code fence when it can help it.
 
 const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+const INLINE_LINK = /\[([^\]]*)\]\(([^)\s]+)\)/g
+const LINK_MARKER = '\x01'
+const LINK_ESCAPE = LINK_MARKER.repeat(2)
+const LINK_RESTORE = new RegExp(`${LINK_MARKER}(?:${LINK_MARKER}|(\\d+)${LINK_MARKER})`, 'g')
 
 // Inline Markdown inside one line or block: `code`, **bold**, _italic_, ~~strike~~,
 // [label](url). Code spans are pulled out first so markers inside them stay literal.
@@ -15,14 +19,27 @@ function withCodeSpans(line, renderCode, renderInline) {
   return renderInline(kept).replace(/\u0000(\d+)\u0000/g, (_all, index) => spans[Number(index)])
 }
 
+// Keep link destinations out of the emphasis matches without changing their labels.
+function withLinkDestinations(line, render) {
+  const destinations = []
+  const keep = value => {
+    destinations.push(value.replaceAll(LINK_ESCAPE, LINK_MARKER))
+    return `${LINK_MARKER}${destinations.length - 1}${LINK_MARKER}`
+  }
+  // Double literal markers first so the restore pass can tell them from URL indices.
+  return render(line.replaceAll(LINK_MARKER, LINK_ESCAPE), keep)
+    .replace(LINK_RESTORE, (_token, index) => index === undefined ? LINK_MARKER : destinations[Number(index)])
+}
+
 function inlineHtml(line) {
-  return withCodeSpans(line, code => `<code>${escapeHtml(code)}</code>`, kept => escapeHtml(kept)
-    .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, url) => `<a href="${escapeHtml(url)}">${label}</a>`)
-    .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
-    .replace(/__([^_]+)__/g, '<b>$1</b>')
-    .replace(/\*([^*]+)\*/g, '<i>$1</i>')
-    .replace(/\b_([^_]+)_\b/g, '<i>$1</i>')
-    .replace(/~~([^~]+)~~/g, '<s>$1</s>'))
+  return withCodeSpans(line, code => `<code>${escapeHtml(code)}</code>`, kept =>
+    withLinkDestinations(kept, (marked, keep) => escapeHtml(marked)
+      .replace(INLINE_LINK, (_all, label, escapedUrl) => `<a href="${keep(escapedUrl.replace(/"/g, '&quot;'))}">${label}</a>`)
+      .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+      .replace(/__([^_]+)__/g, '<b>$1</b>')
+      .replace(/\*([^*]+)\*/g, '<i>$1</i>')
+      .replace(/\b_([^_]+)_\b/g, '<i>$1</i>')
+      .replace(/~~([^~]+)~~/g, '<s>$1</s>')))
 }
 
 function boldInlineHtml(line) {
@@ -57,17 +74,16 @@ function boldInlineHtml(line) {
 }
 
 function stripInlineFormatting(line) {
-  return line
-    .replace(/\[([^\]]*)\]\(([^)\s]+)\)/g, (_all, label, url) => (label === url ? label : `${label} (${url})`))
+  return withLinkDestinations(line, (marked, keep) => marked
+    .replace(INLINE_LINK, (_all, label, url) => (label === url ? keep(url) : `${label} (${keep(url)})`))
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
     .replace(/\*([^*]+)\*/g, '$1')
     .replace(/\b_([^_]+)_\b/g, '$1')
-    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1'))
 }
 
-const inlinePlain = line => stripInlineFormatting(line.replace(/`([^`]+)`/g, '$1'))
-const inlineTablePlain = line => withCodeSpans(line, code => code, stripInlineFormatting)
+const inlinePlain = line => withCodeSpans(line, code => code, stripInlineFormatting)
 
 // One Markdown document as blocks: fenced code stays a block of its own so chunking
 // can keep it whole; the rest splits on blank lines.
@@ -144,7 +160,7 @@ function telegramLines(lines, formatBefore, limit) {
     const value = row?.[index] ?? ''
     return {
       html: '• ' + boldInlineHtml(label) + (value ? ' ' + inlineHtml(value) : ''),
-      text: '• ' + inlineTablePlain(label) + (value ? ' ' + inlineTablePlain(value) : ''),
+      text: '• ' + inlinePlain(label) + (value ? ' ' + inlinePlain(value) : ''),
     }
   })
   for (let at = 0; at < lines.length; at += 1) {
@@ -314,6 +330,9 @@ export function chunkMarkdown(markdown, limit, { unit = 'code-point' } = {}) {
   // units as well when the platform counts those.
   const fits = (text) => points(text) <= limit && (unit !== 'utf16' || text.length <= limit)
   while (rest !== '') {
+    // A message that ended on blanks and a stray space holds nothing left to send; the
+    // transport would post an empty message for it.
+    if (rest.trim() === '') break
     if (fits(rest)) { chunks.push(rest); break }
     // `limit` counts code points while `slice` and `lastIndexOf` count UTF-16 units, so
     // the cut index has to be converted: taken straight from the limit it lands one unit
@@ -333,10 +352,54 @@ export function chunkMarkdown(markdown, limit, { unit = 'code-point' } = {}) {
       const space = rest.lastIndexOf(' ', at)
       if (space > half) at = space
     }
-    chunks.push(rest.slice(0, at))
-    rest = rest.slice(at).replace(/^\s+/, '')
+    let head = rest.slice(0, at)
+    // A cut inside a CRLF leaves the `\r` on this side of the boundary; a cut just after
+    // a run of blank lines leaves them here too. Neither is content, and a transport that
+    // posts each chunk would otherwise send a message made only of line breaks.
+    if (rest[at] === '\n' && head.endsWith('\r')) head = head.slice(0, -1)
+    // A run of blank lines is walked back line by line: `(?:...)+$` on a chunk of a few
+    // thousand line breaks backtracks over every split of the run, and the work grew with
+    // the square of its length. A head with nothing but blanks carries no message at all.
+    head = trimBlankLines(head, 'end')
+    if (head.trim() !== '') chunks.push(head)
+    // Only the separator the cut landed on goes, plus any blank lines it left behind.
+    // Dropping every leading space also took the four spaces of an indented code block —
+    // and the indent of a nested list item — that happened to start the next chunk, so
+    // those lines arrived as prose and as a top-level item.
+    const next = rest.slice(at)
+    // A cut can land just before a run of blank lines, and Windows-originated messages
+    // use CRLF. Skip those whole lines (including their line break) without touching the
+    // indentation of the first line that carries content.
+    rest = trimBlankLines(next, 'start')
+    // A cut can also land inside a run of spaces that separates two words of one line.
+    // Only that separator goes: taking a single space left four or more of them at the
+    // start of the next chunk, and CommonMark reads those as an indented code block.
+    if (rest === next && next.startsWith(' ')) rest = next.replace(/^[ \t]+/, '')
   }
   return chunks
+}
+
+// Whole blank lines at one edge of `text`, dropped in a single pass. A blank line is one
+// that holds only spaces, tabs, full-width spaces or a stray CR, so `\u3000`-only lines
+// behave the same as `  `-only ones. Lines that carry content keep their own indentation.
+function trimBlankLines(text, edge) {
+  if (edge === 'start') {
+    let at = 0
+    while (at < text.length) {
+      const newline = text.indexOf('\n', at)
+      if (newline === -1 || !BLANK_EDGE_LINE.test(text.slice(at, newline))) break
+      at = newline + 1
+    }
+    return at === 0 ? text : text.slice(at)
+  }
+  let end = text.length
+  while (end > 0) {
+    const newline = text.lastIndexOf('\n', end - 1)
+    if (!BLANK_EDGE_LINE.test(text.slice(newline + 1, end))) break
+    if (newline === -1) return ''
+    end = text[newline - 1] === '\r' ? newline - 1 : newline
+  }
+  return end === text.length ? text : text.slice(0, end)
 }
 
 // The UTF-16 index of the `count`th code point of `text` (its length when it holds fewer).

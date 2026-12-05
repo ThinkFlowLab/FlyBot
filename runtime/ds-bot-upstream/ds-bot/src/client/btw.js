@@ -44,6 +44,7 @@ export function BtwCardView({ card, compact = false, sessionId, actions, onDelet
       setDeleting(false)
     }
   }
+  const mediaSessionId = card.partId ?? sessionId
   return h('div', {
     className: compact ? 'bt-btw bt-btw-compact' : 'bt-btw',
     'data-open': open || undefined,
@@ -68,7 +69,7 @@ export function BtwCardView({ card, compact = false, sessionId, actions, onDelet
   h('p', { className: 'bt-btw-note' }, t('Answered from progress so far; nothing was run')),
   open ? h('div', { className: 'bt-btw-body' },
     card.status === 'failed' ? h('p', { className: 'bt-btw-fail' }, failureText(card)) : null,
-    answer !== '' ? h('div', { className: 'bt-btw-answer' }, h(MarkdownText, { text: answer, labels: mdLabels(), variant: 'compact' })) : null) : null)
+    answer !== '' ? h('div', { className: 'bt-btw-answer' }, h(MarkdownText, { text: answer, labels: mdLabels(), variant: 'compact', ...(mediaSessionId ? { sessionId: mediaSessionId } : {}) })) : null) : null)
 }
 
 export function useTurnFacts(sessionId, actions, active = true) {

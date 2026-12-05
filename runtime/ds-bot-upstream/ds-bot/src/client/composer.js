@@ -1,10 +1,10 @@
 import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ChatsIcon, ClockIcon, GoalIcon, MicIcon, MoveIcon, PaperclipIcon, PeopleIcon, PlusIcon, WaveIcon } from './icons.js'
+import { ChatsIcon, CheckIcon, ClockIcon, CloseIcon, GoalIcon, MicIcon, PaperclipIcon, PeopleIcon, PlusIcon, WaveIcon } from './icons.js'
 import { canSetGoal } from './goal.js'
 import { BotMark } from './mark.js'
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from './motion.js'
-import { hostText, t } from './i18n.js'
+import { t } from './i18n.js'
 import { insertComposerNewline, sendsOnEnter } from './enter-key.js'
 import { syncHostAncestors } from './chat-room.js'
 import { emptyAccelQueueKey, enterSteers, steerable } from './enter-steer.js'
@@ -82,7 +82,23 @@ export function useDictation(onText) {
     try { engine.start(); setListening(true); return true } catch { setNote(t("Couldn't start dictation")); return false }
   }
   const stop = () => recognition.current?.stop()
-  return { listening, note, start, stop }
+  const cancel = () => {
+    const engine = recognition.current
+    recognition.current = null
+    setListening(false)
+    try { engine?.abort?.() } catch { /* ignore */ }
+  }
+  return { listening, note, start, stop, cancel }
+}
+
+const WAVE_BARS = 5
+const DEFAULT_LEVELS = [0.22, 0.36, 0.28, 0.4, 0.24]
+
+function formatDictationTime(seconds) {
+  const safe = Math.max(0, Math.floor(seconds))
+  const m = Math.floor(safe / 60)
+  const s = safe % 60
+  return `${m}:${String(s).padStart(2, '0')}`
 }
 
 export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voiceChat = true, disabled = false }) {
@@ -92,7 +108,10 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
     syncHostAncestors(composerRoot.current)
     const root = composerRoot.current?.closest('[data-bt-composer]')
     if (enterToSend || !inputActions || !root) return undefined
-    const onKey = event => insertComposerNewline(event, inputActions)
+    const onKey = (event) => {
+      if (typeof event?.target?.tagName === 'string' && event.target.tagName.toUpperCase() === 'TEXTAREA') return
+      insertComposerNewline(event, inputActions)
+    }
     root.addEventListener('keydown', onKey, true)
     return () => root.removeEventListener('keydown', onKey, true)
   }, [enterToSend, inputActions])
@@ -102,6 +121,9 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
   const [hostListening, setHostListening] = useState(false)
   const [hostBusy, setHostBusy] = useState(false)
   const [hostNote, setHostNote] = useState('')
+  const [missingModel, setMissingModel] = useState(false)
+  const [elapsedSec, setElapsedSec] = useState(0)
+  const [levels, setLevels] = useState(DEFAULT_LEVELS)
   const hostCapture = useRef(undefined)
   const hostCatalog = useRef(undefined)
   const hostAbort = useRef(undefined)
@@ -142,6 +164,53 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
     const timer = setTimeout(() => setHostNote(''), 2600)
     return () => clearTimeout(timer)
   }, [hostNote])
+  const listening = dictation.listening || hostListening
+  const cancelDictationRef = useRef(null)
+  cancelDictationRef.current = () => {
+    if (dictation.listening) dictation.cancel()
+    if (hostListening || hostCapture.current) cancelHostDictation()
+  }
+  useEffect(() => {
+    if (!listening) {
+      setElapsedSec(0)
+      setLevels(DEFAULT_LEVELS)
+      return undefined
+    }
+    const startedAt = Date.now()
+    setElapsedSec(0)
+    const tickSec = setInterval(() => {
+      if (mounted.current) setElapsedSec(Math.floor((Date.now() - startedAt) / 1000))
+    }, 500)
+    let rafId = 0
+    let lastSampleAt = 0
+    const sampleWave = (now) => {
+      if (now - lastSampleAt >= 90) {
+        lastSampleAt = now
+        const raw = typeof hostCapture.current?.level === 'function'
+          ? hostCapture.current.level()
+          : (0.28 + Math.abs(Math.sin(now / 260)) * 0.42)
+        const clamped = Math.max(0.15, Math.min(1, raw))
+        setLevels(prev => [...prev.slice(1 - WAVE_BARS), clamped])
+      }
+      if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(sampleWave)
+    }
+    if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(sampleWave)
+    const onKeyDown = (event) => {
+      if (event?.key !== 'Escape') return
+      event.preventDefault?.()
+      event.stopPropagation?.()
+      cancelDictationRef.current?.()
+    }
+    const onBlur = () => { cancelDictationRef.current?.() }
+    window.addEventListener?.('keydown', onKeyDown, true)
+    window.addEventListener?.('blur', onBlur)
+    return () => {
+      clearInterval(tickSec)
+      if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+      window.removeEventListener?.('keydown', onKeyDown, true)
+      window.removeEventListener?.('blur', onBlur)
+    }
+  }, [listening])
   const finishHostDictation = (limitReached = false) => {
     clearHostTimer()
     const cap = hostCapture.current
@@ -187,6 +256,7 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
   }
   const toggleMic = () => {
     if (hostBusy) return
+    setMissingModel(false)
     if (dictation.listening) { dictation.stop(); return }
     if (hostListening && hostCapture.current) { finishHostDictation(false); return }
     const speech = actions.speech?.()
@@ -204,7 +274,7 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
             dictation.start()
             return
           }
-          setHostNote(t('Voice input needs its speech model'))
+          setMissingModel(true)
           return
         }
         const cap = await openCapture()
@@ -222,10 +292,22 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
       })
       .finally(() => { if (mounted.current && hostGen.current === gen) setHostBusy(false) })
   }
+  const finishDictation = () => {
+    if (dictation.listening) { dictation.stop(); return }
+    if (hostListening && hostCapture.current) finishHostDictation(false)
+  }
+  const cancelDictation = () => {
+    cancelDictationRef.current?.()
+  }
   const openVoiceChat = () => {
+    setMissingModel(false)
     if (dictation.listening) dictation.stop()
     if (hostListening || hostBusy || hostCapture.current || hostAbort.current) cancelHostDictation()
     actions.openVoice(sessionId)
+  }
+  const openVoiceSettings = () => {
+    setMissingModel(false)
+    actions.openSettings?.('deepseek-services')
   }
   // Reply from a message's hover toolbar quotes it into this composer.
   const quote = useUi(state => (state.quote?.sessionId === sessionId ? state.quote : null))
@@ -255,22 +337,66 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
   // DS Bot's own desktop window provides no separate DSH UI mic, so it keeps this button
   // and routes dictation straight through the host speech controller.
   const pluginMic = typeof actions.hasPluginMic === 'function' ? actions.hasPluginMic() : actions.speech() !== undefined
-  const listening = dictation.listening || hostListening
   const note = hostNote || dictation.note
+  const canOpenSettings = typeof actions?.openSettings === 'function'
   return h(Fragment, null,
-    pluginMic ? (voiceChat ? null : h('span', { ref: composerRoot, hidden: true })) : h('button', {
-      ref: voiceChat ? undefined : composerRoot,
-      type: 'button', className: 'bt-mic', 'aria-label': listening ? t('Stop dictation') : t('Dictate'),
-      'aria-pressed': listening, title: listening ? t('Stop dictation') : t('Dictate'),
-      disabled: disabled || hostBusy,
-      onMouseDown: keepComposerFocus, onClick: toggleMic,
-    }, h(MicIcon)),
+    pluginMic ? (voiceChat ? null : h('span', { ref: composerRoot, hidden: true })) : (
+      listening
+        ? h('div', {
+          ref: voiceChat ? undefined : composerRoot,
+          className: 'bt-rec-bar',
+          role: 'status',
+          'aria-live': 'polite',
+          'aria-label': t('Recording dictation'),
+        },
+        h('span', { className: 'bt-rec-dot', 'aria-hidden': true }),
+        h('span', { className: 'bt-rec-wave', 'aria-hidden': true },
+          levels.map((lvl, index) => h('i', { key: index, style: { '--rec-lvl': lvl } }))),
+        h('span', { className: 'bt-rec-time' }, formatDictationTime(elapsedSec)),
+        h('button', {
+          type: 'button',
+          className: 'bt-rec-cancel',
+          'aria-label': t('Cancel dictation'),
+          title: t('Cancel dictation'),
+          onMouseDown: keepComposerFocus,
+          onClick: cancelDictation,
+        }, h(CloseIcon)),
+        h('button', {
+          type: 'button',
+          className: 'bt-rec-done',
+          'aria-label': t('Stop dictation'),
+          title: t('Stop dictation'),
+          onMouseDown: keepComposerFocus,
+          onClick: finishDictation,
+        }, h(CheckIcon)))
+        : h('button', {
+          ref: voiceChat ? undefined : composerRoot,
+          type: 'button', className: 'bt-mic', 'aria-label': hostBusy ? t('Transcribing…') : t('Dictate'),
+          'aria-pressed': false, title: hostBusy ? t('Transcribing…') : t('Dictate'),
+          'aria-busy': hostBusy || undefined,
+          disabled: disabled || hostBusy,
+          onMouseDown: keepComposerFocus, onClick: toggleMic,
+        }, h(MicIcon))
+    ),
     voiceChat ? h('button', {
       ref: composerRoot, type: 'button', className: 'bt-voice', 'aria-label': t('Start voice chat'), title: t('Voice chat'),
-      disabled,
+      disabled: disabled || listening,
       onMouseDown: keepComposerFocus, onClick: openVoiceChat,
     }, h(WaveIcon, { size: 18 })) : null,
-    note ? h('span', { className: 'bt-mic-note', role: 'status' }, note) : null)
+    missingModel ? h('div', { className: 'bt-mic-note bt-mic-note-action', role: 'status' },
+      h('span', null, t('Voice input needs its speech model')),
+      canOpenSettings ? h('button', {
+        type: 'button',
+        className: 'bt-mic-note-btn',
+        onClick: openVoiceSettings,
+      }, t('Voice settings')) : null,
+      h('button', {
+        type: 'button',
+        className: 'bt-mic-note-x',
+        'aria-label': t('Dismiss'),
+        onClick: () => setMissingModel(false),
+      }, h(CloseIcon))) : null,
+    !missingModel && note ? h('span', { className: 'bt-mic-note', role: 'status' }, note) : null)
 }
 
 // Character marks for the "@" menu rows. Each Bot keeps one component, so the menu
@@ -300,10 +426,9 @@ export function menuIcons(roster) {
 // menu, whose plan, permission, model and compact rows reach past what DS Bot keeps
 // for its Bots; "/" still opens that menu. Files go through the shell's own file
 // input beside it.
-export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, actions }) {
+export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, actions }) {
   const roster = useRoster(value => value)
   const enterToSend = sendsOnEnter(roster.prefs)
-  const bgInfo = useWork?.(work => work.canBackground?.[sessionId])
   const [open, setOpen] = useState(null)
   const [shown, leaving] = useLinger(open, 120)
   const button = useRef(null)
@@ -397,12 +522,6 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
     setOpen(null)
     actions.composeGoal(room.id)
   }
-  const moveToBackground = () => {
-    setOpen(null)
-    if (!bgInfo || typeof actions.moveToBackground !== 'function') return
-    void Promise.resolve(actions.moveToBackground(bgInfo.botId, sessionId, bgInfo.turn))
-      .catch(error => actions.reportError?.(new Error(hostText(error?.message ?? String(error))), 'move-to-background'))
-  }
   return h(Fragment, null,
     h('button', {
       ref: button, type: 'button', className: 'bt-plus', 'aria-label': t('Add'), title: t('Add'),
@@ -415,7 +534,6 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
     shown.files ? h('button', { type: 'button', role: 'menuitem', onClick: attach }, h(PaperclipIcon), h('span', { className: 'bt-menu-label' }, t('Add files'))) : null,
     canReference ? h('button', { type: 'button', role: 'menuitem', onMouseDown: keepComposerFocus, onClick: reference }, h(ChatsIcon), h('span', { className: 'bt-menu-label' }, t('Reference a chat'))) : null,
     canSetGoal(room, roster) ? h('button', { type: 'button', role: 'menuitem', onClick: goal }, h(GoalIcon), h('span', { className: 'bt-menu-label' }, t('Set a goal'))) : null,
-    bgInfo && typeof actions.moveToBackground === 'function' ? h('button', { type: 'button', role: 'menuitem', onMouseDown: keepComposerFocus, onClick: moveToBackground }, h(MoveIcon), h('span', { className: 'bt-menu-label' }, t('Move current work to background'))) : null,
     h('button', { type: 'button', role: 'menuitem', onClick: schedule }, h(ClockIcon), h('span', { className: 'bt-menu-label' }, t('Scheduled task')))), document.body) : null)
 }
 

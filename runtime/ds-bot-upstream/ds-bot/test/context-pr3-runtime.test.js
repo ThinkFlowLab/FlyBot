@@ -369,7 +369,7 @@ test('B4: group prompt sends full boilerplate once per epoch, shrinks unchanged 
 // 4. L2: Strip DSH-only tool sections for local CLIs & stop duplicating system
 //    instructions in Codex/Claude replay while keeping ACP prompt instructions.
 
-test('L2: system-prompt/assemble strips DSH-only tool sections for local CLIs while preserving team tool sections and API Bot sections', async (t) => {
+test('L2: system-prompt/assemble keeps only CLI-compatible sections for local CLIs and leaves API Bots unchanged', async (t) => {
   const host = startHost()
   t.after(() => host.stop())
   await host.rt.load()
@@ -378,22 +378,31 @@ test('L2: system-prompt/assemble strips DSH-only tool sections for local CLIs wh
   assert.ok(assembleHook)
   const sampleAssembled = {
     sections: [
+      { name: 'harness:identity', text: 'You are powered by DeepSeek Harness' },
+      { name: 'deployment:persona-prefix', text: 'DSH deployment persona' },
       { name: 'bot-team-rules', text: 'team rules' },
       { name: 'tool:read', text: 'DSH built-in read tool instructions' },
       { name: 'tool:bash', text: 'DSH built-in bash tool instructions' },
       { name: 'tool:list_bots', text: 'Bridged team tool list_bots' },
       { name: 'bot-identity', text: 'identity' },
+      { name: 'bot-memory', text: 'Bot memory' },
+      { name: 'feature-packs', text: 'Bot feature pack catalog' },
+      { name: 'bot-extra-folders', text: 'DSH file sandbox instructions' },
+      { name: 'free-search:engines', text: 'Use free_search tools' },
+      { name: 'ui:deliverable-file-references', text: 'Use present' },
+      { name: 'computer-use:dsh-cua', text: 'Use cua' },
+      { name: 'computer-use:ds-bot', text: 'Use computer_handoff' },
+      { name: 'plugin:future', text: 'Instructions for a tool the CLI cannot call' },
     ],
     tools: [],
   }
 
-  // Local CLI Bot (b3 -> local-codex-cli): DSH-only tool:read / tool:bash stripped, bridged tool:list_bots kept.
   const localOut = await assembleHook(
     {},
     { agent: { id: 'b3', session: { id: 'b3', requestHeader: () => ({ config: { provider: 'local-codex-cli', model: 'gpt-5.1-codex' } }) } } },
     async () => sampleAssembled,
   )
-  assert.deepEqual(localOut.sections.map(s => s.name), ['bot-team-rules', 'tool:list_bots', 'bot-identity'])
+  assert.deepEqual(localOut.sections.map(s => s.name), ['bot-team-rules', 'tool:list_bots', 'bot-identity', 'bot-memory', 'feature-packs'])
 
   // API model Bot (b2 -> deepseek/v4): keeps DSH built-in tool sections intact.
   const modelOut = await assembleHook(
@@ -401,7 +410,7 @@ test('L2: system-prompt/assemble strips DSH-only tool sections for local CLIs wh
     { agent: { id: 'b2', session: { id: 'b2', requestHeader: () => ({ config: { provider: 'deepseek', model: 'v4' } }) } } },
     async () => sampleAssembled,
   )
-  assert.deepEqual(modelOut.sections.map(s => s.name), ['bot-team-rules', 'tool:read', 'tool:bash', 'tool:list_bots', 'bot-identity'])
+  assert.deepEqual(modelOut, sampleAssembled)
 })
 
 test('L2: Codex and Claude receive instructions via their native channel without duplicating them in replay prompt, while ACP keeps prompt instructions', async (t) => {

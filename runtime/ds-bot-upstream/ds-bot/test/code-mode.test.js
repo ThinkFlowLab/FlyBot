@@ -341,14 +341,17 @@ test('plugin.js mounts code-mode when ptcRuntime arrives asynchronously and keep
 
 test('hideBotUnusedTools isolates scopeCodeMode errors without aborting team tool scoping or masks', async t => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-code-mode-isolate-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(home, 'state.json'), JSON.stringify({
     version: 1, mainBotIds: ['a'],
     bots: { a: { id: 'a', name: 'Chief', role: 'Boss', sessionId: 'a', createdAt: 1 } },
     rooms: {}, agents: {}, exchanges: [], exchangeTurns: {}, questions: {}, prefs: {}, revision: 0,
   }))
-  const ctx = fakeContext({ services: { tools: {}, systemPrompt: {} } })
-  t.after(() => ctx.dispose())
+  ctx = fakeContext({ services: { tools: {}, systemPrompt: {} } })
   ctx.tools.schemas = () => [{ name: 'ask_user_question' }]
   Object.assign(ctx, {
     llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },

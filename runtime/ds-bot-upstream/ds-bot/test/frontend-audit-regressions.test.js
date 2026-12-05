@@ -70,6 +70,27 @@ function textOf(node) {
   return (node.children ?? []).map(textOf).join('')
 }
 
+
+test('renderer-only drafts and retries use bounded LRU maps and cancel their repeat timers', () => {
+  const providerPage = readFileSync(join(clientDir, 'providers-page.js'), 'utf8')
+  assert.match(providerPage, /MAX_PROVIDER_DRAFTS = 64/)
+  assert.match(providerPage, /lruSet\(drafts, memoryKey,/)
+  const learningCard = readFileSync(join(clientDir, 'learning-card.js'), 'utf8')
+  assert.match(learningCard, /MAX_FAILED_ANSWERS = 128/)
+  assert.equal((learningCard.match(/lruSet\(failedAnswers,/g) ?? []).length, 2)
+  const composerArea = readFileSync(join(repoRoot, 'app', 'ui', 'src', 'composer-area.js'), 'utf8')
+  assert.match(composerArea, /MAX_DRAFT_REVISIONS = 256/)
+  assert.match(composerArea, /let draftRevisionSeq = 0/)
+  assert.match(composerArea, /const nextDraftRevision = \(\) => \+\+draftRevisionSeq/)
+  assert.match(composerArea, /lruSet\(draftRevisions,/)
+  const index = readFileSync(join(clientDir, 'index.js'), 'utf8')
+  assert.match(index, /cancelChangesReview\(\)[\s\S]*setInterval/)
+  assert.match(index, /ctx\.effect\(\(\) => cancelChangesReview, 'ds-bot: changes review'\)/)
+  assert.match(index, /setPinnedPicture\(pictureOwner, undefined\)\s*disposePictureCache\(\)/)
+  assert.match(index, /openAgentSession: \(sessionId\) => \{\s*nav\.bumpNavSeq\(\)\s*cancelMessageJump\?\.\(\)\s*cancelMessageJump = null/)
+  assert.match(index, /clearTimeout\(switchTimer\)[\s\S]*setTimeout\(\(\) =>/)
+})
+
 test('zh-tw dictionary translates Revoke as 撤銷, Undo as 復原, and 划 as 劃', async () => {
   const { convertDict, toTraditional } = await import('../src/client/locales/zh-tw.js')
   const dict = convertDict({ Revoke: '撤销', Undo: '撤销', Plan: '计划' })
@@ -80,7 +101,7 @@ test('zh-tw dictionary translates Revoke as 撤銷, Undo as 復原, and 划 as �
 })
 
 test('every --bt-* CSS variable referenced in client styles is defined or an allowed runtime variable', () => {
-  const files = readdirSync(clientDir).filter(name => name.endsWith('.js'))
+  const files = readdirSync(clientDir, { recursive: true }).filter(name => name.endsWith('.js'))
   const defined = new Set([
     // Runtime-injected CSS variables set via JS inline styles or themes.js/inks.js/skin.js
     '--bt-accent-ink', '--bt-size', '--bt-stack-size', '--bt-lc-w', '--bt-mem-w',
@@ -232,12 +253,13 @@ test('PendingComputerHandoff keeps footer inside section and opens details compu
     reportError: () => {},
   }
   fake.reset()
-  const tree = PendingComputerHandoff({
+  const raw = PendingComputerHandoff({
     sessionId: 'bot-1',
     bot: { id: 'bot-1', name: 'Helper', avatar: { shape: 'blob', color: 'blue' } },
     hold: { id: 'h-1', callId: 'c-1', reason: 'Sign in', by: 'bot' },
     actions,
   })
+  const tree = typeof raw?.type === 'function' ? raw.type(raw.props) : raw
   const section = findAll(tree, n => n.type === 'section')[0]
   assert.ok(section, 'section.bt-q.bt-handoff should render')
   const foots = findAll(section, n => n.props?.className === 'bt-q-foot')
@@ -873,6 +895,59 @@ test('room-chat adapter renders distinct group members and round events in ChatR
     assert.match(textOf(events[1]), /Beta stopped:/)
     assert.match(textOf(events[2]), /Scheduled task: Daily digest/)
     assert.doesNotMatch(fullText, /Message from/, 'group events must never misrender as 1:1 "Message from"')
+
+    // Group failure rows surface HTTP status, extracted provider reason, and expandable technical details.
+    const detailedItems = adaptRoomItems([
+      {
+        id: 'f1', kind: 'event', event: 'failed', botId: 'b2', name: 'Beta', color: 'green',
+        code: 'INVALID_REQUEST', status: 400, requestId: 'req-group-400',
+        text: '400 {"error":{"message":"messages.3: invalid parameter temperature"}}', time: 1600,
+      },
+      {
+        id: 'f2', kind: 'event', event: 'failed', botId: 'b1', name: 'Alpha', color: 'blue',
+        code: 'AUTH', status: 401, text: 'Bearer sk-should-never-appear', time: 1700,
+      },
+      {
+        id: 'f3', kind: 'event', event: 'failed', botId: 'b2', name: 'Beta', color: 'green',
+        code: 'LOCAL_AGENT_EXIT', text: 'Antigravity exited (1): stream reset by peer', time: 1800,
+      },
+    ])
+    let detailTree = harness.render(harness.React.createElement(ChatRows, {
+      items: detailedItems,
+      sessionId: 'r1',
+      roster,
+      actions: { openSession() {}, showDetails() {}, quote() {} },
+      clock: false,
+    }))
+    const hasClass = (node, name) => typeof node.props?.className === 'string' && node.props.className.split(/\s+/).includes(name)
+    const failRows = findAll(detailTree, n => hasClass(n, 'bt-fail-row'))
+    assert.equal(failRows.length, 3)
+    assert.match(textOf(failRows[0]), /The model service refused the request \(400\)/)
+    const inlineReason = findAll(failRows[0], n => n.props?.['data-provider-reason'] !== undefined)
+    assert.equal(inlineReason.length, 1)
+    assert.equal(textOf(inlineReason[0]), 'messages.3: invalid parameter temperature')
+    assert.match(textOf(failRows[1]), /The API key was rejected \(401\)\. Check its model API key in Settings\./)
+    assert.doesNotMatch(textOf(failRows[1]), /sk-should-never-appear/)
+    assert.match(textOf(failRows[2]), /The local agent closed unexpectedly\. Ask it to go on, or switch its model\./)
+    const exitReason = findAll(failRows[2], n => n.props?.['data-provider-reason'] !== undefined)
+    assert.equal(exitReason.length, 1)
+    assert.equal(textOf(exitReason[0]), 'Antigravity exited (1): stream reset by peer')
+
+    const [detailsBtn] = findAll(failRows[0], n => n.type === 'button' && hasClass(n, 'bt-fail-row-toggle'))
+    assert.ok(detailsBtn, 'group failure row must offer a Details toggle')
+    detailsBtn.props.onClick()
+    detailTree = harness.render(harness.React.createElement(ChatRows, {
+      items: detailedItems,
+      sessionId: 'r1',
+      roster,
+      actions: { openSession() {}, showDetails() {}, quote() {} },
+      clock: false,
+    }))
+    const [expandedRow] = findAll(detailTree, n => hasClass(n, 'bt-fail-row'))
+    const expandedText = textOf(expandedRow)
+    assert.match(expandedText, /INVALID_REQUEST/)
+    assert.match(expandedText, /req-group-400/)
+    assert.match(expandedText, /Hide details/)
     harness.unmount()
   } finally {
     globalThis.window = origWin
@@ -989,7 +1064,9 @@ test('BotPanel and PanelStrip unify workspace tabs with Details/Side chat, keep 
     const { BotPanel, PanelStrip, BROWSER_CSS } = mod.exports
 
     assert.match(BROWSER_CSS, /\.bt-panel-view\[hidden\]\{display:none\}/, 'hidden panel views must collapse display:flex')
-    assert.match(BROWSER_CSS, /\.bt-ptabs-in\{[^}]*flex:0 1 auto;[^}]*padding:4px 2px 4px 0/, 'panel strip must size to tabs with browser-style flex and omit left padding')
+    assert.match(BROWSER_CSS, /\.bt-ptabs\{[^}]*height:52px;box-sizing:border-box/, 'panel strip aligns to the 52px unified top bar')
+    assert.match(BROWSER_CSS, /\.bt-ptabs-in\{[^}]*flex:0 1 auto;[^}]*box-sizing:border-box;[^}]*padding:10px 2px 10px 0/, 'panel strip must size to tabs with border-box padding and omit left padding')
+    assert.match(BROWSER_CSS, /\.bt-ptab-ind\{position:absolute;top:50%;height:var\(--bt-ptab-h,32px\);transform:translateY\(-50%\)/, 'active tab indicator stays vertically centered and never touches the bottom border')
     assert.match(BROWSER_CSS, /\.bt-ptabs-in\[data-overflow-right\]\{mask-image:linear-gradient/, 'right-edge fade mask must apply only when strip overflows right')
     assert.match(BROWSER_CSS, /\.bt-ptabs-in>\.bt-ptab-bot\{[^}]*box-shadow:[^}]*var\(--bt-main\)/, 'sticky Bot tab must mask scrolled-under tabs behind its edges and rounded corners')
     assert.match(BROWSER_CSS, /\.bt-ptabs-in>\.bt-ptab-bot\[aria-selected=true\]\{background:color-mix\(in srgb,var\(--bt-ink\) 6%,var\(--bt-main\)\);box-shadow:[^}]*var\(--bt-main\)/, 'selected sticky Bot tab must keep opaque surface and mask shadow so scrolling never bleeds behind it')

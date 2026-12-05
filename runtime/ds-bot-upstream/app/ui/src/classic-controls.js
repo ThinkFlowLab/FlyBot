@@ -5,10 +5,10 @@
 import { createElement as h, Fragment, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { CheckIcon, CloseIcon, ShieldIcon } from '../../../ds-bot/src/client/icons.js'
+import { CheckIcon, ChevronRightIcon, CloseIcon, GoalIcon, LayersIcon, ListCheckIcon, PauseIcon, ResumeIcon, ShieldIcon, TrashIcon } from '../../../ds-bot/src/client/icons.js'
 import { Caret, ModelMenu, useAnchoredMenu } from '../../../ds-bot/src/client/model-menu.js'
 import { useLinger } from '../../../ds-bot/src/client/motion.js'
-import { useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
 
 const PRESET_LABELS = {
   'read-only': 'Read only',
@@ -95,8 +95,6 @@ function RiskConfirmDialog({ preset, busy, error, onConfirm, onCancel }) {
     }
   }, [preset])
 
-  useEscape(() => { if (!busy) onCancel() }, Boolean(preset), { priority: 30 })
-
   if (!shown) return null
   const isFull = shown === 'danger-full-access'
   const title = isFull ? t('Switch to Full access?') : t('Switch to Auto review?')
@@ -104,19 +102,22 @@ function RiskConfirmDialog({ preset, busy, error, onConfirm, onCancel }) {
     ? t('Full access lets the agent run commands and edit files outside this workspace without asking.')
     : t('Auto review uses a model to review actions for this session only.')
 
-  const dialog = h('div', {
-    className: 'dsb-risk-layer',
-    role: 'presentation',
-    'data-leaving': leaving ? '' : undefined,
-    onMouseDown: (event) => { if (event.target === event.currentTarget && !busy && !leaving) onCancel() },
-  },
-  h('div', {
+  return h(Dialog, {
+    open: Boolean(preset),
+    leaving,
+    portal: true,
+    ariaLabelledBy: titleId,
+    size: 'sm',
+    maskClassName: 'dsb-risk-layer',
     className: 'dsb-risk-dialog',
-    role: 'dialog',
-    'aria-modal': 'true',
-    'aria-labelledby': titleId,
-    'aria-describedby': descId,
-    'data-danger': isFull ? '' : undefined,
+    closeOnBackdrop: !busy && !leaving,
+    escapePriority: 30,
+    autoFocus: false,
+    onClose: () => { if (!busy) onCancel() },
+    dataAttrs: {
+      'aria-describedby': descId,
+      'data-danger': isFull ? '' : undefined,
+    },
   },
   h('div', { className: 'dsb-risk-head' },
     h('span', { className: 'dsb-risk-ico', 'aria-hidden': true }, presetIcon(shown)),
@@ -144,18 +145,26 @@ function RiskConfirmDialog({ preset, busy, error, onConfirm, onCancel }) {
       className: isFull ? 'bt-q-submit dsb-risk-danger-btn' : 'bt-q-submit',
       disabled: !ack || busy || leaving,
       onClick: () => onConfirm(shown),
-    }, t('Switch preset')))))
-
-  return typeof document !== 'undefined' && document.body ? createPortal(dialog, document.body) : dialog
+    }, t('Switch preset'))))
 }
 
-export function ClassicPermissionMenu({ sessionId, permission, disabled, actions, onUpdated }) {
+export function ClassicPermissionMenu({ sessionId, permission, disabled, actions, onUpdated, openRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(264, 'left')
   const [confirmPreset, setConfirmPreset] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const options = permission?.options ?? []
   const current = permission?.current ?? permission?.defaultPreset ?? ''
+
+  useEffect(() => {
+    if (!openRef) return undefined
+    openRef.current = () => {
+      if (disabled || busy || options.length === 0) return
+      button.current?.focus?.()
+      if (!isOpen) open()
+    }
+    return () => { openRef.current = undefined }
+  }, [openRef, disabled, busy, options.length, isOpen, open, button])
 
   if (!permission || options.length === 0) return null
 
@@ -282,7 +291,216 @@ export function ClassicPlanChip({ sessionId, plan, disabled, actions, onUpdated 
   }, h(CloseIcon)) : null)
 }
 
-export function ClassicControls({ sessionId, controls, roster, actions, disabled, onUpdated }) {
+export function formatTokensCompact(count) {
+  if (!Number.isFinite(count) || count < 0) return '0'
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(count >= 10_000_000 ? 0 : 1)}M`
+  if (count >= 1_000) return `${(count / 1_000).toFixed(count >= 100_000 ? 0 : 1)}K`
+  return String(Math.round(count))
+}
+
+/**
+ * Collapsible persistent Todo dock mounted above QueueDock whenever active todos exist
+ * (works in both Classic Agent sessions and Bot DMs).
+ */
+export function TodoDock({ todos, classic = false }) {
+  const [expanded, setExpanded] = useState(false)
+  const items = Array.isArray(todos) ? todos : []
+  const activeItems = items.filter(item => item?.status !== 'completed')
+  if (items.length === 0 || activeItems.length === 0) return null
+
+  const doneCount = items.length - activeItems.length
+  const currentItem = items.find(item => item.status === 'in_progress') ?? activeItems[0]
+  const summary = currentItem?.content || t('Tasks')
+
+  return h('div', {
+    className: classic ? 'dsb-todo-dock dsb-dock-classic' : 'dsb-todo-dock',
+    'data-todo-dock': '',
+    'data-expanded': expanded ? '' : undefined,
+  },
+  h('button', {
+    type: 'button',
+    className: 'dsb-todo-dock-head',
+    'aria-expanded': expanded,
+    onClick: () => setExpanded(prev => !prev),
+  },
+  h('span', { className: 'dsb-todo-dock-ico', 'aria-hidden': true }, h(ListCheckIcon)),
+  h('span', { className: 'dsb-todo-dock-summary' }, summary),
+  h('span', { className: 'dsb-todo-dock-count' }, `${doneCount}/${items.length}`),
+  h('span', { className: 'dsb-todo-dock-chev', 'aria-hidden': true }, h(ChevronRightIcon))),
+  expanded ? h('ul', { className: 'dsb-todo-dock-list', role: 'list' },
+    items.map((item, index) => h('li', {
+      key: `${index}:${item.content}`,
+      className: 'dsb-todo-dock-item',
+      'data-status': item.status,
+    },
+    h('span', { className: 'dsb-todo-dock-mark', 'aria-hidden': true },
+      item.status === 'completed' ? h(CheckIcon) : null),
+    h('span', { className: 'dsb-todo-dock-text' }, item.content)))) : null)
+}
+
+/**
+ * Classic session Goal dock mounted above the composer whenever a Classic session
+ * has an active, paused, or blocked `/goal`.
+ */
+export function ClassicGoalDock({ sessionId, goal, disabled = false, actions, onUpdated }) {
+  const [busy, setBusy] = useState(false)
+  if (!goal || goal.phase === 'complete') return null
+
+  const isArmed = goal.phase === 'active' && goal.activation !== 'disarmed'
+  const phaseLabel = goal.phase === 'paused'
+    ? t('Paused')
+    : goal.phase === 'blocked'
+      ? t('Blocked')
+      : goal.activation === 'disarmed'
+        ? t('Waiting to continue')
+        : t('Goal')
+  const roundText = Number.isSafeInteger(goal.maxGoalRounds) && goal.maxGoalRounds > 0
+    ? `${goal.roundsStarted ?? 0}/${goal.maxGoalRounds}`
+    : ''
+
+  const runGoalAction = async (subcommand) => {
+    if (disabled || busy || typeof actions?.runSessionCommand !== 'function') return
+    setBusy(true)
+    try {
+      const res = await actions.runSessionCommand(sessionId, `/goal ${subcommand}`)
+      if (res?.controls) onUpdated?.(res.controls)
+    } catch (error) {
+      actions?.reportError?.(error, 'classic-goal')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return h('div', {
+    className: 'dsb-goal-dock dsb-dock-classic',
+    'data-goal-dock': '',
+    'data-phase': goal.phase,
+    title: goal.phase === 'blocked' && goal.blockedReason?.message ? goal.blockedReason.message : goal.objective,
+  },
+  h('span', { className: 'dsb-goal-dock-ico', 'aria-hidden': true }, h(GoalIcon)),
+  h('span', { className: 'dsb-goal-dock-phase' }, phaseLabel),
+  h('span', { className: 'dsb-goal-dock-obj' }, goal.objective),
+  roundText ? h('span', { className: 'dsb-goal-dock-rounds' }, roundText) : null,
+  h('div', { className: 'dsb-goal-dock-acts' },
+    isArmed
+      ? h('button', {
+        type: 'button',
+        className: 'dsb-goal-dock-btn',
+        disabled: disabled || busy,
+        'aria-label': t('Pause goal'),
+        title: t('Pause goal'),
+        onClick: () => { void runGoalAction('pause') },
+      }, h(PauseIcon))
+      : h('button', {
+        type: 'button',
+        className: 'dsb-goal-dock-btn',
+        disabled: disabled || busy,
+        'aria-label': t('Resume goal'),
+        title: t('Resume goal'),
+        onClick: () => { void runGoalAction('resume') },
+      }, h(ResumeIcon)),
+    h('button', {
+      type: 'button',
+      className: 'dsb-goal-dock-btn',
+      disabled: disabled || busy,
+      'aria-label': t('Clear goal'),
+      title: t('Clear goal'),
+      onClick: () => { void runGoalAction('clear') },
+    }, h(TrashIcon))))
+}
+
+/**
+ * Compact context usage ring + click-open breakdown popover (System / Tools / Messages / Free)
+ * with optional `/compact` trigger for Classic mode.
+ */
+export function ContextMeter({ pressure, breakdown, subtle = false, disabled = false, onCompact }) {
+  const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu(256, subtle ? 'right' : 'left')
+  const [compacting, setCompacting] = useState(false)
+
+  const contextWindow = Number.isFinite(pressure?.contextWindow) && pressure.contextWindow > 0 ? pressure.contextWindow : 0
+  const rawUsed = Number.isFinite(pressure?.pressureTokens)
+    ? pressure.pressureTokens
+    : (Number.isFinite(pressure?.projectedTokens) ? pressure.projectedTokens : null)
+  const breakdownSum = breakdown
+    ? (breakdown.systemTokens ?? 0) + (breakdown.toolsTokens ?? 0) + (breakdown.messageTokens ?? 0)
+    : 0
+  const usedTokens = rawUsed ?? (breakdownSum > 0 ? breakdownSum : 0)
+
+  if (contextWindow <= 0) return null
+  const ratio = Math.max(0, Math.min(1, usedTokens / contextWindow))
+  const pct = Math.min(100, Math.round(ratio * 100))
+  // In subtle Bot mode, only surface when context pressure is noticeably elevated.
+  if (subtle && pct < 70) return null
+
+  const tone = pct >= 90 ? 'danger' : pct >= 75 ? 'warn' : 'normal'
+  const radius = 6
+  const circumference = 2 * Math.PI * radius
+  const dashOffset = circumference * (1 - ratio)
+  const freeTokens = Math.max(0, contextWindow - usedTokens)
+
+  const triggerCompact = async () => {
+    if (disabled || compacting || typeof onCompact !== 'function') return
+    close()
+    setCompacting(true)
+    try {
+      await onCompact()
+    } finally {
+      setCompacting(false)
+    }
+  }
+
+  return h(Fragment, null,
+    h('button', {
+      ref: button,
+      type: 'button',
+      className: subtle ? 'dsb-ctx-btn dsb-ctx-subtle' : 'dsb-ctl-btn dsb-ctx-btn',
+      'data-context-meter': '',
+      'data-tone': tone,
+      'aria-haspopup': 'dialog',
+      'aria-expanded': isOpen,
+      'aria-label': t('Context usage: {pct}%', { pct }),
+      title: `${formatTokensCompact(usedTokens)} / ${formatTokensCompact(contextWindow)} (${pct}%)`,
+      onClick: () => { if (isOpen) close(); else open() },
+    },
+    h('svg', { className: 'dsb-ctx-ring', width: 16, height: 16, viewBox: '0 0 16 16', 'aria-hidden': true },
+      h('circle', { className: 'dsb-ctx-track', cx: 8, cy: 8, r: radius }),
+      h('circle', {
+        className: 'dsb-ctx-fill',
+        cx: 8,
+        cy: 8,
+        r: radius,
+        strokeDasharray: circumference,
+        strokeDashoffset: dashOffset,
+      })),
+    h('span', { className: 'dsb-ctx-pct' }, `${pct}%`)),
+    shownPlace ? createPortal(h('div', {
+      ref: menu,
+      className: `bt-menu dsb-ctx-pop${shownPlace.bottom !== undefined ? ' bt-menu-up' : ''}`,
+      role: 'region',
+      'aria-label': t('Context usage'),
+      style: shownPlace,
+      'data-leaving': leaving || undefined,
+    },
+    h('div', { className: 'dsb-ctx-head' },
+      h('span', { className: 'dsb-ctx-title' }, t('Context')),
+      h('span', { className: 'dsb-ctx-total' }, `${formatTokensCompact(usedTokens)} / ${formatTokensCompact(contextWindow)}`)),
+    h('div', { className: 'dsb-ctx-bar', 'aria-hidden': true },
+      h('span', { className: 'dsb-ctx-bar-fill', 'data-tone': tone, style: { width: `${pct}%` } })),
+    h('dl', { className: 'dsb-ctx-rows' },
+      breakdown ? h(Fragment, null,
+        h('div', { className: 'dsb-ctx-row' }, h('dt', null, t('System')), h('dd', null, formatTokensCompact(breakdown.systemTokens))),
+        h('div', { className: 'dsb-ctx-row' }, h('dt', null, t('Tools')), h('dd', null, formatTokensCompact(breakdown.toolsTokens))),
+        h('div', { className: 'dsb-ctx-row' }, h('dt', null, t('Messages')), h('dd', null, formatTokensCompact(breakdown.messageTokens)))) : null,
+      h('div', { className: 'dsb-ctx-row' }, h('dt', null, t('Free')), h('dd', null, formatTokensCompact(freeTokens)))),
+    typeof onCompact === 'function' ? h('button', {
+      type: 'button',
+      className: 'dsb-ctx-compact',
+      disabled: disabled || compacting,
+      onClick: () => { void triggerCompact() },
+    }, h(LayersIcon), h('span', null, t('Compact conversation'))) : null), document.body) : null)
+}
+
+export function ClassicControls({ sessionId, controls, roster, actions, disabled, onUpdated, openModelRef, openPermissionRef, onCompact }) {
   const [savingModel, setSavingModel] = useState(false)
   const modelRef = controls?.model?.ref ?? undefined
   const modelEffort = controls?.model?.effort ?? undefined
@@ -341,6 +559,7 @@ export function ClassicControls({ sessionId, controls, roster, actions, disabled
       compact: true,
       align: 'left',
       disabled: disabled || savingModel,
+      openRef: openModelRef,
       onPick: ref => { void pickModel(ref) },
       onPickEffort: pickEffort,
     }),
@@ -350,6 +569,7 @@ export function ClassicControls({ sessionId, controls, roster, actions, disabled
       disabled,
       actions,
       onUpdated,
+      openRef: openPermissionRef,
     }),
     h(ClassicPlanChip, {
       sessionId,
@@ -357,5 +577,11 @@ export function ClassicControls({ sessionId, controls, roster, actions, disabled
       disabled,
       actions,
       onUpdated,
+    }),
+    h(ContextMeter, {
+      pressure: controls?.contextPressure,
+      breakdown: controls?.contextBreakdown,
+      disabled,
+      onCompact,
     }))
 }

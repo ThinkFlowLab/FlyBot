@@ -2,12 +2,11 @@
 // submit and retract) routed exclusively through DS Bot's `api/bot` (`engine-feedback-*`).
 // Never mounted in Bot chats or groups, which keep their own emoji reaction bar.
 import { createElement as h, Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { hostText, t } from '../../../ds-bot/src/client/i18n.js'
 import { CloseIcon, ThumbDownIcon, ThumbUpIcon } from '../../../ds-bot/src/client/icons.js'
 import { useLinger } from '../../../ds-bot/src/client/motion.js'
-import { useEscape } from '../../../ds-bot/src/client/overlay-hooks.js'
+import { Dialog } from '../../../ds-bot/src/client/ui/dialog.js'
 
 const MAX_NOTE_BYTES = 8192
 
@@ -212,7 +211,7 @@ export function useSessionFeedback(sessionId, enabled) {
 /**
  * Thumbs-up / thumbs-down action buttons shown on completed Classic Agent replies.
  */
-export function ClassicFeedbackActions({ messageId, item, pending = false, readOnly = false, onSelect, onRetract }) {
+export function ClassicFeedbackActions({ messageId, item, pending = false, confirmed = false, readOnly = false, onSelect, onRetract }) {
   if (!messageId || readOnly) return null
   const isPositive = item?.rating === 'positive'
   const isNegative = item?.rating === 'negative'
@@ -245,7 +244,8 @@ export function ClassicFeedbackActions({ messageId, item, pending = false, readO
         if (isNegative) onRetract?.(messageId)
         else onSelect?.(messageId, 'negative')
       },
-    }, h(ThumbDownIcon)))
+    }, h(ThumbDownIcon)),
+    confirmed ? h('span', { className: 'dsb-fb-confirmed', role: 'status' }, t('Feedback submitted')) : null)
 }
 
 /**
@@ -277,8 +277,6 @@ export function ClassicFeedbackDialog({ draft, current, pending = false, error =
     return () => { if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id) }
   }, [draft])
 
-  useEscape(onClose, Boolean(draft) && !pending)
-
   if (!shown) return null
 
   const bytes = utf8Bytes(note)
@@ -296,28 +294,30 @@ export function ClassicFeedbackDialog({ draft, current, pending = false, error =
     })
   }
 
-  const modal = h('div', {
-    className: 'dsb-fb-backdrop',
-    'data-leaving': leaving || undefined,
-    onClick: (event) => { if (event.target === event.currentTarget && !pending) onClose?.() },
-  },
-  h('form', {
+  return h(Dialog, {
+    open: Boolean(draft),
+    leaving,
+    as: 'form',
+    size: 'sm',
+    portal: true,
+    autoFocus: false,
+    label: title,
+    maskClassName: 'dsb-fb-backdrop',
     className: 'dsb-fb-dialog',
-    role: 'dialog',
-    'aria-modal': 'true',
-    'aria-label': title,
+    closeOnBackdrop: !pending,
+    onClose: pending ? null : onClose,
     onSubmit: handleSubmit,
+    header: h('div', { className: 'dsb-fb-head' },
+      h('h2', { className: 'dsb-fb-title' }, title),
+      h('button', {
+        type: 'button',
+        className: 'bt-icon-btn',
+        'aria-label': t('Close'),
+        title: t('Close'),
+        disabled: pending,
+        onClick: onClose,
+      }, h(CloseIcon))),
   },
-  h('div', { className: 'dsb-fb-head' },
-    h('h2', { className: 'dsb-fb-title' }, title),
-    h('button', {
-      type: 'button',
-      className: 'bt-icon-btn',
-      'aria-label': t('Close'),
-      title: t('Close'),
-      disabled: pending,
-      onClick: onClose,
-    }, h(CloseIcon))),
   h('div', { className: 'dsb-fb-cats', role: 'group', 'aria-label': t('Category') },
     FEEDBACK_CATEGORIES.map((cat) => {
       const active = category === cat.id
@@ -348,6 +348,7 @@ export function ClassicFeedbackDialog({ draft, current, pending = false, error =
   }),
   tooLong ? h('div', { className: 'dsb-fb-err', role: 'alert' }, t('Note is too long')) : null,
   error ? h('div', { className: 'dsb-fb-err', role: 'alert' }, error) : null,
+  h('p', { className: 'dsb-fb-hint' }, t('Submitting feedback includes this conversation log to help improve responses.')),
   h('div', { className: 'dsb-fb-foot' },
     h('button', {
       type: 'button',
@@ -359,8 +360,108 @@ export function ClassicFeedbackDialog({ draft, current, pending = false, error =
       type: 'submit',
       className: 'dsb-fb-submit',
       disabled: pending || tooLong,
-    }, pending ? t('Submitting…') : t('Submit')))))
+    }, pending ? t('Submitting…') : t('Submit'))))
+}
 
-  const target = typeof document !== 'undefined' && document?.body ? document.body : null
-  return target ? createPortal(modal, target) : modal
+/**
+ * Session-level feedback dialog triggered by bare `/feedback` (or `/反馈`) in Classic mode.
+ */
+export function ClassicSessionFeedbackDialog({ open, pending = false, error = '', onClose, onSubmit }) {
+  const [shown, leaving] = useLinger(open, 160)
+  const [category, setCategory] = useState('')
+  const [note, setNote] = useState('')
+  const noteRef = useRef(null)
+
+  useEffect(() => {
+    if (!open) return undefined
+    setCategory('')
+    setNote('')
+    const id = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame(() => noteRef.current?.focus())
+      : 0
+    return () => { if (id && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(id) }
+  }, [open])
+
+  if (!shown) return null
+
+  const bytes = utf8Bytes(note)
+  const tooLong = bytes > MAX_NOTE_BYTES
+  const canSubmit = !pending && !tooLong && (note.trim() !== '' || category !== '')
+  const title = t('Send feedback')
+
+  const handleSubmit = (event) => {
+    event?.preventDefault?.()
+    if (!canSubmit) return
+    onSubmit?.({
+      category: category || undefined,
+      text: note.trim(),
+    })
+  }
+
+  return h(Dialog, {
+    open: Boolean(open),
+    leaving,
+    as: 'form',
+    size: 'sm',
+    portal: true,
+    autoFocus: false,
+    label: title,
+    maskClassName: 'dsb-fb-backdrop',
+    className: 'dsb-fb-dialog',
+    closeOnBackdrop: !pending,
+    onClose: pending ? null : onClose,
+    onSubmit: handleSubmit,
+    header: h('div', { className: 'dsb-fb-head' },
+      h('h2', { className: 'dsb-fb-title' }, title),
+      h('button', {
+        type: 'button',
+        className: 'bt-icon-btn',
+        'aria-label': t('Close'),
+        title: t('Close'),
+        disabled: pending,
+        onClick: onClose,
+      }, h(CloseIcon))),
+  },
+  h('div', { className: 'dsb-fb-cats', role: 'group', 'aria-label': t('Category') },
+    FEEDBACK_CATEGORIES.map((cat) => {
+      const active = category === cat.id
+      return h('button', {
+        key: cat.id,
+        type: 'button',
+        className: `dsb-fb-cat${active ? ' is-selected' : ''}`,
+        'aria-pressed': active,
+        disabled: pending,
+        onClick: () => setCategory(value => (value === cat.id ? '' : cat.id)),
+      }, t(cat.labelKey))
+    })),
+  h('textarea', {
+    ref: noteRef,
+    className: 'dsb-fb-note',
+    rows: 4,
+    value: note,
+    disabled: pending,
+    placeholder: t('Share feedback about this session…'),
+    'aria-label': t('Feedback note'),
+    onChange: event => setNote(event.target.value),
+    onKeyDown: (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+        event.preventDefault()
+        handleSubmit()
+      }
+    },
+  }),
+  tooLong ? h('div', { className: 'dsb-fb-err', role: 'alert' }, t('Note is too long')) : null,
+  error ? h('div', { className: 'dsb-fb-err', role: 'alert' }, error) : null,
+  h('div', { className: 'dsb-fb-foot' },
+    h('button', {
+      type: 'button',
+      className: 'bt-soft',
+      disabled: pending,
+      onClick: onClose,
+    }, t('Cancel')),
+    h('button', {
+      type: 'submit',
+      className: 'dsb-fb-submit',
+      disabled: !canSubmit,
+    }, pending ? t('Submitting…') : t('Submit'))))
 }

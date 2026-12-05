@@ -16,35 +16,56 @@ export function ChangesCard({ changes, actions }) {
   const deleted = Number.isInteger(changes.deleted) ? changes.deleted : 0
   const shown = files.slice(0, NAMES)
   const rest = total - shown.length
-  return h('button', {
-    type: 'button',
-    className: 'bt-changes',
-    'data-bt-changes': '',
-    title: t('Review these changes'),
-    onClick: () => actions.openChanges?.(changes),
-  },
-  h('span', { className: 'bt-changes-head' },
-    h('span', { className: 'bt-changes-ico', 'aria-hidden': true }, h(DiffIcon)),
-    h('span', { className: 'bt-changes-label' }, t(total === 1 ? '{count} file changed' : '{count} files changed', { count: total })),
-    added > 0 ? h('span', { className: 'bt-changes-add' }, `+${added}`) : null,
-    deleted > 0 ? h('span', { className: 'bt-changes-del' }, `−${deleted}`) : null),
-  h('span', { className: 'bt-changes-files' },
-    shown.map((file, index) => h('span', { key: index, className: 'bt-changes-file' }, file.path)),
-    rest > 0 ? h('span', { className: 'bt-changes-file bt-changes-more' }, t('and {count} more', { count: rest })) : null))
+  return h('div', { className: 'bt-changes-card' },
+    h('button', {
+      type: 'button',
+      className: 'bt-changes',
+      'data-bt-changes': '',
+      title: t('Review these changes'),
+      onClick: () => actions.openChanges?.(changes),
+    },
+    h('span', { className: 'bt-changes-head' },
+      h('span', { className: 'bt-changes-ico', 'aria-hidden': true }, h(DiffIcon)),
+      h('span', { className: 'bt-changes-label' }, t(total === 1 ? '{count} file changed' : '{count} files changed', { count: total })),
+      added > 0 ? h('span', { className: 'bt-changes-add' }, `+${added}`) : null,
+      deleted > 0 ? h('span', { className: 'bt-changes-del' }, `−${deleted}`) : null)),
+    h('div', { className: 'bt-changes-files' },
+      shown.map((file, index) => h('button', {
+        key: `${file.index ?? index}:${file.path}`,
+        type: 'button',
+        className: 'bt-changes-file bt-changes-file-btn',
+        'data-bt-changes-file': file.path,
+        title: file.path,
+        onClick: () => actions.openChanges?.({
+          ...changes,
+          initialFileIndex: Number.isInteger(file.index) ? file.index : index,
+          initialPath: file.rawPath ?? file.path,
+        }),
+      }, file.path)),
+      rest > 0 ? h('button', {
+        type: 'button',
+        className: 'bt-changes-file bt-changes-more bt-changes-file-btn',
+        onClick: () => actions.openChanges?.(changes),
+      }, t('and {count} more', { count: rest })) : null))
 }
 
 export const CHANGES_CSS = `
-.bt-changes{display:flex;flex-direction:column;gap:4px;max-width:min(560px,100%);margin:6px 0 0 46px;padding:7px 10px;border:1px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card);color:var(--bt-ink);font-size:12px;line-height:17px;text-align:left;cursor:pointer;font-family:inherit}
-.bt-changes:hover{border-color:var(--bt-accent);background:var(--bt-hover)}
-.bt-changes:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
+.bt-changes-card{display:flex;flex-direction:column;gap:4px;width:max-content;max-width:min(560px,100%);box-sizing:border-box;margin:6px 0 0 30px;padding:7px 10px;border:1px solid var(--bt-line-2);border-radius:10px;background:var(--bt-card);color:var(--bt-ink);font-size:12px;line-height:17px;text-align:left;font-family:inherit}
+.bt-changes-card:hover{border-color:var(--bt-accent)}
+.bt-changes{display:flex;flex-direction:column;gap:4px;width:100%;padding:0;border:0;border-radius:6px;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.bt-changes:hover .bt-changes-label{color:var(--bt-accent)}
+.bt-changes:focus-visible{outline:2px solid var(--bt-accent);outline-offset:2px}
 .bt-changes-head{display:flex;align-items:center;gap:6px;min-width:0}
 .bt-changes-ico{display:inline-flex;color:var(--bt-ink-2)}
 .bt-changes-label{font-weight:540;white-space:nowrap}
 .bt-changes-add{color:var(--bt-green);font-variant-numeric:tabular-nums}
 .bt-changes-del{color:var(--bt-danger);font-variant-numeric:tabular-nums}
-.bt-changes-files{display:flex;flex-wrap:wrap;gap:0 10px;min-width:0;color:var(--bt-ink-2)}
+.bt-changes-files{display:flex;flex-wrap:wrap;gap:2px 8px;min-width:0;color:var(--bt-ink-2)}
 .bt-changes-file{font-family:var(--bt-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:220px}
+.bt-changes-file-btn{padding:1px 4px;margin:-1px -4px;border:0;border-radius:6px;background:none;color:inherit;text-align:left;cursor:pointer}
+.bt-changes-file-btn:hover{background:var(--bt-hover);color:var(--bt-accent)}
+.bt-changes-file-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:1px}
 .bt-changes-more{font-family:inherit}
-[data-bt-layout=flat] .bt-changes{margin-left:0}
-@media (max-width:640px){.bt-changes{margin-left:0}}
+[data-bt-layout=flat] .bt-changes-card{margin-left:0}
+@media (max-width:640px){.bt-changes-card{margin-left:0}}
 `

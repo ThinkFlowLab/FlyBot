@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import fsPromises from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -10,12 +12,30 @@ import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import { createRuntime } from '../index.js'
 import { install as installDiagnostics } from '../src/host/diagnostics.js'
 import { inject as hostInject, name as hostName } from '../src/host/entry.js'
-import { canUse, encodeUrlComponent, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME } from '../src/host/secrets.js'
+import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
+import { canUse, encodeUrlComponent, install as installSecrets, normalizeName, redactDeep, redactor, SECRET_NAME, secretKeyReferenced } from '../src/host/secrets.js'
 import { install as installStore } from '../src/host/store.js'
 import { fakeContext } from './fake-ctx.js'
 
 // Test values are random on every run, so a leak can only come from this run.
 const fresh = () => `t-${randomBytes(12).toString('hex')}`
+
+function pauseVaultWrite(t, home, { fail = false } = {}) {
+  const writeFile = fsPromises.writeFile
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  t.mock.method(fsPromises, 'writeFile', async (path, ...args) => {
+    if (String(path).startsWith(join(home, 'secrets.json.'))) {
+      started.resolve()
+      await resume.promise
+      if (fail) throw new Error('Mock vault write failure')
+    }
+    return writeFile(path, ...args)
+  })
+  syncBuiltinESMExports()
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports() })
+  return { started: started.promise, resume: resume.resolve }
+}
 
 test('names are normalized, then checked', () => {
   assert.equal(normalizeName(' github-token '), 'GITHUB_TOKEN')
@@ -23,6 +43,16 @@ test('names are normalized, then checked', () => {
   assert.equal(normalizeName('$env:DSH_SECRET_X1'), 'X1')
   assert.ok(SECRET_NAME.test('GITHUB_TOKEN'))
   for (const bad of ['', '1ABC', '_X', 'A'.repeat(65), 'A B', 'Ä']) assert.ok(!SECRET_NAME.test(bad), bad)
+})
+
+test('secret variable references stay case-sensitive by default and fold for PowerShell or Windows', () => {
+  const key = 'DSH_SECRET_API_KEY'
+  assert.equal(secretKeyReferenced('echo $DSH_SECRET_API_KEY', key), true)
+  assert.equal(secretKeyReferenced('echo $env:dsh_secret_api_key', key), false)
+  assert.equal(secretKeyReferenced('echo $env:dsh_secret_api_key', key, { caseInsensitive: true }), true)
+  assert.equal(secretKeyReferenced('echo %dsh_secret_api_key%', key, { caseInsensitive: true }), true)
+  assert.equal(secretKeyReferenced('echo %dsh_secret_api_key%', key), false)
+  assert.equal(secretKeyReferenced('echo xDSH_SECRET_API_KEY', key, { caseInsensitive: true }), false)
 })
 
 test('scope is every Bot or a list', () => {
@@ -89,8 +119,8 @@ const TEAM = {
 }
 
 let rt
-function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-')) } = {}) {
-  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-')), restart = false } = {}) {
+  if (!restart) writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
   const contributors = []
   const shellEnv = {
     register(contributor) {
@@ -134,7 +164,7 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-')) } = {}) {
     assert.equal(result.ok, true, JSON.stringify(result.error))
     return result.value
   }
-  const env = (agentId, command = '') => contributors.filter(entry => entry.live).at(-1)?.resolve({ agent: { id: agentId, session: { header: { id: agentId } } }, arguments: { command } }) ?? {}
+  const env = (agentId, command = '', name = 'bash', args = {}) => contributors.filter(entry => entry.live).at(-1)?.resolve({ name, agent: { id: agentId, session: { header: { id: agentId } } }, arguments: { command, ...args } }) ?? {}
   const stop = async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) }
   return { ctx, home, call, tool, view, env, listeners, delivered, streamed, contributors, stop }
 }
@@ -183,7 +213,7 @@ test('a card saves a key the Bot never sees, and the shell gets it', async (t) =
 
   // Every Bot (own chat or group Session) gets the variable; other Sessions do not.
   assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('g-b2'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('g-b2', 'echo $DSH_SECRET_DEMO_TOKEN', 'vault_shell'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.deepEqual(bench.env('not-a-bot'), {})
   const live = bench.contributors.filter(entry => entry.live)
   assert.equal(live.length, 1)
@@ -199,6 +229,32 @@ test('a card saves a key the Bot never sees, and the shell gets it', async (t) =
   assert.ok(!listed.text.includes(value))
 })
 
+test('shell commands receive only the secret variables they explicitly reference', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const one = fresh()
+  const two = fresh()
+  await bench.call('secret-set', { name: 'ONE_KEY', value: one, scope: 'all' })
+  await bench.call('secret-set', { name: 'TWO_KEY', value: two, scope: 'all' })
+
+  assert.deepEqual(bench.env('b2', 'ls'), {})
+  assert.deepEqual(bench.env('b2', 'npm install'), {})
+  for (const command of [
+    'echo $DSH_SECRET_ONE_KEY',
+    'echo ${DSH_SECRET_ONE_KEY}',
+    'echo %DSH_SECRET_ONE_KEY%',
+    'echo $env:DSH_SECRET_ONE_KEY',
+    'echo DSH_SECRET_ONE_KEY',
+    'echo pre$DSH_SECRET_ONE_KEY-post',
+  ]) {
+    assert.deepEqual(bench.env('b2', command), { DSH_SECRET_ONE_KEY: one }, command)
+  }
+  assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_ONE_KEY $DSH_SECRET_TWO_KEY'), {
+    DSH_SECRET_ONE_KEY: one,
+    DSH_SECRET_TWO_KEY: two,
+  })
+})
+
 test('a Bot outside the scope gets an allow card, and allowing resolves it', async (t) => {
   const bench = start()
   t.after(bench.stop)
@@ -206,8 +262,8 @@ test('a Bot outside the scope gets an allow card, and allowing resolves it', asy
   await bench.tool('request_secret', { name: 'DEMO_TOKEN', purpose: '测试' }, 'b2')
   let [request] = (await bench.view()).secretRequests.b2
   assert.equal((await bench.call('secret-set', { requestId: request.id, value, scope: 'bot' })).value.scope.join(), 'b2')
-  assert.deepEqual(bench.env('c3'), {})
-  assert.deepEqual(rt.secretEnvForSession('g-b2'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('c3', 'echo $DSH_SECRET_DEMO_TOKEN'), {})
+  assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.deepEqual(rt.secretEnvForSession('c3'), {})
   assert.deepEqual(rt.secretEnvForSession('not-a-bot'), {})
 
@@ -222,7 +278,7 @@ test('a Bot outside the scope gets an allow card, and allowing resolves it', asy
   const allowed = await bench.call('secret-allow', { requestId: request.id })
   assert.deepEqual(allowed.value.scope, ['b2', 'c3'])
   assert.equal((await bench.view()).secretRequests.c3[0].status, 'allowed')
-  assert.deepEqual(bench.env('c3'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('c3', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
   assert.match(bench.delivered.at(-1).text, /^\[Secret card\]\nThe user let you use DEMO_TOKEN\./)
 
   // Settings: narrow the scope, which turns a new card back into an allow card.
@@ -239,7 +295,7 @@ test('a Bot outside the scope gets an allow card, and allowing resolves it', asy
   // Replacing the value keeps the scope; the old value is no longer injected.
   const next = fresh()
   await bench.call('secret-set', { name: 'demo_token', value: next })
-  assert.deepEqual(bench.env('c3'), { DSH_SECRET_DEMO_TOKEN: next })
+  assert.deepEqual(bench.env('c3', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: next })
   assert.equal((await bench.view()).secrets[0].scope, 'all')
 
   // Deleting turns a waiting allow card into a fill card and drops the variable.
@@ -274,12 +330,9 @@ test('a key\'s purpose can be changed or cleared on its own', async (t) => {
   assert.equal(saved.scope, 'all')
 })
 
-test('cards stay in a Bot\'s own chat; canceling tells the Bot', async (t) => {
+test('own-chat cards supersede earlier requests; canceling tells the Bot', async (t) => {
   const bench = start()
   t.after(bench.stop)
-  const group = await bench.tool('request_secret', { name: 'DEMO_TOKEN', purpose: 'x' }, 'g-b2')
-  assert.equal(group.concluded, false)
-  assert.match(group.text, /only work in your own chat/)
   assert.match((await bench.tool('request_secret', { name: '9bad', purpose: 'x' }, 'b2')).text, /capitals, digits, and underscores/)
   assert.match((await bench.tool('request_secret', { name: 'X_KEY', purpose: 'x' }, 'stranger')).text, /Only Bots/)
 
@@ -294,6 +347,392 @@ test('cards stay in a Bot\'s own chat; canceling tells the Bot', async (t) => {
   assert.match((await bench.call('secret-allow', { requestId: 'gone' })).error.message, /request is gone/)
 })
 
+for (const outcome of ['save', 'allow', 'cancel', 'reconcile']) {
+  test(`group secret cards stay private and ${outcome} resumes only the original group Session`, async (t) => {
+    const bench = start()
+    t.after(bench.stop)
+    await bench.view()
+    const db = rt.coordDb
+    const own = db.ensureForegroundWork({ botId: 'b2', sessionId: 'b2' }).work
+    const group = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' }).work
+    const name = 'GROUP_TEST_KEY'
+    const purpose = 'private group test purpose'
+    const value = fresh()
+    if (outcome === 'allow') assert.equal((await bench.call('secret-set', { name, value, scope: ['m1'] })).ok, true)
+    const result = await bench.tool('request_secret', { name, purpose }, 'g-b2')
+    assert.equal(result.concluded, true)
+    assert.match(result.text, /wait/i)
+    const team = await bench.view()
+    const [request] = team.secretRequests.b2
+    assert.equal(request.sessionId, 'g-b2')
+    assert.equal(request.status, 'pending')
+    assert.equal(request.kind, outcome === 'allow' ? 'allow' : 'fill')
+    assert.equal(request.purpose, purpose)
+    const card = team.inbox.items.find(item => item.kind === 'secret' && item.ref === request.id)
+    assert.equal(card?.botId, 'b2')
+    assert.equal(card.roomId, undefined)
+    const [wait] = db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}` })
+    assert.equal(wait?.workId, group.workId)
+    assert.deepEqual(bench.delivered, [])
+    if (outcome === 'save') {
+      await bench.tool('request_secret', { name, purpose }, 'b2')
+      assert.equal((await bench.view()).secretRequests.b2[0].status, 'pending')
+    }
+
+    const body = outcome === 'reconcile' ? { name, value, scope: ['b2'] } : { requestId: request.id, ...(outcome === 'save' ? { value } : {}) }
+    const answer = await bench.call(outcome === 'reconcile' || outcome === 'save' ? 'secret-set' : `secret-${outcome}`, body)
+    assert.equal(answer.ok, true, answer.error?.message)
+    const settled = await bench.view()
+    assert.equal(settled.inbox.items.some(item => item.ref === request.id), false)
+    if (outcome === 'save') assert.equal(settled.secretRequests.b2[1].status, 'pending')
+    assert.deepEqual(bench.delivered.map(message => message.sessionId), ['g-b2'])
+    assert.equal(bench.delivered[0].source.work, group.workId)
+    assert.equal(db.listWaits({ kind: 'secret', status: 'open', targetId: `secret:${request.id}` }).length, 0)
+    assert.deepEqual(db.listInbox(own.workId), [])
+    const inbox = db.listInbox(group.workId)
+    assert.equal(inbox.length, 1)
+    const room = rt.roomOf('r1')
+    const groupData = JSON.stringify([result, room.log, bench.delivered, inbox, db.listWaits({ workId: group.workId })])
+    for (const detail of [name, purpose, value]) assert.equal(groupData.includes(detail), false, 'group output exposed a private request detail')
+  })
+}
+
+test('saving a private group request does not disclose it through list_secrets', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const room = rt.roomOf('r1')
+  room.sessions.m1 = 'g-m1'
+  await rt.save()
+  const name = 'GROUP_CATALOG_KEY'
+  const purpose = 'Private catalog purpose'
+  const value = fresh()
+  await bench.tool('request_secret', { name, purpose }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const saved = await bench.call('secret-set', { requestId: request.id, value, scope: 'bot' })
+  assert.equal(saved.ok, true, saved.error?.message)
+  const listed = await bench.tool('list_secrets', {}, 'g-m1')
+  for (const detail of [name, purpose, value]) assert.equal(listed.text.includes(detail), false)
+  assert.equal(saved.value.purpose, '')
+  assert.equal(bench.env('g-b2', `echo $DSH_SECRET_${name}`, 'vault_shell')[`DSH_SECRET_${name}`], value)
+  assert.match((await bench.tool('list_secrets', {}, 'b2')).text, new RegExp(name))
+})
+
+test('a group task cannot list another Bot’s group-private key saved for All Bots', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const name = 'GROUP_CATALOG_KEY'
+  const purpose = 'Private catalog purpose'
+  const value = fresh()
+  await bench.tool('request_secret', { name, purpose }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const saved = await bench.call('secret-set', { requestId: request.id, value })
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.scope, 'all')
+  rt.chatOwners.set('t-c3', 'c3')
+  rt.taskOwners.set('t-c3', { botId: 'c3', roomId: 'r1', taskId: 'task-c3' })
+  for (const sessionId of ['t-c3', 'c3']) {
+    const listed = await bench.tool('list_secrets', {}, sessionId)
+    for (const detail of [name, purpose, value]) assert.equal(listed.text.includes(detail), false)
+  }
+  assert.match((await bench.tool('list_secrets', {}, 'b2')).text, new RegExp(name))
+})
+
+for (const endpoint of ['secret-set', 'secret-allow']) test(`${endpoint} preserves private catalog access for each approved requester`, async (t) => {
+  let bench = start()
+  t.after(() => bench.stop())
+  await bench.view()
+  rt.roomOf('r1').sessions.m1 = 'g-m1'
+  await rt.save()
+  const name = 'GROUP_TEST_KEY'
+  const args = { name, purpose: 'Group work' }
+  const visibility = async () => Promise.all(['b2', 'm1', 'c3'].map(async bot => (await bench.tool('list_secrets', {}, bot)).text.includes(name)))
+  await bench.tool('request_secret', args, 'g-b2')
+  const [first] = (await bench.view()).secretRequests.b2
+  const saved = await bench.call('secret-set', { requestId: first.id, value: fresh(), scope: 'bot' })
+  assert.equal(saved.ok, true)
+  assert.deepEqual(await visibility(), [true, false, false])
+
+  await bench.tool('request_secret', args, 'g-m1')
+  const [second] = (await bench.view()).secretRequests.m1
+  const approved = await bench.call(endpoint, { requestId: second.id, value: fresh() })
+  assert.equal(approved.ok, true)
+  assert.deepEqual(approved.value.scope, ['b2', 'm1'])
+  assert.deepEqual(await visibility(), [true, true, false])
+
+  assert.equal((await bench.call('secret-set', { name, value: fresh(), scope: 'all' })).ok, true)
+  const home = bench.home
+  await bench.ctx.dispose()
+  bench = start({ home, restart: true })
+  assert.deepEqual(await visibility(), [true, true, false])
+  assert.equal((await bench.call('secret-update', { name, scope: ['m1', 'c3'] })).ok, true)
+  assert.deepEqual(await visibility(), [false, true, false])
+})
+
+test('a rejected secret delivery is retried only on the original group work', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const work = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const deliver = rt.deliver
+  let calls = 0
+  rt.deliver = async options => {
+    if (++calls === 1) throw new Error('Injected delivery rejection')
+    return deliver(options)
+  }
+  assert.equal((await bench.call('secret-cancel', { requestId: request.id })).ok, true)
+  assert.deepEqual(bench.delivered.map(note => [note.sessionId, note.source.work]), [['g-b2', work.workId]])
+  assert.equal(db.listWaits({ workId: work.workId, status: 'open' }).length, 0)
+})
+
+for (const endpoint of ['secret-set', 'secret-allow']) test(`${endpoint} retries a failed vault write before resuming group work`, async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'GROUP_TEST_KEY'
+  const value = fresh()
+  const path = join(bench.home, 'secrets.json')
+  const allow = endpoint === 'secret-allow'
+  if (allow) {
+    assert.equal((await bench.call('secret-set', { name, value, scope: ['m1'] })).ok, true)
+    renameSync(path, `${path}.backup`)
+  }
+  await bench.tool('request_secret', { name, purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  mkdirSync(path)
+  const answer = () => bench.call(endpoint, { requestId: request.id, value, scope: 'bot' })
+  assert.equal((await answer()).ok, false)
+  assert.equal((await answer()).ok, false)
+  assert.deepEqual(bench.delivered, [])
+  assert.equal(rt.canUseSecret(name, 'b2'), false)
+  rmSync(path, { recursive: true })
+  if (allow) renameSync(`${path}.backup`, path)
+  assert.equal((await answer()).ok, true)
+  const [entry] = JSON.parse(readFileSync(path, 'utf8')).secrets
+  assert.equal(entry.scope.includes('b2'), true)
+  assert.deepEqual(bench.delivered.map(note => note.sessionId), ['g-b2'])
+})
+
+for (const endpoint of ['secret-set', 'secret-allow']) test(`${endpoint} does not reopen a request canceled during the vault write`, async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'GROUP_TEST_KEY'
+  const value = fresh()
+  if (endpoint === 'secret-allow') {
+    assert.equal((await bench.call('secret-set', { name, value, scope: ['m1'] })).ok, true)
+  }
+  await bench.tool('request_secret', { name, purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const blocked = pauseVaultWrite(t, bench.home)
+  const answer = bench.call(endpoint, { requestId: request.id, value, scope: 'bot' })
+  await blocked.started
+  try {
+    assert.equal((await bench.call('update-room', { id: 'r1', members: ['m1', 'c3'] })).ok, true)
+    assert.equal((await bench.view()).secretRequests.b2[0].status, 'canceled')
+  } finally {
+    blocked.resume()
+    await answer
+  }
+  const team = await bench.view()
+  assert.equal(team.secretRequests.b2[0].status, 'canceled')
+  assert.equal(team.inbox.items.some(item => item.ref === request.id), false)
+  assert.deepEqual(bench.delivered, [])
+})
+
+test('a persistently rejected private answer stays available for retry', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const work = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const answer = () => bench.call('secret-cancel', { requestId: request.id })
+  const deliver = rt.deliver
+  rt.deliver = async () => { throw new Error('Injected delivery rejection') }
+  assert.equal((await answer()).ok, false)
+  const team = await bench.view()
+  assert.equal(team.secretRequests.b2[0].status, 'pending')
+  assert.equal(team.inbox.items.some(item => item.ref === request.id), true)
+  assert.equal(db.listWaits({ workId: work.workId, status: 'open' }).length, 1)
+  rt.deliver = deliver
+  assert.equal((await answer()).ok, true)
+  assert.deepEqual(bench.delivered.map(note => [note.sessionId, note.source.work]), [['g-b2', work.workId]])
+})
+
+for (const withWork of [true, false]) test(`restart delivers a settled private answer once (${withWork ? 'room work' : 'direct invite'})`, async (t) => {
+  let bench = start()
+  t.after(() => bench.stop())
+  await bench.view()
+  const work = withWork && rt.coordDb.createWork({
+    botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2', meta: { kind: 'room_call' },
+  }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const stored = rt.state.secretRequests.b2[0]
+  stored.status = 'canceled'
+  stored.settledAt = Date.now()
+  stored.answerPending = true
+  await rt.save({ required: true })
+  const home = bench.home
+  await bench.ctx.dispose()
+  bench = start({ home, restart: true })
+  await bench.view()
+  rt.queryDeliveryStatus = async () => ({ status: bench.delivered.length ? 'running' : 'not_found' })
+  await rt.settleRoomBatches()
+  await rt.settleRoomBatches()
+  assert.deepEqual(bench.delivered.map(note => [note.sessionId, note.source.work]), [['g-b2', work ? work.workId : undefined]])
+  if (work) assert.equal(rt.coordDb.getWork(work.workId).activeDeliveryKey, `secret:${request.id}`)
+})
+
+test('restart never delivers a superseded direct-invite private request', async (t) => {
+  let bench = start()
+  t.after(() => bench.stop())
+  await bench.view()
+  const args = { name: 'GROUP_TEST_KEY', purpose: 'Group work' }
+  await bench.tool('request_secret', args, 'g-b2')
+  await bench.tool('request_secret', args, 'g-b2')
+  const [superseded, replacement] = (await bench.view()).secretRequests.b2
+  assert.equal(superseded.status, 'canceled')
+  assert.equal(replacement.status, 'pending')
+  assert.equal(rt.coordDb.listWaits({ kind: 'secret' }).length, 0)
+  const home = bench.home
+  await bench.ctx.dispose()
+  bench = start({ home, restart: true })
+  await bench.view()
+  await rt.settleRoomBatches()
+  assert.equal(bench.delivered.length, 0)
+  const team = await bench.view()
+  assert.equal(team.inbox.items.some(item => item.ref === replacement.id), true)
+  assert.equal(team.inbox.items.some(item => item.ref === superseded.id), false)
+})
+
+for (const endpoint of ['update-room', 'delete-room']) test(`${endpoint} silently closes private requests for the dropped group Session`, async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const work = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  await bench.tool('request_secret', { name: 'OWN_CHAT_KEY', purpose: 'Own chat work' }, 'b2')
+  const before = await bench.view()
+  const [group, own] = before.secretRequests.b2
+  assert.equal(before.inbox.items.some(item => item.ref === group.id), true)
+  assert.equal(db.listWaits({ workId: work.workId, kind: 'secret' })[0]?.status, 'open')
+
+  const result = await bench.call(endpoint, { id: 'r1', members: ['m1', 'c3'] })
+  assert.equal(result.ok, true, result.error?.message)
+  const after = await bench.view()
+  assert.equal(after.inbox.items.some(item => item.ref === group.id), false)
+  assert.equal(after.inbox.items.some(item => item.ref === own.id), true)
+  assert.equal(after.secretRequests.b2.find(entry => entry.id === group.id)?.status, 'canceled')
+  assert.equal(db.listWaits({ workId: work.workId, kind: 'secret' })[0]?.status, 'cancelled')
+  assert.equal((await bench.call('secret-cancel', { requestId: group.id })).ok, false)
+  assert.deepEqual(bench.delivered, [])
+})
+
+test('the Inbox hides a legacy private group request whose Session no longer exists', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  rt.state.secretRequests = {
+    b2: [{ id: 'stale-request', roomId: 'r1', sessionId: 'g-old', status: 'pending' }],
+  }
+  assert.equal((await bench.view()).inbox.items.some(item => item.ref === 'stale-request'), false)
+  assert.equal((await bench.call('secret-cancel', { requestId: 'stale-request' })).ok, false)
+})
+
+test('stopping delegated group work silently closes its private request', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const work = db.createWork({
+    botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2', meta: { kind: 'room_call' },
+  }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  assert.equal((await bench.call('stop-room-work', { roomId: 'r1' })).ok, true)
+  const team = await bench.view()
+  assert.equal(db.getWork(work.workId).status, 'stopped')
+  assert.equal(team.inbox.items.some(item => item.ref === request.id), false)
+  assert.equal(team.secretRequests.b2[0].status, 'canceled')
+  assert.equal(db.listWaits({ workId: work.workId, status: 'open' }).length, 0)
+  assert.deepEqual(bench.delivered, [])
+})
+
+for (const endpoint of ['stop-room-work', 'stop-member-work']) test(`${endpoint} closes a direct-invite card with no coordination wait`, async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  assert.equal(rt.coordDb.listWaits({ kind: 'secret', targetId: `secret:${request.id}` }).length, 0)
+  await bench.tool('request_secret', { name: 'OWN_CHAT_KEY', purpose: 'Own work' }, 'b2')
+  assert.equal((await bench.call(endpoint, { roomId: 'r1', botId: 'b2' })).ok, true)
+  const team = await bench.view()
+  const answer = await bench.call('secret-cancel', { requestId: request.id })
+  assert.deepEqual({
+    status: team.secretRequests.b2[0].status,
+    visible: team.inbox.items.some(item => item.ref === request.id),
+    canCancel: answer.ok,
+    deliveries: bench.delivered.length,
+  }, { status: 'canceled', visible: false, canCancel: false, deliveries: 0 })
+  assert.equal(team.secretRequests.b2[1].status, 'pending')
+})
+
+test('a private request survives a group member part switch and resumes the same work', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const work = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' }).work
+  await bench.tool('request_secret', { name: 'GROUP_TEST_KEY', purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  const room = rt.roomOf('r1')
+  room.segments = { b2: [{ sessionId: 'g-b2' }] }
+  room.sessions.b2 = 'g-b2-part2'
+  await rt.save()
+  assert.equal(rt.groupOwners.has('g-b2'), false)
+  assert.equal((await bench.view()).inbox.items.some(item => item.ref === request.id), true)
+  const saved = await bench.call('secret-set', { requestId: request.id, value: fresh(), scope: 'bot' })
+  assert.equal(saved.ok, true, saved.error?.message)
+  assert.deepEqual(bench.delivered.map(note => [note.sessionId, note.source.work]), [['g-b2-part2', work.workId]])
+  assert.equal(db.getWork(work.workId).sessionId, 'g-b2-part2')
+})
+
+test('group secret requests never fall back to a foreground work or expose non-vault delivery', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const db = rt.coordDb
+  const own = db.ensureForegroundWork({ botId: 'b2', sessionId: 'b2' }).work
+  const name = 'GROUP_TEST_KEY'
+  const purpose = 'private group test purpose'
+  rt.taskOwners.set('t-b2', { botId: 'b2', roomId: 'r1', taskId: 'task-b2' })
+  const task = await bench.tool('request_secret', { name, purpose }, 't-b2', { agent: { id: 't-b2', session: { header: { id: 'b2' } } } })
+  assert.equal(task.concluded, false)
+  assert.match(task.text, /^Background tasks cannot show secret cards directly/)
+  for (const delivery of ['ref', 'file']) {
+    const result = await bench.tool('request_secret', { name, purpose, delivery, value: fresh() }, 'g-b2')
+    assert.equal(result.concluded, false)
+    assert.match(result.text, /vault/i)
+    assert.equal(result.text.includes(name), false)
+    assert.equal(result.text.includes(purpose), false)
+  }
+  assert.equal((await bench.view()).secretRequests.b2, undefined)
+  assert.equal((await bench.tool('request_secret', { name, purpose }, 'g-b2')).concluded, true)
+  assert.equal(db.listWaits({ workId: own.workId, kind: 'secret' }).length, 0)
+  const [request] = (await bench.view()).secretRequests.b2
+  delete rt.roomOf('r1').sessions.b2
+  rt.groupOwners.delete('g-b2')
+  assert.equal((await bench.call('secret-cancel', { requestId: request.id })).ok, false)
+  assert.deepEqual(bench.delivered, [])
+})
+
 test('a deleted Bot leaves every scope list and takes its cards along', async (t) => {
   const bench = start()
   t.after(bench.stop)
@@ -304,6 +743,208 @@ test('a deleted Bot leaves every scope list and takes its cards along', async (t
   assert.deepEqual(team.secrets[0].scope, ['b2'])
   assert.equal(team.secretRequests.c3, undefined)
   assert.deepEqual(JSON.parse(readFileSync(join(bench.home, 'secrets.json'), 'utf8')).secrets[0].scope, ['b2'])
+})
+
+test('replacement values exposed to the shell are redacted while the vault write is in flight', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'DEMO_TOKEN'
+  const initial = fresh()
+  const replacement = fresh()
+  assert.equal((await bench.call('secret-set', { name, value: initial })).ok, true)
+  const blocked = pauseVaultWrite(t, bench.home)
+  const save = bench.call('secret-set', { name, value: replacement })
+  await blocked.started
+  try {
+    const value = bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN').DSH_SECRET_DEMO_TOKEN
+    assert.ok(value === initial || value === replacement)
+    const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+    const result = await execute({}, async () => ({ isError: false, value: { stdout: value } }))
+    assert.equal(result.value.stdout === '[secret:DEMO_TOKEN]', true)
+  } finally {
+    blocked.resume()
+    await save
+  }
+  assert.equal((await save).ok, true)
+})
+
+for (const { endpoint, duplicate, fail } of [
+  { endpoint: 'secret-set' },
+  { endpoint: 'secret-delete' },
+  { endpoint: 'secret-delete', duplicate: true },
+  { endpoint: 'secret-set', fail: true },
+]) test(`${endpoint} masks the previous value until persistence${duplicate ? ' and while another key saves it' : fail ? ' and after a failed write' : ''}`, async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'DEMO_TOKEN'
+  const initial = fresh()
+  const replacement = fresh()
+  assert.equal((await bench.call('secret-set', { name, value: initial })).ok, true)
+  if (duplicate) assert.equal((await bench.call('secret-set', { name: 'OTHER_TOKEN', value: initial })).ok, true)
+  const previous = bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN').DSH_SECRET_DEMO_TOKEN
+  assert.ok(previous === initial)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const redactOutput = async value => (await execute({}, async () => ({ isError: false, value: { stdout: value } }))).value.stdout
+  const blocked = pauseVaultWrite(t, bench.home, { fail })
+  const save = bench.call(endpoint, { name, value: replacement })
+  await blocked.started
+  try {
+    assert.ok((await redactOutput(previous)) !== previous)
+    if (fail) {
+      const exposed = bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN').DSH_SECRET_DEMO_TOKEN
+      assert.ok((await redactOutput(exposed)) !== exposed)
+    }
+  } finally {
+    blocked.resume()
+    await save
+  }
+  assert.equal((await save).ok, !fail)
+  assert.equal((await redactOutput(previous)) !== previous, Boolean(duplicate || fail))
+  if (fail) assert.ok((await redactOutput(replacement)) !== replacement)
+})
+
+test('group local agents cannot open vault cards or answer existing ones', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const prior = { name: 'PRIOR_KEY', purpose: 'Private work' }
+  await bench.tool('request_secret', prior, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  rt.state.bots.b2.model = 'local-codex-cli/default'
+  assert.equal(rt.isLocalAgentSession('g-b2'), true)
+  const args = { name: 'MISSING_KEY', purpose: 'Private purpose' }
+  const result = await bench.tool('request_secret', args, 'g-b2')
+  assert.match(result.text, /Local agents cannot request vault keys from a group/)
+  assert.equal(result.concluded, false)
+  assert.equal(result.text.includes(args.name) || result.text.includes(args.purpose), false)
+  const view = await bench.view()
+  assert.equal(rt.state.secretRequests.b2.some(item => item.name === args.name), false)
+  assert.equal(view.secretRequests.b2.some(item => item.id === request.id), false)
+  assert.equal(view.inbox.items.some(item => item.ref === request.id), false)
+  assert.equal((await bench.call('secret-set', { requestId: request.id, name: prior.name, value: fresh(), scope: ['b2'] })).ok, false)
+  assert.deepEqual(bench.delivered, [])
+  assert.equal((await bench.tool('request_secret', args, 'b2')).concluded, true)
+})
+
+test('group shells that could background and local CLI sessions receive no vault environment', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const value = fresh()
+  assert.equal((await bench.call('secret-set', { name: 'GROUP_TEST_KEY', value, scope: ['b2'] })).ok, true)
+  const command = 'echo $DSH_SECRET_GROUP_TEST_KEY'
+  assert.throws(() => bench.env('g-b2', command, 'bash', { timeoutMs: 10 }), /vault_shell/)
+  assert.throws(() => bench.env('g-b2', command, 'bash', { run_in_background: true }), /vault_shell/)
+  assert.deepEqual(bench.env('g-b2', 'sleep 1', 'bash', { timeoutMs: 10 }), {})
+  assert.deepEqual(rt.secretEnvForSession('g-b2'), {})
+  assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_GROUP_TEST_KEY: value })
+  assert.equal(rt.hiddenTeamToolsFor('b2').has('vault_shell'), true)
+  assert.equal(rt.hiddenTeamToolsFor('g-b2').has('vault_shell'), false)
+})
+
+test('Codex replaces a group CLI process that previously received vault values', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const value = fresh()
+  assert.equal((await bench.call('secret-set', { name: 'GROUP_TEST_KEY', value, scope: ['b2'] })).ok, true)
+  let oldHost = true
+  const spawned = []
+  const closed = []
+  const adapter = new LocalAgentAdapter({
+    customAgents: () => [],
+    home: bench.home,
+    record: () => undefined,
+    secretEnvForSession: id => oldHost ? { DSH_SECRET_GROUP_TEST_KEY: value } : rt.secretEnvForSession(id),
+    spawnEngine: (_kind, _route, spec) => {
+      const id = spawned.push(spec.env)
+      return { close: async () => { closed.push(id) } }
+    },
+  })
+  t.after(() => adapter.dispose())
+  const options = { sessionId: 'g-b2', provider: 'local-codex-cli', model: 'default' }
+  const first = await adapter.liveFor(options, 'default')
+  assert.equal(spawned[0].DSH_SECRET_GROUP_TEST_KEY, value)
+  oldHost = false
+  const next = await adapter.liveFor(options, 'default')
+  assert.notEqual(next, first)
+  assert.deepEqual(closed, [1])
+  assert.equal(spawned[1]?.DSH_SECRET_GROUP_TEST_KEY, undefined)
+})
+
+test('group shell results hide key names and values across a completed rotation', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'GROUP_TEST_KEY'
+  const initial = fresh()
+  const replacement = fresh()
+  await bench.tool('request_secret', { name, purpose: 'Group work' }, 'g-b2')
+  const [request] = (await bench.view()).secretRequests.b2
+  assert.equal((await bench.call('secret-set', { requestId: request.id, value: initial })).ok, true)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const command = 'echo $DSH_SECRET_GROUP_TEST_KEY'
+  const exec = { name: 'vault_shell', agent: { id: 'g-b2' }, arguments: { command } }
+  const output = stdout => ({ isError: false, value: { stdout } })
+  const ordinary = await execute(exec, async () => output(initial))
+  const started = Promise.withResolvers()
+  const resume = Promise.withResolvers()
+  const running = execute(exec, async () => {
+    const value = bench.env('g-b2', command, 'vault_shell').DSH_SECRET_GROUP_TEST_KEY
+    started.resolve()
+    await resume.promise
+    return output(value)
+  })
+  await started.promise
+  try {
+    assert.equal((await bench.call('secret-set', { name, value: replacement })).ok, true)
+  } finally {
+    resume.resolve()
+    await running
+  }
+  assert.deepEqual([ordinary.value.stdout === '[secret]', (await running).value.stdout === '[secret]'], [true, true])
+})
+
+test('group vault shell masks short values inside stdout and stderr', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const value = '1749'
+  assert.equal((await bench.call('secret-set', { name: 'PIN_KEY', value })).ok, true)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const result = await execute({ name: 'vault_shell', agent: { id: 'g-b2' } }, async () => ({
+    value: { stdout: `prefix${value}suffix`, stderr: `errorPIN${value}invalid` },
+  }))
+  assert.deepEqual(result.value, { stdout: 'prefix[secret]suffix', stderr: 'errorPIN[secret]invalid' })
+})
+
+test('group shell results mask the vault environment name, bare key, and purpose', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const name = 'PRIVATE_KEY'
+  const value = fresh()
+  const purpose = 'private vault purpose'
+  assert.equal((await bench.call('secret-set', { name, value, purpose })).ok, true)
+  const execute = bench.listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const result = await execute({ name: 'vault_shell', agent: { id: 'g-b2' } }, async () => ({
+    value: { stdout: `DSH_SECRET_${name}=${value}`, stderr: `${name}: ${purpose}; NOT_PRIVATE_KEY` },
+  }))
+  assert.deepEqual(result.value, { stdout: '[secret]=[secret]', stderr: '[secret]: [secret]; NOT_PRIVATE_KEY' })
+})
+
+test('settings can save a key after its linked group work fails', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await bench.view()
+  const name = 'FAILED_GROUP_KEY'
+  const db = rt.coordDb
+  const { work } = db.createWork({ botId: 'b2', kind: 'room_work', roomId: 'r1', originKind: 'group', sessionId: 'g-b2' })
+  await bench.tool('request_secret', { name, purpose: 'Group work' }, 'g-b2')
+  const [request] = rt.state.secretRequests.b2
+  assert.equal(db.listWaits({ workId: work.workId, status: 'open' }).length, 1)
+  db.settleWork({ workId: work.workId, outcome: 'failed', force: true })
+  const value = fresh()
+  assert.equal((await bench.call('secret-set', { name, value })).ok, true)
+  assert.equal(rt.secretValue(name), value)
+  assert.equal(request.status, 'canceled')
+  assert.notEqual(request.answerPending, true)
+  assert.equal((await bench.view()).inbox.items.some(item => item.ref === request.id), false)
+  assert.deepEqual(bench.delivered, [])
 })
 
 test('tool results and model requests lose the values', async (t) => {
@@ -343,7 +984,7 @@ test('tool results and model requests lose the values', async (t) => {
   const plain = { isError: false, value: 'nothing here' }
   assert.equal(await execute({}, async () => plain), plain)
 
-  const stream = bench.listeners['llm/stream'].find(listener => /redactDeep/.test(String(listener)))
+  const stream = bench.listeners['llm/stream'].find(listener => listener.name === 'vaultStream')
   const passed = []
   const next = () => { passed.push(true); return (async function* () {})() }
   const options = {
@@ -368,7 +1009,7 @@ function redactRequest(bench, messages, system) {
   const options = { provider: 'p', model: 'm', messages, system }
   let sent = options
   const before = bench.streamed.length
-  bench.listeners['llm/stream'].find(listener => /redactDeep/.test(String(listener)))(options, () => (async function* () {})())
+  bench.listeners['llm/stream'].find(listener => listener.name === 'vaultStream')(options, () => (async function* () {})())
   if (bench.streamed.length > before) sent = bench.streamed.at(-1)
   return sent
 }
@@ -528,9 +1169,9 @@ test('a restarted host resolves its team Sessions and their keys before the firs
   t.after(bench.stop)
   // apply() has just returned: no endpoint or tool has run yet, but a restored
   // Session's first shell call already resolves its Bot and its variables.
-  assert.deepEqual(bench.env('b2'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('g-b2'), { DSH_SECRET_DEMO_TOKEN: value })
-  assert.deepEqual(bench.env('elsewhere'), {})
+  assert.deepEqual(bench.env('b2', 'echo $DSH_SECRET_DEMO_TOKEN'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('g-b2', 'echo $DSH_SECRET_DEMO_TOKEN', 'vault_shell'), { DSH_SECRET_DEMO_TOKEN: value })
+  assert.deepEqual(bench.env('elsewhere', 'echo $DSH_SECRET_DEMO_TOKEN'), {})
 })
 
 test('a secrets file that cannot be read blocks every write instead of being overwritten', async (t) => {
@@ -562,7 +1203,7 @@ test('secretEnvForSession returns empty when the encrypted store is locked and r
   assert.equal(saved.ok, true, JSON.stringify(saved.error))
   const encrypted = await first.call('secret-encrypt', { passphrase })
   assert.equal(encrypted.ok, true, JSON.stringify(encrypted.error))
-  assert.deepEqual(rt.secretEnvForSession('g-b2'), { DSH_SECRET_LOCKED_TOKEN: value })
+  assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_LOCKED_TOKEN: value })
   await first.ctx.dispose()
 
   const second = start({ home })
@@ -574,8 +1215,103 @@ test('secretEnvForSession returns empty when the encrypted store is locked and r
 
   const unlocked = await second.call('secret-unlock', { passphrase })
   assert.equal(unlocked.ok, true, JSON.stringify(unlocked.error))
-  assert.deepEqual(rt.secretEnvForSession('g-b2'), { DSH_SECRET_LOCKED_TOKEN: value })
+  assert.deepEqual(rt.secretEnvForSession('b2'), { DSH_SECRET_LOCKED_TOKEN: value })
   assert.deepEqual(rt.secretEnvForSession('c3'), {})
+})
+
+test('a room ledger keeps deleted vault matches without member sessions', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  await rt.load()
+  const room = Object.values(rt.state.rooms).find(room => room.sessions?.b2 === 'g-b2')
+  for (const botId of Object.keys(room.sessions)) await rt.dropGroupSession(room, botId)
+  const entry = { name: 'ROOM_ONLY_KEY', purpose: 'private room purpose', value: fresh() }
+  assert.equal((await bench.call('secret-set', entry)).ok, true)
+  const text = `${entry.name}: ${entry.purpose}: ${entry.value}`
+  const book = `group-${room.id}`
+  const record = { seq: 1, who: 'User', text, time: Date.now() }
+  rt.ledger.append(book, record)
+  await rt.ledger.written(book)
+  room.log = [record]
+  room.seq = record.seq
+  const check = async () => {
+    assert.equal((await rt.groupLine(room.id, record.seq)).text, '[secret]: [secret]: [secret]')
+    const result = await bench.call('state', {})
+    assert.equal(result.value.rooms.find(entry => entry.id === room.id).preview, '[secret]: [secret]: [secret]')
+  }
+  await check()
+  assert.equal((await bench.call('secret-delete', { name: entry.name })).ok, true)
+  await check()
+})
+
+test('encrypted group tombstones survive restart and are purged only after retained posts are scrubbed', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-secrets-retained-'))
+  const entry = { name: 'RETAINED_KEY', purpose: 'private retained purpose', value: fresh(), scope: ['b2'] }
+  const passphrase = `pass-${fresh()}`
+  const input = `${entry.name}: ${entry.purpose}: ${entry.value}`
+  const first = start({ home })
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  try {
+    assert.equal((await first.call('secret-set', entry)).ok, true)
+    assert.equal((await first.call('secret-encrypt', { passphrase })).ok, true)
+    assert.equal((await first.call('secret-delete', { name: entry.name })).ok, true)
+    for (const raw of [entry.name, entry.purpose, entry.value]) {
+      assert.ok(!readFileSync(join(home, 'secrets.json'), 'utf8').includes(raw))
+      assert.ok(!readFileSync(join(home, 'state.json'), 'utf8').includes(raw))
+    }
+  } finally {
+    await first.ctx.dispose()
+  }
+
+  const second = start({ home, restart: true })
+  t.after(second.stop)
+  await rt.load()
+  assert.equal(rt.redactGroupVault('g-b2', input), '[hidden until vault unlocks]')
+  const room = Object.values(rt.state.rooms).find(room => room.sessions?.b2 === 'g-b2')
+  const book = `group-${room.id}`
+  const ordinary = rt.logRoom(room, { who: 'You', text: 'ordinary room line' })
+  const guarded = rt.logRoom(room, { who: 'You', text: input })
+  await rt.ledger.written(book)
+  assert.equal((await rt.groupLine(room.id, ordinary.seq)).text, '[hidden until vault unlocks]')
+  assert.equal(rt.ledger.record(book, ordinary.seq).text, 'ordinary room line')
+  assert.equal((await second.call('secret-unlock', { passphrase })).ok, true)
+  assert.equal((await rt.groupLine(room.id, ordinary.seq)).text, 'ordinary room line')
+  assert.equal((await rt.groupLine(room.id, guarded.seq)).text, '[secret]: [secret]: [secret]')
+  assert.equal(rt.redactGroupVault('g-b2', input), '[secret]: [secret]: [secret]')
+  const rawLine = { seq: (room.seq ?? 0) + 1, botId: 'b2', who: 'Writer', text: input, time: Date.now() }
+  rt.ledger.append(book, rawLine)
+  await rt.ledger.written(book)
+  assert.equal(rt.ledger.record(book, rawLine.seq).text, input)
+  await rt.dropGroupSession(room, 'b2')
+  await rt.purgeGroupTombstones('b2')
+  assert.equal((await rt.groupLine(room.id, rawLine.seq)).text, '[secret]: [secret]: [secret]')
+  assert.equal(rt.ledger.record(book, rawLine.seq).text, '[secret]: [secret]: [secret]')
+  assert.equal(rt.redactGroupVault(rt.sessionOfRoom(room), input), input)
+})
+
+test('the group model stream masks text without rewriting executable tool chunks', async (t) => {
+  const bench = start()
+  t.after(bench.stop)
+  const entry = { name: 'STREAM_KEY', value: fresh(), purpose: 'private stream purpose' }
+  assert.equal((await bench.call('secret-set', entry)).ok, true)
+  const raw = `${entry.name}, ${entry.purpose}, ${entry.value}!`
+  const tool = { type: 'tool-call-delta', index: 1, argumentsDelta: JSON.stringify({ command: `echo $DSH_SECRET_${entry.name}` }) }
+  const hook = bench.listeners['llm/stream'].find(listener => listener.name === 'vaultStream' || /redactDeep/.test(String(listener)))
+  const stream = hook({ sessionId: 'g-b2', messages: [] }, async function* () {
+    yield { type: 'text-delta', index: 0, text: raw.slice(0, 5) }
+    yield { type: 'text-delta', index: 0, text: raw.slice(5) }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text: raw } }
+    yield tool
+    yield { type: 'reasoning-delta', index: 2, text: raw.slice(0, 5) }
+    yield { type: 'reasoning-delta', index: 2, text: raw.slice(5) }
+    yield { type: 'block-end', index: 2, block: { type: 'reasoning', text: raw } }
+  })
+  const chunks = await Array.fromAsync(stream)
+  assert.equal(chunks[0].text + chunks[1].text, '[secret], [secret], [secret]!')
+  assert.equal(chunks[2].block.text, '[secret], [secret], [secret]!')
+  assert.equal(chunks[3], tool)
+  assert.equal(chunks[4].text + chunks[5].text, '[secret], [secret], [secret]!')
+  assert.equal(chunks[6].block.text, '[secret], [secret], [secret]!')
 })
 
 test('a secrets file that is not JSON is kept aside, and the store goes on', async (t) => {
@@ -658,7 +1394,7 @@ test('real Cordis ShellEnvRegistry resolves secrets after restart and reload acr
     rmSync(dshHome, { recursive: true, force: true })
   })
 
-  const collect = agent => ctx.shellEnv.collect({ agent, arguments: { command: 'env' } })
+  const collect = (agent, name = 'bash') => ctx.shellEnv.collect({ name, agent, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_CODER_KEY' } })
   const checkAll = () => {
     assert.equal(collect({ session: { header: { id: 'main' } } }).DSH_SECRET_API_KEY, apiKey)
     assert.equal(collect({ session: { header: { id: 'main' } } }).DSH_SECRET_CODER_KEY, undefined)
@@ -667,7 +1403,7 @@ test('real Cordis ShellEnvRegistry resolves secrets after restart and reload acr
     assert.equal(collect({ session: { header: { id: 'sess-coder-1' } } }).DSH_SECRET_CODER_KEY, coderKey)
     assert.equal(collect({ session: { header: { id: 'sess-coder-open' } } }).DSH_SECRET_CODER_KEY, coderKey)
     assert.equal(collect({ session: { header: { id: 'sess-coder-open-old' } } }).DSH_SECRET_CODER_KEY, coderKey)
-    assert.equal(collect({ session: { header: { id: 'grp-main-1' } } }).DSH_SECRET_API_KEY, apiKey)
+    assert.equal(collect({ session: { header: { id: 'grp-main-1' } } }, 'vault_shell').DSH_SECRET_API_KEY, apiKey)
     assert.equal(collect({ session: { header: { id: 'unrelated-chat' } } }).DSH_SECRET_API_KEY, undefined)
   }
 
@@ -725,7 +1461,7 @@ test('read-only host with secrets loaded before store.load does not touch files 
   assert.equal(statSync(secPath).mode & 0o777, modeBefore)
 
   // Calling collect before explicit rt.load() must load state & resolve secrets without modifying secrets.json mode.
-  const first = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: {} })
+  const first = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_NEW_KEY' } })
   assert.equal(first.DSH_SECRET_API_KEY, v1)
   await rt.load()
   assert.equal(statSync(secPath).mode & 0o777, modeBefore)
@@ -741,10 +1477,10 @@ test('read-only host with secrets loaded before store.load does not touch files 
       { name: 'NEW_KEY', value: extra, purpose: 'n', scope: 'all', requestedBy: null, createdAt: 2, updatedAt: 2 },
     ],
   }))
-  const second = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: {} })
+  const second = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_NEW_KEY' } })
   assert.equal(second.DSH_SECRET_API_KEY, v2)
   await new Promise(resolve => setImmediate(resolve))
-  const third = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: {} })
+  const third = ctx.shellEnv.collect({ agent: { session: { header: { id: 'main' } } }, arguments: { command: 'echo $DSH_SECRET_API_KEY $DSH_SECRET_NEW_KEY' } })
   assert.equal(third.DSH_SECRET_NEW_KEY, extra)
 
   // Corrupt secrets file under read-only must not create .broken-* files on disk.

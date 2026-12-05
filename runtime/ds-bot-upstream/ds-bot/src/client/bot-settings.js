@@ -6,9 +6,9 @@ import { PencilIcon, ChevronRightIcon } from './icons.js'
 import { lookOf, BotMark } from './mark.js'
 import { ModelMenu, modelOf } from './model-menu.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
-import { presetHint, presetUpdate } from './agent-preset.js'
+import { presetHint, presetState, presetUpdate } from './agent-preset.js'
 import { RunModeCard } from './agent-cards.js'
-import { ExtraFolders, FolderMenu } from './folder-menu.js'
+import { WorkingFolders } from './folder-menu.js'
 import { BotSchedules } from './schedules.js'
 import { BotCapabilitiesCard } from './capability-settings.js'
 import { BotComputerCard } from './computer.js'
@@ -19,82 +19,16 @@ import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { ApprovalSettings } from './approval-settings.js'
+import { BotConnectors } from './bot-connectors.js'
+import { InlineText, SettingCard as Card, SettingRow, Switch, SwitchRow } from './ui/controls.js'
+
+export { Card, InlineText, Switch, SwitchRow }
 
 const capitalize = word => word[0].toUpperCase() + word.slice(1)
 
-// Settings save on blur or Enter, with no Save button; Escape puts the
-// saved value back. A required field never saves empty. Where the field sits in a page
-// other than Settings, `className` styles it, `autoFocus` puts the caret at the end of
-// the text on mount, and `onDone` runs when the edit ends, saved or not.
-export function InlineText({ label, value, placeholder, required = false, maxLength, multiline = false, className, autoFocus = false, disabled = false, onSave, onDone }) {
-  const [draft, setDraft] = useState(null)
-  const reverting = useRef(false)
-  const field = useRef(null)
-  useEffect(() => {
-    const node = field.current
-    if (!autoFocus || disabled || !node) return
-    node.focus()
-    node.setSelectionRange(node.value.length, node.value.length)
-  }, [])
-  const commit = () => {
-    if (disabled) return
-    const next = draft?.trim()
-    if (reverting.current) { reverting.current = false; setDraft(null); onDone?.(); return }
-    if (next === undefined || next === (value ?? '') || (required && next === '')) {
-      setDraft(null)
-      onDone?.()
-      return
-    }
-    const finish = (ok) => {
-      if (ok === false) return
-      setDraft(null)
-      onDone?.()
-    }
-    const outcome = onSave(next)
-    if (outcome && typeof outcome.then === 'function') {
-      void outcome.then(finish, () => {})
-    } else {
-      finish(outcome)
-    }
-  }
-  return h(multiline ? 'textarea' : 'input', {
-    ref: field, className: className ?? (multiline ? 'bt-bs-input bt-bs-area' : 'bt-bs-input'), value: draft ?? value ?? '', placeholder, maxLength, required, disabled, 'aria-label': label, spellCheck: false,
-    onChange: event => { if (!disabled) setDraft(event.target.value) },
-    onBlur: commit,
-    onKeyDown: (event) => {
-      if (event.key === 'Escape' && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
-        event.preventDefault?.()
-        event.stopPropagation?.()
-        event.nativeEvent?.stopPropagation?.()
-        reverting.current = true
-        event.currentTarget.blur()
-      }
-      if (event.key === 'Enter' && !multiline && !event.nativeEvent?.isComposing && event.keyCode !== 229) event.currentTarget.blur()
-    },
-  })
-}
-
 // One labelled card row with its control on the right, or below when `stack`.
 export function Row({ label, hint, stack = false, children }) {
-  return h('label', { className: stack ? 'bt-set-row bt-bs-row bt-bs-stack' : 'bt-set-row bt-bs-row' },
-    h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, label), hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
-    children)
-}
-
-export function Card({ title, children }) {
-  return h('section', { className: 'bt-set-section' }, title ? h('h3', null, title) : null, h('div', { className: 'bt-set-card' }, children))
-}
-
-export function Switch({ on, label, disabled, onChange }) {
-  return h('button', { type: 'button', role: 'switch', className: 'bt-switch', 'aria-checked': on, 'aria-label': label, disabled, onClick: () => onChange(!on) },
-    h('span', { className: 'bt-switch-knob', 'aria-hidden': true }))
-}
-
-// A row with a switch. Not a label: a click on the copy must not flip it twice.
-export function SwitchRow({ label, hint, on, disabled, onChange }) {
-  return h('div', { className: 'bt-set-row bt-bs-row' },
-    h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, label), hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
-    h(Switch, { on, label, disabled, onChange }))
+  return h(SettingRow, { label, hint, stack, asLabel: true }, children)
 }
 
 function modelHint(bot, roster) {
@@ -212,6 +146,14 @@ function MemoryCard({ bot, actions }) {
       h('span', { className: 'bt-mem-row-go' }, t('Manage'), h(ChevronRightIcon))))
 }
 
+// What deleting the Bot also does, as sentences; empty when nothing beyond the
+// archive happens. The host clears the admin only of groups the Bot is in.
+export function deleteConsequences(bot, roster) {
+  const orphaned = (roster?.rooms ?? []).filter(room => room.admin === bot.id && room.members?.includes(bot.id))
+  if (orphaned.length === 0) return []
+  return [t('{names} will have no admin.', { names: orphaned.map(room => room.name).join(', ') })]
+}
+
 // A Bot's settings as grouped cards: who it is (avatar, name, label), what it runs on
 // (model), what it does (instructions), its memory and tasks, its Main Bot role, its
 // sidebar place, and copies.
@@ -220,7 +162,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
   const [editing, setEditing] = useState(false)
   const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120)
   const [confirming, setConfirming] = useState(false)
-  const { presets, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
   const [savingPreset, setSavingPreset] = useState(false)
   const closeEditor = useCallback(() => setEditing(false), [])
   useEffect(() => {
@@ -268,17 +210,28 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
         h(ModelMenu, { bot, roster, actions, run, disabled: readOnly }))),
     !bot.engine ? h(Card, { title: t('Agent preset') },
       h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Agent preset')), h('span', { className: 'bt-set-hint' }, presetHint(bot, presets, presetError))),
+        h('span', { className: 'bt-set-copy' },
+          h('span', { className: 'bt-bs-label' }, t('Agent preset')),
+          h('span', {
+            className: 'bt-set-hint',
+            'data-error': (presetError || presetState(bot.agentPreset, presets, dsBotDefault).error) || undefined,
+            role: (presetError || presetState(bot.agentPreset, presets, dsBotDefault).error) ? 'alert' : undefined,
+          }, presetHint(bot, presets, presetError, dsBotDefault))),
         h(AgentPresetMenu, {
-          value: bot.agentPreset, presets, error: presetError, onRefresh: refreshPresets,
+          value: bot.agentPreset, presets, dsBotDefault, error: presetError, onRefresh: refreshPresets,
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
+    h(BotConnectors, { bot, roster, actions, run, Card, disabled: readOnly }),
     h(Card, { title: t('Working folder') },
-      h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
-        h(FolderMenu, { value: bot.workDir, actions, run, disabled: readOnly, onPick: workDir => save({ workDir }) })),
-      // A private Bot works in its own folder only; a local agent keeps its own file permissions.
-      bot.private === true || bot.engine !== undefined ? null : h(ExtraFolders, { value: bot.extraDirs, actions, run, disabled: readOnly, onSave: extraDirs => save({ extraDirs }) })),
+      h(WorkingFolders, {
+        workDir: bot.workDir,
+        extraDirs: bot.extraDirs,
+        multiple: bot.private !== true,
+        actions,
+        run,
+        disabled: readOnly,
+        onChange: patch => save(patch),
+      })),
     h(ApprovalSettings, { target: bot, roster, Card }),
     h(Card, { title: t('Privacy') },
       h(SwitchRow, {
@@ -321,7 +274,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
       isMainBot ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row bt-bs-danger', disabled: readOnly, 'data-confirm': confirming || undefined, onClick: remove },
         h('span', { className: 'bt-set-copy' },
           h('span', { className: 'bt-bs-label' }, confirming ? t('Delete {name}?', { name: bot.name }) : t('Delete Bot')),
-          h('span', { className: 'bt-set-hint' }, confirming ? t('Click again to delete. Its chats are archived.') : t('Removes the Bot from the team.'))),
+          h('span', { className: 'bt-set-hint' }, confirming ? [t('Click again to delete. Its chats are archived.'), ...deleteConsequences(bot, roster)].join(' ') : t('Removes the Bot from the team.'))),
         h('span', { className: 'bt-chevron' }, h(ChevronRightIcon)))))
 }
 

@@ -2,7 +2,7 @@
 // in, see the latest errors, and download the log. Also the toast for actions that
 // fail away from any form (menus, the palette).
 import { createElement as h, useEffect, useState } from 'react'
-import { clearClientErrors, clientErrors, clientFacts, failureLabel, issueUrl, WHAT_MAX } from './diagnostics.js'
+import { clearClientErrors, clientErrors, clientFacts, extractProviderReason, failureLabel, isAuthLikeFailure, issueUrl, shouldShowProviderReason, WHAT_MAX } from './diagnostics.js'
 import { dateLocale, t } from './i18n.js'
 import { CloseIcon } from './icons.js'
 import { SPRING_SHAPE } from './motion.js'
@@ -34,7 +34,14 @@ export function whenText(time) {
 }
 
 function entrySummary(entry) {
-  if (entry.source === 'turn') return failureLabel(entry.code, entry.text)
+  if (entry.source === 'turn') {
+    const label = failureLabel(entry.code, entry.text, entry.status)
+    if (shouldShowProviderReason(entry.code, entry.status)) {
+      const detail = extractProviderReason(entry.text, entry.code, entry.status)
+      if (detail !== '' && detail !== label) return `${label}: ${detail}`
+    }
+    return label
+  }
   return entry.text
 }
 
@@ -108,7 +115,7 @@ export function FeedbackPage({ actions, run, Section, Row }) {
     h(Section, { key: 'errors', title: report ? t('Recent errors · {count}', { count: total }) : t('Recent errors') },
       shown.length === 0
         ? h(Row, { label: t('No errors recorded.'), hint: t('Failed model calls and DS Bot problems show here, newest first.') })
-        : shown.map((entry, index) => h('div', { key: `${entry.time}-${index}`, className: 'bt-set-row bt-fb-entry', title: entry.text },
+        : shown.map((entry, index) => h('div', { key: `${entry.time}-${index}`, className: 'bt-set-row bt-fb-entry', title: isAuthLikeFailure(entry.code, entry.status) ? (entry.code || undefined) : entry.text },
             h('span', { className: 'bt-fb-dot', 'data-level': entry.level, 'aria-hidden': true }),
             h('div', { className: 'bt-set-copy' },
               h('span', { className: 'bt-fb-text' }, entrySummary(entry)),

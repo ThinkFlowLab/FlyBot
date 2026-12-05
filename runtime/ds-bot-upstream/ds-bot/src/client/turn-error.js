@@ -2,9 +2,12 @@ import { createElement as h, useEffect, useMemo, useState, useSyncExternalStore 
 import { currentPart, isHiddenTurn } from './text.js'
 import { CheckIcon, CopyIcon } from './icons.js'
 import { ModelKeyCard, manageModels } from './model-menu.js'
-import { knownFailure } from './diagnostics.js'
+import { extractProviderReason, isAuthLikeFailure, knownFailure, shouldShowProviderReason } from './diagnostics.js'
 import { hostText, t } from './i18n.js'
 import { useRosterPick } from './memo.js'
+import { isConsecutiveRecoverableCode } from '../shared/failure-recovery.js'
+
+export { isConsecutiveRecoverableCode }
 
 // -------------------------------------------------------------------------
 // A failed turn in a Bot's chat: what went wrong and what the user can do about it,
@@ -25,6 +28,9 @@ const KEY_CODES = new Set(['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH'])
 // the same way, so Retry waits for the fix.
 const CREDENTIAL_CODES = new Set([...KEY_CODES, ...SIGNED_OUT])
 const PAUSED_CODES = new Set(['TURN_PAUSED_LOOP', 'TURN_PAUSED_SWITCH_LIMIT'])
+const INPUT_CONTENT_BLOCKED = 'INPUT_CONTENT_BLOCKED'
+const REQUEST_TOO_LARGE = 'REQUEST_TOO_LARGE'
+const TOOL_HISTORY_INVALID = 'TOOL_HISTORY_INVALID'
 
 // The sentence for one failure. `status` is the HTTP status, when the host has it.
 export function failureText(code, { name, provider, status }) {
@@ -40,6 +46,7 @@ export function failureText(code, { name, provider, status }) {
     case 'CONTENT_REFUSED': return status === undefined
       ? t('{provider} refused this request under its content safety policy. Edit the input or start a new chat.', { provider })
       : t('{provider} refused this request under its content safety policy ({status}). Edit the input or start a new chat.', { provider, status })
+    case INPUT_CONTENT_BLOCKED: return t('The model service blocked this input.')
     case 'QUOTA': return status === undefined
       ? t('{provider} is out of balance or quota.', { provider })
       : t('{provider} is out of balance or quota ({status}).', { provider, status })
@@ -49,10 +56,41 @@ export function failureText(code, { name, provider, status }) {
     case 'ACCOUNT_TOKEN_INVALID': return t('The DeepSeek account sign-in has expired.')
     case 'TRANSPORT':
     case 'TIMEOUT': return t('Could not reach the model service.')
-    case 'RATE_LIMIT': return t('Too many requests. Wait a moment, then try again.')
-    case 'SERVER': return t('The model service failed.')
+    case 'RATE_LIMIT': return status === undefined
+      ? t('Too many requests. Wait a moment, then try again.')
+      : t('Too many requests ({status}). Wait a moment, then try again.', { status })
+    case 'SERVER': return status === undefined
+      ? t('The model service failed.')
+      : t('{provider} failed ({status}).', { provider, status })
+    case 'INVALID_REQUEST':
+    case 'BAD_REQUEST': return status === undefined
+      ? t('The model service refused the request.')
+      : t('{provider} refused this request ({status}).', { provider, status })
     case 'INTERRUPTED': return t('DeepSeek Harness stopped before this turn finished.')
     case 'CONTEXT_WINDOW_EXCEEDED': return t('This conversation no longer fits in the context window. Start a new part to continue.')
+    case REQUEST_TOO_LARGE: return status === undefined
+      ? t('This request is too large for {provider}. Start a new part or send less content.', { provider })
+      : t('{provider} rejected this request because it is too large ({status}). Start a new part or send less content.', { provider, status })
+    case TOOL_HISTORY_INVALID: return t('This conversation has an incomplete tool call in its history. Start a new part to continue.')
+    case 'INVALID_REPLAY_STATE': return t('The conversation history could not be replayed. Start a new part to continue.')
+    case 'UNKNOWN_MODEL': return t('This model is unavailable or not found. Pick another model.')
+    case 'MODEL_UNSUPPORTED': return t('This model is not supported by {provider}. Pick another model.', { provider })
+    case 'UNSUPPORTED_CONTENT': return t('This model does not support part of this message (such as an image or attachment).')
+    case 'UNSUPPORTED_OPTION': return t('This model does not support one of the current request settings.')
+    case 'UNSUPPORTED_REASONING_EFFORT': return t('This model does not support the chosen thinking level.')
+    case 'EMPTY_RESPONSE': return t('The model returned an empty reply. Try again.')
+    case 'STREAM_CLOSED': return t('The connection closed before the model finished. Try again.')
+    case 'MALFORMED_RESPONSE': return t('The model returned an unreadable reply. Try again.')
+    case 'INVALID_CONFIG': return t('The model configuration is invalid. Check model settings or pick another model.')
+    case 'CLIENT_UPGRADE_REQUIRED': return t('DS Bot needs to be updated to use this model service.')
+    case 'LOCAL_AGENT_MISSING': return t('The local agent is not available. Check its installation or pick another model.')
+    case 'LOCAL_AGENT_SIGNIN': return t('The local agent needs a sign-in before it can run.')
+    case 'LOCAL_AGENT_QUOTA': return t('The local agent is out of quota.')
+    case 'LOCAL_AGENT_BUSY': return t('The local agent is busy right now. Wait a moment, then try again.')
+    case 'LOCAL_AGENT_EXIT': return t('The local agent closed unexpectedly. Try again.')
+    case 'LOCAL_AGENT_ERROR': return t('The local agent ran into an error.')
+    case 'LOCAL_AGENT_MODEL': return t('The local agent could not switch to that model. Pick another model.')
+    case 'LOCAL_AGENT_MODE': return t('The local agent could not switch to the selected permission mode.')
     case 'MODEL_SWITCH_COMPACTION_FAILED': return t("The conversation could not be compacted for this model. Try again or choose another model.")
     case 'TURN_PAUSED_LOOP': return t('{name} paused because tool calls kept failing or repeating. Reply with guidance or click Continue.', { name })
     case 'TURN_PAUSED_SWITCH_LIMIT': return t('{name} paused after switching conversation parts several times without stopping. Reply with guidance or click Continue.', { name })
@@ -75,14 +113,26 @@ export function fixesFor(code, { canSignIn, official, topUp, onAccount = false }
     case 'CONTENT_REFUSED': return []
     case 'QUOTA': return official ? ['top-up'] : []
     case 'ACCOUNT_QUOTA': return topUp ? ['top-up'] : []
-    case 'NO_ADAPTER': return ['model']
-    case 'CONTEXT_WINDOW_EXCEEDED': return ['new-part', 'model']
+    case 'NO_ADAPTER':
+    case 'UNKNOWN_MODEL':
+    case 'MODEL_UNSUPPORTED':
+    case 'UNSUPPORTED_CONTENT':
+    case 'UNSUPPORTED_REASONING_EFFORT':
+    case 'LOCAL_AGENT_MISSING':
+    case 'LOCAL_AGENT_MODEL': return ['model']
+    case INPUT_CONTENT_BLOCKED:
+    case TOOL_HISTORY_INVALID:
+    case 'INVALID_REPLAY_STATE': return ['new-part']
+    case 'CONTEXT_WINDOW_EXCEEDED':
+    case REQUEST_TOO_LARGE: return ['new-part', 'model']
+    case 'INVALID_CONFIG':
+    case 'UNSUPPORTED_OPTION':
     case 'MODEL_SWITCH_COMPACTION_FAILED': return ['model', 'model-settings']
     default: return []
   }
 }
 
-export const retryShown = (code, blocked) => !CREDENTIAL_CODES.has(code) || blocked === undefined
+export const retryShown = (code, blocked) => code !== INPUT_CONTENT_BLOCKED && (!CREDENTIAL_CODES.has(code) || blocked === undefined)
 
 const FIX_LABELS = {
   key: () => t('Enter API key'),
@@ -91,7 +141,7 @@ const FIX_LABELS = {
   'sign-in': signedIn => (signedIn ? t('Use the DeepSeek account') : t('Sign in with a DeepSeek account')),
   'use-account': () => t('Use a DeepSeek account instead'),
   'sign-in-again': () => t('Sign in again'),
-  'new-part': () => t('Start a new part'),
+  'new-part': code => code === INPUT_CONTENT_BLOCKED ? t('Start a clean part') : t('Start a new part'),
   model: () => t('Pick another model'),
   'top-up': () => t('Top up ↗'),
 }
@@ -143,12 +193,12 @@ export function failureFacts(data, blocked) {
   if (status !== undefined) facts.push(['HTTP status', t('HTTP status'), String(status)])
   const requestId = data.requestId ?? blocked?.requestId
   if (requestId) facts.push(['Request ID', t('Request ID'), requestId])
-  // DSH already blanks an AUTH message; it never shows here either way.
-  if (data.code !== 'AUTH' && data.message) facts.push(['Message', t('Provider message'), data.message])
+  // DSH already blanks an AUTH message; auth-shaped statuses never show here either way.
+  if (!isAuthLikeFailure(data.code, status) && data.message) facts.push(['Message', t('Provider message'), data.message])
   return facts
 }
 
-function TechnicalDetails({ facts }) {
+export function TechnicalDetails({ facts }) {
   const [copied, setCopied] = useState(false)
   if (facts.length === 0) return null
   const copy = () => {
@@ -185,7 +235,9 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
   const [joining, setJoining] = useState(null)
   const blocked = bot?.blocked?.code === data.code ? bot.blocked : undefined
   const provider = blocked?.provider ?? host?.provider ?? providerOf(bot, roster)
-  const text = failureText(data.code, { name: bot?.name ?? t('This Bot'), provider: providerName(roster, provider), status: data.status ?? blocked?.status })
+  const status = data.status ?? blocked?.status
+  const text = failureText(data.code, { name: bot?.name ?? t('This Bot'), provider: providerName(roster, provider), status })
+  const reason = shouldShowProviderReason(data.code, status) ? extractProviderReason(data.message, data.code, status) : ''
   const facts = failureFacts(data, blocked)
   const current = bot !== undefined && currentPart(bot) === sessionId && !later
   // The key route never takes the account's credential, so a sign-in alone leaves the Bot
@@ -212,6 +264,7 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
   }, [joining, signedIn, listed])
   const settled = () => h('div', { className: 'bt-fail', 'data-settled': '', role: 'status' },
     h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)),
+    reason ? h('div', { className: 'bt-fail-reason', 'data-provider-reason': '' }, reason) : null,
     h(TechnicalDetails, { facts }))
   if (!current) return settled()
   const official = provider === OFFICIAL
@@ -223,10 +276,11 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
     setJoining({ from: bot.model })
     actions.signIn()
   }
-  const startNewPart = () => {
+  const startNewPart = (options) => {
     setSwitching('busy')
     setError('')
-    void Promise.resolve(actions.newPart(bot.id, sessionId))
+    const request = options === undefined ? actions.newPart(bot.id, sessionId) : actions.newPart(bot.id, sessionId, options)
+    void Promise.resolve(request)
       .then(() => setSwitching('sent'), (failure) => { setSwitching('idle'); setError(hostText(failure?.message ?? String(failure))) })
   }
   const runs = {
@@ -240,6 +294,11 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
     'model-settings': manageModels(actions),
   }
   const fixes = fixesFor(data.code, { canSignIn, official, topUp: topUp !== undefined, onAccount: provider === ACCOUNT }).filter(fix => fix === 'top-up' || runs[fix] !== undefined)
+  const repeatedCount = Number.isInteger(data.consecutive) ? data.consecutive : 1
+  const repeatedCleanPart = !fixes.includes('new-part')
+    && repeatedCount >= 2
+    && isConsecutiveRecoverableCode(data.code, status)
+    && typeof actions.newPart === 'function'
   // A turn another Bot asked for answers that Bot, which was already told it failed.
   // Retry would answer the user's last message instead, so it is not offered.
   const asked = isHiddenTurn(roster, sessionId, data.turn)
@@ -258,20 +317,31 @@ export function FailureCell({ node, sessionId, useRoster, useTurnClock, actions 
       return h('a', { key: fix, className: `${className} bt-fail-link`, href: data.code === 'ACCOUNT_QUOTA' ? topUp : TOP_UP_URL, target: '_blank', rel: 'noopener noreferrer' }, FIX_LABELS[fix]())
     }
     if (fix === 'new-part') {
-      return h('button', { key: fix, type: 'button', className, disabled: switching !== 'idle', onClick: startNewPart }, switching === 'idle' ? FIX_LABELS[fix]() : t('Starting a new part…'))
+      return h('button', { key: fix, type: 'button', className, disabled: switching !== 'idle', onClick: () => startNewPart() }, switching === 'idle' ? FIX_LABELS[fix](data.code) : t('Starting a new part…'))
     }
     const toggles = keyHere && (fix === 'key' || fix === 'rekey')
     return h('button', { key: fix, type: 'button', className, 'aria-expanded': toggles ? keying : undefined, onClick: () => runs[fix]() }, FIX_LABELS[fix](signedIn))
   }
   const paused = PAUSED_CODES.has(data.code)
   const retryButton = primary => h('button', { key: 'retry', type: 'button', className: primary ? 'bt-send bt-fail-go' : 'bt-soft bt-soft-sm', disabled: retry !== 'idle', onClick: resume }, retry === 'idle' ? (paused ? t('Continue') : t('Retry')) : (paused ? t('Continuing…') : t('Retrying…')))
+  const cleanPartButton = repeatedCleanPart
+    ? h('button', {
+        key: 'new-part',
+        type: 'button',
+        className: 'bt-soft bt-soft-sm',
+        disabled: switching !== 'idle',
+        onClick: () => startNewPart({ clean: true }),
+      }, switching === 'idle' ? t('Start a clean part') : t('Starting a new part…'))
+    : null
   const row = retryFirst
-    ? [retryButton(true), ...fixes.map(fix => button(fix, false))]
-    : [...fixes.map((fix, index) => button(fix, index === 0)), retrying ? retryButton(false) : null]
+    ? [retryButton(true), ...fixes.map(fix => button(fix, false)), cleanPartButton]
+    : [...fixes.map((fix, index) => button(fix, index === 0)), retrying ? retryButton(false) : null, cleanPartButton]
   // With nothing to do here the card reads as one a later turn moved past.
   if (!row.some(Boolean)) return settled()
   return h('div', { className: 'bt-fail', role: 'status' },
     h('div', { className: 'bt-fail-head' }, h('span', { className: 'bt-fail-dot', 'aria-hidden': true }), h('span', { className: 'bt-fail-text' }, text)),
+    reason ? h('div', { className: 'bt-fail-reason', 'data-provider-reason': '' }, reason) : null,
+    repeatedCleanPart ? h('div', { className: 'bt-fail-hint' }, t('Failed {count} times in a row. Starting a clean part can clear stuck context or upstream blocks.', { count: repeatedCount })) : null,
     h('div', { className: 'bt-fail-actions' }, row),
     keying && keyHere ? h(ModelKeyCard, { model: { provider, providerName: providerName(roster, provider) }, actions, onSaved: () => setKeying(false) }) : null,
     error ? h('div', { className: 'bt-fail-error', role: 'alert' }, error) : null,
@@ -285,6 +355,9 @@ export const TURN_ERROR_CSS = `
 .bt-fail-dot{flex:none;width:7px;height:7px;margin-top:6.5px;border-radius:50%;background:var(--bt-danger)}
 .bt-fail[data-settled] .bt-fail-dot{margin-top:5.5px}
 .bt-fail-text{min-width:0;overflow-wrap:anywhere}
+.bt-fail-reason{margin-left:15px;padding:6px 10px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:17px;overflow-wrap:anywhere;user-select:text}
+.bt-fail[data-settled] .bt-fail-reason{background:none;padding:0;font-size:11.5px;line-height:16px;color:var(--bt-ink-3)}
+.bt-fail-hint{margin-left:15px;font-size:12.5px;line-height:18px;color:var(--bt-ink-2);overflow-wrap:anywhere}
 .bt-fail-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-left:15px}
 .bt-fail-actions .bt-fail-go{height:28px;padding:0 12px;font:inherit;font-size:12px}
 .bt-fail-link{display:inline-flex;align-items:center;box-sizing:border-box;text-decoration:none}
@@ -299,4 +372,16 @@ export const TURN_ERROR_CSS = `
 .bt-fail-tech dd{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
 .bt-fail-copy{display:inline-flex;align-items:center;gap:4px}
 .bt-fail-copy svg{width:13px;height:13px}
+.bt-event.bt-fail-row{flex-direction:column;align-items:stretch;gap:6px;margin:6px auto;max-width:min(580px,92%);padding:8px 12px;border-radius:12px;background:var(--bt-card);box-shadow:inset 0 0 0 1px var(--bt-line);color:var(--bt-ink);text-align:left;box-sizing:border-box}
+.bt-event.bt-fail-row .bt-fail-row-head{display:flex;align-items:flex-start;gap:8px;min-width:0}
+.bt-event.bt-fail-row .bt-fail-row-dot{flex:none;width:7px;height:7px;margin-top:5px;border-radius:50%;background:var(--bt-danger)}
+.bt-event.bt-fail-row .bt-fail-row-text{flex:1;min-width:0;font-size:12.5px;line-height:18px;color:var(--bt-ink);overflow-wrap:anywhere}
+.bt-event.bt-fail-row .bt-fail-row-toggle{flex:none;height:22px;padding:0 8px;border-radius:999px;font-size:11.5px;color:var(--bt-ink-2)}
+.bt-event.bt-fail-row .bt-fail-row-reason{margin-left:15px;padding:5px 9px;border-radius:8px;background:var(--bt-hover);color:var(--bt-ink-2);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;line-height:16px;overflow-wrap:anywhere;user-select:text}
+.bt-event.bt-fail-row .bt-fail-row-details{margin-left:15px;padding-top:6px;border-top:1px solid var(--bt-line);font-size:11.5px;line-height:16px;color:var(--bt-ink-2)}
+.bt-event.bt-fail-row .bt-fail-row-details dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 10px;margin:0 0 6px}
+.bt-event.bt-fail-row .bt-fail-row-details dt{color:var(--bt-ink-3)}
+.bt-event.bt-fail-row .bt-fail-row-details dd{margin:0;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;overflow-wrap:anywhere;white-space:pre-wrap;user-select:text}
+.bt-event.bt-fail-row .bt-fail-copy{height:24px;padding:0 8px;border-radius:6px;background:var(--bt-hover);color:var(--bt-ink-2);font-size:11.5px}
+.bt-event.bt-fail-row .bt-fail-copy:hover{background:var(--bt-active);color:var(--bt-ink)}
 `

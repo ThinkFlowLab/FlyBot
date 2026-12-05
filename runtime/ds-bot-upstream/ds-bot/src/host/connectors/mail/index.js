@@ -15,6 +15,7 @@ import { refreshTokens, invalidGrant, discover, rediscover, beginBrowser, exchan
 
 const GOOGLE_ISSUER = 'https://accounts.google.com'
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token'
+const GOOGLE_TOKEN_ORIGIN = new URL(GOOGLE_TOKEN_ENDPOINT).origin
 const GOOGLE_SCOPES = 'openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/gmail.modify'
 const GMAIL_VERIFY_TIMEOUT_MS = 20_000
 const MAX_REQUESTS = 20
@@ -173,13 +174,23 @@ export function install(rt, host) {
 
   async function resolveGoogleDiscovery() {
     if (googleDiscovery !== undefined) return googleDiscovery
-    const found = await rediscover(
-      { authorizationServerUrl: GOOGLE_ISSUER, resource: undefined, scope: GOOGLE_SCOPES },
-      { fetch: rt.config.mail?.fetch },
-    )
-    if (found.metadata?.token_endpoint) {
-      googleDiscovery = found
-      return found
+    try {
+      const found = await rediscover(
+        {
+          authorizationServerUrl: GOOGLE_ISSUER,
+          issuer: GOOGLE_ISSUER,
+          tokenEndpointOrigin: GOOGLE_TOKEN_ORIGIN,
+          resource: undefined,
+          scope: GOOGLE_SCOPES,
+        },
+        { fetch: rt.config.mail?.fetch },
+      )
+      if (found.metadata?.token_endpoint) {
+        googleDiscovery = found
+        return found
+      }
+    } catch (error) {
+      if (error?.code !== 'oauth-discovery') throw error
     }
     // Without metadata the OAuth SDK falls back to accounts.google.com/token, which returns 400.
     return {
@@ -189,6 +200,7 @@ export function install(rt, host) {
         token_endpoint: GOOGLE_TOKEN_ENDPOINT,
         token_endpoint_auth_methods_supported: ['client_secret_post', 'client_secret_basic'],
       },
+      tokenEndpointOrigin: GOOGLE_TOKEN_ORIGIN,
       resource: undefined,
       scope: GOOGLE_SCOPES,
     }
@@ -228,7 +240,7 @@ export function install(rt, host) {
           discovery,
           { client_id: client.id, client_secret: client.secret },
           refresh,
-          { scope: GOOGLE_SCOPES, fetch: rt.config.mail?.fetch },
+          { scope: GOOGLE_SCOPES, expectedTokenEndpointOrigin: GOOGLE_TOKEN_ORIGIN, fetch: rt.config.mail?.fetch },
         )
         if (gone()) return false
         if (rotated()) return Boolean(rt.secretValue(tokenName))

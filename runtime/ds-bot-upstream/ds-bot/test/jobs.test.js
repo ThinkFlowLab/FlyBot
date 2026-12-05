@@ -106,9 +106,10 @@ function makeFakeJobs() {
   }
 }
 
-function startHarness({ readOnly = false } = {}) {
+function startHarness({ readOnly = false, group = false } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-jobs-'))
-  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const team = group ? { ...TEAM, rooms: { room: { id: 'room', name: 'Ops', members: ['m1'], admin: 'm1', sessions: { m1: 'gm1' }, log: [] } } } : TEAM
+  writeFileSync(join(home, 'state.json'), JSON.stringify(team))
   if (readOnly) {
     // Hold state.lock under parent PID (a live external process) so this instance opens read-only.
     writeFileSync(join(home, 'state.lock'), JSON.stringify({ pid: process.ppid, at: Date.now() }))
@@ -139,6 +140,31 @@ function startHarness({ readOnly = false } = {}) {
     },
   }
 }
+
+test('group job output masks split vault matches and does not expose raw spill paths', async () => {
+  const env = startHarness({ group: true })
+  try {
+    assert.equal((await env.call('secret-set', { name: 'JOB_KEY', purpose: 'private job purpose', value: 'synthetic job value' })).ok, true)
+    const job = env.jobs.store.get('job-1')
+    job.owner = 'gm1'
+    job.label = 'JOB_KEY'
+    job.chunks = [{ at: 0, text: 'synthetic job ', channel: 'stdout' }, { at: 14, text: 'value\n', channel: 'stdout' }]
+    const listed = await env.call('job-list', { sessionId: 'gm1' })
+    assert.equal(listed.value.jobs[0].label, '[secret]')
+    assert.equal(listed.value.jobs[0].output.spillPaths, undefined)
+    const read = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1' })
+    assert.equal(read.value.text, '[secret]\n')
+    assert.equal(read.value.job.output.spillPaths, undefined)
+    const resumed = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: 14 })
+    assert.equal(resumed.value.text, '[secret]\n')
+    job.chunks[1].gapBefore = true
+    const lossy = await env.call('job-read', { sessionId: 'gm1', jobId: 'job-1', from: 14 })
+    assert.equal(lossy.value.text, '[output withheld: earlier text unavailable]')
+    assert.equal((await env.call('job-read', { sessionId: 'gm1', jobId: 'missing' })).ok, false)
+  } finally {
+    await env.stop()
+  }
+})
 
 test('job-list, non-consuming job-read (preserving channel, gapBefore, spillPaths), and job-kill work through api/bot', async () => {
   const env = startHarness()
