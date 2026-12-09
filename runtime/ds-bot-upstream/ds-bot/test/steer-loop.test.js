@@ -611,3 +611,42 @@ test('real Cordis Service proxy: steer wrappers intercept through proxy and rest
   assert.equal(Object.hasOwn(rawTarget, 'prompt'), false)
   assert.deepEqual(rawTarget.calls, [['prompt', 'r1'], ['updateQueue', 'm1'], ['prompt', 'r2']])
 })
+
+test('real DSH ReactLoopAgent: native controller steers demote to queue during hidden peer delegations', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  const origHidden = rig.rt.isHiddenBotWorkTurn
+  let hidden = true
+  rig.rt.isHiddenBotWorkTurn = () => hidden
+  t.after(() => { rig.rt.isHiddenBotWorkTurn = origHidden })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'DELEGATED_WORK' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  // Native DSH composer prompt with mode='steer' must be demoted to 'queue' (never entering nextStep).
+  await rig.sessionController.prompt({
+    sessionId: 'dm-a',
+    requestId: 'steer-during-hidden',
+    mode: 'steer',
+    content: [{ type: 'text', text: 'USER_QUESTION' }],
+  })
+  assert.equal(rig.agent.inbox.nextStep.length, 0, 'native steer must not enter hidden delegation nextStep')
+  assert.equal(rig.agent.inbox.nextTurn.length, 1, 'native steer must stay queued in nextTurn')
+  const queuedId = rig.agent.inbox.nextTurn[0].id
+
+  // Native queue promotion via updateQueue steer must also reject cleanly with session/steer-unavailable.
+  await assert.rejects(
+    () => rig.sessionController.updateQueue({ sessionId: 'dm-a', itemId: queuedId, action: { kind: 'steer' } }),
+    err => err?.code === 'session/steer-unavailable',
+  )
+  assert.equal(rig.agent.inbox.nextStep.length, 0)
+  assert.equal(rig.agent.inbox.nextTurn.length, 1)
+
+  // Once the hidden delegation completes, the queued user message runs in its own subsequent turn.
+  hidden = false
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+
+  assert.equal(rig.seenPrompts.length, 2, 'delegation and queued user question must execute as two separate turns')
+  assert.deepEqual(rig.seenPrompts[0].users, ['DELEGATED_WORK'])
+  assert.deepEqual(rig.seenPrompts[1].users, ['DELEGATED_WORK', 'USER_QUESTION'])
+})

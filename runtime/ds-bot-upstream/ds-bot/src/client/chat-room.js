@@ -1,7 +1,7 @@
 // Shared center-column layout rule for both desktop and plugin modes.
 // Desktop renders `data-bt-center` directly on `<main class="dsb-main">`;
 // plugin mode stamps `data-bt-center` onto DSH's center column via `adapter-dsh.js`.
-import { installStyles } from './styles.js'
+import { installStyles } from './style-install.js'
 
 let hostCollapsedReader = null
 let hostNodeSync = null
@@ -42,9 +42,17 @@ const roomRule = () => {
   return room.rule
 }
 
-const margin = (side, width, style) => {
+const writeMargin = (side, width, style) => {
   if (width === null) style.removeProperty(`margin-${side}`)
   else style.setProperty(`margin-${side}`, `${width}px`, 'important')
+  if (side === 'left') {
+    if (width === null) style.removeProperty('--bt-chat-left')
+    else style.setProperty('--bt-chat-left', `${width}px`)
+  }
+}
+
+const margin = (side, width, style) => {
+  writeMargin(side, width, style)
   // A host skin can give the grid item width:100%. That width plus our margins
   // exceeds its track. Own the width until both margin overrides are released,
   // including an explicit zero used while our column is hidden.
@@ -58,6 +66,7 @@ export const chatRoom = {
   setRight(width) { margin('right', width, roomRule().style) },
   /** The margin our own left column takes while the shell sidebar is collapsed. */
   setLeft(width) { margin('left', width, roomRule().style) },
+  setColumnLeft(column, width) { writeMargin('left', width, column.style) },
   /** While on, a margin change lands at once instead of gliding. */
   hold(on) {
     cancelAnimationFrame(roomHold)

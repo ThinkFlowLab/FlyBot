@@ -145,7 +145,7 @@ export function formatEntry(text, meta = {}) {
   return `- ${text}${pairs.length > 0 ? ` [${pairs.join('; ')}]` : ''}`
 }
 
-const KNOWN_META_KEYS = new Set(['id', 'source', 'by', 'added', 'until', 'pinned', 'merged'])
+const KNOWN_META_KEYS = new Set(['id', 'source', 'by', 'added', 'updated', 'until', 'pinned', 'merged'])
 
 // One line, without a bullet or DS Bot metadata of its own: the tool adds those.
 // Arbitrary bracketed suffixes (e.g. "[timeout: 30]") stay untouched.

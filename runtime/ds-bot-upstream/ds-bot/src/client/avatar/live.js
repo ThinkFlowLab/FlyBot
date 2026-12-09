@@ -57,9 +57,25 @@ export function motionSettings() {
 
 function now() { return performance.now() }
 
+function hasVisibleFollower() {
+  if (followers <= 0) return false
+  for (const mark of marks) if (mark.follow && mark.visible) return true
+  return false
+}
+
+function hasVisibleMark() {
+  for (const mark of marks) if (mark.visible) return true
+  return false
+}
+
+function pauseLoop() {
+  if (frame) { cancelAnimationFrame(frame); frame = 0 }
+  if (timer) { clearTimeout(timer); timer = 0 }
+}
+
 function kick() {
   // Inside the loop the loop itself asks for the next frame.
-  if (frame || looping || marks.size === 0) return
+  if (frame || looping || marks.size === 0 || document.hidden === true || !hasVisibleMark()) return
   if (timer) { clearTimeout(timer); timer = 0 }
   frame = requestAnimationFrame(loop)
 }
@@ -78,7 +94,7 @@ function loop(time) {
   } finally {
     looping = false
   }
-  if (hidden || marks.size === 0) return
+  if (hidden || marks.size === 0 || !hasVisibleMark()) { pauseLoop(); return }
   if (soonest <= 0.03) frame = requestAnimationFrame(loop)
   else if (Number.isFinite(soonest)) timer = setTimeout(() => { timer = 0; kick() }, Math.min(soonest * 1000, 60_000))
 }
@@ -88,13 +104,25 @@ function onPointer(event) {
   if (pointer && pointer.x === event.clientX && pointer.y === event.clientY) return
   pointer = { x: event.clientX, y: event.clientY }
   aimed = false
-  if (followers > 0) kick()
+  if (hasVisibleFollower()) kick()
 }
 
 function onPointerLeave() {
   pointer = null
   aimed = false
-  if (followers > 0) kick()
+  if (hasVisibleFollower()) kick()
+}
+
+function onResize() {
+  const dpr = Math.min(3, window.devicePixelRatio || 1)
+  let changed = false
+  for (const mark of marks) {
+    if (!mark.canvas) continue
+    const px = Math.round(mark.size * (1 + MARGIN * 2) * dpr)
+    if (mark.canvas.width !== px) { mark.resize(); changed = true }
+  }
+  if (pointer && hasVisibleFollower()) { aimed = false; changed = true }
+  if (changed) kick()
 }
 
 // Points every following mark at the pointer, in mark radii from its middle. Reads all
@@ -128,17 +156,35 @@ function checkRest() {
   const idle = now() - lastInput
   if (!resting && idle >= REST_MS) {
     resting = true
-    for (const mark of marks) mark.engine.rest(true)
+    let woke = false
+    for (const mark of marks) {
+      const wasPetting = !!mark.engine.petting
+      mark.engine.rest(true)
+      if (wasPetting) { mark.dirty = true; woke = true }
+    }
+    if (woke) kick()
   }
   if (!dozing && idle >= DOZE_MS) {
     dozing = true
-    for (const mark of marks) if (mark.engine.live && mark.engine.tier === 'lively') mark.engine.doze(true)
-    kick()
+    let woke = false
+    for (const mark of marks) {
+      if (mark.engine.live && mark.engine.tier === 'lively') {
+        const before = mark.engine.state
+        mark.engine.doze(true)
+        if (mark.engine.state !== before) { mark.dirty = true; woke = true }
+      }
+    }
+    if (woke) kick()
   }
 }
 
 function onVisibility() {
-  if (!document.hidden) { for (const mark of marks) mark.sync(); kick() }
+  if (document.hidden === true) {
+    pauseLoop()
+    return
+  }
+  for (const mark of marks) mark.sync()
+  kick()
 }
 
 // Only a change the marks show counts: the motion levels, and dark mode for the inks.
@@ -169,18 +215,22 @@ function watch() {
   shownSettings = `${settings.tier}|${settings.effects}`
   shownDark = document.body?.hasAttribute('data-ds-dark-theme') === true
   window.addEventListener('pointermove', onPointer, { passive: true, capture: true })
+  window.addEventListener('resize', onResize, { passive: true })
   for (const type of INPUTS) window.addEventListener(type, onInput, { passive: true, capture: true })
   document.documentElement.addEventListener('pointerleave', onPointerLeave)
   document.addEventListener('visibilitychange', onVisibility)
   restTimer = setInterval(checkRest, 5000)
   if (typeof IntersectionObserver === 'function') {
     observer = new IntersectionObserver((records) => {
+      let becameVisible = false
       for (const record of records) {
         const mark = record.target.__btLive
         if (!mark) continue
         mark.visible = record.isIntersecting
-        if (mark.visible) { mark.sync(); aimed = false; kick() }
+        if (mark.visible) { mark.sync(); aimed = false; becameVisible = true }
       }
+      if (becameVisible) kick()
+      else if (!hasVisibleMark()) pauseLoop()
     })
   }
   if (typeof MutationObserver === 'function' && document.body) {
@@ -197,6 +247,7 @@ function unwatch() {
   if (!watching || marks.size > 0) return
   watching = false
   window.removeEventListener('pointermove', onPointer, { capture: true })
+  window.removeEventListener('resize', onResize)
   for (const type of INPUTS) window.removeEventListener(type, onInput, { capture: true })
   document.documentElement.removeEventListener('pointerleave', onPointerLeave)
   document.removeEventListener('visibilitychange', onVisibility)
@@ -208,10 +259,7 @@ function unwatch() {
   settingsObserver = null
   reduceQuery?.removeEventListener?.('change', onSettings)
   reduceQuery = null
-  if (frame) cancelAnimationFrame(frame)
-  if (timer) clearTimeout(timer)
-  frame = 0
-  timer = 0
+  pauseLoop()
   stopBuilding()
 }
 
@@ -264,6 +312,7 @@ function buildSoon(mark) {
         if (marks.has(waiting)) waiting.attachRig()
       }
     }
+    if (queue.length === 0) { stopBuilding(); return }
     idleSoon(work)
   }
   idleSoon(work)
@@ -358,6 +407,7 @@ export class LiveMark {
     this.canvas.style.top = `${-this.size * MARGIN}px`
     this.scale = px / ((1 + MARGIN * 2) * 100)
     this.dirty = true
+    kick()
   }
 
   setFollow(on) {
@@ -367,27 +417,56 @@ export class LiveMark {
     if (on) aimed = false
     else this.engine.gaze(null)
     this.dirty = true
+    kick()
   }
 
   update({ look, def, size, live, state, follow }) {
+    let changed = false
     if (look && (look.shape !== this.look.shape || def !== this.def)) {
       this.detachRig()
       this.look = look
       this.def = def
       this.inkEpoch = -1
       if (!this.wantsCanvas) this.attachRig()
-    } else if (look && look.color !== this.look.color) { this.look = look; this.inkEpoch = -1 }
-    if (size !== undefined && size !== this.size) { this.size = size; this.engine.setOptions({ size }); this.resize() }
-    if (live !== undefined) this.engine.setOptions({ live })
-    if (state !== undefined) this.engine.setState(state)
-    if (follow !== undefined) this.setFollow(follow)
+      changed = true
+    } else if (look && look.color !== this.look.color) {
+      this.look = look
+      this.inkEpoch = -1
+      changed = true
+    }
+    if (size !== undefined && size !== this.size) {
+      this.size = size
+      this.engine.setOptions({ size })
+      this.resize()
+      changed = true
+    }
+    if (live !== undefined && live !== this.engine.live) {
+      this.engine.setOptions({ live })
+      changed = true
+    }
+    if (state !== undefined) {
+      const before = this.engine.state
+      this.engine.setState(state)
+      if (this.engine.state !== before) changed = true
+    }
+    if (follow !== undefined && follow !== this.follow) {
+      this.setFollow(follow)
+      changed = true
+    }
+    if (!changed) return
     this.dirty = true
     kick()
   }
 
   // Called by the clock: moves on and draws. Returns seconds until it needs a frame.
   step(time) {
-    const elapsed = this.tickedAt ? (time - this.tickedAt) / 1000 : 1 / 60
+    const elapsed = this.tickedAt ? Math.max(0, (time - this.tickedAt) / 1000) : 1 / 60
+    // A settled mark with nothing pending sleeps until its next blink/fidget without
+    // ticking or tripping the 30 fps chip/resting throttle into scheduling extra frames.
+    if (this.engine.settled && !this.dirty && this.tickedAt) {
+      const wait = this.engine.wakeIn()
+      if (wait > elapsed) return wait - elapsed
+    }
     // Small marks, and every mark while the window rests, draw at most 30 times a second.
     if ((this.engine.lod === 'chip' || this.engine.resting) && elapsed < 1 / 31 && !this.dirty) return 1 / 30 - elapsed
     // Still on the flat art: time runs on while nothing would move. A move waits for the
@@ -444,11 +523,15 @@ export class LiveMark {
   act(fn) { fn(this.engine); this.dirty = true; kick() }
 
   destroy() {
-    this.setFollow(false)
+    if (this.follow) {
+      this.follow = false
+      followers -= 1
+    }
     this.detachRig()
     marks.delete(this)
     observer?.unobserve(this.host)
     delete this.host.__btLive
-    unwatch()
+    if (marks.size === 0) unwatch()
+    else if (!hasVisibleMark()) pauseLoop()
   }
 }

@@ -1,10 +1,23 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import fsp from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { install, bookFile, parseBook } from '../src/host/ledger.js'
 import { compressedRelayPreview, parseReplies, relayRange } from '../src/shared/group-replies.js'
+
+function patch(method, replace) {
+  const original = fsp[method]
+  fsp[method] = replace(original)
+  syncBuiltinESMExports()
+  return () => {
+    fsp[method] = original
+    syncBuiltinESMExports()
+  }
+}
 
 const host = (t, { home = mkdtempSync(join(tmpdir(), 'ds-bot-ledger-')), readOnly } = {}) => {
   const warnings = []
@@ -242,4 +255,363 @@ test('ledger.after uses indexed range and ledger.search applies filter before li
   // Limit caps filtered matches early.
   const topOne = rt.ledger.search('group-r1', 'alpha', { filter: memberOnly, limit: 1 })
   assert.deepEqual(topOne.map(r => r.seq), [2])
+})
+
+// A mergeRecords transform replaces the objects memory holds. A prepend queued behind it
+// rewrites the whole book from what memory holds when its turn comes, so the prepended
+// records stay at the head, the transformed ones keep their new identities, and nothing
+// either of them covers is lost from memory or disk.
+test('mergeRecords followed synchronously by prepend keeps prepended, transformed, and untouched records in order', async (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.append('group-r1', { seq: 3, text: 'base secret' })
+  rt.ledger.append('group-r1', { seq: 4, text: 'base plain' })
+  await rt.ledger.flush('group-r1')
+
+  const scrub = line => (line.text?.includes('secret') ? { ...line, text: line.text.replaceAll('secret', '[redacted]') } : line)
+  const merged = rt.ledger.mergeRecords('group-r1', [], scrub)
+  assert.equal(rt.ledger.prepend('group-r1', [{ seq: 1, text: 'early one' }, { seq: 2, text: 'early two' }]), 2)
+  rt.ledger.append('group-r1', { seq: 5, text: 'after secret' })
+  assert.equal(await merged, true)
+  await rt.ledger.flush('group-r1')
+
+  const expected = [[1, 'early one'], [2, 'early two'], [3, 'base [redacted]'], [4, 'base plain'], [5, 'after secret']]
+  assert.deepEqual(rt.ledger.records('group-r1').map(record => [record.seq, record.text]), expected)
+  assert.deepEqual(parseBook(readFileSync(file('group-r1'), 'utf8')).map(record => [record.seq, record.text]), expected)
+  assert.deepEqual(rt.ledger.range('group-r1', 1, 5).map(record => record.seq), [1, 2, 3, 4, 5])
+  assert.deepEqual(rt.ledger.range('group-r1', 3, 4).map(record => record.text), ['base [redacted]', 'base plain'])
+  assert.equal(rt.ledger.record('group-r1', 1).text, 'early one')
+  assert.equal(rt.ledger.record('group-r1', 5).text, 'after secret')
+})
+
+// A merge queued behind a prepend reads live memory: what the prepend added is already
+// written by the prepend's own rewrite, so the merge covers it too, transforming it like
+// everything else, without writing anything twice.
+test('prepend followed synchronously by mergeRecords transforms everything exactly once', async (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.append('group-r1', { seq: 3, text: 'base secret' })
+  rt.ledger.append('group-r1', { seq: 4, text: 'base plain' })
+  await rt.ledger.flush('group-r1')
+
+  const scrub = line => (line.text?.includes('secret') ? { ...line, text: line.text.replaceAll('secret', '[redacted]') } : line)
+  assert.equal(rt.ledger.prepend('group-r1', [{ seq: 1, text: 'early secret' }]), 1)
+  const merged = rt.ledger.mergeRecords('group-r1', [], scrub)
+  rt.ledger.append('group-r1', { seq: 5, text: 'after secret' })
+  assert.equal(await merged, true)
+  await rt.ledger.flush('group-r1')
+
+  const expected = [[1, 'early [redacted]'], [3, 'base [redacted]'], [4, 'base plain'], [5, 'after secret']]
+  assert.deepEqual(rt.ledger.records('group-r1').map(record => [record.seq, record.text]), expected)
+  assert.deepEqual(parseBook(readFileSync(file('group-r1'), 'utf8')).map(record => [record.seq, record.text]), expected)
+  assert.deepEqual(rt.ledger.range('group-r1', 1, 5).map(record => record.seq), [1, 3, 4, 5])
+})
+
+// Two overlapping merges: the second covers what the first committed, transforms and all,
+// so both transforms compose and an append interleaved between them survives once.
+test('two overlapping mergeRecords transforms compose without dropping records', async (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.append('pair-a-b', { seq: 3, id: 'c3', text: 'vault-value secret token' })
+  rt.ledger.append('pair-a-b', { seq: 4, id: 'c4', text: 'plain' })
+  await rt.ledger.flush('pair-a-b')
+
+  const redact = record => ({ ...record, text: record.text?.replaceAll('secret', '[redacted]') })
+  const maskVault = record => ({ ...record, text: record.text?.replaceAll('vault-value', '[vault]') })
+  const m1 = rt.ledger.mergeRecords('pair-a-b', [{ id: 'legacy', seq: 1, text: 'legacy secret token vault-value' }], redact)
+  rt.ledger.append('pair-a-b', { seq: 5, id: 'c5', text: 'c5 secret token vault-value' })
+  const m2 = rt.ledger.mergeRecords('pair-a-b', [], maskVault)
+  rt.ledger.append('pair-a-b', { seq: 6, id: 'c6', text: 'c6 secret token vault-value' })
+  assert.equal(await m1, true)
+  assert.equal(await m2, true)
+  await rt.ledger.flush('pair-a-b')
+
+  // c5, appended after m1's call, is written by its own append: m1 leaves it alone, and
+  // m2 — called after it — covers and transforms it exactly once. c6, appended after both
+  // calls, stays verbatim at the tail.
+  const expected = [
+    ['legacy', 'legacy [redacted] token [vault]'],
+    ['c3', '[vault] [redacted] token'],
+    ['c4', 'plain'],
+    ['c5', 'c5 secret token [vault]'],
+    ['c6', 'c6 secret token vault-value'],
+  ]
+  assert.deepEqual(rt.ledger.records('pair-a-b').map(record => [record.id, record.text]), expected)
+  assert.deepEqual(parseBook(readFileSync(file('pair-a-b'), 'utf8')).map(record => [record.id, record.text]), expected)
+  assert.deepEqual(rt.ledger.range('pair-a-b', 1, 6).map(record => record.seq), [1, 3, 4, 5, 6])
+})
+
+// An append that fails to write rolls itself out of memory before the queued rewrite
+// runs, so neither the rewrite nor anything after it brings the lost record back.
+test('an append failing ahead of mergeRecords is not resurrected by the merge', async (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.append('pair-a-b', { seq: 1, id: 'c1', text: 'one' })
+  await rt.ledger.flush('pair-a-b')
+
+  let failWrites = true
+  const restore = patch('open', original => async (path, flags, ...args) => {
+    if (failWrites && String(path) === file('pair-a-b') && (flags === 'r+' || flags === 'wx+')) {
+      throw new Error('injected write failure')
+    }
+    return original(path, flags, ...args)
+  })
+  try {
+    rt.ledger.append('pair-a-b', { seq: 2, id: 'bad', text: 'lost' })
+    const badWrite = rt.ledger.written('pair-a-b')
+    const merged = rt.ledger.mergeRecords('pair-a-b', [], record => ({ ...record, marked: true }))
+    rt.ledger.append('pair-a-b', { seq: 3, id: 'c3', text: 'three' })
+    await assert.rejects(badWrite)
+    failWrites = false
+    assert.equal(await merged, true)
+    await rt.ledger.flush('pair-a-b')
+  } finally {
+    failWrites = false
+    restore()
+  }
+
+  const expected = [['c1', 'one'], ['c3', 'three']]
+  assert.deepEqual(rt.ledger.records('pair-a-b').map(record => [record.id, record.text]), expected)
+  assert.deepEqual(parseBook(readFileSync(file('pair-a-b'), 'utf8')).map(record => [record.id, record.text]), expected)
+  assert.deepEqual(rt.ledger.range('pair-a-b', 1, 3).map(record => record.seq), [1, 3])
+  assert.equal(rt.ledger.record('pair-a-b', 2), undefined)
+})
+
+test('an append failing behind mergeRecords rolls back out of the committed memory', async (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.append('pair-a-b', { seq: 1, id: 'c1', text: 'one' })
+  await rt.ledger.flush('pair-a-b')
+
+  let failWrites = true
+  const restore = patch('open', original => async (path, flags, ...args) => {
+    if (failWrites && String(path) === file('pair-a-b') && (flags === 'r+' || flags === 'wx+')) {
+      throw new Error('injected write failure')
+    }
+    return original(path, flags, ...args)
+  })
+  try {
+    const merged = rt.ledger.mergeRecords('pair-a-b', [], record => ({ ...record, marked: true }))
+    rt.ledger.append('pair-a-b', { seq: 2, id: 'bad', text: 'lost' })
+    const badWrite = rt.ledger.written('pair-a-b')
+    assert.equal(await merged, true)
+    await assert.rejects(badWrite)
+    failWrites = false
+    rt.ledger.append('pair-a-b', { seq: 3, id: 'c3', text: 'three' })
+    await rt.ledger.flush('pair-a-b')
+  } finally {
+    failWrites = false
+    restore()
+  }
+
+  const expected = [['c1', 'one'], ['c3', 'three']]
+  assert.deepEqual(rt.ledger.records('pair-a-b').map(record => [record.id, record.text]), expected)
+  assert.deepEqual(parseBook(readFileSync(file('pair-a-b'), 'utf8')).map(record => [record.id, record.text]), expected)
+  assert.equal(rt.ledger.record('pair-a-b', 2), undefined)
+})
+
+// After a crash or power loss, a renamed file whose data never reached the disk can come
+// back empty (#2238): every whole-book rewrite flushes its temp file before the rename.
+test('the prepend rewrite flushes its temp file before the rename', async (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.append('group-r1', { seq: 3, text: 'three' })
+  await rt.ledger.flush('group-r1')
+
+  const writes = []
+  const restore = patch('writeFile', original => async (path, data, options) => {
+    const result = await original(path, data, options)
+    if (String(path).startsWith(`${file('group-r1')}.`) && String(path).endsWith('.tmp')) {
+      writes.push(typeof options === 'object' && options?.flush === true)
+    }
+    return result
+  })
+  try {
+    assert.equal(rt.ledger.prepend('group-r1', [{ seq: 1, text: 'one' }]), 1)
+    await rt.ledger.flush('group-r1')
+  } finally {
+    restore()
+  }
+  assert.deepEqual(writes, [true])
+  assert.deepEqual(parseBook(readFileSync(file('group-r1'), 'utf8')).map(record => record.seq), [1, 3])
+})
+
+test('the mergeRecords rewrite flushes its temp file before the rename', async (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.append('pair-a-b', { seq: 1, id: 'c1', text: 'secret' })
+  await rt.ledger.flush('pair-a-b')
+
+  const writes = []
+  const restore = patch('writeFile', original => async (path, data, options) => {
+    const result = await original(path, data, options)
+    if (String(path).startsWith(`${file('pair-a-b')}.`) && String(path).endsWith('.tmp')) {
+      writes.push(typeof options === 'object' && options?.flush === true)
+    }
+    return result
+  })
+  try {
+    assert.equal(await rt.ledger.mergeRecords('pair-a-b', [], record => ({ ...record, text: 'scrubbed' })), true)
+    await rt.ledger.flush('pair-a-b')
+  } finally {
+    restore()
+  }
+  assert.deepEqual(writes, [true])
+  assert.deepEqual(parseBook(readFileSync(file('pair-a-b'), 'utf8')).map(record => record.text), ['scrubbed'])
+})
+
+test('the first import of a book flushes its temp file before publishing it', async (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.importer('legacy-', () => [{ seq: 1, text: 'from before' }])
+
+  const writes = []
+  const restore = patch('writeFile', original => async (path, data, options) => {
+    const result = await original(path, data, options)
+    if (String(path).endsWith('.tmp')) writes.push(typeof options === 'object' && options?.flush === true)
+    return result
+  })
+  try {
+    const entry = await rt.ledger.openAsync('legacy-r1')
+    assert.deepEqual(entry.records.map(record => record.text), ['from before'])
+  } finally {
+    restore()
+  }
+  assert.deepEqual(writes, [true])
+  assert.deepEqual(parseBook(readFileSync(file('legacy-r1'), 'utf8')).map(record => record.text), ['from before'])
+})
+
+test('the first import of a book through a synchronous open flushes its temp file before publishing it', (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.importer('pair-', () => [{ seq: 1, id: 'imp-1', text: 'from before' }])
+
+  const writes = []
+  const original = fs.writeFileSync
+  fs.writeFileSync = function (path, data, options) {
+    if (String(path).endsWith('.tmp')) writes.push(typeof options === 'object' && options?.flush === true)
+    return original.call(this, path, data, options)
+  }
+  syncBuiltinESMExports()
+  t.after(() => {
+    fs.writeFileSync = original
+    syncBuiltinESMExports()
+  })
+  assert.deepEqual(rt.ledger.records('pair-r1').map(record => record.id), ['imp-1'])
+  assert.deepEqual(writes, [true])
+  assert.deepEqual(parseBook(readFileSync(file('pair-r1'), 'utf8')).map(record => record.id), ['imp-1'])
+})
+
+// A merge on a cold book whose file does not exist yet leaves the cache empty while its
+// temp file is written. A synchronous open() in that window runs the importer, creates
+// the file and caches the imported records. The merge must re-read its coverage against
+// that cache entry instead of overwriting the import and doubling it in memory.
+test('a merge racing a cold open import of the same record dedupes instead of doubling', async (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.importer('pair-', () => [{ id: 'e1', text: 'imported' }])
+
+  let entered
+  let unblock
+  const atWrite = new Promise(resolve => { entered = resolve })
+  const gate = new Promise(resolve => { unblock = resolve })
+  let paused = false
+  const restore = patch('writeFile', original => async (path, ...args) => {
+    if (!paused && String(path).startsWith(`${file('pair-a-b')}.`) && String(path).endsWith('.tmp')) {
+      paused = true
+      entered()
+      await gate
+    }
+    return original(path, ...args)
+  })
+  try {
+    const merging = rt.ledger.mergeRecords('pair-a-b', [{ id: 'e1', text: 'merged' }])
+    await atWrite
+    // The file does not exist yet: this open() imports and publishes it while the merge
+    // is paused inside its temp-file write.
+    rt.ledger.open('pair-a-b')
+    assert.equal(existsSync(file('pair-a-b')), true)
+    unblock()
+    assert.equal(await merging, true)
+    await rt.ledger.flush('pair-a-b')
+  } finally {
+    unblock()
+    restore()
+  }
+  assert.deepEqual(rt.ledger.records('pair-a-b').map(record => record.id), ['e1'])
+  assert.deepEqual(parseBook(readFileSync(file('pair-a-b'), 'utf8')).map(record => record.id), ['e1'])
+})
+
+test('a merge racing a cold open import of a different record keeps both the import and the incoming record', async (t) => {
+  const { rt, file } = host(t)
+  rt.ledger.importer('pair-', () => [{ id: 'imp-only', text: 'imported' }])
+
+  let entered
+  let unblock
+  const atWrite = new Promise(resolve => { entered = resolve })
+  const gate = new Promise(resolve => { unblock = resolve })
+  let paused = false
+  const restore = patch('writeFile', original => async (path, ...args) => {
+    if (!paused && String(path).startsWith(`${file('pair-a-b')}.`) && String(path).endsWith('.tmp')) {
+      paused = true
+      entered()
+      await gate
+    }
+    return original(path, ...args)
+  })
+  try {
+    const merging = rt.ledger.mergeRecords('pair-a-b', [{ id: 'incoming-1', text: 'incoming' }])
+    await atWrite
+    rt.ledger.open('pair-a-b')
+    unblock()
+    assert.equal(await merging, true)
+    await rt.ledger.flush('pair-a-b')
+  } finally {
+    unblock()
+    restore()
+  }
+  const expected = ['incoming-1', 'imp-only']
+  assert.deepEqual(rt.ledger.records('pair-a-b').map(record => record.id), expected)
+  assert.deepEqual(parseBook(readFileSync(file('pair-a-b'), 'utf8')).map(record => record.id), expected)
+})
+
+// A read-only flap can re-read the book while a merge is paused in its temp-file write
+// (the entry a rewrite committed holds a stale ino, so the re-read replaces the cache
+// entry with freshly parsed objects the positional commit cannot match). The merge must
+// fail instead of doubling the book or leaking un-transformed records next to scrubbed ones.
+test('a merge whose cache entry is replaced by a read-only flap re-read fails instead of doubling or leaking', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-ledger-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let locking
+  const rt = { home, readOnly: () => locking, warn: () => {} }
+  install(rt)
+  const file = book => join(home, 'ledger', bookFile(book))
+
+  rt.ledger.append('pair-a-b', { seq: 1, id: 'c1', text: 'secret' })
+  await rt.ledger.flush('pair-a-b')
+  // A first rewrite leaves the cached entry with a stale ino, so a read-only open below
+  // re-reads the file and replaces the cache entry.
+  assert.equal(await rt.ledger.mergeRecords('pair-a-b', [], record => ({ ...record })), true)
+
+  let entered
+  let unblock
+  const atWrite = new Promise(resolve => { entered = resolve })
+  const gate = new Promise(resolve => { unblock = resolve })
+  let paused = false
+  const restore = patch('writeFile', original => async (path, ...args) => {
+    if (!paused && String(path).startsWith(`${file('pair-a-b')}.`) && String(path).endsWith('.tmp')) {
+      paused = true
+      entered()
+      await gate
+    }
+    return original(path, ...args)
+  })
+  try {
+    const scrub = record => ({ ...record, text: record.text.replaceAll('secret', '[redacted]') })
+    const merging = rt.ledger.mergeRecords('pair-a-b', [], scrub)
+    await atWrite
+    locking = 'another dsh holds the team'
+    rt.ledger.open('pair-a-b')
+    locking = undefined
+    rt.ledger.open('pair-a-b')
+    unblock()
+    assert.equal(await merging, false)
+    await rt.ledger.flush('pair-a-b')
+  } finally {
+    unblock()
+    restore()
+  }
+  const expected = [['c1', 'secret']]
+  assert.deepEqual(rt.ledger.records('pair-a-b').map(record => [record.id, record.text]), expected)
+  assert.deepEqual(parseBook(readFileSync(file('pair-a-b'), 'utf8')).map(record => [record.id, record.text]), expected)
 })

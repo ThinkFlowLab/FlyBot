@@ -1267,7 +1267,7 @@ test('im/index.js sends typing for IM-originated DM and group turns while suppre
     onSaved: () => {},
     approvalsView: () => [],
     displayItems: () => [],
-    sendUser: async (req) => { sentUsers.push(req) },
+    sendUser: async (req) => { sentUsers.push(req); return { sessionId: req.sessionId, durable: true } },
     own: (obj, key) => (obj && Object.hasOwn(obj, key) ? obj[key] : undefined),
   }
   const { adapters } = await import('../src/host/im/platforms/index.js')
@@ -1375,7 +1375,7 @@ test('im/index.js failedSends evicts oldest images when buffered image bytes exc
     onSaved: () => {},
     approvalsView: () => [],
     displayItems: (_sid, events) => events.filter(e => e.type === 'test/bot').map(e => ({ kind: 'bot', text: e.text })),
-    sendUser: async (req) => { sentUsers.push(req) },
+    sendUser: async (req) => { sentUsers.push(req); return { sessionId: req.sessionId, durable: true } },
     mobileEndpoint: async (_ep, { path }) => ({ mime: 'image/png', bytes: bigPngB64, path }),
     own: (obj, key) => (obj && Object.hasOwn(obj, key) ? obj[key] : undefined),
   }
@@ -1635,7 +1635,11 @@ test('plugins catalog hasExecutable handles POSIX X_OK, Windows PATHEXT, and sep
 
 test('plugins setSlot disables a browser DSH bundle we enabled when switching away', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-plug-slot-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   const bundle = {
     name: 'dsh-ego-browser',
     official: false,
@@ -1658,8 +1662,7 @@ test('plugins setSlot disables a browser DSH bundle we enabled when switching aw
       return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
     },
   }
-  const ctx = fakeContext({ services: { pluginManager: fakePm } })
-  t.after(() => ctx.dispose())
+  ctx = fakeContext({ services: { pluginManager: fakePm } })
   const rt = createRuntime(ctx, { home, pluginFetch: async () => { throw new Error('offline') } })
   await rt.load()
 

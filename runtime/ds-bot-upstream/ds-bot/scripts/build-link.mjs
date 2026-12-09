@@ -16,13 +16,16 @@ const OUTPUT = join(PLUGIN, 'link.js')
 export async function bundleLink() {
   const result = await build({
     absWorkingDir: join(PLUGIN, '..', 'link'),
-    entryPoints: ['src/index.ts'],
+    entryPoints: ['src/node.ts'],
     bundle: true,
     format: 'esm',
     platform: 'node',
     target: 'node22',
     charset: 'utf8',
     legalComments: 'inline',
+    banner: {
+      js: "import { createRequire as __dsbLinkCreateRequire } from 'node:module'; const require = __dsbLinkCreateRequire(import.meta.url);",
+    },
     write: false,
     logLevel: 'silent',
   })

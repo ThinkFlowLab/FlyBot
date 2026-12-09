@@ -124,8 +124,8 @@ function CapabilityRow({ item, onEdit, onDelete, onApprove, confirming, disabled
       h('span', { className: 'bt-connector-actions' },
         item.kind === 'mcp' && item.transport === 'stdio' && !item.approved
           ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: onApprove }, t('Allow')) : null,
-        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: onEdit }, t('Edit')),
-        h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: onDelete }, confirming ? t('Click again to delete.') : t('Delete')))))
+        item.builtin ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: onEdit }, t('Edit')),
+        item.builtin ? null : h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled, onClick: onDelete }, confirming ? t('Click again to delete.') : t('Delete')))))
 }
 
 export function CapabilitiesPage({ roster, actions, run }) {
@@ -206,6 +206,7 @@ export function BotCapabilitiesCard({ bot, roster, actions, run, Card, disabled 
     void run(save())
   }
   const items = [...(roster.capabilities ?? [])].sort((a, b) => Number(b.kind === 'pack') - Number(a.kind === 'pack') || a.name.localeCompare(b.name))
+  const builtinNames = new Set(items.filter(item => item.builtin).map(item => item.name))
   const attached = new Set(bot.capabilities ?? [])
   const catalog = new Set(bot.packs ?? [])
   const savedMode = name => attached.has(name) ? 'always' : catalog.has(name) ? 'catalog' : 'off'
@@ -221,6 +222,9 @@ export function BotCapabilitiesCard({ bot, roster, actions, run, Card, disabled 
         && (modeOf(pack.name) === 'always' || (mode === 'off' && modeOf(pack.name) === 'catalog'))) : []
       const needsApproval = (mode !== 'off' || sources.length > 0) && item.kind === 'mcp' && item.transport === 'stdio' && !item.approved
       const hint = mode === 'always' && !needsApproval ? statusText(statuses[item.name]) : undefined
+      const catalogOnly = item.builtin || (item.kind === 'pack' && item.items?.some(name => builtinNames.has(name)))
+      const options = [['catalog', 'In catalog'], ['off', 'Off']]
+      if (!catalogOnly) options.unshift(['always', 'Always on'])
       return h('div', { key: item.name, className: 'bt-set-row bt-bs-row bt-bs-stack' },
         h('span', { className: 'bt-set-copy' },
           h('span', { className: 'bt-bs-label' }, item.name),
@@ -228,7 +232,7 @@ export function BotCapabilitiesCard({ bot, roster, actions, run, Card, disabled 
             modeOf(pack.name) === 'always' ? t('Always on via {name}', { name: pack.name }) : t('In catalog via {name}', { name: pack.name }))),
           needsApproval ? h('span', { className: 'bt-set-hint bt-capability-hint' }, t('Needs approval'), ' · ', t('Allow it in Shared capabilities.')) : null,
           hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
-        h(Segmented, { label: item.name, value: mode }, [['always', 'Always on'], ['catalog', 'In catalog'], ['off', 'Off']].map(([value, label]) => h('button', {
+        h(Segmented, { label: item.name, value: mode }, options.map(([value, label]) => h('button', {
           key: value, type: 'button', 'aria-pressed': mode === value, disabled,
           onClick: () => choose(item.name, saved, value),
         }, t(label)))))

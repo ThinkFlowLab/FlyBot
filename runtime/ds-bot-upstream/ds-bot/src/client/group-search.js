@@ -5,7 +5,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { call } from './api.js'
 import { t, hostText } from './i18n.js'
 import { SearchIcon, CloseIcon, ChevronRightIcon } from './icons.js'
-import { useEscape } from './overlay-hooks.js'
+import { ESCAPE_PRIORITY, useCloseLayer, useEscape } from './overlay-hooks.js'
 import { clockLabel } from './text.js'
 
 const EXIT_MS = 160
@@ -83,6 +83,7 @@ export function GroupSearch({ room, roster, token, actions }) {
     setTimeout(() => actions.closeGroupSearch(token), EXIT_MS)
   }
   useEscape(close)
+  useCloseLayer(close, true, { priority: ESCAPE_PRIORITY.PALETTE })
   const terms = termsOf(query)
   const text = query.trim()
   useEffect(() => {

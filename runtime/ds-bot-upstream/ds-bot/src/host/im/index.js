@@ -2,6 +2,7 @@
 // direct chats reach that Bot, platform group chats can be bound to a DS Bot group.
 // The platform adapters (im/platforms/) own the wire; this module owns pairing,
 // routing, cards and the send queues. Only the dsh holding the team lock connects.
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -9,8 +10,10 @@ import { replaceFile } from '../files.js'
 import { viewCardText } from '../parts.js'
 import { imPlatform, IM_PLATFORMS } from '../../shared/im-platforms.js'
 import { isSilentTurnText, REPLY_KIND, SOURCE_KIND } from '../constants.js'
+import { isContextOnlySource } from '../context-messages.js'
 import { normalizeImOrigin, sameImChat, sameImOrigin } from './origin.js'
-import { extractLocalMarkdownImages, prepareOutboundReply } from './outbound-images.js'
+import { extractLocalMarkdownFiles, extractLocalMarkdownImages, prepareOutboundReply } from './outbound-images.js'
+import { resolveOutboundFile } from './outbound-files.js'
 import { adapters } from './platforms/index.js'
 import { boundedFetch } from './platforms/media.js'
 import { imViewChoices } from './view-choices.js'
@@ -33,6 +36,10 @@ const FAILED_IMAGE_BYTES_MAX = 20 * 1024 * 1024
 const REQUESTS_MAX = 1_000
 const RESUMED_ORIGINS_MAX = 200
 const WITHHELD_ORIGINS_MAX = 500
+// Live background jobs and subagents whose launch turn carried an IM chat (#2033).
+// One settlement can arrive after that turn ended; the record is one-shot, so dead
+// entries are only ever lost memory — keep the store small.
+const LAUNCH_ORIGINS_MAX = 200
 const TAINTED_COORD_WORKS_MAX = 500
 const IM_VIA_SEQS_MAX = 500
 const NUMBERS = /^\s*\d+(\s+\d+)*\s*$/
@@ -100,15 +107,15 @@ export function install(rt) {
         connected: `Connected — you can talk to ${values.target} now.`,
         stopped: 'Stopped.',
         idle: 'Nothing is running.',
-        backgrounded: 'Moved the current turn to the background. Send a new message whenever you are ready.',
-        backgroundGroupOnly: 'Moving a turn to the background is only available in a Bot private chat.',
-        backgroundFailed: 'Could not move the current turn to the background right now.',
+        backgroundRetired: '/background is retired. Send a message directly to queue it, or use /steer <message>.',
         steerUsage: 'Write a message after /steer.',
         stale: 'This card was already answered.',
         noFile: 'This file cannot be sent here; send it on the computer.',
         greeting: `Hello, I am ${values.name}.`,
         question: `${values.bot} asks: `,
         approval: `${values.bot} asks for approval: `,
+        privacyApproval: `${values.bot} needs your approval — please review it on your computer or phone.`,
+        privacyApprovalRefused: 'Privacy approvals must be completed on your computer or phone.',
         secretAsk: `${values.bot} needs the key ${values.name} — fill it on the computer or the phone app.`,
         viewShow: `${values.bot} shared a card — answer it on the computer or the phone app.`,
         answered: 'answered',
@@ -126,15 +133,15 @@ export function install(rt) {
         connected: `已连接，现在可以和 ${values.target} 说话了。`,
         stopped: '已停下。',
         idle: '现在没有在做的活。',
-        backgrounded: '已将当前工作转到后台，现在可以继续发新消息。',
-        backgroundGroupOnly: '转到后台仅支持 Bot 私聊。',
-        backgroundFailed: '当前暂时无法将这一轮转到后台。',
+        backgroundRetired: '/background 已下线。直接发消息会排队处理，或用 /steer <内容> 插话。',
         steerUsage: '请在 /steer 后写要插话的内容。',
         stale: '这张卡已经答过了。',
         noFile: '这个文件发不过去，请在电脑上发。',
         greeting: `你好，我是 ${values.name}。`,
         question: `${values.bot} 问你：`,
         approval: `${values.bot} 请你审批：`,
+        privacyApproval: `${values.bot} 需要你审批，请在电脑或手机 App 上查看。`,
+        privacyApprovalRefused: '隐私审批必须在电脑或手机 App 上完成。',
         secretAsk: `${values.bot} 要密钥 ${values.name}，请在电脑或手机 App 上填。`,
         viewShow: `${values.bot} 发了一个卡片，请在电脑或手机 App 上回复。`,
         answered: '已答',
@@ -152,15 +159,15 @@ export function install(rt) {
         connected: `已連線，現在可以和 ${values.target} 說話了。`,
         stopped: '已停下。',
         idle: '現在沒有在做的活。',
-        backgrounded: '已將目前工作轉到背景，現在可以繼續發新訊息。',
-        backgroundGroupOnly: '轉到背景僅支援 Bot 私聊。',
-        backgroundFailed: '目前暫時無法將這一輪轉到背景。',
+        backgroundRetired: '/background 已下線。直接發訊息會排隊處理，或用 /steer <內容> 插話。',
         steerUsage: '請在 /steer 後寫要插話的內容。',
         stale: '這張卡已經答過了。',
         noFile: '這個檔案傳不過去，請在電腦上傳。',
         greeting: `你好，我是 ${values.name}。`,
         question: `${values.bot} 問你：`,
         approval: `${values.bot} 請你審批：`,
+        privacyApproval: `${values.bot} 需要你審批，請在電腦或手機 App 上查看。`,
+        privacyApprovalRefused: '隱私審批必須在電腦或手機 App 上完成。',
         secretAsk: `${values.bot} 要金鑰 ${values.name}，請在電腦或手機 App 上填。`,
         viewShow: `${values.bot} 發了一個卡片，請在電腦或手機 App 上回覆。`,
         answered: '已答',
@@ -178,15 +185,15 @@ export function install(rt) {
         connected: `接続しました。${values.target} と話せます。`,
         stopped: '停止しました。',
         idle: '実行中のタスクはありません。',
-        backgrounded: '現在の作業をバックグラウンドへ移動しました。新しいメッセージを送れます。',
-        backgroundGroupOnly: 'バックグラウンドへの移動は Bot との個別チャットでのみ使えます。',
-        backgroundFailed: '今は現在のターンをバックグラウンドへ移動できません。',
+        backgroundRetired: '/background は廃止されました。そのままメッセージを送ると順番に処理されます。割り込む場合は /steer <メッセージ> を使ってください。',
         steerUsage: '/steer の後にメッセージを入力してください。',
         stale: 'このカードは回答済みです。',
         noFile: 'このファイルはここでは送信できません。PC から送信してください。',
         greeting: `こんにちは、${values.name} です。`,
         question: `${values.bot} からの質問：`,
         approval: `${values.bot} からの承認リクエスト：`,
+        privacyApproval: `${values.bot} の承認が必要です。PC またはスマホアプリで確認してください。`,
+        privacyApprovalRefused: 'プライバシー承認は PC またはスマホアプリで完了してください。',
         secretAsk: `${values.bot} がシークレット ${values.name} を必要としています。PC またはスマホアプリで入力してください。`,
         viewShow: `${values.bot} がカードを共有しました。PC またはスマホアプリで回答してください。`,
         answered: '回答済み',
@@ -204,15 +211,15 @@ export function install(rt) {
         connected: `연결되었습니다. 이제 ${values.target}와(과) 대화할 수 있습니다.`,
         stopped: '중지되었습니다.',
         idle: '진행 중인 작업이 없습니다.',
-        backgrounded: '현재 작업을 백그라운드로 옮겼습니다. 새 메시지를 보낼 수 있습니다.',
-        backgroundGroupOnly: '백그라운드로 옮기기는 Bot 개인 채팅에서만 사용할 수 있습니다.',
-        backgroundFailed: '지금은 현재 턴을 백그라운드로 옮길 수 없습니다.',
+        backgroundRetired: '/background 명령은 종료되었습니다. 메시지를 그대로 보내면 대기열에 추가되며, 끼어들려면 /steer <메시지>를 사용하세요.',
         steerUsage: '/steer 뒤에 보낼 메시지를 입력해 주세요.',
         stale: '이미 응답한 카드입니다.',
         noFile: '이 파일은 여기서 보낼 수 없습니다. 컴퓨터에서 보내 주세요.',
         greeting: `안녕하세요, ${values.name}입니다.`,
         question: `${values.bot}의 질문: `,
         approval: `${values.bot}의 승인 요청: `,
+        privacyApproval: `${values.bot}의 승인이 필요합니다. 컴퓨터나 휴대폰 앱에서 확인해 주세요.`,
+        privacyApprovalRefused: '프라이버시 승인은 컴퓨터나 휴대폰 앱에서 완료해야 합니다.',
         secretAsk: `${values.bot}에서 시크릿 ${values.name}이(가) 필요합니다. 컴퓨터나 휴대폰 앱에서 입력해 주세요.`,
         viewShow: `${values.bot}에서 카드를 보냈습니다. 컴퓨터나 휴대폰 앱에서 응답해 주세요.`,
         answered: '응답함',
@@ -230,15 +237,15 @@ export function install(rt) {
         connected: `Conectado — ya puedes hablar con ${values.target}.`,
         stopped: 'Detenido.',
         idle: 'No hay nada en curso.',
-        backgrounded: 'El turno actual pasó a segundo plano. Puedes enviar un nuevo mensaje cuando quieras.',
-        backgroundGroupOnly: 'Pasar un turno a segundo plano solo está disponible en un chat privado con un Bot.',
-        backgroundFailed: 'No se pudo pasar el turno actual a segundo plano ahora mismo.',
+        backgroundRetired: '/background se ha retirado. Envía un mensaje directamente para ponerlo en cola, o usa /steer <mensaje>.',
         steerUsage: 'Escribe un mensaje después de /steer.',
         stale: 'Esta tarjeta ya fue respondida.',
         noFile: 'Este archivo no se puede enviar por aquí; envíalo desde el ordenador.',
         greeting: `Hola, soy ${values.name}.`,
         question: `${values.bot} pregunta: `,
         approval: `${values.bot} pide aprobación: `,
+        privacyApproval: `${values.bot} necesita tu aprobación — revísala en tu ordenador o teléfono.`,
+        privacyApprovalRefused: 'Las aprobaciones de privacidad deben completarse en tu ordenador o teléfono.',
         secretAsk: `${values.bot} necesita la clave ${values.name} — rellénala en el ordenador o en la app móvil.`,
         viewShow: `${values.bot} compartió una tarjeta — respóndela en el ordenador o en la app móvil.`,
         answered: 'respondido',
@@ -256,15 +263,15 @@ export function install(rt) {
         connected: `Connecté — vous pouvez maintenant parler à ${values.target}.`,
         stopped: 'Arrêté.',
         idle: 'Rien n’est en cours.',
-        backgrounded: 'Le tour en cours a été déplacé en arrière-plan. Vous pouvez envoyer un nouveau message.',
-        backgroundGroupOnly: 'Le déplacement en arrière-plan n’est disponible que dans une discussion privée avec un Bot.',
-        backgroundFailed: 'Impossible de déplacer le tour en cours en arrière-plan pour le moment.',
+        backgroundRetired: '/background a été retiré. Envoyez un message directement pour le mettre en file d’attente, ou utilisez /steer <message>.',
         steerUsage: 'Écrivez un message après /steer.',
         stale: 'Cette carte a déjà reçu une réponse.',
         noFile: 'Ce fichier ne peut pas être envoyé ici ; envoyez-le depuis l’ordinateur.',
         greeting: `Bonjour, je suis ${values.name}.`,
         question: `${values.bot} demande : `,
         approval: `${values.bot} demande une approbation : `,
+        privacyApproval: `${values.bot} a besoin de votre approbation — veuillez la consulter sur votre ordinateur ou votre téléphone.`,
+        privacyApprovalRefused: 'Les approbations de confidentialité doivent être effectuées sur votre ordinateur ou votre téléphone.',
         secretAsk: `${values.bot} a besoin de la clé ${values.name} — renseignez-la sur l’ordinateur ou l’application mobile.`,
         viewShow: `${values.bot} a partagé une carte — répondez-y sur l’ordinateur ou l’application mobile.`,
         answered: 'répondu',
@@ -282,15 +289,15 @@ export function install(rt) {
         connected: `Verbunden — du kannst jetzt mit ${values.target} sprechen.`,
         stopped: 'Gestoppt.',
         idle: 'Aktuell läuft nichts.',
-        backgrounded: 'Der aktuelle Durchlauf wurde in den Hintergrund verschoben. Du kannst jetzt eine neue Nachricht senden.',
-        backgroundGroupOnly: 'Das Verschieben in den Hintergrund ist nur im Einzelchat mit einem Bot verfügbar.',
-        backgroundFailed: 'Der aktuelle Durchlauf kann gerade nicht in den Hintergrund verschoben werden.',
+        backgroundRetired: '/background wurde eingestellt. Sende eine Nachricht direkt für die Warteschlange oder nutze /steer <Nachricht>.',
         steerUsage: 'Schreibe eine Nachricht nach /steer.',
         stale: 'Diese Karte wurde bereits beantwortet.',
         noFile: 'Diese Datei kann hier nicht gesendet werden; sende sie am Computer.',
         greeting: `Hallo, ich bin ${values.name}.`,
         question: `${values.bot} fragt: `,
         approval: `${values.bot} bittet um Freigabe: `,
+        privacyApproval: `${values.bot} benötigt deine Freigabe — bitte prüfe sie am Computer oder auf dem Smartphone.`,
+        privacyApprovalRefused: 'Datenschutz-Freigaben müssen am Computer oder auf dem Smartphone abgeschlossen werden.',
         secretAsk: `${values.bot} benötigt den Schlüssel ${values.name} — gib ihn am Computer oder in der Smartphone-App ein.`,
         viewShow: `${values.bot} hat eine Karte geteilt — beantworte sie am Computer oder in der Smartphone-App.`,
         answered: 'beantwortet',
@@ -308,6 +315,8 @@ export function install(rt) {
   // ---------------------------------------------------------------- runtime file
   const runtimes = new Map() // id → { data: {runtime, cards, sent}, timer }
   const resendCards = new WeakSet()
+  const inFlightCards = new Set()
+  const inFlightCardKey = (connId, cardKey, chatKey) => `${connId}\0${cardKey}\0${chatKey}`
   const MAX_SEEN_INBOUND_IDS = 1000
   const seenInboundIds = new Set()
   const markInboundSeen = (key) => {
@@ -318,13 +327,39 @@ export function install(rt) {
     }
     return true
   }
-  const runtimeOf = async (id) => {
+  const isLegacyPrivacyCard = cardKey => cardKey.startsWith('a:') && rt.isPrivacyApproval?.(cardKey.slice(2)) === true
+  // One load per connection at a time: without it, `start()` and a concurrent
+  // card dispatch each read the file and build their own held object, and the
+  // loser's writes (offset, cursor, context tokens) never reach disk again.
+  const runtimeLoads = new Map() // id → Promise<held>
+  const runtimeOf = (id) => {
+    const held = runtimes.get(id)
+    if (held !== undefined) return Promise.resolve(held)
+    const loading = runtimeLoads.get(id)
+    if (loading !== undefined) return loading
+    const load = loadRuntime(id)
+    runtimeLoads.set(id, load)
+    const cleanup = () => { if (runtimeLoads.get(id) === load) runtimeLoads.delete(id) }
+    load.then(cleanup, cleanup)
+    return load
+  }
+  const loadRuntime = async (id) => {
     let held = runtimes.get(id)
     if (held !== undefined) return held
     let data
     try {
       data = JSON.parse(await readFile(join(imDir, `${id}.json`), 'utf8'))
-    } catch { data = undefined }
+    } catch (error) {
+      // Only a genuinely missing file starts an empty runtime. A read error,
+      // a permission problem or corrupt JSON must surface instead of being
+      // overwritten with empty state — that would silently drop the adapter's
+      // cursor and every card record the connection had.
+      if (error?.code !== 'ENOENT') {
+        rt.warn('ds-bot: im runtime %s could not be read (%s); leaving the file untouched', id, error?.message ?? error)
+        throw error
+      }
+      data = undefined
+    }
     const cards = data?.cards !== null && typeof data?.cards === 'object' ? data.cards : {}
     let viewCodeSeq = Number.isSafeInteger(data?.viewCodeSeq) && data.viewCodeSeq > 0 ? data.viewCodeSeq : 0
     const previousCodes = Object.values(data?.viewCodes ?? {}).flat().concat(Object.values(data?.viewCodeHighWater ?? {}))
@@ -332,8 +367,20 @@ export function install(rt) {
       if (!Number.isSafeInteger(number) || number < 1) continue
       viewCodeSeq = Math.max(viewCodeSeq, number)
     }
-    for (const entries of Object.values(cards)) {
+    const hasPrivacyScrub = data?.privacyCardsScrubbed === true
+    let scrubbedLegacyPrivacy = false
+    for (const [cardKey, entries] of Object.entries(cards)) {
       for (const entry of entries) {
+        // One-time migration on upgrade: scrub `entry.text` from ALL pre-existing `a:` cards
+        // (including v0.4.2 SQLite-less cards where the Bot may later have disabled private mode)
+        // so legacy private approval text can never be re-transmitted on settle/edit.
+        // Post-upgrade normal approvals on Private Bots stay intact; only verified privacy
+        // approval IDs under legacy `a:` keys are scrubbed after migration completes.
+        const shouldScrub = (!hasPrivacyScrub && cardKey.startsWith('a:')) || isLegacyPrivacyCard(cardKey)
+        if (shouldScrub && entry.text !== undefined) {
+          entry.text = undefined
+          scrubbedLegacyPrivacy = true
+        }
         const code = /^V([1-9]\d*)$/.exec(entry.code ?? '')
         const number = code === null ? 0 : Number(code[1])
         if (code !== null && Number.isSafeInteger(number)) {
@@ -351,13 +398,28 @@ export function install(rt) {
         sent: data?.sent !== null && typeof data?.sent === 'object' ? data.sent : {},
         viewCodeSeq,
         legacyViewCodeCutoff: hasLegacyCutoff ? data.legacyViewCodeCutoff : viewCodeSeq,
+        privacyCardsScrubbed: true,
       },
       timer: undefined,
     }
+    if (!hasLegacyCutoff || !hasPrivacyScrub || scrubbedLegacyPrivacy) {
+      // The migration write must land BEFORE the held entry is published:
+      // publishing it first would let every later call treat the in-memory
+      // object as durably backed even when the write failed, and the migration
+      // loss would never surface again. A failure here rejects the load, so
+      // `runtimeLoads` stays clean and the next access retries the whole load.
+      if (runtimeWritesClosed || rt.readOnly() !== undefined) {
+        // read-only or shutting down: nothing is ever written, publish as-is.
+      } else {
+        await queueRuntimeWrite(id, held)
+      }
+    }
     runtimes.set(id, held)
-    if (!hasLegacyCutoff) await writeRuntime(id)
     return held
   }
+  // A connection deleted from state no longer owns a runtime file: nothing a
+  // queued write still carries may resurrect it after `im-remove`.
+  const runtimeOwnsFile = id => connections()[id] !== undefined
   const DISPOSE_DRAIN_MS = 2_000
   let runtimeWritesClosed = false
   const scheduleWrite = (id) => {
@@ -371,8 +433,8 @@ export function install(rt) {
     }, RUNTIME_SAVE_MS)
     held.timer.unref?.()
   }
-  const queueRuntimeWrite = (id, held, { force = false } = {}) => {
-    held.write = (held.write ?? Promise.resolve()).catch(() => {}).then(() => persistRuntime(id, held, { force }))
+  const queueRuntimeWrite = (id, held, { force = false, clearRuntimeKeys = false } = {}) => {
+    held.write = (held.write ?? Promise.resolve()).catch(() => {}).then(() => persistRuntime(id, held, { force, clearRuntimeKeys }))
     return held.write
   }
   const writeRuntime = (id) => {
@@ -380,20 +442,35 @@ export function install(rt) {
     if (held === undefined || runtimeWritesClosed || rt.readOnly() !== undefined) return Promise.resolve()
     return queueRuntimeWrite(id, held)
   }
-  const persistRuntime = async (id, held, { force = false } = {}) => {
+  const persistRuntime = async (id, held, { force = false, clearRuntimeKeys = false } = {}) => {
     if (!force && runtimeWritesClosed) return
+    if (!runtimeOwnsFile(id)) return
     await mkdir(imDir, { recursive: true })
     const temp = join(imDir, `${id}.${process.pid}.tmp`)
     // `sent` only exists for platforms that can quote (weixin): a runtime file
     // with no recorded messages is written exactly like an older one, without
     // the empty object. Reading still defaults a missing `sent` to {}.
-    const { runtime, cards, sent } = held.data
+    const { cards, sent } = held.data
+    // `clearRuntimeKeys` writes the adapter-state object minus its cursor keys
+    // WITHOUT mutating the in-memory copy: the account swap's cursor reset is
+    // atomic exactly because no write that executes before it can ever see —
+    // and persist — the cleared state, so a failed reset leaves the disk
+    // carrying the old account's cursor exactly as it was.
+    const runtime = clearRuntimeKeys === true
+      ? Object.fromEntries(Object.entries(held.data.runtime).filter(([key]) => key !== 'offset' && key !== 'cursor'))
+      : held.data.runtime
     const data = Object.keys(sent).length > 0 ? { runtime, cards, sent } : { runtime, cards }
     if (held.data.viewCodeSeq > 0) data.viewCodeSeq = held.data.viewCodeSeq
     data.legacyViewCodeCutoff = held.data.legacyViewCodeCutoff
+    if (held.data.privacyCardsScrubbed === true) data.privacyCardsScrubbed = true
     try {
       await writeFile(temp, JSON.stringify(data), { encoding: 'utf8', mode: 0o600 })
       await chmod(temp, 0o600)
+      // Test-only hook: the durability tests park the write right here —
+      // temp file written, rename not done — to deterministically overlap
+      // im-remove/im-update with an in-flight write instead of racing a
+      // filesystem poll. Production never sets it.
+      if (typeof rt.imRuntimeWriteBarrier === 'function') await rt.imRuntimeWriteBarrier(id, temp)
       await replaceFile(temp, join(imDir, `${id}.json`))
     } catch (error) {
       await rm(temp, { force: true }).catch(() => {})
@@ -417,21 +494,38 @@ export function install(rt) {
   // Sent cards: cardKey → [{ chatKey, messageId, answer? }]. Persisted so a restart
   // does not send a card twice; an `answer` marks it settled from this side.
   const markCard = async (id, cardKey, chatKey, messageId, body) => {
-    const data = await dataOf(id)
-    const entries = data.cards[cardKey] ?? []
-    const held = entries.find(entry => entry.chatKey === chatKey)
-    if (held !== undefined) {
-      held.messageId = messageId ?? held.messageId
-      held.text = body ?? held.text
-      held.delivered = true
-    } else {
-      entries.push({ chatKey, messageId, text: body })
+    const flightKey = inFlightCardKey(id, cardKey, chatKey)
+    try {
+      const data = await dataOf(id)
+      const entries = data.cards[cardKey] ?? []
+      const held = entries.find(entry => entry.chatKey === chatKey)
+      const legacyPrivacy = cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))
+      const safeBody = legacyPrivacy ? undefined : body
+      if (held !== undefined) {
+        held.messageId = messageId ?? held.messageId
+        held.text = legacyPrivacy ? undefined : (safeBody ?? held.text)
+        held.delivered = true
+      } else {
+        entries.push({ chatKey, messageId, text: safeBody, delivered: true })
+      }
+      data.cards[cardKey] = entries
+      scheduleWrite(id)
+      if (held?.code !== undefined) await writeRuntime(id)
+      // If the card was already settled while its platform send was in-flight,
+      // immediately run settledEdits now that `messageId` is recorded so IM does
+      // not keep showing a stale "needs approval" card. Keep `inFlightCards` set
+      // until after settledEdits so concurrent `settleGone()` cannot prune first.
+      const updated = held ?? entries.at(-1)
+      if (updated?.answer !== undefined && updated.edited !== true && updated.messageId !== undefined) {
+        const conn = connections()[id]
+        if (conn !== undefined) await settledEdits(conn)
+      }
+    } finally {
+      inFlightCards.delete(flightKey)
     }
-    data.cards[cardKey] = entries
-    scheduleWrite(id)
-    if (held?.code !== undefined) await writeRuntime(id)
   }
   const unmarkCard = async (id, cardKey, chatKey) => {
+    inFlightCards.delete(inFlightCardKey(id, cardKey, chatKey))
     const data = await dataOf(id)
     const entries = data.cards[cardKey]
     if (entries === undefined) return
@@ -723,6 +817,8 @@ export function install(rt) {
     } catch { /* best-effort */ }
     return undefined
   }
+  const taskReportImOrigin = (taskId, sourceOrigin) => coordImOriginOfTask(taskId)
+    ?? rt.taskById?.(taskId)?.task?.imOrigin ?? normalizeCoordImOrigin(sourceOrigin)
   const coordImOriginOfCall = (replyTo, coordCallId) => {
     const db = readableCoordDb()
     if (!db) return undefined
@@ -834,10 +930,13 @@ export function install(rt) {
   const requests = new Map()
   const consumedRequests = new Set()
   const withheldOrigins = new Map()
+  // Private `ask_user` cards withheld from IM delivery, keyed by question id (memory-only).
+  const withheldQuestions = new Map()
+  const sentQuestions = new Set()
   // IM origin held across a part switch until the resumed/handoff message opens.
   const resumedOrigins = new Map()
   const jobImageBytes = (job) => {
-    const data = job?.image?.data
+    const data = job?.image?.data ?? job?.file?.data
     if (data === undefined || data === null) return 0
     return typeof data === 'string' ? Buffer.byteLength(data) : Number(data.byteLength ?? data.length ?? 0)
   }
@@ -971,14 +1070,52 @@ export function install(rt) {
   }
   const warnWithheldOrigin = (sessionId, turn) => {
     const withheld = withheldOrigins.get(sessionId)
-    if (withheld === null) return
+    if (withheld?.warned === true) return
     const origin = origins.get(sessionId)
     if (withheld === undefined && origin === undefined) return
     const reason = withheld?.reason ?? 'IM origin is no longer routable'
     const platform = withheld?.platform ?? platformOfOrigin(origin?.connId)
-    setWithheldOrigin(sessionId, null)
+    setWithheldOrigin(sessionId, { reason, platform, warned: true })
     rt.warn('ds-bot: IM reply withheld: %s (session=%s turn=%s source=%s)', reason, sessionId,
       Number.isInteger(turn) ? turn : 'unknown', imPlatform(platform)?.id ?? 'unknown')
+  }
+  const withheldReasonCode = (reason) => {
+    if (reason === 'unknown IM request') return 'unknown-request'
+    if (reason === 'API turn cannot claim an IM origin') return 'api-turn'
+    if (reason === 'IM origin is no longer routable') return 'unroutable'
+    return 'mixed-origin'
+  }
+  const pruneQuestionImState = () => {
+    const openIds = new Set(Object.values(state.questions ?? {}).map(question => question?.id).filter(Boolean))
+    for (const id of withheldQuestions.keys()) if (!openIds.has(id)) withheldQuestions.delete(id)
+    for (const id of sentQuestions) if (!openIds.has(id)) sentQuestions.delete(id)
+  }
+  const questionImWithheld = (sessionId, question) => {
+    if (question === undefined || typeof question.id !== 'string' || question.id === '') return undefined
+    if (rt.groupOwners.has(sessionId) || sentQuestions.has(question.id)) return undefined
+    const cached = withheldQuestions.get(question.id)
+    if (cached !== undefined) return cached
+    if (cardOrigin(sessionId, question) !== undefined) return undefined
+    const withheld = withheldOrigins.get(sessionId)
+    const liveOrigin = origins.get(sessionId)
+    if (withheld === undefined && liveOrigin === undefined) return undefined
+    const reason = withheld?.reason ?? 'IM origin is no longer routable'
+    const rawPlatform = withheld?.platform ?? platformOfOrigin(liveOrigin?.connId)
+    const platform = imPlatform(rawPlatform)?.id
+    const entry = {
+      reason: withheldReasonCode(reason),
+      ...(platform !== undefined ? { platform } : {}),
+    }
+    withheldQuestions.set(question.id, entry)
+    return entry
+  }
+  const recordWithheldQuestions = () => {
+    pruneQuestionImState()
+    for (const [sessionId, question] of Object.entries(state.questions ?? {})) {
+      if (questionImWithheld(sessionId, question) !== undefined) {
+        warnWithheldOrigin(sessionId, turnWork.get(sessionId)?.turn)
+      }
+    }
   }
   const clearImOrigin = (sessionId) => {
     resetOrigin(sessionId)
@@ -1065,10 +1202,12 @@ export function install(rt) {
     const origin = cardOrigin(sessionId, card)
     return origin !== undefined && origin.conn.id === conn.id && origin.chatKey === chat.key
   }
-  const rememberRequest = (requestId, conn, chatKey, senderId, roomCardOrigin) => {
+  const rememberRequest = (requestId, conn, chatKey, senderId, roomCardOrigin, sessionId) => {
     // The binding is captured when the message arrives, not when it is admitted: a chat
     // rebound while the message waits in the queue still answers the target that asked.
-    requests.set(requestId, { connId: conn.id, chatKey, senderId, binding: bindingOf(conn, chatKey), at: Date.now(), ...(roomCardOrigin === undefined ? {} : { roomCardOrigin }) })
+    // `sessionId` lets the card-answer durability pre-check scan the right session
+    // even after the answered question or view has left the state.
+    requests.set(requestId, { connId: conn.id, chatKey, senderId, binding: bindingOf(conn, chatKey), at: Date.now(), ...(roomCardOrigin === undefined ? {} : { roomCardOrigin }), ...(sessionId === undefined ? {} : { sessionId }) })
     while (requests.size > REQUESTS_MAX) requests.delete(requests.keys().next().value)
   }
   const restoreCardRoomOrigin = (sessionId, saved) => {
@@ -1139,8 +1278,12 @@ export function install(rt) {
   }
 
   const failClass = (error) => {
-    if (error?.permanent === true || (typeof error?.status === 'number' && error.status >= 400 && error.status < 500 && error.status !== 429)) return 'permanent'
+    if (error?.permanent === true) return 'permanent'
     if (error?.unknown === true || error?.stopped === true) return 'drop'
+    // An adapter's explicit permanent === false verdict overrides the generic 4xx
+    // status heuristic (e.g. a QQ 401 after refresh propagation delay or a 408).
+    if (error?.permanent === false) return 'retry'
+    if (typeof error?.status === 'number' && error.status >= 400 && error.status < 500 && error.status !== 429) return 'permanent'
     return 'retry'
   }
 
@@ -1200,6 +1343,11 @@ export function install(rt) {
               throw Object.assign(new Error('This IM platform cannot send images'), { permanent: true })
             }
             sent = await runner.handle.sendImage(job.chat, job.image)
+          } else if (job.file !== undefined) {
+            if (typeof runner.handle.sendFile !== 'function') {
+              throw Object.assign(new Error('This IM platform cannot send files'), { permanent: true })
+            }
+            sent = await runner.handle.sendFile(job.chat, job.file)
           } else {
             sent = await runner.handle.send(job.chat, job)
           }
@@ -1330,35 +1478,50 @@ export function install(rt) {
     const where = { key: chatKey, kind: chat.kind, title: chat.title }
     const stageKey = `${conn.id}:${chatKey}`
     const runner = runners.get(conn.id)
+    const imageLinks = extractLocalMarkdownImages(body)
+    const filesPossible = typeof runner?.handle?.sendFile === 'function' || runner?.handle === undefined
+    const fileLinks = filesPossible ? extractLocalMarkdownFiles(body) : []
     const maybeImages = typeof rt.mobileEndpoint === 'function'
       && (typeof runner?.handle?.sendImage === 'function' || runner?.handle === undefined)
-      && extractLocalMarkdownImages(body).length > 0
-    if (!maybeImages && !outboundStages.has(stageKey)) {
+      && imageLinks.length > 0
+    const maybeFiles = filesPossible && fileLinks.length > 0
+    if (!maybeImages && !maybeFiles && !outboundStages.has(stageKey)) {
       enqueue(conn, chatKey, { chat: where, text: `${prefix}${body}` })
       return
     }
     afterStage(conn, chatKey, async () => {
       const before = originStillValid(conn.id, chatKey, runner, senderId, binding)
       if (before === undefined) return
-      if (!maybeImages || typeof runner?.handle?.sendImage !== 'function') {
+      const canImages = maybeImages && typeof runner?.handle?.sendImage === 'function'
+      const canFiles = maybeFiles && typeof runner?.handle?.sendFile === 'function'
+      if (!canImages && !canFiles) {
         enqueue(before, chatKey, { chat: where, text: `${prefix}${body}` })
         return
       }
       const prepared = await prepareOutboundReply(body, {
         maxBytes: adapters[conn.platform]?.imageMaxBytes,
-        resolveImage: (path) => rt.mobileEndpoint('markdown-image', {
+        resolveImage: canImages ? (path) => rt.mobileEndpoint('markdown-image', {
           sessionId,
           path,
-        }, { allowAgentArtifacts: true, trustedAuthorId: botId }),
+        }, { allowAgentArtifacts: true, trustedAuthorId: botId }) : undefined,
+        maxFileBytes: adapters[conn.platform]?.fileMaxBytes,
+        resolveFile: canFiles ? (path) => resolveOutboundFile(rt, {
+          sessionId,
+          path,
+          trustedAuthorId: botId,
+          maxBytes: adapters[conn.platform]?.fileMaxBytes,
+        }) : undefined,
       })
       for (const failure of prepared.failed) {
-        rt.warn('ds-bot: im outbound image %s skipped: %s', failure.path, failure.reason)
+        rt.warn('ds-bot: im outbound %s %s skipped: %s', failure.kind ?? 'image', failure.path, failure.reason)
       }
       const liveConn = originStillValid(conn.id, chatKey, runner, senderId, binding)
       if (liveConn === undefined) return
-      const fullText = prepared.text !== '' ? `${prefix}${prepared.text}` : (prepared.images.length > 0 && prefix !== '' ? prefix.trimEnd() : '')
+      const mediaCount = prepared.images.length + prepared.files.length
+      const fullText = prepared.text !== '' ? `${prefix}${prepared.text}` : (mediaCount > 0 && prefix !== '' ? prefix.trimEnd() : '')
       if (fullText !== '') enqueue(liveConn, chatKey, { chat: where, text: fullText })
       for (const image of prepared.images) enqueue(liveConn, chatKey, { chat: where, image })
+      for (const file of prepared.files) enqueue(liveConn, chatKey, { chat: where, file })
     })
   }
 
@@ -1375,6 +1538,10 @@ export function install(rt) {
     return undefined
   }
   const resolveTarget = (conn, chat) => {
+    // A chat record can be absent entirely (removed while an action was in
+    // flight): the lookup must read `undefined` cleanly instead of throwing a
+    // TypeError that poisons the caller's retry loop.
+    if (chat === undefined || chat === null) return undefined
     const target = chat.target ?? (chat.kind === 'direct' ? { botId: conn.botId } : undefined)
     if (target?.botId !== undefined && rt.botOf(target.botId) !== undefined) return target
     if (target?.roomId !== undefined && rt.roomOf(target.roomId) !== undefined) return target
@@ -1412,9 +1579,15 @@ export function install(rt) {
     return undefined
   }
 
+  // Privacy approvals must stay on the user's computer or phone: never leak their
+  // private outbound content to third-party IM servers and never allow IM answers.
+  const isPrivacyApprovalId = id => typeof id === 'string' && id !== '' && rt.isPrivacyApproval?.(id) === true
+  const isPrivacyApprovalEntry = entry => entry?.privacy === true || isPrivacyApprovalId(entry?.id)
+
   // One card this chat was sent and has not answered yet. A button names its own
   // card, so it must never fall through to a newer card of the same kind.
   const openCard = (conn, chatKey, cardKey) => {
+    if (cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))) return undefined
     const binding = bindingOf(conn, chatKey)
     if (binding === undefined) return undefined
     const entries = runtimes.get(conn.id)?.data?.cards[cardKey]
@@ -1445,28 +1618,231 @@ export function install(rt) {
     const botId = rt.chatOwners.get(sessionId) ?? rt.pastOwners.get(sessionId)?.botId
     return botId === undefined ? undefined : `bot:${botId}`
   }
-  const answerViewCard = async (conn, chat, cardKey, index, senderId) => {
+  // A button action carries the platform's own id (telegram's callback_query
+  // id): the card-answer request derived from it is deterministic, so a
+  // redelivered action after a crash answers the card through the same
+  // idempotency receipt instead of appending the answer a second time.
+  const cardAnswerRequestId = (conn, actionId, accountPin) => {
+    const accountId = accountPin !== undefined ? accountPin : conn.account?.id
+    return typeof actionId === 'string' && actionId.trim() !== ''
+      ? `im:${conn.platform}:${conn.id}:action:${accountId ?? ''}:${actionId.trim()}`
+      : `im:${conn.platform}:${randomUUID()}`
+  }
+  // The account segment of a dedupe key. A runner pins its account at start so
+  // that even if `conn.account` is ever mutated underneath it, keys the old
+  // runner derives can never slip into the new account's epoch. The pin follows
+  // the account the runner's own adapter last reported, since that is the
+  // account its credentials actually poll.
+  const accountKeyOf = (conn, accountPin) => {
+    const id = accountPin !== undefined && accountPin !== null ? accountPin : conn.account?.id
+    return id !== undefined && id !== null ? String(id) : ''
+  }
+  // Backward compatibility for connections that never switched accounts since
+  // the epoch-qualified keys were introduced (epoch 0 — including every
+  // connection upgraded from a build that wrote unqualified keys): their
+  // pre-upgrade dedupe evidence and idempotency receipts carry no account
+  // segment at all, so a redelivery of a pre-upgrade message must be matched
+  // against BOTH the qualified and the legacy unqualified form. Once the
+  // account is actually replaced (epoch >= 1) only the qualified form is
+  // consulted, so the new account can never collide with the old one's ids.
+  const hasLegacyKeyCompat = conn => conn.accountEpoch === undefined || conn.accountEpoch === 0
+
+  // Same proof-validity rule the inbound message path uses, hoisted so the
+  // card-answer durability check shares it exactly.
+  const isDurableImProofValid = (sid, reqId, userMessage = false) => {
+    if (typeof rt.isDurableProofStillValid === 'function') {
+      return rt.isDurableProofStillValid(sid, reqId, userMessage)
+    }
+    if (userMessage === true) return true
+    return typeof sid === 'string' && sid !== '' && rt.isSupersededPart?.(sid) !== true
+  }
+
+  // A card answer riding on a deterministic action receipt must never be
+  // appended twice and never be acked before it is durable. The receipt scan
+  // is scoped to the session the card lives on, so an unrelated Bot's corrupt
+  // archive can never throw here. Returns 'confirmed' when the exact answer
+  // is already durably recorded, 'unconfirmed' when it reached DSH but its
+  // flush cannot be proven yet, and 'absent' when nothing of it exists.
+  // Retryable rejection of a card action whose answer reached the session but
+  // cannot be proven durable: the adapter holds its cursor and redelivers, and
+  // the deterministic receipt check then confirms instead of re-answering.
+  const undurableActionError = () => Object.assign(
+    new Error('the card answer was admitted but is not durably confirmed yet'),
+    { durable: false },
+  )
+  const assertDurableProof = (proof) => {
+    if (proof === undefined) return
+    if (!isDurableImProofValid(proof.sessionId, proof.requestId, proof.userMessage === true)) {
+      throw undurableActionError()
+    }
+  }
+  const confirmActionAdmission = async (sessionId, requestId) => {
+    if (typeof rt.findAdmittedForSend !== 'function') return { status: 'absent' }
+    const admitted = await rt.findAdmittedForSend({
+      ref: sessionId,
+      refs: [sessionId],
+      requestId,
+      callerSupplied: true,
+      targetOnly: true,
+    })
+    if (admitted?.admitted !== true) return { status: 'absent' }
+    let userMessage = admitted.userMessage === true
+    let confirmed = admitted.durable === true
+      && isDurableImProofValid(admitted.sessionId, requestId, userMessage)
+    if (!confirmed && admitted.sessionId !== undefined) {
+      const flushed = await rt.confirmSessionFlushed?.(admitted.sessionId, requestId) === true
+      userMessage = false
+      confirmed = flushed && isDurableImProofValid(admitted.sessionId, requestId, false)
+    }
+    if (!confirmed) return { status: 'unconfirmed' }
+    return { status: 'confirmed', proof: { sessionId: admitted.sessionId, requestId, userMessage } }
+  }
+
+  // A deterministic action whose card is no longer answerable — the question or
+  // view already left the state, the runtime entry was settled or pruned, or
+  // the button index no longer exists — must NEVER be dismissed as a no-op
+  // before its own receipt was interrogated: the card can be gone precisely
+  // BECAUSE this action's answer landed, and when that answer's session flush
+  // silently failed, treating the redelivery as consumed would ack the cursor
+  // past an answer nothing durably holds. The receipt lookup first tries the
+  // route record of the original attempt (kept across retries for exactly this
+  // purpose), then scans the sessions this chat can currently or formerly have
+  // pointed at, so a redelivery after a restart — with every in-memory record
+  // gone — is judged by the same evidence. 'confirmed' means the answer is
+  // durably recorded and the redelivery is a genuine no-op; 'unconfirmed'
+  // throws retryably so the adapter holds its cursor; 'absent' means the
+  // action truly never reached anything and the card is just stale.
+  const confirmStaleActionReceipt = async (conn, chat, actionId, accountPin) => {
+    if (typeof actionId !== 'string' || actionId.trim() === '' || typeof rt.findAdmittedForSend !== 'function') return { status: 'absent' }
+    const requestId = cardAnswerRequestId(conn, actionId, accountPin)
+    const known = requests.get(requestId)
+    if (known?.sessionId !== undefined) return confirmActionAdmission(known.sessionId, requestId)
+    // The route record is the in-memory fast path; it is consulted BEFORE
+    // anything touches the chat record, so a redelivery whose chat has since
+    // been removed is still confirmed through it. Beyond that point a missing
+    // chat (removed from the connection, or never recorded) must never throw
+    // a TypeError — the scan simply works with what survives: a direct chat
+    // still falls back to the connection's default Bot, a group without its
+    // record has no target at all and reads 'absent'.
+    if (chat === undefined || chat === null) return { status: 'absent' }
+    const stored = conn.chats?.[chat.key]
+    const target = resolveTarget(conn, stored ?? (chat.kind === 'direct' ? { kind: 'direct' } : undefined))
+    const targetRef = target?.botId ?? target?.roomId
+    const refs = [
+      targetRef,
+      ...(Array.isArray(stored?.pastTargets) ? stored.pastTargets : []),
+      // Chats removed from the connection leave their routing history behind
+      // exactly for this scan: the answer being confirmed was admitted while
+      // the record still existed, so its session is only findable through the
+      // targets recorded at removal. This is what keeps a deleted group chat's
+      // redelivery retryable instead of falsely reading 'absent'. The scope is
+      // strictly this chat's own removals — same key AND same kind: another
+      // chat's removal records never enter the scan, so one corrupt archive
+      // left behind by a different chat can never poison this one.
+      ...(Array.isArray(conn.removedChatTargets)
+        ? conn.removedChatTargets
+          .filter(item => item?.kind === (stored?.kind ?? chat.kind) && item?.chatKey === chat.key)
+          .map(item => item.target)
+        : []),
+      // The connection's default-Bot history belongs to DIRECT chats only:
+      // a group never pointed at those bots, so dragging their archives into
+      // a group callback's scan scope lets one corrupt unrelated DM archive
+      // throw into — and poison — the group's receipt verdict.
+      ...((stored?.kind ?? chat.kind) === 'direct' && Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
+    ].filter(ref => ref !== undefined)
+    if (refs.length === 0) return { status: 'absent' }
+    const admitted = await rt.findAdmittedForSend({
+      ref: targetRef,
+      refs,
+      requestId,
+      callerSupplied: true,
+      targetOnly: true,
+    })
+    if (admitted?.admitted !== true) return { status: 'absent' }
+    let userMessage = admitted.userMessage === true
+    let confirmed = admitted.durable === true
+      && isDurableImProofValid(admitted.sessionId, requestId, userMessage)
+    if (!confirmed && admitted.sessionId !== undefined) {
+      const flushed = await rt.confirmSessionFlushed?.(admitted.sessionId, requestId) === true
+      userMessage = false
+      confirmed = flushed && isDurableImProofValid(admitted.sessionId, requestId, false)
+    }
+    if (!confirmed) return { status: 'unconfirmed' }
+    return { status: 'confirmed', proof: { sessionId: admitted.sessionId, requestId, userMessage } }
+  }
+  // The verdict for a card action that cannot be answered because its card is
+  // gone or unanswerable: 'answered' when the action's own receipt proves the
+  // answer is durably consumed (nothing more to do, no stale text), undefined
+  // when it is genuinely unknown and the caller falls back to the stale reply.
+  // An unconfirmed receipt throws retryably — the cursor must not advance past
+  // an answer that is not yet durable.
+  const consumedCardAction = async (conn, chat, cardKey, actionId, accountPin, proofRef) => {
+    const verdict = await confirmStaleActionReceipt(conn, chat, actionId, accountPin)
+    if (verdict.status === 'unconfirmed') throw undurableActionError()
+    if (verdict.status !== 'confirmed') return undefined
+    if (cardKey !== undefined) {
+      await settleCard(conn.id, cardKey, text('answered'))
+      await settledEdits(conn)
+    }
+    assertDurableProof(verdict.proof)
+    if (proofRef !== undefined) proofRef.proof = verdict.proof
+    return 'answered'
+  }
+
+  const answerViewCard = async (conn, chat, cardKey, index, senderId, actionId, accountPin, proofRef) => {
     if (openCard(conn, chat.key, cardKey) === undefined) return false
     const found = viewById(cardKey.slice(2))
     if (found === undefined) {
+      // The view left the state — possibly BECAUSE this action's answer
+      // landed. Before declaring the card stale, its deterministic receipt
+      // decides: only a durably confirmed answer may no-op, an unconfirmed
+      // one must hold the cursor, and only a truly absent receipt is stale.
+      const consumed = await consumedCardAction(conn, chat, cardKey, actionId, accountPin, proofRef)
+      if (consumed === 'answered') return 'answered'
       await sendCardReply(conn, chat, text('stale'))
       return 'stale'
     }
     const choice = imViewChoices(found.view.view)[index]
     if (choice === undefined || found.view.issueDraft !== undefined) return false
-    return submitViewCard(conn, chat, cardKey, found, choice, senderId)
+    return submitViewCard(conn, chat, cardKey, found, choice, senderId, actionId, accountPin, proofRef)
   }
-  const submitViewCard = async (conn, chat, cardKey, found, choice, senderId) => {
+  const submitViewCard = async (conn, chat, cardKey, found, choice, senderId, actionId, accountPin, proofRef) => {
     if (openCard(conn, chat.key, cardKey) === undefined || found.view.issueDraft !== undefined) return false
     if (!canAnswerCard(found.sessionId, found.view, conn, chat)) return false
-    const requestId = `im:${conn.platform}:${randomUUID()}`
-    rememberRequest(requestId, conn, chat.key, senderId, found.view.imOrigin)
+    const deterministic = typeof actionId === 'string' && actionId.trim() !== ''
+    const requestId = cardAnswerRequestId(conn, actionId, accountPin)
+    if (deterministic) {
+      // Before re-invoking the answer, check whether THIS exact action's
+      // receipt already reached the session: a redelivery after a flush error
+      // or a crash confirms the flush instead of appending the answer again.
+      const prior = await confirmActionAdmission(found.sessionId, requestId)
+      if (prior.status === 'confirmed') {
+        await settleCard(conn.id, cardKey, choice.label)
+        await settledEdits(conn)
+        assertDurableProof(prior.proof)
+        if (proofRef !== undefined) proofRef.proof = prior.proof
+        return 'answered'
+      }
+      if (prior.status === 'unconfirmed') throw undurableActionError()
+    }
+    rememberRequest(requestId, conn, chat.key, senderId, found.view.imOrigin, found.sessionId)
+    let confirmedProof
     try {
       await rt.answerView(found.sessionId, found.view.id, choice.action, choice.values, requestId)
+      if (deterministic) {
+        // A session flush that failed silently (resolved false instead of
+        // throwing) must not be acked: the action stays unconsumed and the
+        // redelivery confirms through the receipt instead.
+        const verdict = await confirmActionAdmission(found.sessionId, requestId)
+        if (verdict.status !== 'confirmed') throw undurableActionError()
+        confirmedProof = verdict.proof
+      }
       await settleCard(conn.id, cardKey, choice.label)
       await settledEdits(conn)
+      assertDurableProof(confirmedProof)
+      if (proofRef !== undefined && confirmedProof !== undefined) proofRef.proof = confirmedProof
     } catch (error) {
-      requests.delete(requestId)
+      if (error?.durable !== false) requests.delete(requestId)
       if (error?.code === 'bot/stale') {
         await settleCard(conn.id, cardKey, text('answered'))
         await sendCardReply(conn, chat, text('stale'))
@@ -1477,7 +1853,7 @@ export function install(rt) {
     }
     return 'answered'
   }
-  const answerViewCode = async (conn, chat, body, senderId) => {
+  const answerViewCode = async (conn, chat, body, senderId, actionId, accountPin, proofRef) => {
     if (!/^[!/]card\b/i.test(body)) {
       const legacy = /^(V([1-9]\d*))(?=\s|$)/i.exec(body)
       if (legacy === null || !isLegacyImViewFormAnswer(body.slice(legacy[0].length))) return false
@@ -1496,19 +1872,30 @@ export function install(rt) {
     const data = runtimes.get(conn.id)?.data
     const binding = bindingOf(conn, chat.key)
     const held = data === undefined ? undefined : Object.entries(data.cards).find(([key, entries]) => key.startsWith('v:') && entries.some(entry => entry.code === code && entry.chatKey === chat.key))
+    // Every "no longer answerable" / "stale" branch below is exactly where a
+    // redelivered form reply lands when its own first attempt already answered
+    // the card: the card is gone or settled PRECISELY because that answer
+    // landed. Before any of them may consume the message (and mark it seen),
+    // the deterministic typed-action receipt decides — confirmed means the
+    // answer is durable and the dismissal is safe, unconfirmed throws
+    // retryably so the cursor never advances past it, and only a truly absent
+    // receipt is genuinely stale.
     if (held === undefined) {
-      await sendCardReply(conn, chat, 'This card is no longer answerable in this chat.')
+      const consumed = await consumedCardAction(conn, chat, undefined, actionId, accountPin, proofRef)
+      if (consumed !== 'answered') await sendCardReply(conn, chat, 'This card is no longer answerable in this chat.')
       return true
     }
     const delivery = held[1].find(entry => entry.code === code && entry.chatKey === chat.key)
     if (binding === undefined || delivery.binding !== binding) {
-      await sendCardReply(conn, chat, 'This card is no longer answerable in this chat.')
+      const consumed = await consumedCardAction(conn, chat, undefined, actionId, accountPin, proofRef)
+      if (consumed !== 'answered') await sendCardReply(conn, chat, 'This card is no longer answerable in this chat.')
       return true
     }
     const found = viewById(held[0].slice(2))
     if (found === undefined || openCard(conn, chat.key, held[0]) === undefined
       || found.view.issueDraft !== undefined || !canAnswerCard(found.sessionId, found.view, conn, chat)) {
-      await sendCardReply(conn, chat, text('stale'))
+      const consumed = await consumedCardAction(conn, chat, held[0], actionId, accountPin, proofRef)
+      if (consumed !== 'answered') await sendCardReply(conn, chat, text('stale'))
       return true
     }
     const parsed = parseImViewForm(found.view.view, answer)
@@ -1517,8 +1904,11 @@ export function install(rt) {
       return true
     }
     try {
-      const answered = await submitViewCard(conn, chat, held[0], found, parsed, senderId)
-      if (answered === false) await sendCardReply(conn, chat, text('stale'))
+      const answered = await submitViewCard(conn, chat, held[0], found, parsed, senderId, actionId, accountPin, proofRef)
+      if (answered === false) {
+        const consumed = await consumedCardAction(conn, chat, held[0], actionId, accountPin, proofRef)
+        if (consumed !== 'answered') await sendCardReply(conn, chat, text('stale'))
+      }
     } catch (error) {
       if (error?.code !== 'bot/invalid') throw error
       await sendCardReply(conn, chat, `Invalid view answer: ${String(error.message).slice(0, 180)}`)
@@ -1528,25 +1918,54 @@ export function install(rt) {
   // 'answered': the answer continued the turn the chat claimed. 'stale': the card was
   // gone and only the stale text was sent, so this chat claims nothing. false: the pick
   // was not an answer to this card at all.
-  const answerQuestionCard = async (conn, chat, cardKey, labels, senderId) => {
+  const answerQuestionCard = async (conn, chat, cardKey, labels, senderId, actionId, accountPin, proofRef) => {
     const held = openCard(conn, chat.key, cardKey)
     if (held === undefined) return false
     const found = questionById(held.cardKey.slice(2))
     if (found === undefined) {
+      // The question already left the state. For a redelivered button action
+      // this can mean its own answer landed but the runtime file lost the
+      // settlement: confirm through the deterministic receipt instead of
+      // dropping the action or re-answering blindly. An admitted answer whose
+      // durability was never proven throws retryably — the cursor must never
+      // advance past it — and only a receipt that is truly absent reads
+      // 'stale'.
+      const consumed = await consumedCardAction(conn, chat, held.cardKey, actionId, accountPin, proofRef)
+      if (consumed === 'answered') return 'answered'
       await sendCardReply(conn, chat, text('stale'))
       return 'stale'
     }
     const valid = labels.filter(label => (found.question.options ?? []).some(option => option.label === label))
     if (valid.length === 0) return false
     if (!canAnswerCard(found.sessionId, found.question, conn, chat)) return false
-    const requestId = `im:${conn.platform}:${randomUUID()}`
-    rememberRequest(requestId, conn, chat.key, senderId, found.question.imOrigin)
+    const deterministic = typeof actionId === 'string' && actionId.trim() !== ''
+    const requestId = cardAnswerRequestId(conn, actionId, accountPin)
+    if (deterministic) {
+      const prior = await confirmActionAdmission(found.sessionId, requestId)
+      if (prior.status === 'confirmed') {
+        await settleCard(conn.id, held.cardKey, valid.join(', '))
+        await settledEdits(conn)
+        assertDurableProof(prior.proof)
+        if (proofRef !== undefined) proofRef.proof = prior.proof
+        return 'answered'
+      }
+      if (prior.status === 'unconfirmed') throw undurableActionError()
+    }
+    rememberRequest(requestId, conn, chat.key, senderId, found.question.imOrigin, found.sessionId)
+    let confirmedProof
     try {
       await rt.answerQuestion(found.sessionId, found.question.id, { selected: valid }, requestId)
+      if (deterministic) {
+        const verdict = await confirmActionAdmission(found.sessionId, requestId)
+        if (verdict.status !== 'confirmed') throw undurableActionError()
+        confirmedProof = verdict.proof
+      }
       await settleCard(conn.id, held.cardKey, valid.join(', '))
       await settledEdits(conn)
+      assertDurableProof(confirmedProof)
+      if (proofRef !== undefined && confirmedProof !== undefined) proofRef.proof = confirmedProof
     } catch (error) {
-      requests.delete(requestId)
+      if (error?.durable !== false) requests.delete(requestId)
       if (error?.code === 'bot/stale') {
         await settleCard(conn.id, held.cardKey, text('answered'))
         await sendCardReply(conn, chat, text('stale'))
@@ -1558,6 +1977,11 @@ export function install(rt) {
     return 'answered'
   }
   const answerApprovalCard = async (conn, chat, cardKey, choice) => {
+    const id = cardKey.slice(2)
+    if (isPrivacyApprovalId(id)) {
+      await sendCardReply(conn, chat, text('privacyApprovalRefused'))
+      return 'refused'
+    }
     const held = openCard(conn, chat.key, cardKey)
     if (held === undefined) return false
     try {
@@ -1582,14 +2006,99 @@ export function install(rt) {
     if (data === undefined) return undefined
     for (const cardKey of Object.keys(data.cards).reverse()) {
       if (!cardKey.startsWith('q:') && !cardKey.startsWith('a:') && !cardKey.startsWith('v:')) continue
+      if (cardKey.startsWith('a:') && isPrivacyApprovalId(cardKey.slice(2))) continue
       const entry = openCard(conn, chatKey, cardKey)?.entry
       if (entry === undefined) continue
       if (entry.numbered ?? !cardKey.startsWith('v:')) return { cardKey, entry }
     }
     return undefined
   }
+  const hasOpenPrivacyCard = (conn, chatKey) => {
+    const binding = bindingOf(conn, chatKey)
+    const data = runtimes.get(conn.id)?.data
+    if (binding === undefined || data === undefined) return false
+    for (const [cardKey, entries] of Object.entries(data.cards)) {
+      if (!cardKey.startsWith('p:') && !cardKey.startsWith('a:')) continue
+      if (!isPrivacyApprovalId(cardKey.slice(2))) continue
+      if (entries?.some(item => item.chatKey === chatKey && item.answer === undefined
+        && (item.binding ?? legacyCardBinding(cardKey)) === binding)) return true
+    }
+    return false
+  }
 
-  const onMessage = (conn) => async (msg) => {
+  // In-flight inbound deliveries by key, separate from the durably-seen store:
+  // a redelivery that arrives while the first attempt is still being processed
+  // must await that attempt and inherit its failure instead of being treated as
+  // either a fresh message or a confirmed one.
+  const inboundInFlight = new Map()
+  // Session log corruption can never heal by redelivering the same message:
+  // mark it permanent so a polling adapter acks the poisoned update instead of
+  // re-reading it forever and blocking every message behind it.
+  // Only corruption of the TARGET session itself — the decorated error carries
+  // the quarantined session's record — can never heal by redelivering, so only
+  // that is permanent. A bare corrupt error thrown while the admission scan
+  // read an unrelated archive must NOT poison this chat's delivery: the scan
+  // error never even says which archive failed, so it stays retryable and the
+  // redelivery simply re-scans.
+  const markUnretryable = (error) => {
+    if (error?.corruptSession !== undefined || error?.cause?.corruptSession !== undefined) {
+      error.permanent = true
+    }
+    throw error
+  }
+
+  // Every platform-redelivered message enters through this funnel: dedupe by the
+  // key the adapter derives from the platform's own message id, share one
+  // in-flight attempt, and only the surviving delivery is processed.
+  const onMessage = (conn, accountPin) => (msg) => {
+    const platformMsgId = msg.messageId !== undefined && String(msg.messageId).trim() !== '' ? String(msg.messageId).trim() : ''
+    // The dedupe key carries the account behind the connection: a swapped-in
+    // account reuses the same chat keys and overlapping platform message ids,
+    // and its messages must never be mistaken for the old account's
+    // redeliveries.
+    const accountKey = accountKeyOf(conn, accountPin)
+    const inboundKey = platformMsgId !== '' ? `${conn.id}:${accountKey}:${msg.chat.key}:${platformMsgId}` : ''
+    const legacyKey = platformMsgId !== '' && hasLegacyKeyCompat(conn) ? `${conn.id}:${msg.chat.key}:${platformMsgId}` : ''
+    // Deduplicate platform redeliveries BEFORE card-answer or command handlers so a
+    // redelivered ordinary message (e.g. "1") can never answer a newly opened card (#2077).
+    if (inboundKey !== '') {
+      if (Array.isArray(conn.seenInbound)
+        && (conn.seenInbound.includes(inboundKey) || (legacyKey !== '' && conn.seenInbound.includes(legacyKey)))) return Promise.resolve()
+      const inFlight = inboundInFlight.get(inboundKey)
+      if (inFlight !== undefined) {
+        // The first attempt is still deciding this message's fate; the redelivery
+        // must never race ahead of it — it succeeds or fails exactly with it.
+        return inFlight
+      }
+      // A redelivery is already proven when either the qualified or the legacy
+      // unqualified form of its key is in memory; only the qualified form is
+      // marked, since nothing post-upgrade ever derives the legacy form for a
+      // fresh mark.
+      if (seenInboundIds.has(inboundKey) || (legacyKey !== '' && seenInboundIds.has(legacyKey))) return Promise.resolve()
+      markInboundSeen(inboundKey)
+    }
+    const delivery = (async () => processInbound(conn, msg, inboundKey, legacyKey, accountPin))()
+    if (inboundKey !== '') {
+      inboundInFlight.set(inboundKey, delivery)
+      const cleanup = () => { if (inboundInFlight.get(inboundKey) === delivery) inboundInFlight.delete(inboundKey) }
+      delivery.then(cleanup, cleanup)
+    }
+    return delivery
+  }
+
+  // ANY failure anywhere in the inbound pipeline — including the first
+  // chat-recording save before the inner try/catch even starts — must release
+  // the in-memory dedupe key, or a redelivery is mistaken for a confirmed
+  // duplicate and dropped without ever reaching DSH.
+  const processInbound = async (conn, msg, inboundKey, legacyKey = '', accountPin) => {
+    try {
+      return await processInboundInner(conn, msg, inboundKey, legacyKey, accountPin)
+    } catch (error) {
+      if (inboundKey !== '') seenInboundIds.delete(inboundKey)
+      throw error
+    }
+  }
+  const processInboundInner = async (conn, msg, inboundKey, legacyKey = '', accountPin) => {
     if (!paired(conn, msg.sender.id)) {
       if (msg.chat.kind === 'group' && !msg.mentioned) return
       if (!requested(conn, msg)) return
@@ -1612,12 +2121,15 @@ export function install(rt) {
     const body = raw.trim()
     const chat = conn.chats[msg.chat.key]
     const target = resolveTarget(conn, chat)
-    const platformMsgId = msg.messageId !== undefined && String(msg.messageId).trim() !== '' ? String(msg.messageId).trim() : ''
-    const inboundKey = platformMsgId !== '' ? `${conn.id}:${msg.chat.key}:${platformMsgId}` : ''
-    // Deduplicate platform redeliveries BEFORE card-answer or command handlers so a
-    // redelivered ordinary message (e.g. "1") can never answer a newly opened card (#2077).
-    if (inboundKey !== '' && Array.isArray(conn.seenInbound) && conn.seenInbound.includes(inboundKey)) return
-    if (inboundKey !== '' && !markInboundSeen(inboundKey)) return
+    // A plain-text card answer — a typed numeric pick or a `!card` form reply
+    // — has no callback-query id of its own, but it still needs the same
+    // deterministic receipt contract a button action gets, or a redelivery
+    // after a flush failure cannot find its own admission and a `durable:
+    // false` failure cannot retry cleanly. The platform message id behind the
+    // inbound dedupe key is the only stable evidence the redelivery repeats,
+    // so the derived action id rides on it (and on the account pin, exactly
+    // like callback actions do).
+    const typedActionId = inboundKey !== '' ? `inbound:${inboundKey}` : undefined
     const persistInboundSeen = async () => {
       if (inboundKey === '') return
       const seen = Array.isArray(conn.seenInbound) ? conn.seenInbound : (conn.seenInbound = [])
@@ -1630,43 +2142,112 @@ export function install(rt) {
     const releaseInboundSeen = () => {
       if (inboundKey !== '') seenInboundIds.delete(inboundKey)
     }
-    const checkPriorImAdmission = async ({ allowTargetOnlyFallback = false } = {}) => {
+    const checkPriorImAdmission = async () => {
       if (inboundKey === '' || typeof rt.findAdmittedForSend !== 'function') return false
-      const priorRequestId = `im:${conn.platform}:${inboundKey}`
       const targetRef = target?.botId ?? target?.roomId
-      let admitted
-      try {
-        admitted = await rt.findAdmittedForSend({
-          ref: targetRef,
-          requestId: priorRequestId,
-          callerSupplied: true,
-        })
-      } catch (error) {
-        // When an unrelated Bot's cold archive is unreadable, check both this chat's current
-        // target AND any recorded former bindings (`chat.pastTargets` and connection-level
-        // `conn.pastBotIds` for direct chats) so a corrupt unrelated Bot never bricks cards
-        // here while a corrupt former explicit or implicit binding still fails closed.
-        if (!allowTargetOnlyFallback || targetRef === undefined) throw error
-        const relevantRefs = [
-          targetRef,
-          ...(Array.isArray(chat?.pastTargets) ? chat.pastTargets : []),
-          ...(msg.chat.kind === 'direct' && Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
-        ]
-        admitted = await rt.findAdmittedForSend({
+      // The receipt scan is scoped to this chat's current target AND its
+      // recorded former bindings (`chat.pastTargets` and connection-level
+      // `conn.pastBotIds` for direct chats): a redelivery can only have been
+      // admitted where this chat pointed when it first arrived, so scanning
+      // the whole team's cold archives is never needed — and must never
+      // happen, because one unrelated Bot's corrupt archive would otherwise
+      // throw here and brick THIS chat's healthy delivery. Same-kind removed
+      // chats contribute their removal-time targets as well: a chat deleted
+      // and re-created loses its own pastTargets, but the redelivery of a
+      // message first admitted before the removal can only be found there.
+      const relevantRefs = [
+        targetRef,
+        ...(Array.isArray(chat?.pastTargets) ? chat.pastTargets : []),
+        // Same-kind removed chats contribute their removal-time targets as
+        // well: a chat deleted and re-created loses its own pastTargets, but
+        // the redelivery of a message first admitted before the removal can
+        // only be found there. The scope is strictly THIS chat's removal
+        // records — same key AND same kind: one corrupt archive a different
+        // removed chat pointed at can never throw into this chat's delivery
+        // and brick it.
+        ...(Array.isArray(conn.removedChatTargets)
+          ? conn.removedChatTargets.filter(item => item?.kind === msg.chat.kind && item?.chatKey === msg.chat.key).map(item => item.target)
+          : []),
+        ...(msg.chat.kind === 'direct' && Array.isArray(conn.pastBotIds) ? conn.pastBotIds : []),
+      ].filter(ref => ref !== undefined)
+      // A redelivery is judged across EVERY receipt form it could have been
+      // admitted under before any scan error may surface: one corrupt archive
+      // hit while scanning the qualified key must never mask a perfectly
+      // readable receipt sitting under another key — the redelivery would
+      // otherwise retry forever (or worse, once the error turned permanent,
+      // be stepped past even though its admission is right there). Every
+      // scan error is therefore deferred; only when NO key produced any
+      // admission verdict at all does the first error throw.
+      let deferredError
+      const deferScan = async (scan) => {
+        try {
+          return await scan()
+        } catch (error) {
+          if (deferredError === undefined) deferredError = error
+          return undefined
+        }
+      }
+      const confirmCandidate = async (priorRequestId) => {
+        const admitted = await deferScan(() => rt.findAdmittedForSend({
           ref: targetRef,
           refs: relevantRefs,
           requestId: priorRequestId,
           callerSupplied: true,
           targetOnly: true,
-        })
-      }
-      if (admitted?.admitted === true) {
-        if (admitted.durable === true
-          || (admitted.sessionId !== undefined && await rt.confirmSessionFlushed?.(admitted.sessionId, priorRequestId) === true)) {
-          await persistInboundSeen()
+        }))
+        if (admitted?.admitted !== true) return false
+        let confirmed = admitted.durable === true
+          && isDurableImProofValid(admitted.sessionId, priorRequestId, admitted.userMessage === true)
+        if (!confirmed && admitted.sessionId !== undefined) {
+          const flushed = await rt.confirmSessionFlushed?.(admitted.sessionId, priorRequestId) === true
+          confirmed = flushed && isDurableImProofValid(admitted.sessionId, priorRequestId, false)
         }
+        // The request already reached DSH, so a retry never risks a duplicate —
+        // but until the receiving Session confirms its flush, the admission is
+        // not durable. Resolving success here — even a dedupe-success — would
+        // let the adapter ack the update past a message a host crash can still
+        // lose, so only a CONFIRMED admission may drop the redelivery; an
+        // unconfirmed one rejects retryably exactly like the first delivery.
+        if (!confirmed) {
+          throw Object.assign(
+            new Error('the message reached DSH but is not durably confirmed yet'),
+            { durable: false },
+          )
+        }
+        await persistInboundSeen()
         return true
       }
+      // A bare number or a `!card` form reply does not carry a platform action
+      // id, but its first attempt was still admitted under the deterministic
+      // typed-action receipt derived from the inbound key. Scanning it here —
+      // BEFORE the dispatch paths below and BEFORE the ordinary enqueue — is
+      // what keeps a redelivery whose card already left the pending list from
+      // falling through into the Bot as a duplicate ordinary message.
+      if (typedActionId !== undefined) {
+        const verdict = await deferScan(() => confirmStaleActionReceipt(conn, msg.chat, typedActionId, accountPin))
+        if (verdict?.status === 'unconfirmed') {
+          throw Object.assign(
+            new Error('the card answer reached DSH but is not durably confirmed yet'),
+            { durable: false },
+          )
+        }
+        if (verdict?.status === 'confirmed') {
+          assertDurableProof(verdict.proof)
+          await persistInboundSeen()
+          return true
+        }
+      }
+      // Epoch-0 compatibility: a message first delivered before the account
+      // epoch qualified the keys was receipted under the legacy unqualified
+      // request id, so a redelivery of it is only a duplicate when BOTH forms
+      // are scanned — the qualified one first, the legacy one for the upgrade
+      // path.
+      const candidateIds = [`im:${conn.platform}:${inboundKey}`]
+      if (legacyKey !== '') candidateIds.push(`im:${conn.platform}:${legacyKey}`)
+      for (const priorRequestId of candidateIds) {
+        if (await confirmCandidate(priorRequestId)) return true
+      }
+      if (deferredError !== undefined) throw deferredError
       return false
     }
     try {
@@ -1676,9 +2257,11 @@ export function install(rt) {
       // so let them reach `answerViewCode` directly without scanning unrelated cold histories.
       // Only guard ambiguous legacy `V<n>` view replies before `answerViewCode`.
       if (!isReservedCardCommand && /^V[1-9]\d*(?=\s|$)/i.test(trimmedStart)) {
-        if (await checkPriorImAdmission({ allowTargetOnlyFallback: true })) return
+        if (await checkPriorImAdmission()) return
       }
-      if (await answerViewCode(conn, msg.chat, trimmedStart, msg.sender.id)) {
+      const viewCodeProof = {}
+      if (await answerViewCode(conn, msg.chat, trimmedStart, msg.sender.id, typedActionId, accountPin, viewCodeProof)) {
+        assertDurableProof(viewCodeProof.proof)
         await persistInboundSeen()
         return
       }
@@ -1703,24 +2286,8 @@ export function install(rt) {
           await sendText(conn, msg.chat, text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound'))
           return
         }
-        if (target.botId === undefined) {
-          await sendText(conn, msg.chat, text('backgroundGroupOnly'))
-          await persistInboundSeen()
-          return
-        }
-        const operationId = inboundKey !== '' ? `im:${conn.platform}:bg:${inboundKey}` : undefined
-        let res
-        try {
-          res = await rt.moveForegroundToBackground({ botId: target.botId, operationId })
-        } catch (error) {
-          const terminal = ['bot/idle', 'bot/stale', 'bot/card-open', 'bot/pending-input', 'bot/unsupported', 'bot/read-only'].includes(error?.code)
-          if (!terminal) releaseInboundSeen()
-          else await persistInboundSeen()
-          await sendText(conn, msg.chat, text(error?.code === 'bot/idle' ? 'idle' : 'backgroundFailed'))
-          return
-        }
         await persistInboundSeen()
-        await sendText(conn, msg.chat, text(res?.moved ? 'backgrounded' : 'idle'))
+        await sendText(conn, msg.chat, text('backgroundRetired'))
         return
       }
       let promptMode = 'queue'
@@ -1743,10 +2310,16 @@ export function install(rt) {
       if (NUMBERS.test(body)) {
         const picked = body.trim().split(/\s+/).map(Number)
         const held = newestOpenCard(conn, msg.chat.key)
+        const privacyPending = held === undefined && picked.length === 1 && (picked[0] === 1 || picked[0] === 2) && hasOpenPrivacyCard(conn, msg.chat.key)
         // Before letting a bare numeric message answer an open card, suppress redelivered
         // ordinary messages already admitted into DSH (even if `conn.seenInbound` was lost
         // across restart) so a redelivered "1" never answers a newly opened card (#2077).
-        if (held !== undefined && await checkPriorImAdmission({ allowTargetOnlyFallback: true })) return
+        if ((held !== undefined || privacyPending) && await checkPriorImAdmission()) return
+        if (privacyPending) {
+          await sendCardReply(conn, msg.chat, text('privacyApprovalRefused'))
+          await persistInboundSeen()
+          return
+        }
         // Anything that does not clearly answer the newest open card — a stale
         // source, an out-of-range pick, several picks on a single choice — is a
         // normal message for the Bot, never swallowed and never 'stale'.
@@ -1757,26 +2330,47 @@ export function install(rt) {
             const inRange = picked.length > 0 && (found.question.multiSelect === true || picked.length === 1)
               && picked.every(index => options[index - 1] !== undefined)
             if (inRange) {
-              const answered = await answerQuestionCard(conn, msg.chat, held.cardKey, picked.map(index => options[index - 1].label), msg.sender.id)
-              if (answered !== false) { await persistInboundSeen(); return }
+              const qProof = {}
+              const answered = await answerQuestionCard(conn, msg.chat, held.cardKey, picked.map(index => options[index - 1].label), msg.sender.id, typedActionId, accountPin, qProof)
+              if (answered !== false) { assertDurableProof(qProof.proof); await persistInboundSeen(); return }
             }
           }
         } else if (held !== undefined && held.cardKey.startsWith('v:') && picked.length === 1) {
           const found = viewById(held.cardKey.slice(2))
           if (found !== undefined && imViewChoices(found.view.view)[picked[0] - 1] !== undefined) {
-            const answered = await answerViewCard(conn, msg.chat, held.cardKey, picked[0] - 1, msg.sender.id)
-            if (answered !== false) { await persistInboundSeen(); return }
+            const vProof = {}
+            const answered = await answerViewCard(conn, msg.chat, held.cardKey, picked[0] - 1, msg.sender.id, typedActionId, accountPin, vProof)
+            if (answered !== false) { assertDurableProof(vProof.proof); await persistInboundSeen(); return }
           }
         } else if (held !== undefined && held.cardKey.startsWith('a:')
           && picked.length === 1 && (picked[0] === 1 || picked[0] === 2)) {
           const entry = rt.approvalsView().find(item => `a:${item.id}` === held.cardKey)
-          if (entry !== undefined) {
+          if (entry !== undefined && !isPrivacyApprovalEntry(entry)) {
             const answered = await answerApprovalCard(conn, msg.chat, held.cardKey, picked[0] === 1 ? 'allow' : 'reject')
             if (answered === 'answered' && shouldClaimApprovalChat(conn, msg.chat, entry)) claimChat(conn, msg.chat, msg.sender.id)
             if (answered !== false) { await persistInboundSeen(); return }
           }
         }
       }
+      // The receipt scan must run BEFORE the unbound early return AND BEFORE
+      // admission on the ordinary prompt path, unconditionally: a redelivery
+      // can reach this point for either receipt form the scan covers. The
+      // typed-action form is why the scan may never sit behind the unbound
+      // branch: a numeric pick admitted while the chat was still bound, then
+      // redelivered after the chat lost its binding (or the group was removed
+      // and re-created unbound), finds no open card to answer and no target
+      // to reach — but its receipt still decides whether the cursor may
+      // advance. Skipping the scan here would ack the update past an answer
+      // whose flush was never proven (or, on a recovered binding, drop the
+      // redelivery silently instead of confirming it). The plain-prompt form
+      // covers a message first delivered before the account epoch qualified
+      // the keys (the legacy unqualified request id, epoch 0) or whose
+      // seenInbound evidence was lost; the typed-action form covers a numeric
+      // pick or `!card` form reply whose card already left the pending list
+      // when the flush failed — without the scan that redelivery would be
+      // enqueued as a DUPLICATE ordinary message, the exact leak the
+      // deterministic typed receipt exists to close.
+      if (await checkPriorImAdmission()) return
       if (target === undefined) {
         await sendText(conn, msg.chat, text(msg.chat.kind === 'group' ? 'unboundGroup' : 'unbound'))
         return
@@ -1822,13 +2416,34 @@ export function install(rt) {
         // flush() === true (or a cold on-disk session already holds `requestId`), never by
         // resolving the logical Bot/room id whose foreground may have moved since prompt admission.
         const deliveredSid = delivered?.sessionId
-        if (inboundKey !== ''
-          && (delivered?.durable === true
-            || (deliveredSid !== undefined && await rt.confirmSessionFlushed?.(deliveredSid, requestId) === true))) {
-          await persistInboundSeen()
+        if (inboundKey !== '') {
+          let confirmed = delivered?.durable === true
+            && isDurableImProofValid(deliveredSid, requestId, delivered?.userMessage === true)
+          if (!confirmed && deliveredSid !== undefined) {
+            const flushed = await rt.confirmSessionFlushed?.(deliveredSid, requestId) === true
+            confirmed = flushed && isDurableImProofValid(deliveredSid, requestId, false)
+          }
+          if (confirmed) await persistInboundSeen()
+          else {
+            // The message is inside DSH (or the idempotent requestId admission
+            // deduped it), but its durability could not be confirmed. Resolving
+            // success here was the exact leak: a polling adapter acks its update
+            // and a host crash before the session flush loses the message for
+            // good. Reject retryably instead — the redelivery replays the same
+            // deterministic requestId, which admission dedupe turns into a
+            // confirmation instead of a second prompt.
+            throw Object.assign(
+              new Error('the message was admitted but is not durably confirmed yet'),
+              { durable: false },
+            )
+          }
         }
       } catch (error) {
-        if (requestId !== undefined) requests.delete(requestId)
+        // Only a failure that never reached DSH drops the route: when the
+        // request WAS admitted but its durability could not be confirmed, the
+        // redelivery must still find this exact chat's route entry, or the
+        // retried admission lands in a turn with no IM origin at all.
+        if (requestId !== undefined && error?.durable !== false) requests.delete(requestId)
         throw error
       }
     } catch (error) {
@@ -1837,7 +2452,42 @@ export function install(rt) {
     }
   }
 
-  const onAction = (conn) => async (action) => {
+  // Actions answered through this connection, by their platform id: telegram
+  // redelivers a callback_query when the batch retries, and the second delivery
+  // must resolve as a no-op instead of appending the same card answer twice.
+  const seenActionIds = new Set()
+  const actionInFlight = new Map()
+  const MAX_SEEN_ACTION_IDS = 1000
+  const markActionSeen = (key) => {
+    seenActionIds.add(key)
+    while (seenActionIds.size > MAX_SEEN_ACTION_IDS) {
+      seenActionIds.delete(seenActionIds.values().next().value)
+    }
+  }
+
+  const onAction = (conn, accountPin) => (action) => {
+    const actionId = typeof action.id === 'string' && action.id.trim() !== '' ? action.id.trim() : ''
+    if (actionId === '') return processAction(conn, action, actionId, accountPin)
+    const accountKey = accountKeyOf(conn, accountPin)
+    const actionKey = `${conn.id}:${accountKey}:${actionId}`
+    if (seenActionIds.has(actionKey)) return Promise.resolve()
+    const inFlight = actionInFlight.get(actionKey)
+    if (inFlight !== undefined) return inFlight
+    const delivery = (async () => {
+      try {
+        await processAction(conn, action, actionId, accountPin)
+        // Only a completed handling earns the durable dedupe mark; a failure
+        // releases it so the redelivery is processed for real.
+        markActionSeen(actionKey)
+      } finally {
+        if (actionInFlight.get(actionKey) === delivery) actionInFlight.delete(actionKey)
+      }
+    })()
+    actionInFlight.set(actionKey, delivery)
+    return delivery
+  }
+
+  const processAction = async (conn, action, actionId, accountPin) => {
     if (!paired(conn, action.sender.id)) return
     const data = String(action.data ?? '')
     const chat = { key: action.chat.key, kind: action.chat.kind, title: action.chat.title }
@@ -1850,16 +2500,28 @@ export function install(rt) {
       const found = questionById(cardKey.slice(2))
       const label = found?.question.options?.[Number(choice)]?.label
       if (label === undefined) {
-        await sendCardReply(conn, chat, text('stale'))
+        // The question (or this button index) is gone. Never dismiss a
+        // deterministic action as stale before its own receipt was checked:
+        // the question can be gone because this very action answered it, and
+        // an answer that was never durably confirmed must keep the cursor
+        // back instead of being acked as consumed.
+        const consumed = await consumedCardAction(conn, chat, cardKey, actionId, accountPin)
+        if (consumed !== 'answered') await sendCardReply(conn, chat, text('stale'))
         return
       }
-      const answered = await answerQuestionCard(conn, chat, cardKey, [label], action.sender.id)
-      if (answered === false) await sendCardReply(conn, chat, text('stale'))
+      const answered = await answerQuestionCard(conn, chat, cardKey, [label], action.sender.id, actionId, accountPin)
+      if (answered === false) {
+        const consumed = await consumedCardAction(conn, chat, cardKey, actionId, accountPin)
+        if (consumed !== 'answered') await sendCardReply(conn, chat, text('stale'))
+      }
       return
     }
     if (data.startsWith('v:') && cut > 2) {
-      const answered = /^\d+$/.test(choice) && await answerViewCard(conn, chat, cardKey, Number(choice), action.sender.id)
-      if (answered === false) await sendCardReply(conn, chat, text('stale'))
+      const answered = /^\d+$/.test(choice) && await answerViewCard(conn, chat, cardKey, Number(choice), action.sender.id, actionId, accountPin)
+      if (answered === false) {
+        const consumed = await consumedCardAction(conn, chat, cardKey, actionId, accountPin)
+        if (consumed !== 'answered') await sendCardReply(conn, chat, text('stale'))
+      }
       return
     }
     if (data.startsWith('a:') && cut > 2) {
@@ -1869,6 +2531,11 @@ export function install(rt) {
         if (answered === 'answered' && shouldClaimApprovalChat(conn, chat, entry)) claimChat(conn, chat, action.sender.id)
         else if (answered === false) await sendCardReply(conn, chat, text('stale'))
       }
+      return
+    }
+    if (data.startsWith('p:') && cut > 2 && (choice === 'allow' || choice === 'reject')) {
+      if (isPrivacyApprovalId(cardKey.slice(2))) await sendCardReply(conn, chat, text('privacyApprovalRefused'))
+      else await sendCardReply(conn, chat, text('stale'))
     }
   }
 
@@ -1879,7 +2546,9 @@ export function install(rt) {
       const hint = question.multiSelect === true ? text('numbersMulti') : text('numbers')
       return `${text('question', { bot })}${question.question}${question.detail ? `\n${question.detail}` : ''}\n${options}\n(${hint})`
     },
-    approval: (bot, entry) => `${text('approval', { bot })}${entry.tool}${entry.reason ? ` — ${entry.reason}` : ''}${entry.detail?.text ? `\n${entry.detail.text}` : ''}${entry.detail?.code ? `\n${entry.detail.code}` : ''}`,
+    approval: (bot, entry) => (isPrivacyApprovalEntry(entry)
+      ? text('privacyApproval', { bot })
+      : `${text('approval', { bot })}${entry.tool}${entry.reason ? ` — ${entry.reason}` : ''}${entry.detail?.text ? `\n${entry.detail.text}` : ''}${entry.detail?.code ? `\n${entry.detail.code}` : ''}`),
   }
   const cardButtons = {
     question: (question) => (question.multiSelect === true ? undefined : (question.options ?? []).map((option, index) => ({ data: `q:${question.id}:${index}`, label: option.label }))),
@@ -1929,6 +2598,7 @@ export function install(rt) {
         }
       }
       const message = entries.find(entry => entry.chatKey === chatKey).text
+      inFlightCards.add(inFlightCardKey(conn.id, cardKey, chatKey))
       enqueueAfterStage(conn, chatKey, {
         chat: { key: chatKey, kind: chat.kind, title: chat.title },
         text: message,
@@ -1955,16 +2625,26 @@ export function install(rt) {
         // A card follows its own turn: only the chat that asked for it gets one.
         const origin = cardOrigin(sessionId, question)
         if (origin === undefined || origin.conn.id !== conn.id) continue
+        sentQuestions.add(question.id)
+        withheldQuestions.delete(question.id)
         const buttons = imPlatform(conn.platform)?.buttons === true ? cardButtons.question(question) : undefined
         await sendCard(conn, cardKey, [{ chatKey: origin.chatKey, chat: origin.chat }], cardText.question(bot.name, question), buttons, true)
       }
       // Approvals: one card per open approval id, resent to chats whose earlier send dropped.
-      for (const entry of rt.approvalsView?.() ?? []) {
-        const cardKey = `a:${entry.id}`
+      // Privacy approvals send a content-free notice (like secret requests), never exposing
+      // private outbound content or answerable IM controls. Snapshot privacy synchronously
+      // before any await in the loop so a fast settlement cannot flip the flag mid-dispatch.
+      const openApprovals = (rt.approvalsView?.() ?? []).map(entry => ({ entry, privacy: isPrivacyApprovalEntry(entry) }))
+      for (const { entry, privacy } of openApprovals) {
         const bot = rt.botOf(entry.botId)
         const origin = approvalOrigin(entry)
         if (origin === undefined || origin.conn.id !== conn.id) continue
         const targets = [{ chatKey: origin.chatKey, chat: origin.chat }]
+        if (privacy || isPrivacyApprovalEntry(entry)) {
+          await sendCard(conn, `p:${entry.id}`, targets, text('privacyApproval', { bot: bot?.name ?? '?' }))
+          continue
+        }
+        const cardKey = `a:${entry.id}`
         const buttons = imPlatform(conn.platform)?.buttons === true ? cardButtons.approval(entry.id) : undefined
         await sendCard(conn, cardKey, targets, cardText.approval(bot?.name ?? '?', entry), buttons, true)
       }
@@ -1974,7 +2654,7 @@ export function install(rt) {
         if (bot === undefined) continue
         for (const request of list) {
           const cardKey = `s:${request.id}`
-          if (request.status !== 'pending') continue
+          if (request.status !== 'pending' || request.roomId !== undefined) continue
           const origin = originOf(chatOfBot(botId))
           if (origin === undefined || origin.conn.id !== conn.id) continue
           await sendCard(conn, cardKey, [{ chatKey: origin.chatKey, chat: origin.chat }], text('secretAsk', { bot: bot.name, name: request.name }))
@@ -2006,17 +2686,24 @@ export function install(rt) {
     const runner = runners.get(conn.id)
     const data = runtimes.get(conn.id)?.data
     if (runner?.handle.edit === undefined || data === undefined) return
-    for (const entries of Object.values(data.cards)) {
+    for (const [cardKey, entries] of Object.entries(data.cards)) {
       for (const entry of entries) {
+        const legacyPrivacy = isLegacyPrivacyCard(cardKey)
+        if (legacyPrivacy && entry.text !== undefined) {
+          // Scrub any legacy `a:` text on verified privacy approvals before any edit or save
+          // so private outbound content is never re-transmitted to third-party IM APIs.
+          entry.text = undefined
+          scheduleWrite(conn.id)
+        }
         if (entry.answer === undefined || entry.messageId === undefined || entry.edited === true) continue
         const chat = conn.chats?.[entry.chatKey]
         if (chat === undefined) continue
         entry.edited = true
-        const body = entry.text !== undefined ? `${entry.text}\n— ${entry.answer}` : `(${text('answered')})`
+        const body = !legacyPrivacy && entry.text !== undefined ? `${entry.text}\n— ${entry.answer}` : `(${text('answered')})`
         // The platform sent the card as its own final chunk; tell the adapter how much of
         // `body` was already on screen so an edit rewrites that chunk instead of the head
         // of the card.
-        runner.handle.edit({ key: entry.chatKey, kind: chat.kind, title: chat.title }, entry.messageId, { text: body, sentLength: entry.text?.length }).catch(() => {})
+        runner.handle.edit({ key: entry.chatKey, kind: chat.kind, title: chat.title }, entry.messageId, { text: body, sentLength: legacyPrivacy ? undefined : entry.text?.length }).catch(() => {})
         scheduleWrite(conn.id)
       }
     }
@@ -2030,11 +2717,19 @@ export function install(rt) {
       const openIds = new Set(Object.values(state.questions ?? {}).map(question => `q:${question.id}`))
       const openSecret = new Set(Object.values(state.secretRequests ?? {}).flat().filter(entry => entry.status === 'pending').map(entry => `s:${entry.id}`))
       const openViews = new Set(Object.values(state.views ?? {}).map(view => `v:${view.id}`))
+      const openApprovals = (rt.approvalsView?.() ?? []).map(entry => ({ entry, privacy: isPrivacyApprovalEntry(entry) }))
       const openCard = cardKey => cardKey.startsWith('q:') ? openIds.has(cardKey)
-        : cardKey.startsWith('a:') ? rt.approvalsView().some(entry => `a:${entry.id}` === cardKey)
-          : cardKey.startsWith('s:') ? openSecret.has(cardKey)
-            : cardKey.startsWith('v:') ? openViews.has(cardKey) : false
+        : cardKey.startsWith('a:') ? openApprovals.some(({ entry, privacy }) => `a:${entry.id}` === cardKey && !privacy)
+          : cardKey.startsWith('p:') ? openApprovals.some(({ entry, privacy }) => `p:${entry.id}` === cardKey && privacy)
+            : cardKey.startsWith('s:') ? openSecret.has(cardKey)
+              : cardKey.startsWith('v:') ? openViews.has(cardKey) : false
       for (const [cardKey, entries] of Object.entries(data.cards)) {
+        for (const entry of entries) {
+          if (isLegacyPrivacyCard(cardKey) && entry.text !== undefined) {
+            entry.text = undefined
+            touched = true
+          }
+        }
         if (openCard(cardKey)) continue
         for (const entry of entries) {
           if (entry.answer === undefined) {
@@ -2054,6 +2749,7 @@ export function install(rt) {
       for (const [cardKey, entries] of Object.entries(data.cards)) {
         if (openCard(cardKey)) continue
         const droppable = entries.length === 0 || entries.every(entry => entry.answer !== undefined
+          && !inFlightCards.has(inFlightCardKey(conn.id, cardKey, entry.chatKey))
           && (entry.edited === true || entry.messageId === undefined || !editable || conn.chats?.[entry.chatKey] === undefined))
         const recentCode = entries.some(entry => entry.code !== undefined && Number(entry.code.slice(1)) > data.viewCodeSeq - RECENT_VIEW_CODES_KEEP)
         if (droppable && !recentCode) {
@@ -2084,9 +2780,157 @@ export function install(rt) {
     return false
   }
 
+  // A connection being removed must never start or restart its runner: im-remove
+  // stops the adapter first, then deletes secrets and state across several awaits
+  // during which a sync() would otherwise revive the runner against a half-deleted
+  // connection. Entries stay after the connection is gone; ids are never reused.
+  const removingConnections = new Set()
+  // An account swap must be atomic against sync(): the old runner is stopped
+  // before a single secret or field mutates, and until the endpoint finishes,
+  // no sync may start a replacement — a runner booted off half-mutated
+  // credentials would race the very cursor reset and key migration the swap is
+  // performing, and its socket would die with it when the swap completes.
+  const swappingConnections = new Set()
+  // A connection whose interrupted swap could not even name its state is
+  // fenced for the rest of this process: no recovery path can tell whether
+  // the credentials on file belong to the account the cursor belongs to, so
+  // polling either way risks acking one account's backlog with the other's
+  // state. Only a successful im-update — which rewrites the credentials —
+  // lifts the fence.
+  const fencedSwaps = new Set()
+  const swapErrorReported = new Set()
+
+  // The cursor clear that finishes a committed account swap. The clear is one
+  // ATOMIC write: queued strictly behind every runtime write already in flight
+  // (so no earlier write's completion can land after it), serializing the
+  // cursor keys out of the snapshot WITHOUT touching the in-memory copy (so no
+  // queued write — including one that starts after it — can ever observe and
+  // persist a half-reset state), and the in-memory copy only catches up once
+  // the reset is durable. Returns true only when the reset is durably on disk.
+  const clearSwapCursor = async (id) => {
+    const held = await runtimeOf(id)
+    for (;;) {
+      const pending = held.write
+      if (pending === undefined) break
+      await pending.catch(() => {})
+      if (held.write === pending) break
+    }
+    await queueRuntimeWrite(id, held, { force: true, clearRuntimeKeys: true })
+    delete held.data.runtime.offset
+    delete held.data.runtime.cursor
+    return true
+  }
+
+  // The recovery gate every runner start passes through. An account swap is a
+  // two-phase commit across the credential store, the connection record and
+  // the runtime cursor file, and a crash or failure can interrupt it between
+  // phases. The persisted markers decide what an interrupted swap left behind:
+  //  - `pendingCursorReset` set: the new account and its credentials were
+  //    already committed durably together — the state IS consistent, only the
+  //    old account's cursor still has to go. Completing that clear is always
+  //    safe, and no runner may poll until it is durable.
+  //  - only `pendingAccountSwap` set: the crash hit inside the credential
+  //    window, before the account commit. The stored secrets can be half of
+  //    the old and half of the new account, and nothing on disk can prove
+  //    which, so polling with either cursor is unsafe — the connection is
+  //    fenced off with a visible error until the user re-enters credentials.
+  const fenceSwap = (conn, error) => {
+    fencedSwaps.add(conn.id)
+    if (!swapErrorReported.has(conn.id)) {
+      swapErrorReported.add(conn.id)
+      rt.warn('ds-bot: im connection %s: %s', conn.id, error)
+    }
+    setStatus(conn.id, { state: 'error', error, at: Date.now() })
+  }
+  // An interrupted-swap intent marker only belongs to the swap the committed
+  // account state came from when both its fields match that state exactly.
+  // Anything else — a later swap that crashed inside its credential window,
+  // or one still in flight — is a FOREIGN intent parked on the connection,
+  // and the recovery pass of the earlier swap must never mistake it for its
+  // own completion marker.
+  const swapMarkerMatches = (conn, marker) => {
+    if (marker === undefined || marker === null) return false
+    const accountId = conn.account?.id
+    const accountKey = accountId === undefined || accountId === null ? null : String(accountId)
+    return (marker.account ?? null) === accountKey
+      && Number.isSafeInteger(marker.accountEpoch)
+      && marker.accountEpoch === (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0)
+  }
+  const recoverInterruptedSwapInner = async (conn) => {
+    if (conn.pendingCursorReset === true) {
+      // The reset marker says the committed account swap finished its durable
+      // point. But an intent marker that does NOT match the committed account
+      // and epoch is not part of that completion: it is the intent of a LATER
+      // swap that crashed inside its credential window (or is still being
+      // written). Completing the old recovery would delete that marker and
+      // start the runner with the later swap's half-written credentials on
+      // the old account — the exact mix every gate exists to prevent. The
+      // connection is fenced exactly like the plain credential-window case.
+      const swapMarker = conn.pendingAccountSwap
+      if (swapMarker !== undefined && !swapMarkerMatches(conn, swapMarker)) {
+        fenceSwap(conn, 'an interrupted account swap left the credentials in an unverifiable state; re-enter the credentials in Settings → IM')
+        return false
+      }
+      // The swap committed: finish clearing the old account's cursor. The
+      // marker is dropped from memory only together with a durable save; if
+      // that save fails the marker stays so the next start retries instead of
+      // polling with the reset half-done.
+      try {
+        await clearSwapCursor(conn.id)
+      } catch (error) {
+        fenceSwap(conn, `the interrupted account swap's cursor reset could not be persisted: ${String(error?.message ?? error).slice(0, 160)}`)
+        return false
+      }
+      delete conn.pendingCursorReset
+      delete conn.pendingAccountSwap
+      try {
+        await rt.save()
+      } catch (error) {
+        conn.pendingCursorReset = true
+        if (swapMarker !== undefined) conn.pendingAccountSwap = swapMarker
+        fenceSwap(conn, `the interrupted account swap's completion could not be saved: ${String(error?.message ?? error).slice(0, 160)}`)
+        return false
+      }
+      fencedSwaps.delete(conn.id)
+      swapErrorReported.delete(conn.id)
+      return true
+    }
+    if (conn.pendingAccountSwap !== undefined) {
+      // The credential window is the one interruption nothing can resolve
+      // safely: rolling forward would poll the old account's cursor with new
+      // credentials and ack the new account's backlog into the void, rolling
+      // back is impossible because the old secret values were never captured.
+      fenceSwap(conn, 'an interrupted account swap left the credentials in an unverifiable state; re-enter the credentials in Settings → IM')
+      return false
+    }
+    if (fencedSwaps.has(conn.id)) return false
+    return true
+  }
+  // Recovery mutates the same markers the swap writes, across several awaits,
+  // so it must run inside the SAME per-connection serialization the swap
+  // itself uses: a recovery pass interleaved between a concurrent swap's
+  // phases would otherwise clear that swap's intent and boot the runner off
+  // half-written credentials. The runner never starts while ANY intent is
+  // still parked — the gate is evaluated strictly inside the mutex.
+  const recoverInterruptedSwap = conn => serializedConnectionOp(conn.id, () => recoverInterruptedSwapInner(conn))
+
+  const canStartConnection = (id) => {
+    const current = connections()[id]
+    if (current === undefined) return undefined
+    if (stopped === true || removingConnections.has(id) || swappingConnections.has(id)) return undefined
+    if (adapters[current.platform] === undefined || current.enabled === false) return undefined
+    if (rt.readOnly() !== undefined || !hasSecrets(current)) return undefined
+    if (fencedSwaps.has(id) || current.pendingAccountSwap !== undefined || current.pendingCursorReset === true) return undefined
+    return current
+  }
+
   const start = async (conn) => {
+    if (removingConnections.has(conn.id) || swappingConnections.has(conn.id)) return
+    if (!await recoverInterruptedSwap(conn)) return
+    const eligible = canStartConnection(conn.id)
+    if (eligible === undefined || runners.has(conn.id)) return
+    conn = eligible
     const adapter = adapters[conn.platform]
-    if (adapter === undefined || runners.has(conn.id)) return
     const platform = imPlatform(conn.platform)
     if (platform?.ws === true && globalThis.WebSocket === undefined) {
       setStatus(conn.id, { state: 'error', error: 'This dsh runs on a Node without WebSocket', at: Date.now() })
@@ -2099,20 +2943,74 @@ export function install(rt) {
     setStatus(conn.id, { state: 'connecting', at: Date.now() })
     try {
       const env = await envFor(conn)
+      if (runners.get(conn.id) !== runner || canStartConnection(conn.id) !== conn) {
+        if (runners.get(conn.id) === runner) runners.delete(conn.id)
+        return
+      }
+      // The adapter writes its polling position (offset/cursor) into the shared
+      // connection runtime. A runner that was stopped or replaced must never
+      // write through it anymore: its late write would move the cursor the
+      // replacement runner reads, skipping or re-reading updates behind it.
+      const adapterAlive = () => runners.get(conn.id) === runner && runner.stopped !== true
+      const runtimeWrite = env.runtime?.set
+      env.runtime = {
+        get: env.runtime?.get ?? (() => ({})),
+        set: typeof runtimeWrite === 'function'
+          ? (patch) => { if (adapterAlive()) runtimeWrite(patch) }
+          : () => {},
+      }
+      // A callback from a stopped or superseded runner is rejected: the runner
+      // must not ack platform state for a connection another runner owns, and
+      // its late delivery must not answer cards or admit messages against the
+      // replacement's view of the world. The error is retryable rather than
+      // silent so a polling adapter cannot confirm the update either.
+      const staleRunnerError = () => Object.assign(new Error('the connection runner was replaced'), { staleRunner: true })
+      const liveConn = () => {
+        const current = fresh(conn.id)
+        if (current === undefined || !adapterAlive()) return undefined
+        return current
+      }
+      // The runner pins the account its credentials belong to: keying a
+      // redelivery dedupe entry or a receipt off the live `conn.account`
+      // would let a mutation racing the end of this runner leak receipts
+      // into the next account's epoch, where same-id messages would then be
+      // dropped as phantom duplicates. The pin only advances when this very
+      // runner's adapter reports its own account, never from outside.
+      runner.accountId = conn.account?.id ?? null
+      const accountPin = () => runner.accountId
+      const pinOnStatus = onStatus(conn.id)
       const handle = adapter.connect(fieldsOf(conn), env, {
+        // A failed delivery is rethrown without logging here: every adapter
+        // already logs at its own boundary (the polling batch loop or the push
+        // socket dispatch), so a second warn only repeats the same line. The
+        // adapter owns whether it can retry (Telegram re-polls the update,
+        // WeChat re-reads the cursor) and must never believe a dropped message
+        // landed. Swallowing the error used to resolve `undefined`, so adapters
+        // advanced their cursors past messages nobody ever received. Push
+        // adapters (slack, discord, feishu, dingtalk, wecom, qq) already catch at
+        // their socket dispatch boundary, so no rethrown rejection escapes
+        // unhandled.
         onMessage: (msg) => {
-          const current = fresh(conn.id)
-          return current === undefined ? undefined : trackOutbound(onMessage(current)(msg).catch(error => rt.warn('ds-bot: im message failed: %s', error)))
+          const current = liveConn()
+          if (current === undefined) return Promise.reject(staleRunnerError())
+          return trackOutbound(onMessage(current, accountPin())(msg).catch(markUnretryable))
         },
         onAction: (action) => {
-          const current = fresh(conn.id)
-          return current === undefined ? undefined : trackOutbound(onAction(current)(action).catch(error => rt.warn('ds-bot: im action failed: %s', error)))
+          const current = liveConn()
+          if (current === undefined) return Promise.reject(staleRunnerError())
+          return trackOutbound(onAction(current, accountPin())(action).catch(markUnretryable))
         },
-        onStatus: onStatus(conn.id),
+        onStatus: (next) => {
+          if (adapterAlive() && next?.account?.id !== undefined && next.account.id !== null) {
+            runner.accountId = next.account.id
+          }
+          pinOnStatus(next)
+        },
       })
-      // A stop() during connect took the slot back: undo the just-started
-      // adapter instead of leaving it running unreachable.
-      if (runners.get(conn.id) !== runner) {
+      // A stop() or disable/swap during connect took the slot or eligibility back:
+      // undo the just-started adapter instead of leaving it running unreachable.
+      if (runners.get(conn.id) !== runner || canStartConnection(conn.id) !== conn) {
+        if (runners.get(conn.id) === runner) runners.delete(conn.id)
         void Promise.resolve(handle?.stop?.()).catch(() => {})
         return
       }
@@ -2198,7 +3096,7 @@ export function install(rt) {
       if (stopped) return
       const conns = connections()
       for (const conn of Object.values(conns)) {
-        const wants = stopped !== true && adapters[conn.platform] !== undefined && conn.enabled !== false
+        const wants = stopped !== true && !removingConnections.has(conn.id) && !swappingConnections.has(conn.id) && adapters[conn.platform] !== undefined && conn.enabled !== false
           && rt.readOnly() === undefined && hasSecrets(conn)
         if (wants && !runners.has(conn.id)) await start(conn)
         else if (!wants && runners.has(conn.id)) await stop(conn.id)
@@ -2262,6 +3160,467 @@ export function install(rt) {
     createdAt: conn.createdAt,
   })
 
+  // Per-connection serialization for the endpoint operations that mutate a
+  // connection across several awaits (account swap, removal). Two overlapping
+  // calls on the same connection interleave their mutation steps — one swap's
+  // stop/reset/mutate sequence torn apart by the other — so they run one
+  // behind the other through this promise queue. The map never shrinks
+  // (ids are never reused), so a finished tail stays as the chain head.
+  const connectionOps = new Map()
+  // The async-local operation context is what makes the per-connection mutex
+  // re-entrant instead of deadlocking: updateConnection ends with a sync(),
+  // and that sync's runner starts pass through the same gate. A nested pass
+  // inside the same operation must run inline (the outer op already owns the
+  // mutex), while every independent caller — a periodic reconcile, a manual
+  // retry, a fresh endpoint — is serialized strictly behind the in-flight op.
+  // A bare reentrancy counter cannot tell the two apart: an independent
+  // concurrent caller would look exactly like a nested one, re-tearing the
+  // very interleaving the mutex exists to prevent.
+  const connOpContext = new AsyncLocalStorage()
+  const serializedConnectionOp = (id, op) => {
+    if (connOpContext.getStore()?.id === id) return op()
+    const tail = connectionOps.get(id) ?? Promise.resolve()
+    const run = tail.then(
+      () => connOpContext.run({ id }, op),
+      () => connOpContext.run({ id }, op),
+    )
+    connectionOps.set(id, run.catch(() => {}))
+    return run
+  }
+
+  const updateConnection = async (body) => {
+    const conn = connections()[String(body.id ?? '')]
+    if (conn === undefined) throw new Error('No such IM bot')
+    const platform = imPlatform(conn.platform)
+    if (platform === undefined) throw new Error('No such platform')
+    // Validate first, mutate never-yet: while the account swap is in flight
+    // the connection must not half-turn into its new state, and a failed
+    // cursor reset must leave exactly zero mutation behind — in memory or on
+    // disk. The binding and enabled mutations are staged and only applied
+    // together with everything else once the swap's durable point passed
+    // (or immediately, when no swap is happening at all).
+    let nextBotId
+    if (body.botId !== undefined) {
+      const bot = rt.botOf(String(body.botId))
+      if (bot === undefined) throw new Error('Choose a Bot first')
+      nextBotId = bot.id
+    }
+    const nextEnabled = body.enabled !== undefined ? body.enabled === true : undefined
+    let mutationsStaged = false
+    const applyStagedMutations = () => {
+      if (mutationsStaged) return
+      mutationsStaged = true
+      if (nextBotId !== undefined && nextBotId !== conn.botId) {
+        if (typeof conn.botId === 'string' && conn.botId !== '') {
+          const past = Array.isArray(conn.pastBotIds) ? conn.pastBotIds : (conn.pastBotIds = [])
+          const idx = past.indexOf(conn.botId)
+          if (idx !== -1) past.splice(idx, 1)
+          past.push(conn.botId)
+          while (past.length > 16) past.shift()
+        }
+        conn.botId = nextBotId
+      }
+      if (nextEnabled !== undefined) conn.enabled = nextEnabled
+    }
+    if (body.fields !== undefined) {
+      const fields = cleanFields(platform, body.fields, conn.settings)
+      const env = await envFor(conn)
+      const check = { ...fields }
+      for (const field of platform.fields) {
+        if (field.secret && check[field.key] === undefined) check[field.key] = rt.secretValue(conn.secrets[field.key])
+      }
+      // The bot account behind the credentials can change without the
+      // connection id changing (a pasted token for a different Telegram bot):
+      // the persisted update offset of the OLD account must never ack the new
+      // account's backlog, or the new bot's first messages are confirmed
+      // without ever being delivered.
+      const secretSwapped = platform.fields.some(field => field.secret
+        && typeof fields[field.key] === 'string'
+        && fields[field.key] !== rt.secretValue(conn.secrets[field.key]))
+      const previousAccountId = conn.account?.id
+      const { account } = await checkAccount(platform, check, env)
+      const accountSwapped = previousAccountId !== undefined && account?.id !== undefined && account.id !== previousAccountId
+      if (secretSwapped || accountSwapped) {
+        // NOTHING may mutate before the old runner is dead and the reset is
+        // durable. While secrets/conn.account are being updated, a callback
+        // of the old runner reading the fresh connection object would key its
+        // receipts and dedupe entries with the NEW account id — the new
+        // account's own same-id messages would then dedupe against them and
+        // be dropped. `stop` revokes the runner's callbacks and runtime
+        // writes synchronously (adapterAlive goes false), so it must happen
+        // FIRST, before a single field of the connection or its secrets
+        // changes. `swappingConnections` keeps any sync triggered inside the
+        // mutation (secret writes save state) from booting a replacement
+        // runner off the half-mutated connection.
+        swappingConnections.add(conn.id)
+        try {
+          try {
+            if (runners.has(conn.id)) await stop(conn.id)
+          } catch (error) {
+            rt.warn('ds-bot: im runner for %s could not be stopped for the new account: %s', conn.id, error)
+          }
+          // CREDENTIALS BEFORE STATE: every piece of connection state the swap
+          // owns — the account, its epoch, the polling cursor — may only be
+          // committed after the new credentials are stored, and any failure
+          // anywhere rolls the whole swap back to zero mutation. The order
+          // matters: if the cursor reset landed first and the secret write
+          // then failed, the old account's cursor would already be gone while
+          // its credentials are still in place — a half-swapped connection
+          // either re-reads the old account's entire backlog or, worse,
+          // silently acks the new account's backlog on the old state.
+          //
+          // Capture everything the rollback needs BEFORE the first mutation.
+          const previousSecrets = { ...conn.secrets }
+          const previousSecretValues = new Map() // secret name → prior value (undefined: did not exist)
+          const rollbackSecrets = async () => {
+            // Best-effort restore of every overwritten or newly created secret,
+            // in reverse order. This only ever runs after the swap's own writes
+            // already failed, so a rollback failure is logged, not thrown — the
+            // original error must reach the caller either way. Returns true only
+            // when EVERY secret is provably back at its pre-swap value: a single
+            // failed restore leaves the credential store in the exact mixed
+            // state the interrupted-swap gate exists for, so the caller must
+            // keep the intent marker instead of lifting it.
+            let complete = true
+            for (const field of platform.fields) {
+              if (!field.secret || fields[field.key] === undefined) continue
+              const name = conn.secrets[field.key] ?? secretName(conn, field.key)
+              const prior = previousSecretValues.get(name)
+              try {
+                if (prior === undefined) await rt.secretEndpoint('secret-delete', { name })
+                else await rt.secretEndpoint('secret-set', { name, value: prior, purpose: `${platform.name} IM bot`, scope: [] })
+              } catch (error) {
+                complete = false
+                rt.warn('ds-bot: im secret %s could not be rolled back after the failed account swap: %s', name, error)
+              }
+            }
+            conn.secrets = { ...previousSecrets }
+            return complete
+          }
+          // The swap is a two-phase commit across three stores that can each
+          // fail independently: the credential store, the connection record
+          // (`rt.save`) and the runtime cursor file. A single all-or-nothing
+          // mutation cannot exist across them, so the commit protocol persists
+          // its INTENT first and lets the runner-start gate close every
+          // interruption window instead of trusting the happy path:
+          //
+          //   1. `pendingAccountSwap` lands durably BEFORE the first mutation.
+          //      A crash anywhere before the account commit is then provable
+          //      after a restart — polling in that window would mix accounts.
+          //   2. The new credentials are written. A failure still leaves zero
+          //      mutation: nothing else exists yet and the intent marker goes
+          //      back out.
+          //   3. The new account, its epoch, the cleared dedupe evidence and
+          //      the `pendingCursorReset` marker commit in ONE durable save.
+          //      A failure here rolls memory, credentials and the marker back
+          //      to the exact pre-swap state: disk never carried any of it
+          //      because the save itself is the only commit point.
+          //   4. Only then does the cursor reset touch the runtime file, and
+          //      the markers drop once it is durable.
+          //
+          // Whatever survives a crash, `recoverInterruptedSwap` in start()
+          // never lets a runner poll one account's cursor with another
+          // account's credentials.
+          const preExistingIntent = conn.pendingAccountSwap !== undefined ? { ...conn.pendingAccountSwap } : undefined
+          // The intent marker may only leave memory AND disk when the rollback
+          // is COMPLETE AND there was no pre-existing interrupted-swap gate
+          // before this attempt. When a prior gate existed, rolling this failed
+          // attempt back restores that pre-existing gate transactionally rather
+          // than deleting it — otherwise a second failed swap whose own secrets
+          // rolled back would drop the first swap's unverifiable-credential fence.
+          const clearSwapIntent = async ({ rollbackComplete, intentSnapshot } = {}) => {
+            if (rollbackComplete === true) {
+              const restoreTarget = preExistingIntent !== undefined ? { ...preExistingIntent } : undefined
+              let committed = false
+              try {
+                await rt.save({
+                  required: true,
+                  stage: () => {
+                    const hadIntent = Object.hasOwn(conn, 'pendingAccountSwap')
+                    const prev = conn.pendingAccountSwap
+                    if (restoreTarget !== undefined) conn.pendingAccountSwap = { ...restoreTarget }
+                    else delete conn.pendingAccountSwap
+                    return () => {
+                      if (hadIntent) conn.pendingAccountSwap = prev
+                      else delete conn.pendingAccountSwap
+                    }
+                  },
+                  commit: () => {
+                    committed = true
+                    if (restoreTarget !== undefined) conn.pendingAccountSwap = { ...restoreTarget }
+                    else delete conn.pendingAccountSwap
+                  },
+                  syncRename: true,
+                })
+                if (committed) return
+              } catch (error) {
+                rt.warn('ds-bot: im connection %s could not update the interrupted-swap marker after rollback: %s', conn.id, error)
+              }
+            } else {
+              rt.warn('ds-bot: im connection %s keeps the interrupted-swap gate: the credential rollback did not fully complete, so the stored credentials cannot be verified', conn.id)
+            }
+            // The gate stays: keep the intent marker in memory and on disk so no
+            // runner ever starts off the unverifiable credential state in this
+            // process or after a restart.
+            if (intentSnapshot !== undefined) conn.pendingAccountSwap = { ...intentSnapshot }
+          }
+          // Phase 1 — the intent marker, committed transactionally so a queued
+          // ordinary `rt.save()` during a failing Phase 1 never persists the
+          // new intent over a pre-existing gate (or onto a clean connection).
+          const intentSnapshot = {
+            account: account?.id !== undefined ? String(account.id) : null,
+            accountEpoch: (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1,
+            at: Date.now(),
+          }
+          let phase1Committed = false
+          try {
+            await rt.save({
+              required: true,
+              stage: () => {
+                const hadIntent = Object.hasOwn(conn, 'pendingAccountSwap')
+                const prev = conn.pendingAccountSwap
+                conn.pendingAccountSwap = { ...intentSnapshot }
+                return () => {
+                  if (hadIntent) conn.pendingAccountSwap = prev
+                  else delete conn.pendingAccountSwap
+                }
+              },
+              commit: () => {
+                phase1Committed = true
+                conn.pendingAccountSwap = { ...intentSnapshot }
+              },
+              syncRename: true,
+            })
+            if (!phase1Committed) {
+              throw new Error('account swap intent did not execute its transaction commit')
+            }
+          } catch (error) {
+            if (preExistingIntent !== undefined) conn.pendingAccountSwap = { ...preExistingIntent }
+            else delete conn.pendingAccountSwap
+            throw error
+          }
+          // Phase 2 — the new credentials, with the old values captured for
+          // the rollback BEFORE the first write. A failure anywhere in here
+          // still leaves zero committed mutation: the intent marker and the
+          // in-memory secret names go back out.
+          try {
+            for (const field of platform.fields) {
+              if (!field.secret || fields[field.key] === undefined) continue
+              const name = conn.secrets[field.key] ?? secretName(conn, field.key)
+              if (!previousSecretValues.has(name)) previousSecretValues.set(name, rt.secretValue(name))
+            }
+            await saveSecrets(conn, platform, fields)
+          } catch (error) {
+            conn.secrets = { ...previousSecrets }
+            const rollbackComplete = await rollbackSecrets()
+            await clearSwapIntent({ rollbackComplete, intentSnapshot })
+            throw error
+          }
+          // Phase 3 — the one durable point of the swap, committed through
+          // store.js's transactional stage/commit/syncRename contract with
+          // strictly field-scoped staging and rollback: only swap-owned fields
+          // are touched, so concurrent updates to unrelated connection fields
+          // (such as `im-unpair`, `paired`, or `chats`) are never overwritten.
+          const nextEpoch = (Number.isSafeInteger(conn.accountEpoch) ? conn.accountEpoch : 0) + 1
+          const applyPhase3Fields = () => {
+            const hadAccountEpoch = Object.hasOwn(conn, 'accountEpoch')
+            const prevAccountEpoch = conn.accountEpoch
+            const hadAccount = Object.hasOwn(conn, 'account')
+            const prevAccount = conn.account
+            const hadPendingCursorReset = Object.hasOwn(conn, 'pendingCursorReset')
+            const prevPendingCursorReset = conn.pendingCursorReset
+            const hadSeenInbound = Object.hasOwn(conn, 'seenInbound')
+            const prevSeenInbound = conn.seenInbound
+            const hadBotId = Object.hasOwn(conn, 'botId')
+            const prevBotId = conn.botId
+            const hadPastBotIds = Object.hasOwn(conn, 'pastBotIds')
+            const prevPastBotIds = Array.isArray(conn.pastBotIds) ? [...conn.pastBotIds] : conn.pastBotIds
+            const hadEnabled = Object.hasOwn(conn, 'enabled')
+            const prevEnabled = conn.enabled
+            const prevSettings = []
+            for (const field of platform.fields) {
+              if (!field.secret && fields[field.key] !== undefined) {
+                prevSettings.push({ key: field.key, had: Object.hasOwn(conn.settings, field.key), value: conn.settings[field.key] })
+              }
+            }
+            conn.accountEpoch = nextEpoch
+            conn.account = account
+            conn.pendingCursorReset = true
+            for (const field of platform.fields) {
+              if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
+            }
+            conn.seenInbound = []
+            mutationsStaged = false
+            applyStagedMutations()
+            return () => {
+              if (hadAccountEpoch) conn.accountEpoch = prevAccountEpoch
+              else delete conn.accountEpoch
+              if (hadAccount) conn.account = prevAccount
+              else delete conn.account
+              if (hadPendingCursorReset) conn.pendingCursorReset = prevPendingCursorReset
+              else delete conn.pendingCursorReset
+              if (hadSeenInbound) conn.seenInbound = prevSeenInbound
+              else delete conn.seenInbound
+              if (hadBotId) conn.botId = prevBotId
+              else delete conn.botId
+              if (hadPastBotIds) conn.pastBotIds = prevPastBotIds
+              else delete conn.pastBotIds
+              if (hadEnabled) conn.enabled = prevEnabled
+              else delete conn.enabled
+              for (const item of prevSettings) {
+                if (item.had) conn.settings[item.key] = item.value
+                else delete conn.settings[item.key]
+              }
+              mutationsStaged = false
+            }
+          }
+          let phase3Committed = false
+          try {
+            await rt.save({
+              required: true,
+              stage: () => applyPhase3Fields(),
+              commit: () => {
+                phase3Committed = true
+                applyPhase3Fields()
+                for (const key of seenInboundIds) if (key.startsWith(`${conn.id}:`)) seenInboundIds.delete(key)
+                for (const key of seenActionIds) if (key.startsWith(`${conn.id}:`)) seenActionIds.delete(key)
+              },
+              syncRename: true,
+            })
+            if (!phase3Committed) {
+              throw new Error('account swap commit did not execute its transaction commit')
+            }
+          } catch (error) {
+            // The commit never landed: stage rollback already restored only
+            // swap-owned fields without touching concurrent updates to other
+            // fields (like `paired` or `chats`). Restore only `conn.secrets`
+            // while keeping `pendingAccountSwap` in memory until secret rollback
+            // completes.
+            conn.secrets = { ...previousSecrets }
+            conn.pendingAccountSwap = { ...intentSnapshot }
+            const rollbackComplete = await rollbackSecrets()
+            await clearSwapIntent({ rollbackComplete, intentSnapshot })
+            throw error
+          }
+          // Phase 4 — the reset itself. The connection is already committed,
+          // so a failure here can no longer roll the swap back: the dedupe
+          // evidence of the old account is durably gone. Instead the state is
+          // consistent-but-incomplete — credentials, account and markers all
+          // agree, only the old cursor still sits in the runtime file — and
+          // the persisted `pendingCursorReset` keeps every runner parked until
+          // the reset lands, here or in the recovery gate after a restart.
+          try {
+            await clearSwapCursor(conn.id)
+          } catch (error) {
+            rt.warn('ds-bot: im connection %s is committed to its new account but the cursor reset failed (%s); polling stays parked until it lands', conn.id, error)
+            throw error
+          }
+          // The reset is durable: the markers leave memory and disk together
+          // via a required transactional save so a save failure never leaves
+          // memory claiming a completion the disk cannot prove.
+          let phase4Committed = false
+          await rt.save({
+            required: true,
+            stage: () => {
+              const hadReset = Object.hasOwn(conn, 'pendingCursorReset')
+              const prevReset = conn.pendingCursorReset
+              const hadIntent = Object.hasOwn(conn, 'pendingAccountSwap')
+              const prevIntent = conn.pendingAccountSwap
+              delete conn.pendingCursorReset
+              delete conn.pendingAccountSwap
+              return () => {
+                if (hadReset) conn.pendingCursorReset = prevReset
+                else delete conn.pendingCursorReset
+                if (hadIntent) conn.pendingAccountSwap = prevIntent
+                else delete conn.pendingAccountSwap
+              }
+            },
+            commit: () => {
+              phase4Committed = true
+              delete conn.pendingCursorReset
+              delete conn.pendingAccountSwap
+            },
+            syncRename: true,
+          })
+          if (!phase4Committed) {
+            throw new Error('account swap completion did not execute its transaction commit')
+          }
+        } finally {
+          swappingConnections.delete(conn.id)
+        }
+      } else {
+        conn.account = account
+        await saveSecrets(conn, platform, fields)
+        for (const field of platform.fields) {
+          if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
+        }
+      }
+    }
+    applyStagedMutations()
+    await rt.save()
+    // A completed update — swap or not — rewrote or re-verified the
+    // credentials coherently, so it lifts an interrupted-swap fence: the
+    // recovery gate can evaluate the connection purely from its persisted
+    // markers again.
+    fencedSwaps.delete(conn.id)
+    swapErrorReported.delete(conn.id)
+    if (runners.has(conn.id)) await stop(conn.id)
+    return conn
+  }
+
+  const removeConnection = async (body) => {
+    const id = String(body.id ?? '')
+    const conn = connections()[id]
+    if (conn === undefined) throw new Error('No such IM bot')
+    // Revoke the connection's run eligibility synchronously, before the first
+    // await: a sync() that fires while secrets are being deleted must not
+    // restart the runner and receive messages against a half-removed connection.
+    removingConnections.add(id)
+    try {
+      await stop(id)
+      for (const name of Object.values(conn.secrets ?? {})) {
+        await rt.secretEndpoint('secret-delete', { name }).catch(() => {})
+      }
+      delete connections()[id]
+    } catch (error) {
+      // Removal never got to deleting the connection: it is still fully present,
+      // so it must be allowed to run again.
+      if (connections()[id] !== undefined) removingConnections.delete(id)
+      throw error
+    }
+    failedSends.delete(id)
+    sendStatuses.delete(id)
+    for (const entry of pendingSends.get(id)?.values() ?? []) entry.resolve()
+    pendingSends.delete(id)
+    // Settle the runtime file before it goes away: a load still in flight must
+    // finish, the debounced save is cancelled, and whatever write is already
+    // queued has to land (or be skipped) before `rm` — otherwise the file a
+    // removed connection wrote last resurrects on disk after its deletion.
+    while (runtimeLoads.has(id)) await runtimeLoads.get(id).catch(() => {})
+    const held = runtimes.get(id)
+    if (held !== undefined) {
+      if (held.timer !== undefined) {
+        clearTimeout(held.timer)
+        held.timer = undefined
+      }
+      runtimes.delete(id)
+      // Test-only hook: the durability tests need to know the removal has
+      // actually REACHED the write-drain wait — not merely started — before
+      // releasing a parked in-flight write, or the overlap the test means to
+      // prove is a fixed-delay race instead. Production never sets it.
+      rt.imRemoveDrainProbe?.(id)
+      for (;;) {
+        const pending = held.write
+        if (pending === undefined) break
+        await pending.catch(() => {})
+        if (held.write === pending) break
+      }
+    }
+    await rm(join(imDir, `${id}.json`), { force: true }).catch(() => {})
+    await rt.save()
+    return true
+  }
+
   const endpoints = {
     async 'im-add'(body) {
       const platform = imPlatform(String(body.platform ?? ''))
@@ -2295,59 +3654,27 @@ export function install(rt) {
       return viewOf(conn)
     },
     async 'im-update'(body) {
-      const conn = connections()[String(body.id ?? '')]
-      if (conn === undefined) throw new Error('No such IM bot')
-      const platform = imPlatform(conn.platform)
-      if (platform === undefined) throw new Error('No such platform')
-      if (body.botId !== undefined) {
-        const bot = rt.botOf(String(body.botId))
-        if (bot === undefined) throw new Error('Choose a Bot first')
-        if (typeof conn.botId === 'string' && conn.botId !== '' && conn.botId !== bot.id) {
-          const past = Array.isArray(conn.pastBotIds) ? conn.pastBotIds : (conn.pastBotIds = [])
-          const idx = past.indexOf(conn.botId)
-          if (idx !== -1) past.splice(idx, 1)
-          past.push(conn.botId)
-          while (past.length > 16) past.shift()
-        }
-        conn.botId = bot.id
-      }
-      if (body.enabled !== undefined) conn.enabled = body.enabled === true
-      if (body.fields !== undefined) {
-        const fields = cleanFields(platform, body.fields, conn.settings)
-        const env = await envFor(conn)
-        const check = { ...fields }
-        for (const field of platform.fields) {
-          if (field.secret && check[field.key] === undefined) check[field.key] = rt.secretValue(conn.secrets[field.key])
-        }
-        const { account } = await checkAccount(platform, check, env)
-        conn.account = account
-        await saveSecrets(conn, platform, fields)
-        for (const field of platform.fields) {
-          if (!field.secret && fields[field.key] !== undefined) conn.settings[field.key] = fields[field.key]
-        }
-      }
-      await rt.save()
-      if (runners.has(conn.id)) await stop(conn.id)
+      // Two updates (or an update racing a removal) on the SAME connection
+      // must never overlap: the account swap is a multi-step mutation of
+      // secrets, binding and cursor, and an interleaved second pass would
+      // stop the first pass's fresh runner or let one swap's cursor reset
+      // land inside the other's epoch migration. Operations on DIFFERENT
+      // connections stay fully parallel — the mutex is per connection id.
+      // `sync()` runs strictly AFTER releasing the per-connection lock so a
+      // concurrent `im-retry` (which queues on `syncing` then enters
+      // `recoverInterruptedSwap` -> `serializedConnectionOp`) can never AB-BA
+      // deadlock with `im-update`.
+      const id = String(body.id ?? '')
+      const updated = await serializedConnectionOp(id, () => updateConnection(body))
       await sync()
-      return viewOf(conn)
+      return viewOf(connections()[id] ?? updated)
     },
     async 'im-remove'(body) {
-      const id = String(body.id ?? '')
-      const conn = connections()[id]
-      if (conn === undefined) throw new Error('No such IM bot')
-      await stop(id)
-      for (const name of Object.values(conn.secrets ?? {})) {
-        await rt.secretEndpoint('secret-delete', { name }).catch(() => {})
-      }
-      delete connections()[id]
-      failedSends.delete(id)
-      sendStatuses.delete(id)
-      for (const entry of pendingSends.get(id)?.values() ?? []) entry.resolve()
-      pendingSends.delete(id)
-      runtimes.delete(id)
-      await rm(join(imDir, `${id}.json`), { force: true }).catch(() => {})
-      await rt.save()
-      return true
+      // Serialized against im-update on the same connection for exactly the
+      // same reason: a removal must never tear the connection down underneath
+      // a half-finished account swap, and a swap must never start against a
+      // connection whose removal is already in flight.
+      return serializedConnectionOp(String(body.id ?? ''), () => removeConnection(body))
     },
     async 'im-pair'(body) {
       const conn = connections()[String(body.id ?? '')]
@@ -2393,6 +3720,50 @@ export function install(rt) {
       }
       if (body.remove === true) {
         const chatKey = String(body.chatKey ?? '')
+        // The removed chat's routing history must survive the removal itself:
+        // a card answer or message redelivered AFTER the record went away can
+        // only be judged against the sessions this chat pointed at when it was
+        // first delivered. Without these refs a group chat — which has no
+        // default-Bot fallback at all — scans nothing, reads 'absent' and acks
+        // the cursor past an answer whose durability was never proven.
+        const removedTarget = resolveTarget(conn, chat)
+        const currentRemovedRef = removedTarget?.botId ?? removedTarget?.roomId
+        const removedRefs = [
+          currentRemovedRef,
+          ...(Array.isArray(chat.pastTargets) ? chat.pastTargets : []),
+        ].filter(ref => typeof ref === 'string' && ref !== '')
+        const removed = Array.isArray(conn.removedChatTargets)
+          ? conn.removedChatTargets
+          : (removedRefs.length > 0 ? (conn.removedChatTargets = []) : undefined)
+        if (removed !== undefined) {
+          // Always demote earlier `current: true` entries for this chat even when
+          // the latest removal is unbound (no `removedRefs`), and enforce the
+          // 16-entry per-chat cap unconditionally.
+          for (const item of removed) {
+            if (item?.chatKey === chatKey && item?.kind === chat.kind && item?.current === true) {
+              delete item.current
+            }
+          }
+          const dedupedRefs = [...new Set(removedRefs)]
+          dedupedRefs.forEach((ref) => {
+            const isCurrent = typeof currentRemovedRef === 'string' && currentRemovedRef !== '' && ref === currentRemovedRef
+            const entry = { chatKey, kind: chat.kind, target: ref, ...(isCurrent ? { current: true } : {}) }
+            const at = removed.findIndex(item => item?.chatKey === chatKey && item?.target === ref && item?.kind === chat.kind)
+            if (at !== -1) removed.splice(at, 1)
+            removed.push(entry)
+          })
+          // The history is capped PER CHAT, not globally: a shared cap lets
+          // one chat's removals evict every other chat's removal records and
+          // silently strands their receipt scans. Within one chat the oldest
+          // unprotected entries go first; the current target of the latest
+          // removal survives every trim.
+          const mine = () => removed.filter(item => item?.chatKey === chatKey && item?.kind === chat.kind).length
+          while (mine() > 16) {
+            const at = removed.findIndex(item => item?.chatKey === chatKey && item?.kind === chat.kind && item?.current !== true)
+            if (at === -1) break
+            removed.splice(at, 1)
+          }
+        }
         delete conn.chats[chatKey]
         // The messages kept for quoting belong to that chat only.
         const data = await dataOf(conn.id)
@@ -2508,19 +3879,65 @@ export function install(rt) {
   const imVia = new Map()
   // Live-only launch facts: replayed/persisted work must not inherit a new turn's chat.
   const turnWork = new Map()
-  const ownsNotice = (sessionId, message) => {
-    if (rt.groupOwners.has(sessionId)) return false
-    const work = turnWork.get(sessionId)
+  // Live-only IM launch chat of a background job (`job:<jobId>`) or a one-shot
+  // subagent (`child:<childId>`), carried past the end of the turn that started it
+  // so a settlement notice arriving in a later turn can still find its originating
+  // chat. Only single-use work may be carried: job ids are never reused and a job
+  // settles exactly once, and a one-shot child cannot be resumed, so neither can
+  // ever settle a second time into the carried chat. A continuable child is never
+  // carried: the harness emits no delivery mode or activation epoch on catalog or
+  // settlement entries, `delivery: 'caller'` children settle without any notice
+  // (so nothing would consume the record), and a later resume — which emits no
+  // catalog event — cannot be told apart from the first activation. Their late
+  // notices intentionally stay fail-closed; same-turn ownership (`turnWork`) is
+  // unaffected. Records survive neither a restart (notices are live-only) nor the
+  // owner session's death, and a suppressed or never-sent notice leaves one
+  // bounded dead entry at worst.
+  const launchOrigins = new Map()
+  const noteLaunchOrigin = (key, sessionId, origin) => {
+    launchOrigins.delete(key)
+    launchOrigins.set(key, { sessionId, origin, at: Date.now() })
+    while (launchOrigins.size > LAUNCH_ORIGINS_MAX) launchOrigins.delete(launchOrigins.keys().next().value)
+  }
+  const forgetLaunchOrigin = (kind, id) => launchOrigins.delete(`${kind}:${id}`)
+  // The job or child a settlement notice names: `tool-jobs` notices lead with
+  // `background job <jobId>` (the truncated fallback carries no id), subagent
+  // notices name the child as their sender. Non-terminal progress notices
+  // emitted by steer's `detachAfter` set `source.progress === true` while the
+  // job is still running, so IM routing retains the job's launch record until
+  // the terminal completion notice arrives.
+  const noticeIdentity = (message) => {
     const source = message?.source
-    let launch
     if (source?.kind === 'tool-jobs') {
       const text = message.content?.[0]?.text
-      const jobId = typeof text === 'string' ? /^background job (\S+)(?=\s|$)/.exec(text)?.[1] : undefined
-      launch = work?.jobs.get(jobId)
-    } else if (source?.kind === 'subagent-settled') {
-      launch = work?.children.get(source.senderSessionId)
+      const id = typeof text === 'string' ? /^background job (\S+)(?=\s|$)/.exec(text)?.[1] : undefined
+      return { kind: 'job', id, progress: source.progress === true }
     }
+    if (source?.kind === 'subagent-settled') return { kind: 'child', id: source.senderSessionId, progress: false }
+    return { kind: undefined, id: undefined, progress: false }
+  }
+  const ownsNotice = (sessionId, message) => {
+    if (rt.groupOwners.has(sessionId)) return false
+    const { kind, id } = noticeIdentity(message)
+    const launch = kind === 'job' ? turnWork.get(sessionId)?.jobs.get(id)
+      : kind === 'child' ? turnWork.get(sessionId)?.children.get(id)?.origin
+        : undefined
     return sameImOrigin(launch, origins.get(sessionId)) && originOf(sessionId) !== undefined
+  }
+  // Every terminal settlement notice is one-shot: the first one that names a
+  // launch consumes its same-turn ownership whether the turn can claim it or
+  // not. Non-terminal job progress notices (`progress: true`) leave the job's
+  // record intact until the terminal notice arrives. A continuable subagent
+  // resumed afterwards — by any chat or by non-IM input, which the parent
+  // Session never records — must never inherit the first launch's chat for the
+  // work that resume gave it, and nothing may migrate a spent launch past turn/end.
+  const consumeNoticeLaunch = (sessionId, message) => {
+    const { kind, id, progress } = noticeIdentity(message)
+    if (id === undefined || progress) return
+    const work = turnWork.get(sessionId)
+    if (work === undefined) return
+    if (kind === 'job') work.jobs.delete(id)
+    else if (kind === 'child') work.children.delete(id)
   }
   // Shared saved-origin restoration for background task reports and IM dispatch returns
   // (`reply` / `report`). Never lets an async return retroactively claim a turn that began
@@ -2565,10 +3982,43 @@ export function install(rt) {
       && (!requireBinding || (ownerBotId !== undefined && saved.binding === `bot:${ownerBotId}`))
     if (!valid || nonImTurn.has(sessionId)) {
       if (!valid && !origins.has(sessionId)) nonImTurn.add(sessionId)
-      if (nonImTurn.has(sessionId) || saved !== undefined || dropWhenUnsaved) dropOrigin(sessionId)
+      if (nonImTurn.has(sessionId) || saved !== undefined || dropWhenUnsaved) {
+        if (saved !== undefined) {
+          markWithheldOrigin(
+            sessionId,
+            valid || saved.mixed === true ? 'turn origin was dropped or mixed' : 'IM origin is no longer routable',
+            saved.mixed === true ? undefined : platformOfOrigin(saved.connId),
+          )
+        }
+        dropOrigin(sessionId)
+      }
       return
     }
     claimOrigin(sessionId, saved.connId, saved.chatKey, saved.senderId, saved.binding)
+  }
+  // The reply of a turn that a late background job or subagent settlement notice
+  // joins must reach the chat whose IM turn launched that work. `turnWork` is gone
+  // once the launching turn ended, so `ownsNotice` cannot see these; the carried
+  // launch record re-arms the turn for the originating chat through the exact
+  // checks `restoreSavedOrigin` applies to task reports and dispatch returns:
+  // a live paired connection, the binding the chat asked, a turn that did not
+  // begin with non-IM input, and no conflicting live IM claim. Anything else —
+  // a non-IM turn, another chat's turn, a mixed round, a rebound or unpaired
+  // chat — drops the origin so neither chat leaks into the other. The one-shot
+  // record is consumed whatever the outcome: the notice it explains is already
+  // inside this turn, and a later settlement is a different notice with no
+  // recorded launch basis, which must fail closed.
+  const restoreLateNoticeOrigin = (sessionId, message) => {
+    const { kind, id, progress } = noticeIdentity(message)
+    if (id === undefined) return false
+    const key = `${kind}:${id}`
+    const record = launchOrigins.get(key)
+    if (!progress) launchOrigins.delete(key)
+    if (record === undefined || record.sessionId !== sessionId || rt.groupOwners.has(sessionId)) return false
+    const roomId = rt.roomOf(sessionId)?.id
+    restoreSavedOrigin(sessionId, record.origin, { roomId, requireBinding: true, dropWhenUnsaved: true })
+    const live = origins.get(sessionId)
+    return live !== undefined && sameImChat(live, record.origin) && originOf(sessionId) !== undefined
   }
   const admitImRpc = (sessionId, rpcId, savedRequest, eventSeq) => {
     const platform = rpcId.split(':', 2)[1]
@@ -2608,10 +4058,12 @@ export function install(rt) {
     if (typeof rpcId === 'string' && consumedRequests.has(rpcId)) return { ignored: true, origin: undefined }
     const savedRequest = weixinRequestOf(source, roomSid)
     if (savedRequest?.entry.consumedOn !== undefined) return { ignored: true, origin: undefined }
+    if (isContextOnlySource(source)) return { ignored: true, origin: undefined }
     if (typeof rpcId === 'string' && rpcId.startsWith('im:')) {
       admitImRpc(roomSid, rpcId, savedRequest)
       return { ignored: false, origin: captureImOrigin(roomSid) }
     }
+    nonImTurn.add(roomSid)
     if (origins.has(roomSid)) dropOrigin(roomSid)
     roomWebRounds.add(room.id)
     return { ignored: false, origin: undefined }
@@ -2643,20 +4095,30 @@ export function install(rt) {
       const origin = captureImOrigin(session.id)
       if (origin !== undefined) turnWork.get(session.id)?.jobs.set(event.data.jobId, origin)
     }
+    // A job whose owner or the whole service is being torn down never reports a
+    // completion notice (`deliverSettlement` skips `teardown` settlements), so its
+    // launch record is dead weight the moment it settles — whether it is still a
+    // same-turn fact waiting to migrate or already a carried cross-turn one.
+    if (event.type === 'job/settled' && event.data?.cause === 'teardown' && typeof event.data.jobId === 'string') {
+      turnWork.get(session.id)?.jobs.delete(event.data.jobId)
+      forgetLaunchOrigin('job', event.data.jobId)
+    }
     // Catalog entries are emitted on child creation, not when an existing child resumes.
-    if (event.type === 'subagent/catalog' && event.data?.version === 0
+    // Every catalog version carries the child id and mode; the version only adds fields
+    // (v3 names), so any complete one-shot or continuable entry records the launch.
+    if (event.type === 'subagent/catalog' && Number.isInteger(event.data?.version) && event.data.version >= 0
       && ['one-shot', 'continuable'].includes(event.data.mode) && typeof event.data.childId === 'string') {
       const origin = captureImOrigin(session.id)
-      if (origin !== undefined) turnWork.get(session.id)?.children.set(event.data.childId, origin)
+      if (origin !== undefined) turnWork.get(session.id)?.children.set(event.data.childId, { origin, mode: event.data.mode })
     }
     if (event.type === 'user/message') {
       const source = event.data?.source
       if (typeof source?.rpcId === 'string' && consumedRequests.has(source.rpcId)) return
       const savedRequest = weixinRequestOf(source, session.id)
       if (savedRequest?.entry.consumedOn !== undefined) return
-      // Pure context notices (foreground handoff, silent Bot notes/cancellations/stops)
-      // never touch pendingReset or drop/mix the IM origin for this turn.
-      if (source?.kind === SOURCE_KIND && (source.role === 'task-handoff' || source.silent === true || source.role === 'note' || source.role === 'cancelled' || source.role === 'stopped')) {
+      // Host-injected context (memory recall, time context, silent Bot notes/cancellations/
+      // stops) and foreground handoffs never touch pendingReset or drop/mix the IM origin.
+      if (isContextOnlySource(source) || (source?.kind === SOURCE_KIND && source.role === 'task-handoff')) {
         // intentionally ignored
       } else {
         const imOrigin = source?.imOrigin
@@ -2677,7 +4139,9 @@ export function install(rt) {
         }
         if (typeof rpcId === 'string' && rpcId.startsWith('api:') && !origins.has(session.id)) apiOrigins.add(session.id)
         if (source?.kind === 'tool-jobs' || source?.kind === 'subagent-settled') {
-          if (!ownsNotice(session.id, event.data)) {
+          const owned = ownsNotice(session.id, event.data)
+          consumeNoticeLaunch(session.id, event.data)
+          if (!owned && !restoreLateNoticeOrigin(session.id, event.data)) {
             dropOrigin(session.id)
             const member = rt.groupOwners.get(session.id)
             if (member !== undefined) {
@@ -2698,10 +4162,7 @@ export function install(rt) {
           // so deferred redelivery and post-restart recovery never lose the IM chat claim.
           // For group tasks, `onRoomLine` reads `originOf(room.sessionId)`, so restore onto
           // the group's own Session without clobbering an unrelated live group origin.
-          const coordSaved = coordImOriginOfTask(source.taskId)
-          const saved = coordSaved !== undefined
-            ? coordSaved
-            : (rt.taskById?.(source.taskId)?.task?.imOrigin ?? normalizeCoordImOrigin(imOrigin))
+          const saved = taskReportImOrigin(source.taskId, imOrigin)
           const roomId = typeof source.roomId === 'string' && source.roomId !== '' ? source.roomId : undefined
           restoreSavedOrigin(session.id, saved, { roomId, requireBinding: false, dropWhenUnsaved: false })
         } else if (isDispatchReturn) {
@@ -2727,7 +4188,10 @@ export function install(rt) {
             if (!preservesRoomOrigin) {
               // Any non-IM input joining a group (Web/Desktop/App user message, external
               // post_to_group, schedule, or goal step) immediately cuts off external IM
-              // forwarding so private group replies never leak to an IM chat.
+              // forwarding so private group replies never leak to an IM chat. Like a Bot
+              // session, the turn keeps its non-IM character even when a later IM message
+              // joins and claims it, so work launched here never migrates an IM origin.
+              nonImTurn.add(session.id)
               if (origins.has(session.id)) dropOrigin(session.id)
               roomWebRounds.add(room.id)
             } else if (!origins.has(session.id)) {
@@ -2754,12 +4218,41 @@ export function install(rt) {
       }
     }
     if (event.type === 'turn/end') {
+      // A background job or subagent started in a clean IM turn outlives it: carry
+      // its launch origin past this turn's end so a settlement notice arriving in a
+      // later turn can still reach the originating chat (#2033). A turn whose origin
+      // was dropped or mixed migrates nothing — results of mixed work must fail
+      // closed rather than inherit the chat — and neither does one that began with
+      // non-IM input. Entries are only carried while the turn's final live origin
+      // still names the same chat they captured; a reset-and-reclaimed turn (or a
+      // foreground handed off to a background task, which clears the live origin
+      // mid-turn) keeps nothing. Work whose settlement notice already arrived —
+      // consumed when the notice was handled — is no longer here to migrate, so a
+      // continuable subagent resumed by another chat or by non-IM input can never
+      // settle a second time into the first launch's chat.
+      const done = turnWork.get(session.id)
+      const finalOrigin = origins.get(session.id)
+      if (done !== undefined && !mixed.has(session.id) && !nonImTurn.has(session.id) && finalOrigin !== undefined) {
+        for (const [jobId, origin] of done.jobs) {
+          if (sameImChat(origin, finalOrigin)) noteLaunchOrigin(`job:${jobId}`, session.id, origin)
+        }
+        for (const [childId, child] of done.children) {
+          // Only one-shot children may cross turn/end: they settle exactly once and
+          // cannot be resumed. A continuable child can settle once per activation,
+          // `delivery: 'caller'` activations settle without any notice at all, and a
+          // resume emits no catalog event — with no epoch or delivery mode on the
+          // wire, a carried record could not tell the first launch's settlement from
+          // a later, possibly non-IM, epoch's, so it would leak across contexts.
+          if (child.mode === 'one-shot' && sameImChat(child.origin, finalOrigin)) noteLaunchOrigin(`child:${childId}`, session.id, child.origin)
+        }
+      }
       turnWork.delete(session.id)
       nonImTurn.delete(session.id)
       // A group's own Session ends its relay turn at once while its members keep
       // working and post later; only a Bot's turn ending ends the chat's claim. A
       // pending reset means the turn never got a message to classify, so apply it now.
       if (rt.roomOf(session.id) === undefined) {
+        recordWithheldQuestions()
         resetOrigin(session.id)
         detachHeldOrigin(session.id)
       } else if (pendingReset.delete(session.id)) {
@@ -2774,14 +4267,68 @@ export function install(rt) {
       return
     }
     const origin = originOf(session.id)
-    for (const item of rt.displayItems(session.id, [event])) {
+    const liveInfo = rt.live?.get(session.id)?.info
+    // The audience filter is a QQ-only quota adaptation: bots messaging each
+    // other stay off the limited passive-reply budget. Other platforms keep
+    // their exact source-kind classification and rendering behavior.
+    const qqOrigin = origin?.conn?.platform === 'qq'
+    const silentBotTurn = qqOrigin
+      ? liveInfo?.kind === SOURCE_KIND && liveInfo.audience !== 'user'
+      : liveInfo?.kind === SOURCE_KIND
+    const displayItems = rt.displayItems(session.id, [event])
+    const outboundItems = qqOrigin ? [] : displayItems
+    if (qqOrigin) {
+      // QQ passive replies have a hard per-inbound-message quota. One assistant
+      // event can carry many progress text blocks; send consecutive blocks as one
+      // reply so the final answer is not pushed past that quota.
+      const botTriggered = silentBotTurn
+      let pendingText = ''
+      const flushText = () => {
+        if (pendingText !== '') outboundItems.push({ kind: 'bot', text: pendingText })
+        pendingText = ''
+      }
+      // One assistant event blocks are separate chunks of Markdown; coalescing
+      // must not let an unclosed code fence in the first block swallow the next
+      // block (image and file links in it are extracted before rendering). When
+      // the pending text ends inside a fence, close that fence at the join.
+      const unclosedFence = (markdown) => {
+        let open
+        for (const line of markdown.split('\n')) {
+          const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+          if (fence === null) continue
+          if (open === undefined) open = fence[1][0].repeat(fence[1].length)
+          else if (fence[1][0] === open[0] && fence[1].length >= open.length) open = undefined
+        }
+        return open
+      }
+      const appendText = (text) => {
+        if (pendingText === '') {
+          pendingText = text
+          return
+        }
+        const fence = unclosedFence(pendingText)
+        pendingText = fence === undefined
+          ? `${pendingText}\n\n${text}`
+          : `${pendingText}\n${fence}\n\n${text}`
+      }
+      for (const item of displayItems) {
+        if (item.kind === 'bot') {
+          if (!(botTriggered && isSilentTurnText(item.text))) appendText(item.text)
+        } else {
+          flushText()
+          outboundItems.push(item)
+        }
+      }
+      flushText()
+    }
+    for (const item of outboundItems) {
       if (item.kind !== 'bot' && (item.kind !== 'view' || item.pending === true)) continue
       if (origin === undefined) {
         warnWithheldOrigin(session.id, event.data?.turn ?? turnWork.get(session.id)?.turn)
         continue
       }
       const body = item.kind === 'bot' ? item.text : viewCardText({ title: item.title, view: item.view }) || (item.title ?? '')
-      if (item.kind === 'bot' && rt.live?.get(session.id)?.info?.kind === SOURCE_KIND && isSilentTurnText(body)) continue
+      if (item.kind === 'bot' && silentBotTurn && isSilentTurnText(body)) continue
       sendReply(origin, body, { sessionId: session.id, botId })
     }
   })
@@ -2801,10 +4348,17 @@ export function install(rt) {
   rt.onApproval((kind, data) => {
     if (kind === 'open') {
       if (stopped || data.botId === undefined) return
+      // Snapshot privacy synchronously while the approval is live in `pending` so a fast
+      // settlement cannot flip `isPrivacyApproval` before the async send task runs.
+      const privacy = isPrivacyApprovalEntry(data)
       void trackOutbound((async () => {
         const origin = approvalOrigin(data)
         if (origin === undefined) return
         const bot = rt.botOf(data.botId)
+        if (privacy || isPrivacyApprovalEntry(data)) {
+          await sendCard(origin.conn, `p:${data.id}`, [{ chatKey: origin.chatKey, chat: origin.chat }], text('privacyApproval', { bot: bot?.name ?? '?' }))
+          return
+        }
         const buttons = imPlatform(origin.conn.platform)?.buttons === true ? cardButtons.approval(data.id) : undefined
         await sendCard(origin.conn, `a:${data.id}`, [{ chatKey: origin.chatKey, chat: origin.chat }], cardText.approval(bot?.name ?? '?', data), buttons, true)
       })().catch(error => rt.warn('ds-bot: im approval card failed: %s', error)))
@@ -2814,6 +4368,7 @@ export function install(rt) {
     void trackOutbound((async () => {
       for (const conn of Object.values(connections())) {
         await settleCard(conn.id, `a:${data.id}`, data.outcome === 'allowed-once' ? text('allow') : data.outcome === 'rejected' ? text('reject') : text('answered'))
+        await settleCard(conn.id, `p:${data.id}`, text('answered'))
         await settledEdits(conn)
       }
     })().catch(() => {}))
@@ -2821,6 +4376,17 @@ export function install(rt) {
 
   rt.onSaved(() => {
     if (stopped) return
+    // A notice can only ever arrive on the exact Session that launched the work,
+    // so once no live Bot, task, group or member owns that Session any longer —
+    // the Bot was deleted or the part was archived — the record is dead weight.
+    // (Live jobs die with their owner agent on a part switch, so no notice can
+    // follow a Session that left the live set.)
+    for (const [key, record] of launchOrigins) {
+      if (!rt.chatOwners.has(record.sessionId) && !rt.roomOwners.has(record.sessionId) && !rt.groupOwners.has(record.sessionId)) {
+        launchOrigins.delete(key)
+      }
+    }
+    recordWithheldQuestions()
     void trackOutbound(diffCards().then(settleGone).catch(() => {}))
     void trackOutbound(sync().catch(() => {}))
   })
@@ -2851,7 +4417,10 @@ export function install(rt) {
       stopped = true
       clearInterval(interval)
       resumedOrigins.clear()
+      launchOrigins.clear()
       taintedCoordWorks.clear()
+      withheldQuestions.clear()
+      sentQuestions.clear()
       return Promise.all([...runners.keys()].map(stop)).then(async () => {
         await drainOutboundBounded()
         runtimeWritesClosed = true
@@ -2881,5 +4450,7 @@ export function install(rt) {
     return [id, { state: status.state, ...(status.error !== undefined ? { error: status.error } : {}), at: status.at }]
   }))
 
-  Object.assign(rt, { imView, imStatusView, imViaView, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource })
+  Object.assign(rt, { imView, imStatusView, imViaView, questionImWithheld, imEndpoint, imWhenIdle, holdImOrigin, peekImOrigin, dropImOrigin, captureImOrigin, coordWorkImOrigin, clearImOrigin, clearRoomWebRound, taintRoomImOrigin, classifyRoomUserSource,
+    taskReportHasImOrigin: taskId => taskReportImOrigin(taskId)?.connId !== undefined,
+  })
 }

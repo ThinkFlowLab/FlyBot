@@ -10,10 +10,10 @@ import { statSync } from 'node:fs'
 import { fileLinks } from './links.js'
 import { homedir } from 'node:os'
 import { resolve } from 'node:path'
+import { splitMarkdownCode } from './markdown-code.js'
 
 const GLOB = /[*?[\]{}]/
 const LINE_COL = /:\d+(?::\d+)?$/
-const CODE = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)/g
 
 const expandHome = path => (path === '~' ? homedir() : path.startsWith('~/') ? resolve(homedir(), path.slice(2)) : path)
 
@@ -69,7 +69,7 @@ const IN_PROGRESS = /\b(?:i(?:'m| am)|we(?:'re| are)|still|currently)\s+(?:still
 
 export function announcesWork(text) {
   if (typeof text !== 'string') return false
-  const prose = text.split(CODE).filter((_, index) => index % 2 === 0).join(' ').trim()
+  const prose = splitMarkdownCode(text).filter((_, index) => index % 2 === 0).join(' ').trim()
   if (prose === '') return false
   return prose.split(/[\r\n。！？!?；;]+/).some((sentence) => {
     const tail = sentence.replace(AFTER_DONE, '').trim()

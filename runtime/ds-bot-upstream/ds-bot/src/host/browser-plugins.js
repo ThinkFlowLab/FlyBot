@@ -321,13 +321,27 @@ export function install(rt) {
 
   // Synchronously pre-mount legacy `config.browserPlugin` / `config.browserPluginApi`
   // when specified at startup so callers expecting immediate tool registration work identically.
+  let premounted = false
   if (injected || hasConfigName) {
     const initialTarget = injected ? 'builtin:injected' : `builtin:${rawName}`
     if (rt.plugins?.desiredSlotTarget?.('browser') === initialTarget) {
-      rt.plugins.mountBuiltinSlotSync?.('browser', initialTarget)
+      premounted = rt.plugins.mountBuiltinSlotSync?.('browser', initialTarget) === true
     }
   } else if (rt.plugins?.desiredSlotTarget?.('browser') === 'builtin:readonly') {
-    rt.plugins.mountBuiltinSlotSync?.('browser', 'builtin:readonly')
+    premounted = rt.plugins.mountBuiltinSlotSync?.('browser', 'builtin:readonly') === true
+  }
+  // A built-in target has everything it needs right here, so a slot-only reconcile brings it back.
+  // A `dsh:`/`mcp:` target needs the bundle catalog a full pass refreshes: reconciling it alone
+  // would read the empty cold-start cache, call an installed bundle unavailable and fall back. That
+  // case belongs to the full store sync (#2730 / #2787), which this change leaves alone.
+  const savedTarget = rt.plugins?.desiredSlotTarget?.('browser')
+  if (!premounted && typeof savedTarget === 'string' && savedTarget.startsWith('builtin:')) {
+    // The store sync that would have done this fires while `plugins` is still installing (`memory`
+    // installs first and loads the store), so it is gone by now.
+    const reconciled = rt.plugins?.reconcileSlot?.('browser')
+    if (reconciled !== undefined) {
+      void reconciled.catch(error => rt.warn?.('ds-bot: the browser slot did not come back as saved: %s', error))
+    }
   }
 
   // A deleted Bot leaves no browser state behind: close its session and drop the profile dir.

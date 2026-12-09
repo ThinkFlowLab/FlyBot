@@ -1,6 +1,6 @@
 // The inbox: everything across the team that waits on the user, in one list.
 // It is derived from the state that already holds each thing — approvals, cards,
-// requests, holds, blocked Bots, paused work, proposals — and adds no record of its
+// requests, holds, blocked Bots, proposals — and adds no record of its
 // own. Every surface reads this one list: the sidebar's counts and marks, the inbox
 // page, the phone's Needs you page and its pushes, and the desktop notifications.
 //
@@ -10,11 +10,13 @@
 //   suggest — proposals that stop nothing.
 // Inside a group the item that has waited longest comes first.
 
+import { groupBlockSession } from './store.js'
+
 export const INBOX_GROUPS = ['decide', 'fix', 'suggest']
 const GROUP_OF = {
   approval: 'decide', question: 'decide', view: 'decide', secret: 'decide', connector: 'decide', mail: 'decide',
   computer: 'decide', handoff: 'decide', goal: 'decide',
-  blocked: 'fix', model: 'fix', paused: 'fix', 'room-paused': 'fix',
+  blocked: 'fix', model: 'fix', 'room-paused': 'fix',
   learning: 'suggest',
 }
 const TEXT_MAX = 300
@@ -98,12 +100,13 @@ export function install(rt) {
     }
 
     // Requests a Bot made through a card: a secret, a connector, an email to send.
-    const pending = (map, each) => {
+    const pending = (map, each, sessionOf = (_botId, request) => request.sessionId) => {
       for (const [botId, list] of Object.entries(map ?? {})) {
         for (const request of Array.isArray(list) ? list : []) {
-          if (request?.status !== 'pending' || request.id === undefined || request.id === '') continue
-          if (request.sessionId !== undefined && archived(request.sessionId)) continue
-          each(botId, request)
+          if ((request?.status !== 'pending' && request?.answerPending !== true) || request.id === undefined || request.id === '') continue
+          const sessionId = sessionOf(botId, request)
+          if (sessionId !== undefined && archived(sessionId)) continue
+          each(botId, request, sessionId)
         }
       }
     }
@@ -111,10 +114,11 @@ export function install(rt) {
       const owner = ownerOf(request.sessionId)
       return [{ ...owner, botId, sessionId: request.sessionId }, task(owner)]
     }
-    pending(state.secretRequests, (botId, request) => {
-      const [place, extra] = requestPlace(botId, request)
+    pending(state.secretRequests, (botId, request, sessionId) => {
+      if (request.roomId !== undefined && sessionId === undefined) return
+      const [place, extra] = request.roomId === undefined ? requestPlace(botId, request) : [{ botId }, {}]
       add('secret', request.id, request.askedAt, place, { text: clip(request.name), need: request.kind === 'fill' ? 'fill' : 'allow', ...extra })
-    })
+    }, (botId, request) => request.roomId === undefined ? request.sessionId : rt.actionableGroupSecretSession(botId, request))
     pending(state.connectorRequests, (botId, request) => {
       const [place, extra] = requestPlace(botId, request)
       add('connector', request.id, request.askedAt, place, { text: clip(request.name || request.connectorId), connectorId: String(request.connectorId ?? ''), ...extra })
@@ -158,7 +162,12 @@ export function install(rt) {
     const catalogKnown = (rt.cachedCatalog?.() ?? []).length > 0
     for (const bot of Object.values(state.bots ?? {})) {
       if (bot.blocked != null) {
-        add('blocked', bot.id, bot.blocked.at, { botId: bot.id, sessionId: rt.chatOf?.(bot.id) }, {
+        const { roomId } = bot.blocked
+        const sessionId = roomId === undefined ? (rt.chatOf?.(bot.id) ?? bot.blocked.sessionId) : groupBlockSession(state.rooms, bot.id, bot.blocked)
+        if (roomId !== undefined && sessionId === undefined) continue
+        // The DM repair action has always followed its current part.
+        const target = roomId === undefined ? { sessionId } : { sessionId, roomId }
+        add('blocked', bot.id, bot.blocked.at, { botId: bot.id, ...target }, {
           text: String(bot.blocked.code ?? ''),
           ...(bot.blocked.status !== undefined ? { status: bot.blocked.status } : {}),
           ...(bot.blocked.provider ? { provider: String(bot.blocked.provider) } : {}),
@@ -166,15 +175,6 @@ export function install(rt) {
       } else if (bot.kickoff != null && catalogKnown && rt.isUsable?.(bot.model) === false) {
         add('model', bot.id, bot.createdAt, { botId: bot.id, sessionId: rt.chatOf?.(bot.id) })
       }
-    }
-
-    // Work handed to another Bot that stopped on a loop or a question for the user.
-    for (const work of rt.pausedWorksView?.() ?? []) {
-      add('paused', work.id, work.at, { botId: work.from ?? work.to ?? undefined, ...(work.roomId ? { roomId: work.roomId } : {}) }, {
-        text: clip(work.question || work.goal),
-        ...(work.to ? { to: work.to } : {}),
-        ...(work.kind ? { reason: String(work.kind) } : {}),
-      })
     }
 
     // Skills and AGENTS.md rules a Bot proposes to keep.

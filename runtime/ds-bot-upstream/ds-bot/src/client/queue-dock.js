@@ -248,6 +248,28 @@ export function QueueDock({ useSession, useProjection, updateQueue, loadImage, r
   })
 }
 
+function isPrivateQueue(roster, sessionId) {
+  if (!roster.ready || !sessionId) return false
+  if (roster.rooms?.some(room => room.id === sessionId || room.sessionId === sessionId
+    || room.ownParts?.includes(sessionId) || room.parts?.includes(sessionId))) return false
+  const bot = roster.byId?.[sessionId]
+  if (bot?.tasks?.some(task => task.roomId != null
+    && (task.sessionId === sessionId || task.parts?.includes(sessionId)))) return false
+  return bot !== undefined || roster.agentOf?.[sessionId] !== undefined
+}
+
+export function SessionQueueDock(props) {
+  const { sessionId, useRoster, useSessionQueues, useSession, updateQueue, loadImage, renderFactorySlot, actions } = props
+  const parent = useSession(s => s.subagent?.address?.parentSessionId)
+  const privateQueue = useRoster(roster => isPrivateQueue(roster, parent ?? sessionId))
+  const queue = useSessionQueues(queues => queues?.[sessionId]) ?? EMPTY_QUEUE
+  const running = useSession(s => s.running) === true
+  const queueMutable = useSession(s => s.subagent == null || s.subagent.address?.mode === 'continuable')
+  if (privateQueue) return h(QueueDock, props)
+  if (queue.length === 0) return null
+  return h(QueueDockPresenter, { queue, running, queueMutable, updateQueue, loadImage, renderFactorySlot, actions })
+}
+
 export const QUEUE_CSS = `
 .bt-queue-dock{box-sizing:border-box;width:calc(100% - var(--bt-composer-side,0px) - var(--bt-composer-side,0px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));max-width:calc(var(--bt-composer-max-w,748px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));margin:0 auto calc(0px - var(--bt-composer-gap,8px) - 3px);padding:0 var(--bt-composer-dock-inset,0px);flex:none}
 .bt-queue-panel{position:relative;isolation:isolate;width:100%;padding:2px 0;border-radius:var(--dsw-radius-lg,14px) var(--dsw-radius-lg,14px) 0 0;overflow:hidden}

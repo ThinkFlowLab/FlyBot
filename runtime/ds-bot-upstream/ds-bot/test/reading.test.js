@@ -6,6 +6,7 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { runInNewContext } from 'node:vm'
 import { build } from 'esbuild'
+import { makeStatefulReact } from './stateful-react.js'
 
 // jsdom comes from the harness that test/harness-resolve.mjs found.
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -88,6 +89,22 @@ test('the pill shows only inside a reply taller than the band whose start has sc
   // The "N new messages ↑" pill keeps its place; this one goes under it, or stays beside it.
   assert.deepEqual(pillPlace(rect(-500, 2000), band, { left: 400, right: 560, top: 66, bottom: 94 }), { top: 102, left: 240 })
   assert.deepEqual(pillPlace(rect(-500, 2000), band, { left: 640, right: 800, top: 66, bottom: 94 }), { top: 66, left: 240 })
+  // Collapsed or zero-area bands hide the pill cleanly.
+  assert.equal(pillPlace(rect(-500, 2000), { top: 66, bottom: 66, left: 200, right: 1160 }), null)
+  assert.equal(pillPlace(rect(-500, 2000), { top: 66, bottom: 700, left: 200, right: 200 }), null)
+})
+
+test('pillPlace snaps to device pixels so half-pixel centered shifts do not jitter on HiDPI', () => {
+  const prevDpr = dom.window.devicePixelRatio
+  try {
+    Object.defineProperty(dom.window, 'devicePixelRatio', { configurable: true, value: 2 })
+    const band = { top: 66, bottom: 700, left: 200, right: 1160 }
+    assert.deepEqual(pillPlace({ top: -500, bottom: 1500, height: 2000, left: 379.5 }, band), { top: 66, left: 379.5 })
+    Object.defineProperty(dom.window, 'devicePixelRatio', { configurable: true, value: 1 })
+    assert.deepEqual(pillPlace({ top: -500, bottom: 1500, height: 2000, left: 379.5 }, band), { top: 66, left: 380 })
+  } finally {
+    Object.defineProperty(dom.window, 'devicePixelRatio', { configurable: true, value: prevDpr })
+  }
 })
 
 test('the band starts under DS Bot\'s header over the scroller and ends above DSH\'s composer', () => {
@@ -205,15 +222,223 @@ test('a failed scroll follower reports its error without stopping the next follo
   assert.deepEqual(reported, [error])
 })
 
+test('sidebar resize updates the mounted pill synchronously via ResizeObserver without rAF lag or React re-renders', () => {
+  const localDom = new JSDOM('<!doctype html><body><div class="bt-head"></div><div id="sc" data-bt-scroll><div id="box"><h2>Intro</h2><p>a</p><h2>Details</h2><p>b</p></div></div></body>')
+  const { document: doc } = localDom.window
+  const head = doc.querySelector('.bt-head')
+  const scroller = doc.getElementById('sc')
+  const box = doc.getElementById('box')
+  const [h1, h2] = box.querySelectorAll('h2')
+
+  let scrollerRect = { top: 0, bottom: 800, left: 280, right: 1280, width: 1000, height: 800 }
+  let boxRect = { top: -200, bottom: 1800, left: 320, right: 1200, width: 880, height: 2000 }
+  let h1Top = 20
+  let h2Top = 500
+  head.getBoundingClientRect = () => ({ top: 10, bottom: 50, left: scrollerRect.left, right: scrollerRect.right, height: 40 })
+  scroller.getBoundingClientRect = () => scrollerRect
+  box.getBoundingClientRect = () => boxRect
+  h1.getBoundingClientRect = () => ({ top: h1Top, bottom: h1Top + 24 })
+  h2.getBoundingClientRect = () => ({ top: h2Top, bottom: h2Top + 24 })
+
+  const observed = new Set()
+  let roCallback = null
+  class MockResizeObserver {
+    constructor(cb) { roCallback = cb }
+    observe(target) { observed.add(target) }
+    unobserve(target) { observed.delete(target) }
+    disconnect() { observed.clear() }
+  }
+  const localFrames = new Map()
+  let nextFrame = 0
+  let stateWrites = 0
+  const stateful = makeStatefulReact()
+  const baseUseState = stateful.React.useState
+  stateful.React.useState = (init) => {
+    const [val, set] = baseUseState(init)
+    return [val, (next) => {
+      set((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next
+        if (!Object.is(resolved, prev)) stateWrites += 1
+        return resolved
+      })
+    }]
+  }
+
+  const mutated = new Set()
+  let moCallback = null
+  class MockMutationObserver {
+    constructor(cb) { moCallback = cb }
+    observe(target) { mutated.add(target) }
+    disconnect() { mutated.clear() }
+  }
+  const mod = { exports: {} }
+  runInNewContext(outputFiles[0].text, {
+    module: mod,
+    exports: mod.exports,
+    document: doc,
+    window: localDom.window,
+    ResizeObserver: MockResizeObserver,
+    MutationObserver: MockMutationObserver,
+    getComputedStyle: node => localDom.window.getComputedStyle(node),
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (cb) => { localFrames.set(++nextFrame, cb); return nextFrame },
+    cancelAnimationFrame: (id) => localFrames.delete(id),
+    reportError: (error) => { throw error },
+    require: name => (name === 'react' ? stateful.React : name === 'react-dom' ? { createPortal: node => node } : {}),
+  })
+  const { ReplyGuide } = mod.exports
+
+  const pillNode = doc.createElement('div')
+  const findClass = (tree, cls) => {
+    if (!tree || typeof tree !== 'object') return null
+    if (tree.props?.className === cls) return tree
+    for (const child of tree.children ?? []) {
+      const hit = findClass(child, cls)
+      if (hit) return hit
+    }
+    return null
+  }
+  const render = () => stateful.render(stateful.React.createElement(ReplyGuide, { box: { current: box }, active: true }), (tree) => {
+    const pillTree = findClass(tree, 'bt-reading')
+    if (pillTree?.props?.ref) pillTree.props.ref.current = pillNode
+  })
+  const flushRafs = () => {
+    const pending = [...localFrames.values()]
+    localFrames.clear()
+    pending.forEach(cb => cb())
+  }
+
+  // Initial mount + ResizeObserver reports long reply -> followScroll runs.
+  render()
+  assert.ok(observed.has(box) && observed.has(scroller))
+  roCallback([{ target: box }, { target: scroller }])
+  render()
+  flushRafs()
+  const mounted = render()
+  const initialPill = findClass(mounted, 'bt-reading')
+  assert.ok(initialPill, 'pill should mount once scrolled into long reply')
+  assert.equal(pillNode.style.top, '58px')
+  assert.equal(pillNode.style.left, '320px')
+  assert.equal(pillNode.style.maxWidth, '360px')
+  assert.equal(pillNode.style.getPropertyValue('--bt-reading-max-w'), '360px')
+
+  // Simulate dragging the left sidebar right (chat pane narrows and shifts right):
+  // ResizeObserver must update pill geometry synchronously with zero rAF frames and zero state writes.
+  stateWrites = 0
+  const rafsBefore = nextFrame
+  scrollerRect = { top: 0, bottom: 800, left: 420, right: 1280, width: 860, height: 800 }
+  boxRect = { top: -200, bottom: 1800, left: 460, right: 1200, width: 740, height: 2000 }
+  roCallback([{ target: scroller }])
+  assert.equal(localFrames.size, 0, 'ResizeObserver sync must not wait for a deferred rAF')
+  assert.equal(nextFrame, rafsBefore, 'ResizeObserver sync must not schedule an extra rAF')
+  assert.equal(stateWrites, 0, 'geometry-only drag frames must not trigger React state updates')
+  assert.equal(pillNode.style.left, '460px')
+  assert.equal(pillNode.style.top, '58px')
+
+  // Narrowing further clamps maxWidth and --bt-reading-max-w so pill and menu never overflow the pane.
+  scrollerRect = { top: 0, bottom: 800, left: 420, right: 700, width: 280, height: 800 }
+  boxRect = { top: -200, bottom: 1800, left: 440, right: 690, width: 250, height: 2000 }
+  roCallback([{ target: scroller }])
+  assert.equal(stateWrites, 0)
+  assert.equal(pillNode.style.left, '440px')
+  assert.equal(pillNode.style.maxWidth, '252px')
+  assert.equal(pillNode.style.getPropertyValue('--bt-reading-max-w'), '252px')
+
+  // If text reflow pushes the next heading past the reading line, React updates the label
+  // AND keeps the latest drag geometry without snapping back.
+  scrollerRect = { top: 0, bottom: 800, left: 360, right: 1280, width: 920, height: 800 }
+  boxRect = { top: -200, bottom: 1800, left: 400, right: 1200, width: 800, height: 2000 }
+  h2Top = 60
+  roCallback([{ target: scroller }, { target: box }])
+  assert.equal(stateWrites, 1, 'active heading change updates React state once')
+  const updated = render()
+  assert.equal(findClass(updated, 'bt-reading-label')?.children.join(''), 'Details')
+  assert.equal(findClass(updated, 'bt-reading')?.props.style.left, 400)
+  assert.equal(pillNode.style.left, '400px')
+
+  // Equal-height heading replacement or in-place KaTeX update with ZERO resize and ZERO scroll
+  // must still refresh the pill label and TOC menu via MutationObserver.
+  assert.ok(mutated.has(box), 'visible pill must observe heading mutations inside the active reply')
+  stateWrites = 0
+  h2.textContent = 'Rendered Fraction 1/2'
+  const h3 = localDom.window.document.createElement('h2')
+  h3.textContent = 'Appendix'
+  h3.getBoundingClientRect = () => ({ top: 900, bottom: 930, left: 400, right: 900 })
+  box.appendChild(h3)
+  moCallback([{ type: 'childList', target: box }])
+  assert.equal(stateWrites, 1, 'heading mutation without resize/scroll must refresh React state')
+  const refreshed = render()
+  assert.equal(findClass(refreshed, 'bt-reading-label')?.children.join(''), 'Rendered Fraction 1/2')
+  // Opening the menu shows both the updated heading text and the newly added section.
+  findClass(refreshed, 'bt-reading-section').props.onClick()
+  const withMenu = render()
+  const menuLabels = []
+  const collectMenu = (node) => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) { node.forEach(collectMenu); return }
+    if (node.props?.className === 'bt-menu-label') menuLabels.push(node.children.join(''))
+    collectMenu(node.children)
+  }
+  collectMenu(withMenu)
+  assert.deepEqual(menuLabels, ['Intro', 'Rendered Fraction 1/2', 'Appendix'])
+
+  // Cleanup unobserves ResizeObserver targets and disconnects MutationObserver.
+  stateful.unmount()
+  assert.equal(observed.size, 0, 'unmount must unobserve all ResizeObserver targets')
+  assert.equal(mutated.size, 0, 'unmount must disconnect MutationObserver')
+})
+
+test('measureScrollers batches all reads before any commit writes across multiple followers', () => {
+  const localDom = new JSDOM('<!doctype html><body><div id="sc" data-bt-scroll></div></body>')
+  const scroller = localDom.window.document.getElementById('sc')
+  scroller.getBoundingClientRect = () => ({ top: 0, bottom: 800, left: 200, right: 1000 })
+  let roCallback = null
+  class MockResizeObserver {
+    constructor(cb) { roCallback = cb }
+    observe() {}
+    unobserve() {}
+  }
+  const mod = { exports: {} }
+  runInNewContext(outputFiles[0].text, {
+    module: mod,
+    exports: mod.exports,
+    document: localDom.window.document,
+    window: localDom.window,
+    ResizeObserver: MockResizeObserver,
+    getComputedStyle: node => localDom.window.getComputedStyle(node),
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    reportError: (error) => { throw error },
+    require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
+  })
+  const order = []
+  const stop1 = mod.exports.followScroll(scroller, () => {
+    order.push('read-1')
+    return () => { order.push('write-1') }
+  })
+  const stop2 = mod.exports.followScroll(scroller, () => {
+    order.push('read-2')
+    return () => { order.push('write-2') }
+  })
+  roCallback([{ target: scroller }])
+  assert.deepEqual(order, ['read-1', 'read-2', 'write-1', 'write-2'])
+  stop1()
+  stop2()
+})
+
 test('the pill is a glass surface that pops in with the tap spring and stays still with reduced motion', () => {
   const bundle = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
   // The whole line: the rule's spring interpolates, so a brace does not end it.
   const rule = bundle.match(/\n\.bt-reading\{(.*)\r?\n/)?.[1]
   assert.ok(rule, 'no .bt-reading rule')
   assert.match(rule, /position:fixed/)
+  assert.match(rule, /z-index:24\b/)
+  assert.match(rule, /max-width:var\(--bt-reading-max-w\)/)
   assert.match(rule, /background:var\(--bt-glass-bg\)/)
   assert.match(rule, /animation:bt-pop-drop \$\{SPRING_TAP\.duration\}ms \$\{SPRING_TAP\.easing\}/)
   assert.match(bundle, /\.bt-reading\[data-leaving\]\{pointer-events:none;animation:bt-pop-out \.12s/)
+  assert.match(bundle, /\.bt-reading>\.bt-reading-menu\{[^}]*max-width:var\(--bt-reading-max-w\)/)
   assert.match(bundle, /@media \(prefers-reduced-motion:reduce\)\{\.bt-reading\{animation:none\}\}/)
   // A Bot reply carries the guide, idle while it streams or is folded.
   assert.match(bundle, /\(ReplyGuide, \{ box: bubble, active: !live && !folded \}\)/)

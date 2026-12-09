@@ -8,7 +8,7 @@ import { build } from 'esbuild'
 import {
   captureAdmissionBaseline, chatOfSession, dropPartDraft, dropSentDraft,
   forgetKeptFiles, hasLivePartDraft, isSentAdmitted, keepDraft, keepSentDraft,
-  markSentAdmitted, maxUserSeqOf, peekSentDraft, pruneDrafts, takeDraft, takeSentDraft,
+  markSentAdmitted, maxUserSeqOf, peekSentDraft, pruneDrafts, readDraftQuotes, readDraftText, takeDraft, takeSentDraft,
 } from '../src/client/draft-keep.js'
 import { createSource } from '../src/client/sources.js'
 import { teamActions } from '../src/client/team-actions.js'
@@ -167,6 +167,28 @@ test('admission verification distinguishes new Host admissions from pre-existing
   keepSentDraft({ chatId: 'bee', sessionId: 'bee-2', text: '继续', baseline })
   markSentAdmitted({ chatId: 'bee', sessionId: 'bee-2' })
   assert.equal(isSentAdmitted(peekSentDraft({ chatId: 'bee', sessionId: 'bee-2' }), {}), true)
+})
+
+
+test('in-memory attachment drafts are never silently dropped across many chats and clear on pruneDrafts', () => {
+  const foldedPaste = { kind: 'file', file: new File(['x'.repeat(20_000)], 'pasted-log.txt', { type: 'text/plain' }) }
+  keepDraft({ chatId: 'chat-0', part: 'part-0', text: '', files: [foldedPaste] }, storage)
+  for (let i = 1; i <= 40; i += 1) {
+    keepDraft({ chatId: `chat-${i}`, part: `part-${i}`, text: '', files: [image(`${i}.png`)] }, storage)
+  }
+  assert.deepEqual(takeDraft({ chatId: 'chat-0', part: 'part-0', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['pasted-log.txt'], 'folded pasted text in an earlier chat must survive beyond 32 other attachment drafts')
+  assert.deepEqual(takeDraft({ chatId: 'chat-40', part: 'part-40', text: '', attached: 0 }, storage).files.map(item => item.file.name), ['40.png'])
+  pruneDrafts(['chat-0'], storage)
+  assert.deepEqual(takeDraft({ chatId: 'chat-0', part: 'part-0', text: '', attached: 0 }, storage).files, [], 'deleting a chat still frees its attachment draft')
+})
+
+test('sent draft watches are bounded least-recently-used memory, keeping the active send', () => {
+  for (let i = 0; i < 256; i += 1) keepSentDraft({ chatId: `chat-${i}`, sessionId: 's', text: `send ${i}` })
+  assert.equal(peekSentDraft({ chatId: 'chat-0', sessionId: 's' })?.text, 'send 0')
+  keepSentDraft({ chatId: 'chat-256', sessionId: 's', text: 'send 256' })
+  assert.equal(peekSentDraft({ chatId: 'chat-0', sessionId: 's' })?.text, 'send 0', 'the active send survives eviction')
+  assert.equal(peekSentDraft({ chatId: 'chat-1', sessionId: 's' }), undefined, 'the least recently used send watch is evicted')
+  assert.equal(peekSentDraft({ chatId: 'chat-256', sessionId: 's' })?.text, 'send 256')
 })
 
 test('dropPartDraft drops only the named part and hasLivePartDraft detects another tab\'s draft on the same part', () => {
@@ -514,6 +536,41 @@ test('owned Classic Agent Sessions get stable draft keys and survive switches an
   assert.equal(afterPrune['classic-s1'], undefined)
   assert.equal(afterPrune['classic-s2'].text, 'draft two')
   assert.equal(afterPrune.bee.text, 'bot draft')
+})
+
+test('keepDraft preserves structured quotes when legacy callers omit quotes, clears on explicit [], and retains dirty quotes on storage quota error', () => {
+  keepDraft({
+    chatId: 'bee',
+    part: 'bee-2',
+    text: 'draft body',
+    files: [],
+    quotes: [{ quote: 'Excerpt A', note: 'Fix this' }],
+  }, storage)
+  assert.deepEqual(readDraftQuotes('bee', storage), [{ quote: 'Excerpt A', note: 'Fix this' }])
+
+  // Another tab (e.g., DSH Web plugin composer) edits text without passing `quotes`.
+  keepDraft({ chatId: 'bee', part: 'bee-2', text: 'edited in plugin tab', files: [] }, storage)
+  assert.equal(readDraftText('bee', storage), 'edited in plugin tab')
+  assert.deepEqual(readDraftQuotes('bee', storage), [{ quote: 'Excerpt A', note: 'Fix this' }])
+
+  // Explicit `quotes: []` clears them.
+  keepDraft({ chatId: 'bee', part: 'bee-2', text: '', files: [], quotes: [] }, storage)
+  assert.deepEqual(readDraftQuotes('bee', storage), [])
+
+  // Storage quota failure returns false so callers can retain an in-memory fallback.
+  const failingStorage = {
+    getItem: key => storage.getItem(key),
+    setItem: () => { throw new Error('QuotaExceededError') },
+    removeItem: key => storage.removeItem(key),
+  }
+  const persisted = keepDraft({
+    chatId: 'bee',
+    part: 'bee-2',
+    text: '',
+    files: [],
+    quotes: [{ quote: 'Unsaved quota quote', note: '' }],
+  }, failingStorage)
+  assert.equal(persisted, false)
 })
 
 // Real DSH session + conversation fixtures matching SessionSnapshot and ChatSnapshot.

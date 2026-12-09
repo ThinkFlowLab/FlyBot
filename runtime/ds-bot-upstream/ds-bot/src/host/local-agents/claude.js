@@ -4,7 +4,7 @@
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
-import { cleanEnv, findEngineExecutable, spawnAgent, terminateChild } from './discover.js'
+import { cleanEnv, findEngineExecutableForLaunch, spawnAgent, terminateChild } from './discover.js'
 import { isMetaToolCall } from './engines.js'
 import { lineSplitter } from './lines.js'
 
@@ -27,6 +27,7 @@ const DEFAULT_SYSTEM_FILE_THRESHOLD = process.platform === 'win32' ? 4_000 : 64_
 export class ClaudeEngine {
   constructor(route, engine, {
     findExecutable,
+    onQuotaUpdate,
     systemFileThreshold = DEFAULT_SYSTEM_FILE_THRESHOLD,
     resultGraceMs = DEFAULT_RESULT_GRACE_MS,
     resultFallbackMs = DEFAULT_RESULT_FALLBACK_MS,
@@ -34,25 +35,28 @@ export class ClaudeEngine {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
+    this.onQuotaUpdate = onQuotaUpdate
     this.systemFileThreshold = systemFileThreshold
     this.resultGraceMs = resultGraceMs
     this.resultFallbackMs = resultFallbackMs
     this.noPromptFile = false
     this.noPartialMessages = false
     this.noHookEvents = false
+    this.noAddDir = false
+    this.noDisallowedTools = false
     this.forkSupported = undefined
     this.sessions = new Map()
   }
 
   // A live process holds its own event queue; the adapter drains it.
-  open(dshSessionId, { cwd, resumeId, forkSession = false, system, mode, mcp, model }) {
+  open(dshSessionId, { cwd, resumeId, forkSession = false, system, mode, mcp, model, extraDirs }) {
     let session = this.sessions.get(dshSessionId)
     if (session !== undefined && session.dead) session = undefined
     if (session === undefined) {
       session = new ClaudeSession(this, dshSessionId)
       this.sessions.set(dshSessionId, session)
     }
-    return session.start({ cwd, resumeId, forkSession, system, mode, mcp, model })
+    return session.start({ cwd, resumeId, forkSession, system, mode, mcp, model, extraDirs })
   }
 
   prompt(session, blocks) {
@@ -61,6 +65,15 @@ export class ClaudeEngine {
 
   canSteer(session) {
     return session.running === true
+  }
+
+  // Same contract as AcpEngine.toolRunning: a tool call of the running prompt
+  // has started and has no tool_result yet, or the CLI is retrying the API.
+  toolRunning(session) {
+    return session?.running === true
+      && !session.dead
+      && !session.retired
+      && (session.pendingToolUses.size > 0 || session.awaitingToolResult || session.retryingApi === true)
   }
 
   steer(session, input) {
@@ -108,6 +121,7 @@ class ClaudeSession {
     this.pendingPermissions = new Set()
     this.pendingHooks = new Set()
     this.awaitingToolResult = false
+    this.retryingApi = false
     this.compacting = false
     this.inMessage = false
     this.lastMessageId = null
@@ -134,10 +148,16 @@ class ClaudeSession {
     try { this.child?.stdin.write(`${JSON.stringify(message)}\n`) } catch { this.dead = true }
   }
 
-  async start({ cwd, resumeId, forkSession = false, system, mode, mcp, model }) {
+  async start({ cwd, resumeId, forkSession = false, system, mode, mcp, model, extraDirs }) {
     if (this.child !== undefined) return this
-    const bin = findEngineExecutable(this.engine.engine, name => this.engine.findExecutable(name))
+    let bin = findEngineExecutableForLaunch(this.engine.engine, this.engine.findExecutable)
+    if (bin instanceof Promise) {
+      bin = await bin
+      if (this.dead) throw Object.assign(new Error(`${this.engine.engine.name} closed while starting`), { code: 'LOCAL_AGENT_EXIT' })
+      if (this.child !== undefined) return this
+    }
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.engine.name} is not installed`), { code: 'NO_ADAPTER' })
+    this.engine.bin = bin
     // Fixture scripts in tests ride in spec.args ahead of the real CLI flags.
     // The stream-json formats only exist in print mode: without `--print` the
     // CLI starts an interactive session and never speaks this protocol.
@@ -190,6 +210,14 @@ class ClaudeSession {
     // permission is refused outright. `stdio` sends it here as a
     // control_request, which becomes the Bot's approval card.
     args.push('--permission-prompt-tool', 'stdio')
+    // Print mode has no interactive TTY: hide Claude Code's built-in
+    // AskUserQuestion tool so the model uses DS Bot's MCP ask_user card (or
+    // plain text) instead of hitting a silent "user did not answer" failure (#3315).
+    if (!this.engine.noDisallowedTools) {
+      args.push('--disallowedTools', 'AskUserQuestion')
+      this.usedDisallowedTools = true
+    }
+    this.hasMcp = mcp !== undefined
     if (mcp !== undefined) {
       args.push('--mcp-config', JSON.stringify({
         mcpServers: { dsbot: { type: 'http', url: mcp.url, headers: { Authorization: `Bearer ${mcp.token}` } } },
@@ -200,6 +228,18 @@ class ClaudeSession {
     }
     this.resumeId = resumeId
     cwd = resolve(cwd ?? process.cwd())
+    if (!this.engine.noAddDir && Array.isArray(extraDirs) && extraDirs.length > 0) {
+      const seenDirs = new Set([process.platform === 'win32' ? cwd.toLowerCase() : cwd])
+      for (const rawDir of extraDirs) {
+        if (typeof rawDir !== 'string' || rawDir.trim() === '') continue
+        const resolvedDir = resolve(rawDir)
+        const key = process.platform === 'win32' ? resolvedDir.toLowerCase() : resolvedDir
+        if (seenDirs.has(key)) continue
+        seenDirs.add(key)
+        args.push('--add-dir', resolvedDir)
+        this.usedAddDir = true
+      }
+    }
     // A resumed conversation may restore a shell directory we cannot observe.
     this.cwd = resumeId === undefined ? cwd : undefined
     let child
@@ -231,6 +271,14 @@ class ClaudeSession {
       }
       if (this.usedHookEvents === true && /unknown option.*include-hook-events|unrecognized option.*include-hook-events/i.test(stderr)) {
         this.engine.noHookEvents = true
+        this.cliFlagUnsupported = true
+      }
+      if (this.usedAddDir === true && /unknown option.*add-dir|unrecognized option.*add-dir/i.test(stderr)) {
+        this.engine.noAddDir = true
+        this.cliFlagUnsupported = true
+      }
+      if (this.usedDisallowedTools === true && /unknown option.*disallowed-?tools|unrecognized option.*disallowed-?tools/i.test(stderr)) {
+        this.engine.noDisallowedTools = true
         this.cliFlagUnsupported = true
       }
       if (this.usedForkSession === true && /unknown option.*fork-session|unrecognized option.*fork-session/i.test(stderr)) {
@@ -342,10 +390,15 @@ class ClaudeSession {
           if (event.hook_id !== undefined || event.uuid !== undefined) this.pendingHooks.delete(event.hook_id ?? event.uuid)
           else this.pendingHooks.clear()
           this.maybeScheduleResultFallback()
+        } else if (event.subtype === 'api_retry') {
+          this.retryingApi = true
         }
         break
       case 'stream_event': {
         if (event.parent_tool_use_id != null) break
+        const wasRetrying = this.retryingApi
+        this.retryingApi = false
+        if (wasRetrying && !this.engine.toolRunning(this)) this.emit({ type: 'idle' })
         this.turnSawStreamEvent = true
         const inner = event.event
         switch (inner?.type) {
@@ -388,7 +441,9 @@ class ClaudeSession {
         // Each response carries its usage, and what it read plus what it wrote is
         // what the context holds now. A subagent's (parent_tool_use_id) is its own.
         const usage = event.message?.usage
+        const wasRetrying = topLevel && this.retryingApi
         if (topLevel) {
+          this.retryingApi = false
           this.cancelResultTimer()
           const msgId = typeof event.message?.id === 'string' && event.message.id !== '' ? event.message.id : null
           if (msgId !== null && msgId !== this.lastMessageId) {
@@ -419,21 +474,32 @@ class ClaudeSession {
             this.emit({ type: meta ? 'status' : 'activity', text: meta ? 'Working…' : `▸ ${claudeActivity(block)}`, ...(team ? { team: true } : {}) })
           }
         }
-        if (topLevel) this.noteAssistantBlocks(event.message?.content)
+        if (topLevel) {
+          this.noteAssistantBlocks(event.message?.content)
+          if (wasRetrying && !this.engine.toolRunning(this)) this.emit({ type: 'idle' })
+        }
         break
       }
       case 'user': {
         if (event.parent_tool_use_id != null) break
         const content = event.message?.content
         if (!Array.isArray(content)) break
+        const hadOpenTool = this.pendingToolUses.size > 0 || this.awaitingToolResult
+        let sawToolResult = false
         for (const block of content) {
           if (block?.type === 'tool_result') {
+            sawToolResult = true
             this.cancelResultTimer()
             if (typeof block.tool_use_id === 'string') this.pendingToolUses.delete(block.tool_use_id)
             this.awaitingToolResult = false
             this.messageHasToolUse = false
             this.messageStopReason = null
           }
+        }
+        // Once the last open tool completes, restore the normal idle window and
+        // clear any stale tool indicator (same as AcpEngine on terminal tool_call_update).
+        if (sawToolResult && hadOpenTool && !this.engine.toolRunning(this)) {
+          this.emit({ type: 'idle' })
         }
         break
       }
@@ -442,8 +508,27 @@ class ClaudeSession {
         if (request.subtype === 'can_use_tool') {
           this.cancelResultTimer()
           const requestId = event.request_id
-          if (requestId !== undefined) this.pendingPermissions.add(requestId)
           const tool = request.tool_name ?? 'tool'
+          // Defense-in-depth (#3315): if an older or fallback CLI still routes
+          // built-in AskUserQuestion through can_use_tool, deny it directly
+          // instead of showing an approval card or returning empty answers.
+          if (tool === 'AskUserQuestion') {
+            this.write({
+              type: 'control_response',
+              response: {
+                subtype: 'success',
+                request_id: requestId,
+                response: {
+                  behavior: 'deny',
+                  message: this.hasMcp
+                    ? 'AskUserQuestion is unavailable in headless mode. Use the ask_user tool (mcp__dsbot__ask_user) if available, or ask the user directly in plain text.'
+                    : 'AskUserQuestion is unavailable in headless mode. Ask the user directly in plain text.',
+                },
+              },
+            })
+            break
+          }
+          if (requestId !== undefined) this.pendingPermissions.add(requestId)
           this.emit({
             type: 'permission', id: requestId, cwd: this.cwd,
             reply: (optionId) => {
@@ -460,6 +545,10 @@ class ClaudeSession {
             options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }, { optionId: 'deny', kind: 'reject_once', name: 'Deny' }],
           })
         }
+        break
+      }
+      case 'rate_limit_event': {
+        this.engine.onQuotaUpdate?.(this.engine.route, event.rate_limit_info ?? event)
         break
       }
       case 'result':
@@ -492,9 +581,14 @@ class ClaudeSession {
           this.pendingPermissions.clear()
         }
         const calls = positiveInt(event.num_turns) ?? (observedCalls > 0 ? observedCalls : undefined)
-        this.emit(event.subtype === 'success' || event.is_error !== true
-          ? { type: 'done', reason: 'stop', usage: usageOf(event.usage, calls) }
-          : { type: 'error', error: new Error(event.result ?? 'the agent failed') })
+        const errorText = typeof event.result === 'string' && event.result.trim() !== ''
+          ? event.result
+          : Array.isArray(event.errors) && event.errors.length > 0
+            ? event.errors.join('; ')
+            : 'the agent failed'
+        this.emit(event.is_error === true
+          ? { type: 'error', error: new Error(errorText) }
+          : { type: 'done', reason: 'stop', usage: usageOf(event.usage, calls) })
         break
       default: break
     }
@@ -519,6 +613,7 @@ class ClaudeSession {
     this.pendingToolUses.clear()
     this.pendingHooks.clear()
     this.awaitingToolResult = false
+    this.retryingApi = false
     this.inMessage = false
     this.lastMessageId = null
     this.messageHasToolUse = false
@@ -553,7 +648,7 @@ class ClaudeSession {
     if ((this.inMessage && !TERMINAL_STOP_REASONS.has(this.messageStopReason)) || this.messageHasToolUse) return false
     if (this.messageStopReason !== null && !TERMINAL_STOP_REASONS.has(this.messageStopReason)) return false
     if (this.pendingToolUses.size > 0 || this.awaitingToolResult) return false
-    if (this.pendingPermissions.size > 0 || this.pendingHooks.size > 0 || this.compacting) return false
+    if (this.pendingPermissions.size > 0 || this.pendingHooks.size > 0 || this.compacting || this.retryingApi) return false
     return true
   }
 
@@ -669,9 +764,15 @@ class ClaudeSession {
   }
 }
 
-function claudeActivity(block) {
+export function claudeActivity(block) {
   const name = block.name ?? 'tool'
   const input = block.input !== null && typeof block.input === 'object' ? block.input : {}
+  if (/^(?:Agent|Task)$/i.test(name)) {
+    const kind = [input.subagent_type, input.subagentType].find(value => typeof value === 'string' && value.trim() !== '')?.trim().slice(0, 48)
+    const detail = [input.description, input.prompt].find(value => typeof value === 'string' && value.trim() !== '')?.replace(/\s+/g, ' ').trim().slice(0, 120)
+    const head = kind ? `Subagent (${kind})` : 'Subagent'
+    return detail ? `${head}: ${detail}` : head
+  }
   const command = input.command ?? input.cmd
   const detail = typeof command === 'string' && command.trim() !== ''
     ? `\`${command.trim().slice(0, 160)}\``

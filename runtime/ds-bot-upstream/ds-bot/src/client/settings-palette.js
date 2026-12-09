@@ -5,7 +5,7 @@ import { IconSettingsOutlineMedium } from './dsh-primitives.js'
 import { modelLine, modelName } from './bot-models-page.js'
 import { isLocalRoute } from './agent-routes.js'
 import { isImeComposing } from './enter-key.js'
-import { ESCAPE_PRIORITY, topEscapePriority, useEscape } from './overlay-hooks.js'
+import { ESCAPE_PRIORITY, topEscapePriority, useCloseLayer, useEscape } from './overlay-hooks.js'
 import { t } from './i18n.js'
 
 // Every page, part, and key control, with English and Chinese keywords.
@@ -14,11 +14,15 @@ export const SEARCH_ENTRIES = [
   { id: 'account', label: 'Account', group: 'Account', page: 'account', icon: 'account', keywords: 'account profile login sign in sign out sync billing balance top up api keys deepseek 账户 账号 登录 退出 个人资料 余额 账单 充值' },
   { id: 'general', label: 'General', group: 'General', page: 'general', icon: 'general', keywords: 'basics language workspace 语言 工作区' },
   { id: 'default-model', label: 'Default model', group: 'General', page: 'general', icon: 'general', keywords: 'new bots model 默认模型' },
+  { id: 'default-agent-preset', label: 'Agent preset', group: 'General', page: 'general', icon: 'general', keywords: 'new bots team default preset 新建 默认预设' },
   { id: 'enter-send', label: 'Enter sends message', group: 'General', page: 'general', icon: 'general', keywords: 'input keyboard enter 回车 发送' },
   { id: 'locations', label: 'Locations', group: 'General', page: 'general', icon: 'general', keywords: 'team workspace data location folder path 目录 位置 文件夹 总工作区 数据位置' },
   { id: 'network', label: 'Proxy', group: 'General', page: 'general', icon: 'general', requiresDesktopProxy: true, keywords: 'network proxy http https socks socks5 pac system direct custom clash tun 代理 网络 系统代理 直连 自定义' },
   { id: 'memory', label: 'Memory', group: 'General', page: 'general', icon: 'general', expandAdvanced: true, keywords: 'bring up related memory group bot team memory size recall limits 记忆 上限 召回 自动召回' },
+  { id: 'memory-review', label: 'Automatic memory review', group: 'General', page: 'general', icon: 'general', expandAdvanced: true, requiresMemoryReview: true, keywords: 'model memory review provider 自动审查 记忆 模型' },
   { id: 'background', label: 'Background work', group: 'General', page: 'general', icon: 'general', expandAdvanced: true, keywords: 'background commands after seconds timeout 后台 命令 超时 秒' },
+  { id: 'notifications', label: 'Notifications', group: 'General', page: 'general', icon: 'general', expandAdvanced: true, keywords: 'notify alert desktop badge mute system notifications 通知 提醒 桌面通知 角标 静音' },
+  { id: 'permission', label: 'Default permissions', group: 'General', page: 'general', icon: 'general', keywords: 'permission permissions default preset sandbox approval full access workspace read only 权限 默认权限 预设 沙箱 审批' },
   { id: 'mode', label: 'Classic Agent mode', group: 'General', page: 'general', icon: 'general', requiresSurface: true, keywords: 'bot mode agent mode surface 经典模式 切换' },
   { id: 'shortcuts', label: 'Keyboard shortcuts', group: 'General', page: 'shortcuts', icon: 'shortcuts', keywords: 'shortcut hotkey keybind keyboard browser inbox switch bot mode 快捷键 热键 按键 绑定 浏览器 经典模式 收件箱 切换' },
   { id: 'appearance', label: 'Appearance', group: 'Appearance', page: 'appearance', icon: 'appearance', keywords: 'theme accent color dark light font size background material mica vibrancy corners density stylesheet css 主题 强调色 颜色 深色 浅色 字体 字号 背景 材质 窗口材质 圆角 密度 样式表' },
@@ -137,7 +141,10 @@ export function searchHits(query, { roster, extra = [], dsh = null, pageAvailabl
   ]
   const hasDesktopProxy = Boolean(globalThis.dsBotApp?.proxy)
   const settings = [
-    ...SEARCH_ENTRIES.filter(entry => pageAvailable(entry.page) && (!entry.requiresSurface || hasSurface) && (!entry.requiresDesktopProxy || hasDesktopProxy)).map(entry => ({
+    ...SEARCH_ENTRIES.filter(entry => pageAvailable(entry.page)
+      && (!entry.requiresSurface || hasSurface)
+      && (!entry.requiresDesktopProxy || hasDesktopProxy)
+      && (!entry.requiresMemoryReview || roster.memoryReviewAvailable === true)).map(entry => ({
       ...entry,
       kind: 'setting',
       title: t(entry.label),
@@ -235,6 +242,7 @@ export function SettingsPalette({ roster, extra, dsh, icons, pageAvailable, hasS
     hit.meta && hit.meta !== hit.title ? h('span', { className: 'bt-set-search-meta' }, hit.meta) : null))
   })
   useEscape(onClose, true, { priority: ESCAPE_PRIORITY.PALETTE })
+  useCloseLayer(onClose, true, { priority: ESCAPE_PRIORITY.PALETTE })
   return h('div', { className: 'bt-set-palette-layer' },
     h('div', { className: 'bt-set-palette-scrim', onMouseDown: onClose }),
     h('div', { className: 'bt-set-palette', role: 'dialog', 'aria-label': t('Search settings') },

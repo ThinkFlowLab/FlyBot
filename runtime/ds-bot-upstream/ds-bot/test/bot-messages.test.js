@@ -305,7 +305,8 @@ test('a busy worker admits each unread assignment separately and in order', asyn
   assert.equal(rt.coordDb.peekReady({ botId: 'b' }).length, 11)
   const [waiting] = writer.inbox.nextTurn
   assert.equal(waiting.source.exchangeId, writer.calls[0][1].source.exchangeId)
-  assert.equal((await exchanges()).length, 12)
+  // Only the 1 dispatched assignment is marked delivered so far; the 11 queued ones are not (#2694).
+  assert.equal((await exchanges()).length, 1)
 
   // Draining turns dispatches all 12 assignments separately and in exact FIFO order.
   const dispatchedGoals = []
@@ -701,6 +702,7 @@ test('a Bot\'s answer waits for the work it handed on, and carries what came bac
   t.after(team.stop)
   const { agents, tool, call } = team
   const shown = async () => { const { value } = await call('state', {}); return [value.activity.b === 'waiting', value.work.waiting] }
+  const before = Date.now()
   const { take, end, handed } = await handedOn(team)
   assert.deepEqual(await shown(), [false, {}])
   assert.match(handed, /When you have handed on everything, end your turn: each completed sub-work brings you back, and your answer goes to Chief once all of it is back\.$/)
@@ -710,11 +712,15 @@ test('a Bot\'s answer waits for the work it handed on, and carries what came bac
   assert.deepEqual(Object.values(await worksIn(team)).map(work => [work.from, work.to, work.open.length]), [['a', 'b', 1], ['b', 'c', 0]])
   assert.deepEqual(callsOf(agents, 'a'), [])
   // Its mark shows it waits, its row whom for, and the menu names the wait to give up.
-  const [, waitingWork] = await shown()
+  const [isWaiting, waitingWork] = await shown()
+  assert.equal(isWaiting, true)
   const waits = waitingWork.b.waits
   assert.equal(waits.length, 1)
   assert.equal(typeof waits[0].id, 'string')
   assert.deepEqual([waits[0].to, waits[0].name], ['c', 'Tester'])
+  // The menu can tell how long the wait has run: from when the wait was opened.
+  assert.equal(typeof waits[0].at, 'number')
+  assert.ok(waits[0].at >= before && waits[0].at <= Date.now())
   delete waitingWork.b.waits
   assert.deepEqual(waitingWork, { b: { bots: ['c'], rooms: [], for: ['a'] } })
 
@@ -1018,9 +1024,18 @@ test('an answer that grows past 20,000 characters with what came back goes as a 
 })
 
 test('Bots keep delegating and posting with no count of messages or rounds', async (t) => {
-  const { rt, agents, tool, stop } = await start(team({ group: true }))
+  const { rt, agents, emit, tool, stop } = await start(team({ group: true }))
   t.after(stop)
-  for (let count = 0; count < 60; count += 1) assert.match(await tool('delegate_work', { to: 'Writer', goal: `ping ${count}` }, 'a'), /^Delegated work #W\d+ to Writer/)
+  for (let count = 0; count < 60; count += 1) {
+    assert.match(await tool('delegate_work', { to: 'Writer', goal: `ping ${count}` }, 'a'), /^Delegated work #W\d+ to Writer/)
+    if (count === 0) {
+      // Mark Writer running once #W1 is dispatched so a slow runner (>10s reconcile tick)
+      // does not prune #W1 as an abandoned claim on an idle stub agent and dispatch #W2.
+      const firstMsg = agents.get('b').calls[0][1]
+      emit('b', 'turn/start', { turn: 1 })
+      emit('b', 'user/message', { content: firstMsg.content, source: firstMsg.source })
+    }
+  }
   for (let count = 0; count < 5; count += 1) assert.match(await tool('post_to_group', { group: 'Ops', message: `note ${count}` }, 'a'), /^Posted in "Ops"/)
   // All 60 delegations are admitted in SQLite (1 active claim + 59 queued in `ready`).
   assert.equal(agents.get('b').calls.length, 1)
@@ -1055,6 +1070,23 @@ test('an earlier part keeps the request its Bot answered', async () => {
   const { items } = await rt.earlierPage('b2')
   assert.deepEqual(items.map(item => [item.kind, item.role ?? item.text]), [['event', 'request'], ['bot', 'Understood, I stopped.']])
   assert.equal(items[0].botId, 'a')
+})
+
+test('earlierPage can return standalone deliverables with their original file indexes', async () => {
+  const rt = earlierParts([
+    { type: 'deliverables/presented', seq: 1, time: 10, data: {
+      turn: 1, files: [{ path: '' }, { path: '/repo/screen.png', description: 'Screenshot' }],
+    } },
+    { type: 'deliverables/presented', seq: 2, time: 11, data: {
+      turn: 2, files: [{ path: '/repo/internal.png' }],
+    } },
+  ])
+  rt.state.exchangeTurns.b1 = [2]
+  assert.deepEqual((await rt.earlierPage('b2', undefined, true)).items, [{
+    kind: 'deliverables', sessionId: 'b1', seq: 1, time: 10,
+    files: [{ path: '/repo/screen.png', description: 'Screenshot', index: 1 }],
+  }])
+  assert.deepEqual((await rt.earlierPage('b2')).items, [])
 })
 
 test('earlierPage skips an empty intermediate part so two divider lines never stack', async () => {
@@ -1379,6 +1411,35 @@ test('a generic refusal of a part past its hard line moves it on; one below does
   await fire('agent/request-error', { agent, failure, signal: AbortSignal.timeout(60_000) })
   for (let at = 0; at < 200 && made === 0; at += 1) await delay(5)
   assert.equal(made, 1)
+})
+
+test('LM Studio image URL rejection stays a 400 even past the context hard line', async (t) => {
+  const { ctx, agentOf, emit, fire, stop } = await start(team())
+  t.after(stop)
+  const tokens = 24_000
+  const get = ctx.get
+  ctx.get = name => name === 'tokenMeter' ? { measure: () => ({ totalTokens: tokens }) } : get(name)
+  ctx.llm.resolveModelInfo = async () => ({ context: { contextWindow: 24_576 } })
+  const agent = agentOf('b')
+  agent.session.requestHeader = () => ({ config: { provider: 'lmstudio', model: 'qwen3.5-9b' } })
+  emit('b', 'assistant/message', assistantText('Earlier work'))
+  const lines = await rt.contextRuntime.linesForSession(agent.session)
+  assert.ok(tokens >= lines.hard, `test needs a part past its hard line (${lines.hard})`)
+  const message = `400: {"message":"'url' field must be a base64 encoded image."}`
+
+  for (const [index, code] of ['INVALID_REQUEST', 'CONTEXT_WINDOW_EXCEEDED'].entries()) {
+    const turn = index + 1
+    const failure = { code, message }
+    emit('b', 'turn/start', { turn })
+    emit('b', 'user/message', { content: textBlock('Describe the PNG in the workspace'), source: { kind: 'user' } })
+    await fire('agent/request-error', { agent, failure, signal: AbortSignal.timeout(60_000) })
+    assert.notEqual(rt.liveOf('b').switched, true)
+    emit('b', 'turn/end', { turn, reason: { kind: 'error', error: failure } })
+    const recorded = rt.botOf('b').failures?.b
+    assert.equal(recorded?.code, 'INVALID_REQUEST')
+    assert.equal(recorded.status, 400)
+    assert.equal(recorded.message, message)
+  }
 })
 
 for (const id of ['b', 'gb']) {

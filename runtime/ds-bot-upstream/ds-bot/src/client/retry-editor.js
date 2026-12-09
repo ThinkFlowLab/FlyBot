@@ -3,6 +3,7 @@
 import { createElement as h, useEffect, useState } from 'react'
 import { Segmented } from './motion.js'
 import { PlusIcon } from './icons.js'
+import { useSwipeSelect } from './model-editor.js'
 import { t } from './i18n.js'
 
 const CODE_NAMES = {
@@ -75,10 +76,16 @@ export function RetryEditor({ retry, value, disabled, onChange }) {
     const same = next.length === inheritedCodes.length && next.every(code => inheritedCodes.includes(code))
     set('retryableCodes', same ? undefined : next)
   }
-  const toggleCode = (code) => {
-    const next = codes.includes(code) ? codes.filter(item => item !== code) : [...codes, code]
-    if (next.length > 0) setCodes(next)
-  }
+  const codeSwipe = useSwipeSelect({
+    keys: offered,
+    isSelected: code => codes.includes(code),
+    canCommit: nextSet => nextSet.size > 0,
+    disabled,
+    onCommit: (nextSet) => {
+      const next = offered.filter(code => nextSet.has(code))
+      if (next.length > 0) setCodes(next)
+    },
+  })
   const addCustom = () => {
     const code = custom.trim()
     if (code === '') return
@@ -96,10 +103,13 @@ export function RetryEditor({ retry, value, disabled, onChange }) {
       mode === 'normal' ? h('div', { className: 'bt-pv-field bt-pv-field-top' },
         h('span', { className: 'bt-pv-label' }, t('Errors to retry')),
         h('div', { className: 'bt-pv-codes' },
-          h('div', { className: 'bt-pv-chips' }, offered.map(code => h('button', {
-            key: code, type: 'button', className: 'bt-pv-chip', 'aria-pressed': codes.includes(code), title: code,
-            disabled: disabled || (codes.length === 1 && codes.includes(code)), onClick: () => toggleCode(code),
-          }, codeName(code)))),
+          h('div', { ...codeSwipe.containerProps, className: 'bt-pv-chips' }, offered.map((code, index) => {
+            const itemDisabled = disabled || (codes.length === 1 && codes.includes(code))
+            return h('button', {
+              key: code, type: 'button', className: 'bt-pv-chip', 'aria-pressed': codes.includes(code), title: code,
+              disabled: itemDisabled, ...codeSwipe.itemProps(code, index, itemDisabled),
+            }, codeName(code))
+          })),
           h('div', { className: 'bt-pv-code-add' },
             h('input', {
               className: 'bt-input bt-pv-mono', value: custom, placeholder: t('Other error code'), 'aria-label': t('Other error code'), disabled, spellCheck: false,

@@ -3,7 +3,7 @@
 // and "Ask or update", one model call that answers from the entries or changes them.
 // Modeled on ChatGPT's memory summary.
 import { createElement as h, Fragment, useCallback, useEffect, useRef, useState } from 'react'
-import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { ESCAPE_PRIORITY, useCloseLayer, useEscape } from './overlay-hooks.js'
 import { ArrowUpIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, DotsIcon, MemoryIcon, MoveIcon, PinIcon, TrashIcon } from './icons.js'
 import { dateLocale, hostText, t } from './i18n.js'
 import { summaryBlocks } from './text.js'
@@ -350,6 +350,7 @@ export function MemoryDialog({ owner, actions, leaving = false }) {
   const now = useNow(30_000)
   const close = useCallback(() => actions.closeMemory(), [])
   useEscape(close, !leaving)
+  useCloseLayer(close, !leaving)
   useMenuDismiss(menu, menuRef, dotsRef, () => setMenu(false))
   useMenuDismiss(moveOpen, moveRef, moveAnchor, () => setMoveOpen(false))
   useEffect(() => {

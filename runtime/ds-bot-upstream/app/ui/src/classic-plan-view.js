@@ -3,7 +3,7 @@
 import { createElement as h, useEffect, useRef, useState } from 'react'
 import { MarkdownText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon } from '../../../ds-bot/src/client/icons.js'
+import { CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon, SidebarIcon } from '../../../ds-bot/src/client/icons.js'
 import { PlanModeIcon } from './classic-controls.js'
 import { extractPlanHeading, stripPlanHeading } from './classic-questions.js'
 import { TOOL_VIEW_SLOT, slots as defaultSlots } from './slots.js'
@@ -68,7 +68,7 @@ export function planStatusOf(block) {
   return { tone: 'muted', label: t('Completed') }
 }
 
-export function ClassicPlanCard({ block }) {
+export function ClassicPlanCard({ block, callId, sessionId, actions }) {
   const planMarkdown = readPlanMarkdown(block)
   const title = extractPlanHeading(planMarkdown) || t('Plan')
   const bodyMarkdown = stripPlanHeading(planMarkdown, title)
@@ -103,6 +103,18 @@ export function ClassicPlanCard({ block }) {
     }
   }
 
+  const canOpenInPanel = Boolean(planMarkdown && typeof actions?.openMarkdownPreview === 'function')
+  const openInPanel = (event) => {
+    event.stopPropagation()
+    if (!canOpenInPanel) return
+    actions.openMarkdownPreview({
+      id: `plan:${callId || block?.callId || title}`,
+      title,
+      content: planMarkdown,
+      sessionId,
+    })
+  }
+
   return h('div', {
     className: 'dsb-plan-card',
     'data-plan-card': '',
@@ -120,6 +132,14 @@ export function ClassicPlanCard({ block }) {
     h('span', { className: 'dsb-plan-card-title' }, title),
     h('span', { className: 'dsb-plan-badge', 'data-tone': status.tone }, status.label)),
     h('div', { className: 'dsb-plan-card-tools' },
+      canOpenInPanel ? h('button', {
+        type: 'button',
+        className: 'dsb-plan-card-tool',
+        'data-plan-open-panel': '',
+        'aria-label': t('Open in panel'),
+        title: t('Open in panel'),
+        onClick: openInPanel,
+      }, h(SidebarIcon)) : null,
       planMarkdown ? h('button', {
         type: 'button',
         className: 'dsb-plan-card-tool',

@@ -48,8 +48,7 @@
   "radii": {
     "browser-pane.js": {
       "2px": 1,
-      "3px": 2,
-      "5px": 1
+      "3px": 2
     },
     "styles.js": {
       "1px": 1

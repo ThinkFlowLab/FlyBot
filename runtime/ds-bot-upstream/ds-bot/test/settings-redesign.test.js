@@ -220,6 +220,225 @@ const withGlobals = async (fn) => {
   }
 }
 
+test('General settings use the effective review state and protect unavailable or read-only profiles', async () => {
+  const code = await loadBundle("export { GeneralPage } from './src/client/settings.js'; export { searchHits } from './src/client/settings-palette.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { GeneralPage, searchHits } = mod.exports
+    const saves = []
+    const actions = { folders: async () => null, setPrefs: patch => saves.push(patch) }
+    const render = roster => harness.render(harness.React.createElement(GeneralPage, { roster, actions, run: result => result, openAdvanced: 1 }))
+    const switchOf = tree => findAll(tree, n => n.props.role === 'switch' && n.props['aria-label'] === 'Automatic memory review')[0]
+    const modelOf = tree => findAll(tree, n => n.type === 'button' && n.props['aria-label']?.startsWith('Automatic memory review model:'))[0]
+    const roster = { ...baseRoster, defaultModel: baseRoster.models[0].ref, memoryReviewAvailable: true, memoryReview: true }
+
+    let tree = render(roster)
+    assert.equal(switchOf(tree).props['aria-checked'], true)
+    assert.equal(modelOf(tree).props['aria-label'], 'Automatic memory review model: Use Bot model')
+    assert.match(textOf(tree), /sends conversation excerpts and relevant saved memory entries/)
+    switchOf(tree).props.onClick()
+    tree = render({ ...roster, memoryReview: false, prefs: { ...roster.prefs, memoryReviewModel: roster.defaultModel } })
+    assert.equal(switchOf(tree).props['aria-checked'], false)
+    assert.equal(modelOf(tree).props['aria-label'], 'Automatic memory review model: DeepSeek Chat')
+    switchOf(tree).props.onClick()
+    assert.deepEqual(saves, [{ memoryReview: false }, { memoryReview: true }])
+    assert.ok(searchHits('automatic memory review model', { roster }).some(hit => hit.id === 'memory-review' && hit.expandAdvanced))
+
+    tree = render({ ...roster, readOnly: 'Profile is read-only' })
+    assert.equal(switchOf(tree).props.disabled, true)
+    assert.equal(modelOf(tree).props.disabled, true)
+    for (const memoryReviewAvailable of [false, undefined]) {
+      const unavailable = { ...roster, memoryReviewAvailable }
+      tree = render(unavailable)
+      assert.equal(switchOf(tree), undefined)
+      assert.equal(modelOf(tree), undefined)
+      assert.ok(!searchHits('automatic memory review model', { roster: unavailable }).some(hit => hit.id === 'memory-review'))
+    }
+    harness.unmount()
+  })
+})
+
+test('New Bots settings save, reset, and show refusals for the team Agent preset', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { SettingsDialog } = mod.exports
+    const saves = []
+    let prefs = baseRoster.prefs
+    let refusal = ''
+    const actions = {
+      folders: async () => null,
+      presets: async () => ({ presets: [{ id: 'research', name: 'Research' }] }),
+      setPrefs: async (patch) => {
+        saves.push(patch)
+        if (refusal) throw new Error(refusal)
+        prefs = { ...prefs, ...patch }
+      },
+    }
+    const draw = () => harness.render(harness.React.createElement(SettingsDialog, {
+      page: 'general', roster: { ...baseRoster, prefs }, actions,
+    }))
+    const settle = () => new Promise(resolve => setImmediate(resolve))
+    const presetButton = tree => findAll(tree, n => n.type === 'button' && n.props.className?.includes('bt-preset-trigger'))[0]
+    draw()
+    await settle()
+    const tree = draw()
+    const section = findAll(tree, n => n.type === 'section' && n.children.some(c => c.type === 'h3' && textOf(c) === 'New Bots'))[0]
+    assert.match(textOf(section), /Default model/)
+    const trigger = presetButton(section)
+    trigger.props.ref.current = { getBoundingClientRect: () => ({ top: 80, right: 360, bottom: 112, width: 200 }) }
+    trigger.props.onClick()
+    draw()
+    findAll(draw(), n => n.props.role === 'menuitemradio' && textOf(n) === 'Research')[0].props.onClick()
+    await settle()
+    assert.deepEqual(saves, [{ defaultBotPreset: 'research' }])
+    assert.equal(presetButton(draw()).props['aria-label'], 'Agent preset: Research')
+
+    const reset = () => findAll(draw(), n => n.type === 'button' && textOf(n) === 'Reset')[0].props.onClick()
+    refusal = 'Preset change refused by host'
+    await reset()
+    assert.equal(textOf(findAll(draw(), n => n.props.role === 'alert')[0]), refusal)
+    await settle()
+    assert.equal(presetButton(draw()).props['aria-label'], 'Agent preset: Research')
+    refusal = ''
+    await reset()
+    assert.equal(saves.at(-1).defaultBotPreset, null)
+    assert.match(presetButton(draw()).props['aria-label'], /^Agent preset: Default/)
+    harness.unmount()
+  })
+})
+
+test('Create Bot shows the inherited preset but only submits an explicit override', async () => {
+  const code = await loadBundle("export { CreateBot } from './src/client/create-bot.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { CreateBot } = mod.exports
+    const saves = []
+    const actions = {
+      presets: async () => ({ presets: [{ id: 'standard', name: 'Standard' }, { id: 'research', name: 'Research' }] }),
+      createBot: async (draft) => { saves.push(draft); return { id: 'new' } },
+    }
+    const draw = () => harness.render(harness.React.createElement(CreateBot, {
+      roster: { ...baseRoster, prefs: { defaultBotPreset: 'research' } }, actions, onCreated: () => {},
+    }))
+    const presetButton = tree => findAll(tree, n => n.type === 'button' && n.props.className?.includes('bt-preset-trigger'))[0]
+    const create = tree => findAll(tree, n => n.type === 'button' && textOf(n) === 'Create')[0].props.onClick()
+    const open = async () => {
+      draw()
+      await new Promise(resolve => setImmediate(resolve))
+      const tree = draw()
+      assert.equal(presetButton(tree).props['aria-label'], 'Agent preset: Research')
+      return tree
+    }
+    create(await open())
+    assert.equal(Object.hasOwn(saves[0], 'agentPreset'), false)
+    harness.unmount()
+
+    const trigger = presetButton(await open())
+    trigger.props.ref.current = { getBoundingClientRect: () => ({ top: 80, right: 360, bottom: 112, width: 200 }) }
+    trigger.props.onClick()
+    draw()
+    findAll(draw(), n => n.props.role === 'menuitemradio' && textOf(n).startsWith('DS Bot default'))[0].props.onClick()
+    create(draw())
+    assert.equal(saves[1].agentPreset, null)
+    harness.unmount()
+  })
+})
+
+test('Create Bot shows the host default when the inherited preset is unavailable', async () => {
+  const code = await loadBundle("export { CreateBot } from './src/client/create-bot.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { CreateBot } = mod.exports
+    const standard = { id: 'standard', name: 'Standard' }
+    const saves = []
+    for (const [presets, effective, note] of [
+      [[standard], { ...standard, usable: true }, 'The Bot runs on the default agent preset.'],
+      [[standard, { id: 'research', name: 'Research', broken: 'replaces the Bot prompt' }], { ...standard, usable: true }, 'The Bot runs on the default agent preset.'],
+      [[], { ...standard, usable: false, problem: 'No usable default preset' }, 'No usable default preset'],
+    ]) {
+      const actions = {
+        presets: async () => ({ presets, dsBotDefault: { ...standard, effective } }),
+        createBot: async (draft) => { saves.push(draft); return { id: 'new' } },
+      }
+      const draw = () => harness.render(harness.React.createElement(CreateBot, {
+        roster: { ...baseRoster, prefs: { defaultBotPreset: 'research' } }, actions, onCreated: () => {},
+      }))
+      const presetField = tree => findAll(tree, n => n.props?.className === 'bt-field' && n.children.some(c => c.props?.className === 'bt-field-label' && textOf(c) === 'Agent preset'))[0]
+      assert.match(textOf(presetField(draw())), /Loading…/)
+      await new Promise(resolve => setImmediate(resolve))
+      const tree = draw()
+      const field = presetField(tree)
+      assert.ok(findAll(field, n => n.type === 'button' && n.props['aria-label'] === 'Agent preset: DS Bot default (Standard)').length)
+      const hint = findAll(field, n => n.props?.className?.startsWith('bt-note'))[0]
+      assert.equal(textOf(hint), note)
+      assert.equal(hint.props.role, effective.usable ? undefined : 'alert')
+      findAll(tree, n => n.type === 'button' && textOf(n) === 'Create')[0].props.onClick()
+      assert.equal(Object.hasOwn(saves.at(-1), 'agentPreset'), false)
+      harness.unmount()
+    }
+  })
+})
+
+test('group settings distinguish user mentions from admin assignments', async () => {
+  const code = await loadBundle(`
+    export { GroupSettingsForm } from './src/client/group-settings.js'
+    export { ensureLocale, installLocale } from './src/client/i18n.js'
+  `)
+  const { createLocale } = await import('../../app/ui/src/locale.js')
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { GroupSettingsForm, ensureLocale, installLocale } = mod.exports
+    for (const [lang, modeHint, adminNote, noAdminNote] of [
+      ['en', 'The admin answers plain messages. Use @Name in your message to choose who answers.',
+        'As admin, Chief can assign work to members, change group settings, and post here.',
+        'No admin yet. An admin can assign work to members, change group settings, and post here.'],
+      ['zh', '管理员回答未点名的消息。 在消息中用 @名字 指定谁来回答。',
+        '作为管理员，Chief 可以给成员分配任务、修改群设置，也可以在群里发言。',
+        '还没有管理员。管理员可以给成员分配任务、修改群设置，也可以在群里发言。'],
+      ['zh-TW', '管理員回答未點名的訊息。 在訊息中用 @名字 指定誰來回答。',
+        '作為管理員，Chief 可以給成員分配任務、修改群設定，也可以在群裡發言。',
+        '還沒有管理員。管理員可以給成員分配任務、修改群設定，也可以在群裡發言。'],
+    ]) {
+      await ensureLocale(lang)
+      const locale = createLocale(lang, { storage: null, target: null })
+      const off = installLocale(locale)
+      const render = admin => harness.render(harness.React.createElement(GroupSettingsForm, {
+        room: { ...baseRoster.rooms[0], admin, mode: 'admin' }, roster: baseRoster, actions: {}, run: value => value,
+      }))
+      try {
+        const withAdmin = render('chief')
+        assert.equal(textOf(findAll(withAdmin, node => node.props?.className === 'bt-set-hint bt-veil')[0]), modeHint, lang)
+        assert.equal(textOf(findAll(withAdmin, node => node.props?.className === 'bt-set-row bt-gs-note')[0]), adminNote, lang)
+        assert.equal(textOf(findAll(render(null), node => node.props?.className === 'bt-set-row bt-gs-note')[0]), noAdminNote, lang)
+      } finally {
+        harness.unmount()
+        off()
+      }
+    }
+  })
+})
+
 test('SettingsDialog opens on Overview, lists 10 nav groups, and switches discrete domain tabs for every legacy deep link', async () => {
   const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
   await withGlobals(async () => {
@@ -904,7 +1123,7 @@ test('SettingsTour scrolls off-screen targets into view before clipping, tracks 
   })
 })
 
-test('PhonePage offers one-click Turn on & pair and collapses custom relay server editor by default', async () => {
+test('PhonePage supports 4 connection modes, one-click Turn on & pair, and relay/Tailscale/SSH controls', async () => {
   const code = await loadBundle("export { PhonePage } from './src/client/phone-page.js'")
   await withGlobals(async () => {
     const harness = makeStatefulReact()
@@ -923,23 +1142,41 @@ test('PhonePage offers one-click Turn on & pair and collapses custom relay serve
       phonePair: () => { calls.push(['pair']); return Promise.resolve() },
       phonePairCancel: () => Promise.resolve(),
       phoneRemove: () => Promise.resolve(),
+      phoneProbe: () => { calls.push(['probe']); return Promise.resolve() },
+      phoneTest: url => { calls.push(['test', url]); return Promise.resolve({ ok: true, latencyMs: 24, authMode: 'off' }) },
     }
 
-    let phone = { on: false, status: 'off', server: '', phones: [], pairing: null }
+    let phone = { mode: 'official', on: false, status: 'off', server: 'wss://relay.dsbot.app/v1/link', customServer: '', phones: [], pairing: null }
     const draw = () => harness.render(harness.React.createElement(PhonePage, {
       roster: { phone }, actions, Section, Row,
     }))
 
     let tree = draw()
-    // Server input is collapsed by default.
     assert.equal(findAll(tree, n => n.type === 'a' && textOf(n) === 'Download').length, 1)
+    // Official mode keeps custom relay input hidden.
     assert.equal(findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server').length, 0)
-    // Click Edit to reveal Server input.
-    const editBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Edit')[0]
-    assert.ok(editBtn)
-    editBtn.props.onClick()
+
+    // Switch to Custom relay via Segmented mode picker.
+    const customBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Custom relay')[0]
+    assert.ok(customBtn)
+    customBtn.props.onClick()
+    assert.deepEqual(calls, [['set', { mode: 'custom-relay' }]])
+    calls.length = 0
+
+    phone = { ...phone, mode: 'custom-relay' }
     tree = draw()
-    assert.equal(findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server').length, 1)
+    const serverInput = findAll(tree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server')[0]
+    assert.ok(serverInput)
+    serverInput.props.onChange({ target: { value: 'wss://my-relay.example/v1/link' } })
+    tree = draw()
+    const testBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Test')[0]
+    assert.ok(testBtn)
+    testBtn.props.onClick()
+    await new Promise(resolve => setImmediate(resolve))
+    tree = draw()
+    assert.deepEqual(calls, [['test', 'wss://my-relay.example/v1/link']])
+    assert.match(textOf(tree), /Reachable \(24 ms\)/)
+    calls.length = 0
 
     // Click Turn on & pair while phone access is off.
     const pairBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Turn on & pair')[0]
@@ -955,8 +1192,46 @@ test('PhonePage offers one-click Turn on & pair and collapses custom relay serve
     // Relay online with 0 connected phones reads Ready, not Phone online.
     assert.match(textOf(tree), /Ready/)
     assert.doesNotMatch(textOf(tree), /Phone online/)
+    calls.length = 0
 
-    // Failed phoneSet clears wantPair and keeps server editor open.
+    // Tailscale mode triggers probe automatically when probe is missing and renders HTTPS toggle.
+    phone = {
+      ...phone,
+      mode: 'tailscale',
+      tailscale: { useServe: true, servePort: 8443, localPort: 8789, publicUrl: '' },
+      server: 'wss://mac.tail123.ts.net:8443/v1/link',
+      webSupported: false,
+    }
+    tree = draw()
+    assert.deepEqual(calls, [['probe']])
+    assert.match(textOf(tree), /Tailscale HTTPS/)
+    assert.match(textOf(tree), /wss:\/\/mac\.tail123\.ts\.net:8443\/v1\/link/)
+
+    // SSH mode displays copyable ssh command and reverse tunnel toggle.
+    phone = {
+      ...phone,
+      mode: 'ssh',
+      ssh: {
+        managed: true,
+        target: 'alice@vps.example',
+        sshPort: 22,
+        identityFile: '',
+        remoteBind: '127.0.0.1',
+        remotePort: 8787,
+        localPort: 8789,
+        publicUrl: 'wss://bot.example/v1/link',
+        commands: {
+          localForward: 'ssh -N -L 8789:127.0.0.1:8789 desk',
+          reverseForward: 'ssh -N -R 127.0.0.1:8787:127.0.0.1:8789 alice@vps.example',
+        },
+      },
+      probe: { tailscale: { running: false }, ssh: { available: true } },
+    }
+    tree = draw()
+    assert.match(textOf(tree), /Reverse tunnel/)
+    assert.match(textOf(tree), /ssh -N -R 127\.0\.0\.1:8787:127\.0\.0\.1:8789 alice@vps\.example/)
+
+    // Failed phoneSet clears wantPair and keeps error visible.
     harness.unmount()
     const failingActions = {
       phoneSet: () => Promise.reject(new Error('host locked')),
@@ -964,31 +1239,33 @@ test('PhonePage offers one-click Turn on & pair and collapses custom relay serve
       phonePairCancel: () => Promise.resolve(),
       phoneRemove: () => Promise.resolve(),
     }
-    phone = { on: false, status: 'off', server: '', phones: [], pairing: null }
+    phone = { mode: 'custom-relay', on: false, status: 'off', server: '', customServer: '', phones: [], pairing: null }
     const drawFail = () => harness.render(harness.React.createElement(PhonePage, {
       roster: { phone }, actions: failingActions, Section, Row,
     }))
     let failTree = drawFail()
-    findAll(failTree, n => n.type === 'button' && textOf(n) === 'Edit')[0].props.onClick()
-    failTree = drawFail()
     findAll(failTree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server')[0].props.onChange({ target: { value: 'wss://bad.example' } })
     failTree = drawFail()
     findAll(failTree, n => n.type === 'button' && textOf(n) === 'Save')[0].props.onClick()
     await new Promise(resolve => setImmediate(resolve))
     failTree = drawFail()
-    assert.equal(findAll(failTree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server').length, 1, 'failed save must keep server editor open')
+    assert.equal(findAll(failTree, n => n.type === 'input' && n.props?.['aria-label'] === 'Server').length, 1, 'failed save must keep server input visible')
+    assert.match(textOf(failTree), /host locked/)
 
     findAll(failTree, n => n.type === 'button' && textOf(n) === 'Turn on & pair')[0].props.onClick()
     await new Promise(resolve => setImmediate(resolve))
     failTree = drawFail()
     assert.ok(findAll(failTree, n => n.type === 'button' && textOf(n) === 'Turn on & pair').length === 1, 'failed phoneSet must clear wantPair')
 
-    // Browser pairing retains relay trust warning.
+    // Browser pairing retains relay trust warning in relay mode.
     harness.unmount()
     phone = {
+      mode: 'custom-relay',
       on: true,
       status: 'online',
       server: 'wss://relay.example/v1/link',
+      customServer: 'wss://relay.example/v1/link',
+      webSupported: true,
       phones: [{ id: 'p1', name: 'Pixel', connected: true, pairedAt: Date.now() }],
       pairing: { uri: 'dsbot://pair?t=1', browserUri: '#pair=1', expiresAt: Date.now() + 60_000 },
     }
@@ -1149,6 +1426,109 @@ test('Overview fixes a missing API key in place, marks the Bots it stops, and su
   })
 })
 
+test('Overview lists a Bot the model stopped once, and the Bots list shows engine, privacy, fix and model from the roster', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+      id === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : id === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { SettingsDialog } = mod.exports
+    const bots = [
+      { id: 'chief', name: 'Chief', model: 'deepseek/deepseek-chat' },
+      { id: 'writer', name: 'Writer', model: 'anthropic/claude-sonnet', blocked: { code: 'auth', status: 401, at: 1 } },
+      { id: 'coder', name: 'Coder', model: 'deepseek/deepseek-chat', engine: 'local-codex-cli', private: true, blocked: { code: 'quota', at: 2 } },
+    ]
+    const roster = {
+      ...baseRoster,
+      bots,
+      byId: Object.fromEntries(bots.map(bot => [bot.id, bot])),
+      models: [
+        { ref: 'deepseek/deepseek-chat', name: 'DeepSeek Chat', provider: 'deepseek', providerName: 'DeepSeek', served: true },
+        { ref: 'anthropic/claude-sonnet', name: 'Claude Sonnet', provider: 'anthropic', providerName: 'Anthropic', needsKey: true },
+      ],
+    }
+    const calls = []
+    const actions = {
+      openSettings() {},
+      closeSettings() { calls.push(['closeSettings']) },
+      openSession(id) { calls.push(['openSession', id]) },
+      setPrefs: () => Promise.resolve(),
+      providers: () => Promise.resolve({
+        available: true, revision: 1, addable: [],
+        providers: [
+          { id: 'deepseek', name: 'DeepSeek', key: { configured: true, writable: true }, models: [{ ref: 'deepseek/deepseek-chat', name: 'DeepSeek Chat' }] },
+          { id: 'anthropic', name: 'Anthropic', key: { configured: false, writable: true }, models: [{ ref: 'anthropic/claude-sonnet', name: 'Claude Sonnet' }] },
+        ],
+      }),
+      schedules: () => Promise.resolve({ available: true, tasks: [] }),
+    }
+    const draw = (page, extra = actions) => harness.render(harness.React.createElement(SettingsDialog, { page, id: null, roster, actions: extra, useUpdate: sel => sel({}) }))
+    // Before the providers answer, keyless Writer waits for its key row instead of showing a failure.
+    const first = findAll(draw('overview'), n => n.props?.className === 'bt-ov-alert')
+    assert.deepEqual(first.map(alert => textOf(findAll(alert, n => n.props?.className === 'bt-ov-alert-title')[0])), ['Coder'])
+    await new Promise(resolve => setTimeout(resolve, 0))
+    draw('overview')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const tree = draw('overview')
+
+    // Writer lacks a key and is blocked: the key row names it, so it gets no row of its own.
+    const alerts = findAll(tree, n => n.props?.className === 'bt-ov-alert')
+    assert.equal(alerts.length, 2)
+    assert.match(textOf(alerts[0]), /Anthropic needs an API key/)
+    assert.match(textOf(alerts[0]), /Used by Writer/)
+    const titles = alerts.map(alert => textOf(findAll(alert, n => n.props?.className === 'bt-ov-alert-title')[0]))
+    assert.deepEqual(titles, ['Anthropic needs an API key', 'Coder'])
+    assert.equal(textOf(findAll(alerts[1], n => n.props?.className === 'bt-ov-alert-meta')[0]), 'The model failed (quota)')
+    const open = findAll(alerts[1], n => n.type === 'button' && textOf(n) === 'Open chat')[0]
+    open.props.onClick()
+    assert.deepEqual(calls, [['closeSettings'], ['openSession', 'coder']])
+
+    // Without a way to open a chat the row still shows, with no button.
+    harness.unmount()
+    const noOpen = { ...actions, openSession: undefined }
+    draw('overview', noOpen)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    draw('overview', noOpen)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const bare = findAll(draw('overview', noOpen), n => n.props?.className === 'bt-ov-alert')
+    assert.equal(bare.length, 2)
+    assert.equal(findAll(bare[1], n => n.type === 'button').length, 0)
+    assert.equal(findAll(bare[1], n => n.props?.className === 'bt-badge bt-badge-main').length, 0)
+
+    // A stopped Main Bot wears its star in the row.
+    harness.unmount()
+    roster.mainBotIds = ['chief', 'coder']
+    draw('overview')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    draw('overview')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const starred = findAll(draw('overview'), n => n.props?.className === 'bt-ov-alert')
+    assert.equal(findAll(starred[1], n => n.props?.className === 'bt-badge bt-badge-main').length, 1)
+    roster.mainBotIds = ['chief']
+
+    harness.unmount()
+    const list = draw('bots')
+    const rows = findAll(list, n => n.type === 'button' && n.props?.className === 'bt-set-row')
+    const rowOf = name => rows.find(row => textOf(findAll(row, n => n.props?.className === 'bt-row-title')[0]) === name)
+    const tagsOf = row => findAll(row, n => n.props?.className === 'bt-tag').map(textOf)
+    const coder = rowOf('Coder')
+    assert.equal(findAll(coder, n => n.props?.className === 'bt-agent-badge').length, 1)
+    assert.deepEqual(tagsOf(coder), ['Private', 'Needs fix'])
+    assert.equal(findAll(coder, n => n.props?.['data-tone'] === 'warn').length, 1)
+    assert.equal(textOf(findAll(coder, n => n.props?.className === 'bt-set-hint bt-set-bot-model')[0]), 'DeepSeek Chat')
+    const chief = rowOf('Chief')
+    assert.equal(findAll(chief, n => n.props?.className === 'bt-agent-badge').length, 0)
+    assert.deepEqual(tagsOf(chief), ['Main Bot'])
+    assert.deepEqual(tagsOf(rowOf('Writer')), ['Needs fix'])
+    const stylesSrc = readFileSync(join(repoRoot, 'ds-bot/src/client/styles.js'), 'utf8')
+    assert.ok(!/^[.]bt-set-model[{]/m.test(stylesSrc), 'General page model rows share .bt-set-model and must not get the Bots-list width cap')
+    assert.ok(stylesSrc.includes('.bt-set-bot .bt-tag{flex:0 1 auto;min-width:0}'), 'Bots-list tags shrink in narrow rows')
+    harness.unmount()
+  })
+})
+
 test('General Locations shows Data location from folders() fallback when dsBotApp is absent', async () => {
   const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
   await withGlobals(async () => {
@@ -1295,6 +1675,19 @@ test('search names a model by provider when two share a name, and offers no swit
   assert.deepEqual(titles, ['Switch Bots to DeepSeek Chat · Router…'])
   const local = [{ id: 'l', name: 'L', model: 'local-codex-cli/default' }]
   assert.equal(searchHits('deepseek chat', { roster: { bots: local, rooms: [], models } }).filter(hit => hit.kind === 'action').length, 0)
+})
+
+test('searchHits finds the team Agent preset setting in General', async () => {
+  const code = await loadBundle("export { searchHits } from './src/client/settings-palette.js'")
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, () => makeStatefulReact().React)
+  const { searchHits } = mod.exports
+  const extra = [{ id: 'agent-presets', label: 'Agent presets' }]
+  for (const query of ['new bot preset', 'agent preset']) {
+    const hit = searchHits(query, { roster: baseRoster, extra })[0]
+    assert.equal(hit?.title, 'Agent preset', query)
+    assert.equal(hit?.page, 'general', query)
+  }
 })
 
 test('searchHits indexes Engine settings subpages when DSH plugins/models sections exist and respects surfaceMode', async () => {
@@ -1880,6 +2273,71 @@ test('Overview tiles/links and anchor bar goPart dismiss an active walkthrough t
       assert.equal(currentPage, 'groups')
       tree = draw()
       assert.equal(findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-tour-card')).length, 0, 'goPart dismissed active tour')
+    } finally {
+      harness.unmount()
+    }
+  })
+})
+
+test('General and Shortcuts switch as discrete tabs instead of stacking on one scrolling page', async () => {
+  const code = await loadBundle("export { SettingsDialog } from './src/client/settings.js'")
+  await withGlobals(async () => {
+    const harness = makeStatefulReact()
+    const mod = { exports: {} }
+    new Function('module', 'exports', 'require', code)(mod, mod.exports, dep => (
+      dep === '@deepseek-ai/dsh-client-ui-primitives' ? primitivesStub : dep === 'react-dom' ? { createPortal: el => el } : harness.React
+    ))
+    const { SettingsDialog } = mod.exports
+
+    let currentPage = 'general'
+    const opened = []
+    const actions = {
+      openSettings: (page, id) => { currentPage = page; opened.push([page, id ?? null]) },
+      closeSettings: () => {},
+      folders: () => Promise.resolve({ team: '/work' }),
+      setPrefs: () => Promise.resolve(),
+    }
+    const draw = () => harness.render(harness.React.createElement(SettingsDialog, {
+      page: currentPage, id: null, roster: baseRoster, actions, dsh: { ownWindow: true, sections: [], renderSlot: () => null }, useUpdate: sel => sel({}),
+    }))
+
+    try {
+      let tree = draw()
+      const tablist = findAll(tree, n => n.props?.role === 'tablist' && n.props?.className === 'bt-settings-anchors')[0]
+      assert.ok(tablist, 'General domain renders a tablist instead of stacked scroll anchors')
+      const tabs = findAll(tablist, n => n.type === 'button' && n.props?.role === 'tab')
+      assert.deepEqual(tabs.map(textOf), ['General', 'Shortcuts'])
+      assert.equal(tabs[0].props['aria-selected'], true)
+      assert.equal(tabs[0].props.tabIndex, 0)
+      assert.equal(tabs[0].props['aria-controls'], 'bt-tabpanel-general')
+      assert.equal(tabs[1].props['aria-selected'], false)
+      assert.equal(tabs[1].props.tabIndex, -1)
+      assert.equal(tabs[1].props['aria-controls'], undefined)
+      assert.equal(findAll(tree, n => n.props?.className === 'bt-set-part').length, 0, 'General must not stack Shortcuts on the same scrolling page')
+      assert.equal(findAll(tree, n => n.props?.role === 'tabpanel')[0]?.props?.id, 'bt-tabpanel-general')
+      assert.equal(findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-sc-page')).length, 0, 'ShortcutsPage is not rendered on the General tab')
+
+      // Clicking the Shortcuts tab switches cleanly to Shortcuts without rendering GeneralPage.
+      tabs[1].props.onClick()
+      assert.equal(currentPage, 'shortcuts')
+      tree = draw()
+      const tabsAfter = findAll(tree, n => n.type === 'button' && n.props?.role === 'tab')
+      assert.equal(tabsAfter[0].props['aria-selected'], false)
+      assert.equal(tabsAfter[0].props.tabIndex, -1)
+      assert.equal(tabsAfter[0].props['aria-controls'], undefined)
+      assert.equal(tabsAfter[1].props['aria-selected'], true)
+      assert.equal(tabsAfter[1].props.tabIndex, 0)
+      assert.equal(tabsAfter[1].props['aria-controls'], 'bt-tabpanel-shortcuts')
+      assert.equal(findAll(tree, n => n.props?.className === 'bt-set-part').length, 0)
+      assert.equal(findAll(tree, n => n.props?.role === 'tabpanel')[0]?.props?.id, 'bt-tabpanel-shortcuts')
+      assert.equal(findAll(tree, n => n.props?.['data-tour'] === 'advanced').length, 0, 'GeneralPage is not rendered on the Shortcuts tab')
+      assert.ok(findAll(tree, n => typeof n.props?.className === 'string' && n.props.className.includes('bt-sc-page')).length > 0, 'ShortcutsPage renders on the Shortcuts tab')
+
+      // ArrowLeft on the tablist switches back to General.
+      opened.length = 0
+      const tablistAfter = findAll(tree, n => n.props?.role === 'tablist')[0]
+      tablistAfter.props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} })
+      assert.deepEqual(opened, [['general', null]])
     } finally {
       harness.unmount()
     }

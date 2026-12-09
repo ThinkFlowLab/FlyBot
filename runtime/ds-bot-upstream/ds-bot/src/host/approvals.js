@@ -2,10 +2,11 @@ import { randomUUID } from 'node:crypto'
 import { isAbsolute, sep } from 'node:path'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { cleanText } from './diagnostics.js'
-import { REFERENCE_KIND, REPLY_KIND } from './constants.js'
+import { REFERENCE_KIND, REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
 import { ReviewError, copyFor, reviewApproval, reviewContext, reviewError, reviewSessionIds, reverifyInspections, REVIEW_TIMEOUT_MS } from './approval-review.js'
 import { isFileTool, resolveFileTargets } from './native-targets.js'
 import { ESCALATION } from './extra-folders.js'
+import { hostShutdownSignal } from './resume.js'
 
 const OUTCOMES = { allow: 'allowed-once', reject: 'rejected' }
 const TERMINAL_WORK_STATUSES = new Set(['done', 'failed', 'stopped'])
@@ -38,7 +39,7 @@ async function nativeEvidence(ctx, exec) {
     const cwd = typeof sessionCwd === 'string' && isAbsolute(sessionCwd) ? sessionCwd : undefined
     return { ...evidence, ...(targets === undefined ? {} : { targets }), ...(cwd === undefined ? {} : { sessionCwd: cwd, cwd }) }
   }
-  if (!['bash', 'pwsh'].includes(exec.name)) return evidence
+  if (!['bash', 'pwsh', VAULT_SHELL_TOOL].includes(exec.name)) return evidence
   const directories = ctx.get?.('workingDirectory')
   const shell = ctx.get?.('shell')
   const fs = ctx.get?.('fs')
@@ -95,6 +96,18 @@ function extractDiagnosticOperand(command) {
 export function install(rt) {
   const { ctx } = rt
   const pending = new Map()
+  // Set while the plugin tears down: a shutdown leaves its approval waits open for the next start.
+  let shuttingDown = false
+  // Bounded in-process record of privacy approval IDs so post-settlement lookups
+  // (e.g. scrubbing legacy IM `a:` cards on settle) stay fail-closed even without coordDb.
+  const recentPrivacyIds = new Set()
+  const rememberPrivacyId = (id) => {
+    if (recentPrivacyIds.size >= 256) {
+      const oldest = recentPrivacyIds.values().next().value
+      if (oldest !== undefined) recentPrivacyIds.delete(oldest)
+    }
+    recentPrivacyIds.add(id)
+  }
   const executions = new Map()
   const actionScope = new AsyncLocalStorage()
   const approvalListeners = new Set()
@@ -107,7 +120,7 @@ export function install(rt) {
       try { listener(kind, data) } catch (error) { rt.warn('ds-bot: approval listener failed: %s', error) }
     }
   }
-  const view = ({ answer, cancelReview, toManual, isAborted, ownerSessionId, lineageSessionIds, prepareAlways, answering, coordWait: _coordWait, privacy: _, ...entry }) => {
+  const view = ({ answer, cancelReview, toManual, isAborted, ownerSessionId, lineageSessionIds, prepareAlways, answering, coordWait: _coordWait, activityTurn: _activityTurn, privacy: _, ...entry }) => {
     const taskSessionId = rt.taskOwners?.has(entry.sessionId) ? entry.sessionId : ownerSessionId ?? entry.sessionId
     const liveTask = entry.taskId === undefined ? rt.taskOwners?.get(taskSessionId) : undefined
     const liveEntry = liveTask === undefined ? undefined : rt.taskBySession?.(taskSessionId)?.task
@@ -326,9 +339,10 @@ export function install(rt) {
   // rewrite it. Cancellation, a human answering first, or a late model reply
   // therefore cannot overwrite the terminal state the audit shows.
   async function record(entry, decision) {
+    const vaultShell = entry.roomId !== undefined && entry.tool === VAULT_SHELL_TOOL
     const item = {
       id: entry.id, botId: entry.botId, ...(entry.roomId ? { roomId: entry.roomId } : {}),
-      tool: entry.tool, at: Date.now(), outcome: decision.decision, reason: clean(decision.reason ?? copyFor(decision.reasonCode)),
+      tool: entry.tool, at: Date.now(), outcome: decision.decision, reason: clean((vaultShell ? undefined : rt.redactGroupVault?.(entry.ownerSessionId, decision.reason) ?? decision.reason) ?? copyFor(decision.reasonCode)),
       ...(decision.reasonCode ? { reasonCode: decision.reasonCode } : {}),
       ...(decision.riskLevel ? { riskLevel: decision.riskLevel } : {}),
       ...(decision.authorization ? { authorization: decision.authorization } : {}),
@@ -351,7 +365,7 @@ export function install(rt) {
     if (request.signal?.aborted) return 'cancelled'
     const captured = executions.get(keyOf(request.agent, request.callId))
     const execution = captured?.evidence.tool === request.toolName ? captured.evidence : undefined
-    const nativeShell = ['bash', 'pwsh'].includes(request.toolName)
+    const nativeShell = ['bash', 'pwsh', VAULT_SHELL_TOOL].includes(request.toolName)
     // Privacy guards can ask before the shell itself; their payload still needs its execution scope.
     const evidence = explicit && nativeShell ? { ...explicit, execution } : explicit ?? execution
     // The drift re-check exists only where the capture kept its producer: the
@@ -364,16 +378,21 @@ export function install(rt) {
     const original = request.signal
     const linked = new AbortController()
     const reviewer = new AbortController()
-    const displayReason = cleanDisplayReason(request.displayReason)
+    const vaultShell = owner.roomId !== undefined && request.toolName === VAULT_SHELL_TOOL
+    const sanitize = value => rt.redactGroupVault?.(owner.ownerSessionId, value) ?? value
+    const displayReason = vaultShell ? undefined : cleanDisplayReason(sanitize(request.displayReason))
+    const privacy = request.privacy === true || explicit?.kind === 'privacy'
+    if (privacy) rememberPrivacyId(id)
     const entry = {
       id, sessionId: owner.sessionId, ownerSessionId: owner.ownerSessionId, lineageSessionIds: owner.lineageSessionIds,
+      activityTurn: owner.sessionId === owner.ownerSessionId ? rt.live?.get(owner.sessionId)?.turn : undefined,
       ...(owner.botId !== undefined ? { botId: owner.botId } : {}),
       ...(owner.roomId ? { roomId: owner.roomId } : {}),
       ...(owner.taskId ? { taskId: owner.taskId, ...(owner.taskTitle ? { taskTitle: owner.taskTitle } : {}) } : {}),
-      tool: String(request.toolName ?? ''), reason: String(request.reason ?? '').slice(0, 500),
+      tool: String(request.toolName ?? ''), reason: vaultShell ? 'Run a vault command with approval.' : sanitize(String(request.reason ?? '')).slice(0, 500),
       ...(displayReason ? { displayReason } : {}),
-      ...(request.privacy === true ? { privacy: true } : {}),
-      detail: rt.callDetail?.(owner.sessionId, request.callId) ?? {}, at: Date.now(),
+      ...(privacy ? { privacy: true } : {}),
+      detail: vaultShell ? {} : sanitize(rt.callDetail?.(owner.sessionId, request.callId, owner.ownerSessionId)) ?? {}, at: Date.now(),
     }
     const automatic = enabled(owner)
     if (automatic) entry.review = { status: 'reviewing' }
@@ -403,8 +422,10 @@ export function install(rt) {
         reviewer.abort()
         linked.abort()
         if (request.signal === linked.signal) request.signal = original
-        rt.noteApproval?.(owner.ownerSessionId, undefined)
-        settleCoordWait(entry.coordWait, entry, outcome, reviewed)
+        // A host shutdown is not an answer: leaving the wait open is what lets the next start
+        // tell the Bot it was waiting for this approval, instead of cancelling it on the way out.
+        // The signal can reach us before the teardown does, so its reason counts as well.
+        if (!shuttingDown && !hostShutdownSignal(request.signal?.reason)) settleCoordWait(entry.coordWait, entry, outcome, reviewed)
         const settledTaskId = entry.taskId ?? rt.taskOwners?.get(owner.sessionId)?.taskId ?? rt.taskOwners?.get(owner.ownerSessionId)?.taskId
         emit('settled', { id, outcome, ...(settledTaskId ? { taskId: settledTaskId } : {}) })
         return true
@@ -463,7 +484,6 @@ export function install(rt) {
       }
       entry.isAborted = () => original?.aborted === true
       pending.set(id, entry)
-      rt.noteApproval?.(owner.ownerSessionId, { tool: entry.tool, reason: entry.reason.slice(0, 200), ...(entry.privacy ? { privacy: true } : {}) })
       original?.addEventListener('abort', abort, { once: true })
       emit('open', view(entry))
       // "Always allow" is offered only for direct (non-subagent) Bot/group file-tool sandbox
@@ -473,7 +493,7 @@ export function install(rt) {
       // classic sessions, and subagent child sessions stay strictly one-time.
       if (owner.botId !== undefined
         && owner.sessionId === owner.ownerSessionId
-        && request.privacy !== true
+        && !privacy
         && !explicit
         && !entry.alwaysAllow
         && FILE_ESCALATION_TOOLS.has(entry.tool)
@@ -598,14 +618,22 @@ export function install(rt) {
     return live
   }
   const approvalById = id => pending.get(String(id ?? ''))
+  rt.groupTurnApprovalIds = (sessionId, turn) => [...pending.values()]
+    .filter(entry => entry.sessionId === sessionId && entry.activityTurn === turn && entry.answer && !entry.privacy)
+    .map(entry => entry.id)
   const approvalReviewsView = () => rt.state.approvalReviews ?? []
   const waitsForApproval = (sessionId) => {
-    if ([...pending.values()].some(entry => entry.sessionId === sessionId)) return true
+    if ([...pending.values()].some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))) return true
     if (rt.readOnly?.() !== undefined) {
-      return readOnlyCoordApprovals().some(entry => entry.sessionId === sessionId)
+      return readOnlyCoordApprovals().some(entry => entry.sessionId === sessionId || entry.lineageSessionIds?.includes(sessionId))
     }
     return false
   }
+  const hasPendingApproval = sessionId => [...pending.values()].some(
+    entry => entry.sessionId === sessionId
+      || entry.ownerSessionId === sessionId
+      || entry.lineageSessionIds?.includes(sessionId),
+  )
   function answerApproval(id, choice) {
     const key = String(id ?? '')
     const entry = pending.get(key)
@@ -701,10 +729,15 @@ export function install(rt) {
     }
     throw Object.assign(new Error('This approval is no longer open'), { code: 'bot/stale' })
   }
-  const cancelApprovals = sessionId => {
+  const cancelApprovals = (sessionId, turn) => {
+    let cancelled = false
     for (const entry of pending.values()) {
-      if (entry.lineageSessionIds.includes(sessionId)) entry.cancel()
+      if (!entry.lineageSessionIds.includes(sessionId)) continue
+      if (Number.isInteger(turn) && (entry.sessionId !== sessionId || entry.activityTurn !== turn)) continue
+      entry.cancel()
+      cancelled = true
     }
+    return cancelled
   }
   const cancelApprovalReviews = ({ botId, roomId } = {}) => {
     for (const entry of pending.values()) {
@@ -712,6 +745,7 @@ export function install(rt) {
     }
   }
   ctx.effect?.(() => () => {
+    shuttingDown = true
     for (const entry of Array.from(pending.values())) entry.cancel?.()
     pending.clear()
     approvalListeners.clear()
@@ -721,15 +755,18 @@ export function install(rt) {
   const onApproval = listener => { approvalListeners.add(listener); return () => approvalListeners.delete(listener) }
   const isPrivacyApproval = (id) => {
     const key = String(id ?? '')
-    if (pending.get(key)?.privacy === true) return true
+    if (key === '') return false
+    if (pending.get(key)?.privacy === true || recentPrivacyIds.has(key)) return true
     const db = readableCoordDb()
     if (!db) return false
     try {
-      const wait = db.listWaits({ kind: 'approval', status: 'open', targetId: `approval:${key}`, limit: 1 })[0]
+      // Check all wait statuses (open, resolved, cancelled) so legacy IM `a:` cards
+      // settled on desktop or before upgrade are still recognized and scrubbed.
+      const wait = db.listWaits({ kind: 'approval', targetId: `approval:${key}`, limit: 1 })[0]
       return wait?.meta?.privacy === true
     } catch {
       return false
     }
   }
-  Object.assign(rt, { approvalsView, approvalById, approvalReviewsView, waitsForApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval, isPrivacyApproval })
+  Object.assign(rt, { approvalsView, approvalById, approvalReviewsView, waitsForApproval, hasPendingApproval, answerApproval, cancelApprovals, cancelApprovalReviews, onApproval, requestActionApproval, isPrivacyApproval })
 }

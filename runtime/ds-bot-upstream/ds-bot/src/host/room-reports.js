@@ -856,8 +856,8 @@ export function createRoomReports(rt, deps) {
     const roomSid = rt.sessionOfRoom?.(room)
     if (!roomSid) return { agent: undefined, inPreStep: false, queuedSources: [] }
     let agent = rt.ctx?.get?.('agents')?.get?.(roomSid)
-    if (agent === undefined && typeof rt.resolveAgent === 'function') {
-      agent = await rt.resolveAgent(roomSid).catch(() => undefined)
+    if (agent === undefined && typeof rt.resolveLiveAgent === 'function') {
+      agent = await rt.resolveLiveAgent(roomSid).catch(() => undefined)
     }
     if (!agent) return { agent: undefined, inPreStep: false, queuedSources: [] }
     const inPreStep = isInPreStepWindow(agent)

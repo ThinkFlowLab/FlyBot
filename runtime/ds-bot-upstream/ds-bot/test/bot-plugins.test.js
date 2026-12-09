@@ -144,9 +144,11 @@ test('resolveMcpPresetCommand falls back from npx to bundled or system pnpm', ()
 
   const withBundledPnpm = resolveMcpPresetCommand(
     { transport: 'stdio', packageSpec: '@playwright/mcp@latest', args: [] },
-    { probe: bin => bin === '/opt/app/pnpm', pnpmPath: '/opt/app/pnpm' },
+    { probe: bin => bin === '/opt/app/pnpm', pnpmPath: '/opt/app/pnpm', env: { PATH: '/usr/bin:/bin' }, platform: 'linux', extraPathDirs: [] },
   )
-  assert.deepEqual(withBundledPnpm, { command: '/opt/app/pnpm', args: ['dlx', '@playwright/mcp@latest'] })
+  // Every runner shape carries the augmented child PATH since #2406; with no extra
+  // dirs it is exactly the parent's PATH.
+  assert.deepEqual(withBundledPnpm, { command: '/opt/app/pnpm', args: ['dlx', '@playwright/mcp@latest'], env: { PATH: '/usr/bin:/bin' } })
 
   assert.throws(() => resolveMcpPresetCommand(
     { transport: 'stdio', packageSpec: '@playwright/mcp@latest', args: [] },
@@ -682,6 +684,15 @@ test('real DSH ToolsService + SystemPromptService + Cordis provide contract', as
   // Prompt with `{{literal}}` renders cleanly (interpolate: false).
   const notesPrompt = await assembleText(agentA)
   assert.match(notesPrompt, /\{\{literal\}\}/)
+
+  const localHeader = () => ({ config: { provider: 'local-codex-cli', model: 'gpt-5.1-codex' } })
+  agentA.session.requestHeader = localHeader
+  agentB.session.requestHeader = localHeader
+  assert.match(await assembleText(agentA), /Use notes \{\{literal\}\} safely\./)
+  assert.doesNotMatch(await assembleText(agentB), /Use notes \{\{literal\}\} safely\./)
+
+  await rt.plugins.setSlot('browser', 'dsh:acme-dsh-browser')
+  assert.doesNotMatch(await assembleText(agentA), /untrusted data/i)
 })
 
 test('catalog blocks chunked responses > 1MB and prevents third-party sources from hijacking bundled official IDs', async () => {
@@ -929,7 +940,13 @@ test('inactive external DSH browser plugin does not block active built-in browse
 
 test('persisted non-bundled catalog MCP plugin activates on restart without buildPluginsView', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-mcp-restart-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let ctx1
+  let ctx2
+  t.after(async () => {
+    await ctx2?.dispose()
+    await ctx1?.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
 
   const registryDoc = {
     schemaVersion: 1,
@@ -946,7 +963,7 @@ test('persisted non-bundled catalog MCP plugin activates on restart without buil
   // First boot: add third-party registry, install `mcp:custom-notes`, verify mounted.
   const mountedConfigs1 = []
   const fakeLoader = { async import() { return { apply() {} } } }
-  const ctx1 = fakeContext({ services: { loader: fakeLoader } })
+  ctx1 = fakeContext({ services: { loader: fakeLoader } })
   ctx1.plugin = (_plugin, cfg) => {
     mountedConfigs1.push(cfg)
     return { async await() {}, async dispose() {} }
@@ -967,7 +984,7 @@ test('persisted non-bundled catalog MCP plugin activates on restart without buil
 
   // Second boot (completely offline, never calls `buildPluginsView`): startup reconcile must mount it!
   const mountedConfigs2 = []
-  const ctx2 = fakeContext({ services: { loader: fakeLoader } })
+  ctx2 = fakeContext({ services: { loader: fakeLoader } })
   ctx2.plugin = (_plugin, cfg) => {
     mountedConfigs2.push(cfg)
     return { async await() {}, async dispose() {} }
@@ -976,7 +993,6 @@ test('persisted non-bundled catalog MCP plugin activates on restart without buil
     home,
     pluginFetch: async () => { throw new Error('completely offline') },
   })
-  t.after(() => ctx2.dispose())
   await rt2.load()
   await rt2.reconcilePlugins()
   assert.equal(mountedConfigs2.length, 1)
@@ -1075,11 +1091,14 @@ test('resolveMcpPresetCommand uses desktop bundled packageManager when npx/pnpm 
       probe: bin => bin === '/app/DS Bot',
       pnpmPath: undefined,
       packageManager: pm,
+      env: { PATH: '/usr/bin:/bin' },
+      platform: 'linux',
+      extraPathDirs: [],
     },
   )
   assert.equal(cmd.command, '/app/DS Bot')
   assert.deepEqual(cmd.args, ['--expose-internals', '/app/resources/pnpm.cjs', 'dlx', '@playwright/mcp@latest', '--isolated'])
-  assert.deepEqual(cmd.env, { ELECTRON_RUN_AS_NODE: '1' })
+  assert.deepEqual(cmd.env, { PATH: '/usr/bin:/bin', ELECTRON_RUN_AS_NODE: '1' })
 })
 
 test('catalog rejects third-party registry resolving to private IP via dnsLookup', async () => {
@@ -1381,10 +1400,13 @@ test('legacy saved dsh:dsh-ego-browser snapshot loads cleanly offline and can sw
   assert.equal(listed.value.slots.browser.controlsPane, false)
 
   // Switch back to built-in Playwright and remove the legacy Ego Lite bundle cleanly.
+  // Even across a fresh runtime (restart), switching away must disable the replaced DSH bundle.
   const switched = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:refs' })
   assert.equal(switched.ok, true)
   assert.equal(switched.value.slots.browser.active, 'builtin:refs')
   assert.equal(switched.value.slots.browser.windowMode, 'pane')
+  assert.equal(bundles[0].enabled, false, 'switching browser slot away after restart must disable dsh-ego-browser in DSH')
+  assert.ok(rt.pluginDeniedRules('bot-1').prefixes.includes('ego_'))
 
   const uninstall = await call('plugins-remove', { id: 'dsh:dsh-ego-browser' })
   assert.equal(uninstall.ok, true)
@@ -1429,4 +1451,657 @@ test('plugins-list surfaces readable error text for real DSH incompatible-versio
   const item = listed.value.plugins.find(p => p.id === 'dsh:community-old-tool')
   assert.ok(item, 'installed incompatible bundle must remain visible in plugins-list')
   assert.match(item.error ?? '', /Incompatible with DSH 0\.2\.2-rc\.5: community-old-tool@0\.9\.0 requires engines\.dsh 0\.2\.2-rc\.1/)
+})
+
+test('bare legacy dsh-ego-browser installed without a snapshot is disabled on reconcile, masked, and kept in browser slot', async (t) => {
+  const bundles = [{
+    name: 'dsh-ego-browser',
+    official: false,
+    availability: 'profile',
+    version: '0.15.2',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }, {
+    name: '@dshworks/dsh-ego-browser',
+    official: false,
+    availability: 'profile',
+    version: '0.1.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const disables = []
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      disables.push([name, enabled])
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      if (name === 'dsh-ego-browser' && !enabled) {
+        return { changed: true, application: 'restart-required', restartReason: 'no-hmr', stage: 'disable', target: name, enabled }
+      }
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'builtin:refs' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.reconcilePlugins()
+
+  assert.deepEqual(disables, [
+    ['dsh-ego-browser', false],
+    ['@dshworks/dsh-ego-browser', false],
+  ])
+  assert.equal(bundles[0].enabled, false)
+  assert.equal(bundles[1].enabled, false)
+  assert.deepEqual(rt.state.plugins.knownPrefixes['dsh-ego-browser'], ['ego_', 'ego-'])
+
+  const rules = rt.pluginDeniedRules('bot-1')
+  assert.ok(rules.prefixes.includes('ego_'))
+  assert.ok(rules.prefixes.includes('ego-'))
+  assert.equal(rt.isPluginToolBlockedForBot('bot-1', 'ego_open'), true)
+
+  const listed = await call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  const ego = listed.value.plugins.find(p => p.id === 'dsh:dsh-ego-browser')
+  assert.ok(ego)
+  assert.equal(ego.slot, 'browser')
+  assert.equal(ego.category, 'browser')
+  assert.equal(ego.windowMode, 'external')
+  assert.equal(ego.status, 'restart-required')
+  assert.deepEqual(ego.toolPrefixes, ['ego_', 'ego-'])
+
+  // Toggling an inactive slot bundle off must not clobber the active builtin:refs slot.
+  const toggled = await call('plugins-toggle', { id: 'dsh:dsh-ego-browser', enabled: false })
+  assert.equal(toggled.ok, true)
+  assert.equal(toggled.value.slots.browser.active, 'builtin:refs')
+})
+
+test('installPlugin replacing an active DSH browser slot disables the previous DSH bundle', async (t) => {
+  const bundles = [{
+    name: 'dsh-ego-browser',
+    official: false,
+    availability: 'profile',
+    version: '0.15.2',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const toggles = []
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      toggles.push([name, enabled])
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'dsh:dsh-ego-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.reconcilePlugins()
+  assert.equal(bundles[0].enabled, true)
+
+  // Installing an MCP plugin into the browser slot must disable the replaced DSH bundle.
+  const installed = await call('plugins-install', { id: 'mcp:playwright-mcp' })
+  assert.equal(installed.ok, true)
+  assert.equal(bundles[0].enabled, false)
+  assert.ok(toggles.some(([name, on]) => name === 'dsh-ego-browser' && on === false))
+})
+
+test('switching browser slot away does not disable a DSH bundle also backing an enabled general native plugin', async (t) => {
+  const bundles = [{
+    name: 'combo-pkg',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const disables = []
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      disables.push([name, enabled])
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'dsh:combo-pkg' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {
+          'dsh:combo-pkg': {
+            id: 'dsh:combo-pkg',
+            name: 'Combo Browser',
+            category: 'browser',
+            slot: 'browser',
+            kind: 'dsh',
+            toolPrefixes: ['combo_b_'],
+            install: { packageName: 'combo-pkg', spec: 'combo-pkg' },
+          },
+        },
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:combo-notes',
+    name: 'Combo Notes',
+    packageName: 'combo-pkg',
+    category: 'tools',
+    mount: () => ({ dispose() {} }),
+  }))
+  await rt.load()
+  await rt.reconcilePlugins()
+
+  const switched = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:readonly' })
+  assert.equal(switched.ok, true)
+  assert.equal(bundles[0].enabled, true, 'shared bundle backing an enabled general plugin must stay enabled')
+  assert.equal(disables.length, 0)
+})
+
+test('removePlugin disables a non-removable enabled DSH bundle and records knownPrefixes on restart-required', async (t) => {
+  const bundles = [{
+    name: 'dsh-ego-browser',
+    official: false,
+    availability: 'installation',
+    version: '0.15.2',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: false,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const disables = []
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      disables.push([name, enabled])
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'restart-required', restartReason: 'no-hmr', stage: 'disable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'dsh:dsh-ego-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.reconcilePlugins()
+
+  const removed = await call('plugins-remove', { id: 'dsh:dsh-ego-browser' })
+  assert.equal(removed.ok, true)
+  assert.deepEqual(disables, [['dsh-ego-browser', false]])
+  assert.equal(bundles[0].enabled, false)
+  assert.deepEqual(rt.state.plugins.knownPrefixes['dsh-ego-browser'], ['ego_', 'ego-'])
+  assert.equal(removed.value.slots.browser.active, 'builtin:readonly')
+})
+
+test('custom named Ego Lite entry resolves consistently to browser slot and sticks when enabled', async (t) => {
+  const bundles = [{
+    name: 'dsh-ego-browser',
+    official: false,
+    availability: 'profile',
+    version: '0.15.2',
+    enabled: false,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'builtin:refs' },
+        enabled: {},
+        offFor: { 'dsh:dsh-ego-browser': ['bot-1'] },
+        custom: {
+          'dsh:dsh-ego-browser': {
+            id: 'dsh:dsh-ego-browser',
+            name: 'My Ego',
+            description: 'Custom named entry saved with general slot',
+            category: 'tools',
+            slot: null,
+            kind: 'dsh',
+            packageName: 'dsh-ego-browser',
+            toolPrefixes: ['ego_'],
+            install: { spec: 'dsh-ego-browser', packageName: 'dsh-ego-browser' },
+          },
+        },
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.reconcilePlugins()
+
+  const listed = await call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  const item = listed.value.plugins.find(p => p.id === 'dsh:dsh-ego-browser')
+  assert.ok(item)
+  assert.equal(item.name, 'My Ego')
+  assert.equal(item.slot, 'browser')
+  assert.equal(item.category, 'browser')
+  assert.equal(item.supportsPerBot, false)
+  assert.deepEqual(item.toolPrefixes, ['ego_'])
+
+  // Toggling on activates the browser slot, stays enabled after reconciliation,
+  // and ignores legacy general-plugin `offFor` denials for the team-wide browser slot.
+  const enabled = await call('plugins-toggle', { id: 'dsh:dsh-ego-browser', enabled: true })
+  assert.equal(enabled.ok, true)
+  assert.equal(bundles[0].enabled, true)
+  assert.equal(enabled.value.slots.browser.active, 'dsh:dsh-ego-browser')
+  assert.equal(rt.isPluginToolBlockedForBot('bot-1', 'ego_open'), false)
+  assert.equal(rt.pluginDeniedRules('bot-1').prefixes.includes('ego_'), false)
+  await rt.reconcilePlugins()
+  assert.equal(bundles[0].enabled, true)
+
+  // Saving a new custom entry for dsh-ego-browser without explicit slot also pins browser slot.
+  const saved = await call('plugins-custom-save', {
+    kind: 'dsh',
+    name: 'My Ego 2',
+    spec: 'dsh-ego-browser',
+    packageName: 'dsh-ego-browser',
+  })
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.entry.slot, 'browser')
+  assert.equal(saved.value.entry.category, 'browser')
+  assert.deepEqual(saved.value.entry.toolPrefixes, ['ego_', 'ego-'])
+})
+
+test('inactive Ego Lite alias does not mask tools of the active Ego Lite package', async (t) => {
+  const bundles = [{
+    name: 'dsh-ego-browser',
+    official: false,
+    availability: 'profile',
+    version: '0.15.2',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }, {
+    name: '@dshworks/dsh-ego-browser',
+    official: false,
+    availability: 'profile',
+    version: '0.1.0',
+    enabled: false,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'dsh:dsh-ego-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: { '@dshworks/dsh-ego-browser': ['ego_', 'ego-'] },
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.reconcilePlugins()
+
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'dsh:dsh-ego-browser')
+  assert.equal(rt.isPluginToolBlockedForBot('bot-1', 'ego_open'), false)
+  assert.equal(rt.pluginDeniedRules('bot-1').prefixes.includes('ego_'), false)
+
+  // Switching away to built-in Playwright masks ego_ again.
+  const switched = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:refs' })
+  assert.equal(switched.ok, true)
+  assert.equal(bundles[0].enabled, false)
+  assert.equal(rt.isPluginToolBlockedForBot('bot-1', 'ego_open'), true)
+})
+
+test('custom slot DSH install remapping to a new package disables the old bundle and preserves restart prefixes', async (t) => {
+  const bundles = [{
+    name: 'old-custom-browser',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const toggles = []
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async installBundle() {
+      bundles.push({
+        name: 'new-custom-browser',
+        official: false,
+        availability: 'profile',
+        version: '2.0.0',
+        enabled: false,
+        installed: true,
+        optional: false,
+        removable: true,
+        updatable: false,
+        rows: [],
+        overrides: [],
+      })
+      return { changed: true, application: 'applied', stage: 'install', target: 'new-custom-browser', bundle: 'new-custom-browser', version: '2.0.0' }
+    },
+    async setBundleEnabled(name, enabled) {
+      toggles.push([name, enabled])
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      if (name === 'old-custom-browser' && !enabled) {
+        return { changed: true, application: 'restart-required', restartReason: 'no-hmr', stage: 'disable', target: name, enabled }
+      }
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'dsh:old-custom-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {
+          'dsh:old-custom-browser': {
+            id: 'dsh:old-custom-browser',
+            name: 'Custom Browser',
+            description: 'Custom browser',
+            category: 'browser',
+            slot: 'browser',
+            kind: 'dsh',
+            packageName: 'old-custom-browser',
+            toolPrefixes: ['oldcb_'],
+            install: { spec: 'github:acme/custom-browser', packageName: 'old-custom-browser' },
+          },
+        },
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.reconcilePlugins()
+
+  const installed = await call('plugins-install', { id: 'dsh:old-custom-browser', spec: 'github:acme/custom-browser' })
+  assert.equal(installed.ok, true)
+  assert.equal(bundles.find(b => b.name === 'old-custom-browser').enabled, false)
+  assert.equal(bundles.find(b => b.name === 'new-custom-browser').enabled, true)
+  assert.ok(toggles.some(([name, on]) => name === 'old-custom-browser' && on === false))
+  assert.deepEqual(rt.state.plugins.knownPrefixes['old-custom-browser'], ['oldcb_'])
+
+  // Switching away to built-in Playwright masks oldcb_ via preserved knownPrefixes even though
+  // the old custom entry id was remapped and deleted.
+  const switched = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:refs' })
+  assert.equal(switched.ok, true)
+  assert.equal(rt.isPluginToolBlockedForBot('bot-1', 'oldcb_open'), true)
+})
+
+test('bundle-backed native slot provider disables its DSH bundle on switch-away after mount failure and on inactive reconcile', async (t) => {
+  const bundles = [{
+    name: 'native-broken-pkg',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }, {
+    name: 'native-idle-pkg',
+    official: false,
+    availability: 'profile',
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: false,
+    removable: true,
+    updatable: false,
+    rows: [],
+    overrides: [],
+  }]
+  const disables = []
+  let activeRt = null
+  const pkgToNativeId = new Map([
+    ['native-broken-pkg', 'ext:broken-native-browser'],
+    ['native-idle-pkg', 'ext:idle-native-browser'],
+  ])
+  const fakePm = {
+    async listBundles() { return bundles.map(b => ({ ...b })) },
+    async setBundleEnabled(name, enabled) {
+      disables.push([name, enabled])
+      const b = bundles.find(item => item.name === name)
+      if (b) b.enabled = enabled
+      // Simulate live HMR bundle disposal unregistering the native descriptor before returning.
+      if (!enabled && activeRt && pkgToNativeId.has(name)) {
+        activeRt.plugins.unregisterNative(pkgToNativeId.get(name))
+      }
+      return { changed: true, application: 'applied', stage: enabled ? 'enable' : 'disable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    state: {
+      version: 1,
+      mainBotIds: ['bot-1'],
+      bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: 'Lead', capabilities: [], packs: [] } },
+      rooms: {},
+      plugins: {
+        slots: { browser: 'provider:ext:broken-native-browser' },
+        enabled: {},
+        offFor: {},
+        custom: {},
+        snapshots: {},
+        sources: [],
+        knownPrefixes: {},
+        consent: {},
+      },
+    },
+    services: { pluginManager: fakePm },
+  })
+  activeRt = rt
+  t.after(stop)
+  const makeIdleProvider = () => defineBrowserProvider({
+    id: 'ext:idle-native-browser',
+    name: 'Idle Native Browser',
+    packageName: 'native-idle-pkg',
+    capabilities: ['entry', 'worker'],
+    mount() { return { dispose() {} } },
+  })
+  rt.plugins.registerNative(defineBrowserProvider({
+    id: 'ext:broken-native-browser',
+    name: 'Broken Native Browser',
+    packageName: 'native-broken-pkg',
+    mount() { throw new Error('boom') },
+  }))
+  rt.plugins.registerNative(makeIdleProvider())
+  await rt.load()
+  await rt.reconcilePlugins()
+
+  // Inactive bundle-backed native slot provider is disabled live on reconcile (disposing its
+  // live registration), yet its snapshot is still persisted before returning.
+  assert.equal(bundles.find(b => b.name === 'native-idle-pkg').enabled, false)
+  assert.equal(bundles.find(b => b.name === 'native-broken-pkg').enabled, true)
+  assert.equal(rt.state.plugins.snapshots['dsh:native-idle-pkg']?.slot, 'browser')
+
+  // Switching away from the failed native slot provider (active mount is builtin:readonly fallback, not the provider)
+  // still resolves descriptor.packageName and disables native-broken-pkg in DSH.
+  const switched = await call('plugins-slot-set', { slot: 'browser', id: 'builtin:refs' })
+  assert.equal(switched.ok, true)
+  assert.equal(bundles.find(b => b.name === 'native-broken-pkg').enabled, false)
+  assert.ok(disables.some(([name, on]) => name === 'native-broken-pkg' && on === false))
+  assert.equal(rt.state.plugins.snapshots['dsh:native-broken-pkg']?.slot, 'browser')
+
+  // Simulate restart: the disabled bundle does not run to register its native descriptor,
+  // yet the persisted snapshot keeps its Browser Plugins picker entry, passes unchanged consent
+  // even when the provider declared a capability subset, and mounts cleanly once re-registered.
+  const persistedState = structuredClone(rt.state)
+  activeRt = null
+  const restarted = startRuntime({
+    state: persistedState,
+    services: { pluginManager: fakePm },
+  })
+  t.after(restarted.stop)
+  await restarted.rt.load()
+  await restarted.rt.reconcilePlugins()
+
+  const listedAfterRestart = await restarted.call('plugins-list', {})
+  assert.equal(listedAfterRestart.ok, true)
+  const idleAfterRestart = listedAfterRestart.value.plugins.find(p => p.id === 'dsh:native-idle-pkg')
+  assert.ok(idleAfterRestart, 'disabled standalone native browser provider must keep its picker entry after restart')
+  assert.equal(idleAfterRestart.slot, 'browser')
+  assert.equal(idleAfterRestart.category, 'browser')
+  assert.equal(idleAfterRestart.name, 'Idle Native Browser')
+
+  const reselected = await restarted.call('plugins-slot-set', { slot: 'browser', id: 'dsh:native-idle-pkg' })
+  assert.equal(reselected.ok, true)
+  assert.equal(bundles.find(b => b.name === 'native-idle-pkg').enabled, true)
+  assert.equal(reselected.value.slots.browser.active, 'dsh:native-idle-pkg')
+
+  // Once the re-enabled bundle registers its native provider again, consent still matches
+  // and the slot upgrades cleanly to the live native provider without a consent mismatch.
+  restarted.rt.plugins.registerNative(makeIdleProvider())
+  await restarted.rt.reconcilePlugins()
+  assert.equal(restarted.rt.plugins.getSlotActiveId('browser'), 'dsh:native-idle-pkg')
+  assert.equal(restarted.rt.plugins.getActiveMount('slot:browser')?.kind, 'provider')
 })

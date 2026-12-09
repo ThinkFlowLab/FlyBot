@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { test } from 'node:test'
 import { createRuntime } from '../index.js'
@@ -175,6 +175,24 @@ test('note_bot leaves silent zero-wake context via dispatchNote (SQLite note / D
   assert.match(textOf(appended[0][0].content), /^\[Note from Chief · FYI only, no reply needed\]/)
 })
 
+// #2898 / #2917: two Bots sharing the team folder must run concurrently without a folder-level write lock.
+test('delegating to an idle Bot sharing the team folder runs immediately while another Bot works there', async (t) => {
+  const { rt, ctx, agents, tool, stop } = await start()
+  t.after(stop)
+  const teamFolder = resolve('/team-folder')
+  ctx.workspaceRegistry = { get: () => ({ id: 'w-team', path: teamFolder }) }
+  rt.state.workspaceId = 'w-team'
+  const holder = rt.coordDb.createWork({ botId: 'c', kind: 'task', sessionId: 'c', workspaceDir: teamFolder, workspaceMode: 'write' }).work
+  rt.coordDb.receiveMessage({ workId: holder.workId, kind: 'request', bodyPreview: 'long job' })
+  assert.equal(rt.coordDb.claimReady().work.workId, holder.workId, 'Reviewer is actively working in the team folder')
+
+  const out = await tool('delegate_work', { to: 'Writer', goal: '整理发布说明' }, 'a')
+  assert.match(out, /^Delegated work #W1 to Writer\./)
+  assert.doesNotMatch(out, /write lock|is busy/)
+  assert.equal(agents.get('b').calls.length, 1, 'Writer receives the delegation immediately in parallel')
+  assert.equal(rt.coordDb.getWork(holder.workId).status, 'running')
+})
+
 test('a closed result cannot create another root delegation without its work reference', async (t) => {
   const { rt, agents, emit, tool, call, stop } = await start()
   t.after(stop)
@@ -295,6 +313,29 @@ test('ask_back suspends work without closing, answer_work resumes it, and closed
 
   // Calling answer_work on closed #W1 is refused cleanly.
   await assert.rejects(() => tool('answer_work', { work_id: 'W1', answer: '收到' }, 'a'), /already closed/)
+})
+
+test('a Bot that asked back shows as waiting since it asked, not since the work it waits on began', async (t) => {
+  const { rt, agents, emit, tool, stop } = await start()
+  t.after(stop)
+
+  await tool('delegate_work', { to: 'Writer', goal: 'clean old backups' }, 'a')
+  const req = agents.get('b').calls[0][1]
+  emit('b', 'turn/start', { turn: 1 })
+  emit('b', 'user/message', { content: req.content, source: req.source })
+  await delay(20)
+  const before = Date.now()
+  await tool('ask_back', { question: '删 10 月还是 11 月的备份？' }, 'b')
+  const after = Date.now()
+  emit('b', 'assistant/message', assistantText('waiting for Chief'))
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  await settled(() => (agents.get('a')?.calls.length ?? 0) >= 1)
+
+  const waits = rt.waitingView().b?.waits ?? []
+  assert.equal(waits.length, 1)
+  assert.equal(waits[0].to, 'a')
+  assert.ok(rt.coordDb.getWork(waits[0].id).createdAt < before, 'the asked work began before the question')
+  assert.ok(waits[0].at >= before && waits[0].at <= after, `wait time ${waits[0].at} is outside the ask window [${before}, ${after}]`)
 })
 
 test('cancel_work and stop_bot cancel silently via dispatchNote without waking the target or echoing back', async (t) => {
@@ -637,45 +678,31 @@ test('P0 #1: note_bot on a running Bot stores silently in SQLite inbox without w
   assert.equal(rt.coordDb.listInbox('fg:b', { unreadOnly: true }).filter(m => m.kind === 'note').length, 0)
 })
 
-test('P0 #2: bot-handoff background task stays waiting_work on ask_back and receives answer_work in its task session', async (t) => {
+test('P0 #2: delegated work stays need_input on ask_back and receives answer_work cleanly without spawning a background task', async (t) => {
   const { rt, agentOf, emit, tool, stop } = await start()
   t.after(stop)
 
-  // Writer's foreground chat is busy running a tool for the user, so Chief's delegation spawns a bot-handoff task ('s1').
-  emit('b', 'turn/start', { turn: 1 })
-  emit('b', 'user/message', { content: textBlock('用户正在和 Writer 聊天'), source: { kind: 'user' } })
-  emit('b', 'tool/call', { callId: 'fg-bash', name: 'bash', arguments: '{"command":"ls"}' })
-
   const delegated = await tool('delegate_work', { to: 'Writer', goal: '整理部署清单' }, 'a')
-  assert.match(delegated, /background task/)
-  const task = rt.state.bots.b.tasks.find(item => item.origin === 'bot-handoff')
-  assert.ok(task, 'bot-handoff task created')
+  assert.match(delegated, /Delegated work #W1 to Writer/)
+  assert.equal(rt.state.bots.b.tasks?.length ?? 0, 0, 'no hidden bot-handoff background task spawned')
   const work = rt.resolveWork('W1')?.work
-  assert.equal(work?.toSession, task.sessionId)
-  assert.equal(work?.apiMeta?.taskId, task.id)
+  assert.equal(work?.toSession, 'b')
 
-  // Task runs and calls ask_back, then its turn ends cleanly.
-  const req = agentOf(task.sessionId).calls[0][1]
-  emit(task.sessionId, 'turn/start', { turn: 1 })
-  emit(task.sessionId, 'user/message', { content: req.content, source: req.source })
-  await tool('ask_back', { question: '要包含灰度环境吗？' }, task.sessionId)
-  emit(task.sessionId, 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+  // Writer runs and calls ask_back, then its turn ends cleanly.
+  const req = agentOf('b').calls[0][1]
+  emit('b', 'turn/start', { turn: 1 })
+  emit('b', 'user/message', { content: req.content, source: req.source })
+  await tool('ask_back', { question: '要包含灰度环境吗？' }, 'b')
+  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
   await delay(30)
 
-  // Task must remain waiting_work (NOT completed), and restart reconciliation must keep it waiting_work (NOT interrupted).
-  assert.equal(task.status, 'waiting_work')
-  assert.equal(rt.workStateOf(task.exchangeId), 'need_input')
-  await rt.reconcileTasksAfterRestart(new Set())
-  assert.equal(task.status, 'waiting_work')
-  assert.equal(rt.workStateOf(task.exchangeId), 'need_input')
+  assert.equal(rt.workStateOf(work.id), 'need_input')
 
-  // Chief answers via answer_work -> delivered to the background task session, NOT Writer's foreground chat!
-  const fgCallsBefore = agentOf('b').calls.length
+  // Chief answers via answer_work -> delivered cleanly to Writer.
   await tool('answer_work', { answer: '只包含生产环境。' }, 'a')
-  assert.equal(agentOf('b').calls.length, fgCallsBefore, 'foreground chat must NOT receive background task answer')
-  const taskAnswer = agentOf(task.sessionId).calls.find(([, m]) => m.source?.role === 'answer')
-  assert.ok(taskAnswer, 'background task session must receive answer_work')
-  assert.match(textOf(taskAnswer[1].content), /\[Work #W1 · Chief answered your question/)
+  const answerCall = agentOf('b').calls.find(([, m]) => m.source?.role === 'answer')
+  assert.ok(answerCall, 'Writer must receive answer_work')
+  assert.match(textOf(answerCall[1].content), /\[Work #W1 · Chief answered your question/)
 })
 
 test('P0 #4: concurrent resumePausedWork dispatches once, cancel_work/stop_bot wake waiting parent, and cancelled joined request is not re-delivered', async (t) => {
@@ -1276,5 +1303,128 @@ test('STEER_CUT during a private reply turn preserves userInput, ordinary user t
   emit('a', 'user/message', { content: textBlock('[Late subagent output]\ndone'), source: { kind: 'bot', role: 'reply', exchangeId: 'late-no-ref' } })
   const fromReflessLate = await tool('delegate_work', { to: 'Writer', goal: 'Act on late subagent output' }, 'a')
   assert.match(fromReflessLate, /^Delegated work #W4/)
+  emit('a', 'turn/end', { turn: 5, reason: { kind: 'completed' } })
+})
+
+test('user message releases held foreground work safely without replaying unverified deliveries, re-running paused children, or surfacing inbox pause cards', async (t) => {
+  const { rt, agents, emit, tool, stop } = await start()
+  t.after(stop)
+
+  // (1) resetBotLoops on a fresh Bot must not lazily create coordination.sqlite.
+  assert.equal(rt.existingCoordDb?.(), null, 'coordination DB starts absent before collaboration')
+  rt.resetBotLoops('a')
+  assert.equal(rt.existingCoordDb?.(), null, 'resetBotLoops must keep coordination DB lazy')
+
+  // (2) Delegate child #W1 so fg:a exists with an open required wait.
+  await tool('delegate_work', { to: 'Writer', goal: 'Interrupted child task' }, 'a')
+  const child = rt.coordDb.listWorks({ botId: 'b', limit: 10 }).find(w => w.workRef === 'W1')
+  assert.ok(child, 'child work W1 should exist')
+  const fg = rt.coordDb.getForegroundWork('a')
+  assert.ok(fg, 'foreground work fg:a should exist')
+
+  // Seed an unverified already-attempted inbox row (seq 1) under activeDeliveryKey, then hold fg:a.
+  const oldMsg = rt.coordDb.receiveMessage({
+    workId: fg.workId,
+    kind: 'request',
+    dedupKey: 'unverified-old-1',
+    bodyPreview: 'old unverified delivery',
+    payload: { renderedText: 'OLD_UNVERIFIED_PAYLOAD', source: { kind: 'bot', role: 'request' } },
+    priority: 'foreground',
+    wake: true,
+  })
+  const claimed = rt.coordDb.claimReady({ owner: 'test', botId: 'a', workId: fg.workId })
+  assert.equal(claimed?.work?.workId, fg.workId)
+  rt.coordDb.beginDeliveryAttempt({ workId: fg.workId, claimToken: claimed.claimToken, throughSeq: oldMsg.message.seq })
+  rt.coordDb.pauseWork(child.workId, { status: 'needs_verification', reason: 'interrupted_tools', detail: { message: 'tool cut short' } })
+  rt.coordDb.pauseWork(fg.workId, {
+    status: 'needs_verification',
+    reason: 'delivery_status_unreadable',
+    detail: { message: 'Delivery status check for a did not finish within 30000ms' },
+  })
+
+  // Append a newer post-pause child result (seq 2) while fg:a is held.
+  const newerMsg = rt.coordDb.receiveMessage({
+    workId: fg.workId,
+    kind: 'result',
+    dedupKey: 'fresh-result-2',
+    bodyPreview: 'fresh result after pause',
+    payload: { renderedText: 'FRESH_POST_PAUSE_RESULT', source: { kind: 'bot', role: 'reply' } },
+    priority: 'foreground',
+    wake: true,
+  })
+  assert.ok(newerMsg.message.seq > oldMsg.message.seq)
+  assert.equal(rt.inboxView().items.some(item => item.kind === 'paused'), false, 'paused works must not emit inbox pause cards')
+
+  // (3) Writing a user message in Chief's live turn acks old unverified seq 1 (no replay!),
+  // preserves newer seq 2, leaves paused child W1 untouched, and does not dispatch mid-turn.
+  const callsBeforeUserTurn = agents.get('a')?.calls.length ?? 0
+  emit('a', 'turn/start', { turn: 2 })
+  emit('a', 'user/message', { content: textBlock('continue chatting'), source: { kind: 'user' } })
+  const afterFg = rt.coordDb.getWork(fg.workId)
+  assert.equal(afterFg.status, 'queued')
+  assert.equal(afterFg.pauseReason, null)
+  assert.equal(afterFg.lastConsumedSeq >= oldMsg.message.seq, true, 'unverified attempted row must be marked consumed')
+  const unreadAfter = rt.coordDb.listInbox(fg.workId, { unreadOnly: true, limit: 10 })
+  assert.deepEqual(unreadAfter.map(m => m.seq), [newerMsg.message.seq], 'only post-pause unread message remains')
+  assert.equal(rt.coordDb.getWork(child.workId).status, 'needs_verification', 'paused child work must not auto-rerun on user message')
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(agents.get('a')?.calls.length ?? 0, callsBeforeUserTurn, 'must not kick scheduler mid-user-turn')
+
+  // Once the user turn ends, only the newer post-pause message is delivered (never OLD_UNVERIFIED_PAYLOAD).
+  emit('a', 'turn/end', { turn: 2, reason: { kind: 'completed' } })
+  await settled(() => (agents.get('a')?.calls.length ?? 0) > callsBeforeUserTurn)
+  const deliveredTexts = (agents.get('a')?.calls ?? []).slice(callsBeforeUserTurn).map(([, msg]) => JSON.stringify(msg))
+  assert.equal(deliveredTexts.some(txt => txt.includes('OLD_UNVERIFIED_PAYLOAD')), false, 'unverified old delivery must not be replayed')
+  assert.equal(deliveredTexts.some(txt => txt.includes('FRESH_POST_PAUSE_RESULT')), true, 'post-pause result must wake foreground work')
+
+  // (4) session_log_corrupt must stay held across ordinary user messages.
+  rt.coordDb.pauseWork(fg.workId, { status: 'needs_verification', reason: 'session_log_corrupt', detail: { message: 'corrupt log' } })
+  emit('a', 'turn/start', { turn: 3 })
+  emit('a', 'user/message', { content: textBlock('still corrupt'), source: { kind: 'user' } })
+  emit('a', 'turn/end', { turn: 3, reason: { kind: 'completed' } })
+  assert.equal(rt.coordDb.getWork(fg.workId).status, 'needs_verification')
+  assert.equal(rt.coordDb.getWork(fg.workId).pauseReason, 'session_log_corrupt')
+
+  // (5) Held foreground with open required wait and no unread inbox returns cleanly to 'waiting'.
+  rt.coordDb.pauseWork(fg.workId, { status: 'paused', reason: 'no_progress', detail: { message: 'stalled' } })
+  rt.coordDb.ackInbox(fg.workId, newerMsg.message.seq)
+  emit('a', 'turn/start', { turn: 4 })
+  emit('a', 'user/message', { content: textBlock('try another way'), source: { kind: 'user' } })
+  emit('a', 'turn/end', { turn: 4, reason: { kind: 'completed' } })
+  assert.equal(rt.coordDb.getWork(fg.workId).status, 'waiting')
+
+  // (6) Read-only window must skip resetBotLoops without touching coordDb or mutating fg:a.
+  rt.coordDb.pauseWork(fg.workId, { status: 'paused', reason: 'no_progress', detail: { message: 'held in ro' } })
+  const origReadOnly = rt.readOnly
+  rt.readOnly = () => ({ pid: 99999 })
+  try {
+    rt.resetBotLoops('a')
+    assert.equal(rt.coordDb.getWork(fg.workId).status, 'paused', 'read-only window must not release paused foreground work')
+  } finally {
+    rt.readOnly = origReadOnly
+  }
+
+  // (7) A failing existingCoordDb() (e.g. fatal corrupt DB) inside resetBotLoops must be absorbed without breaking user/message card cleanup.
+  const origExisting = rt.existingCoordDb
+  rt.state.questions.a = { id: 'q-cleanup', question: 'Still cleaned?', options: [{ label: 'Yes' }], askedAt: 1 }
+  emit('a', 'turn/start', { turn: 5 })
+  const origNotify = rt.notifyTurnLifecycle
+  rt.notifyTurnLifecycle = () => {}
+  let threwOnce = false
+  rt.existingCoordDb = () => {
+    if (!threwOnce) {
+      threwOnce = true
+      throw new Error('coordination/corrupt_backup_failed')
+    }
+    return origExisting()
+  }
+  try {
+    emit('a', 'user/message', { content: textBlock('answer'), source: { kind: 'user' } })
+    assert.equal(threwOnce, true, 'resetBotLoops should have invoked existingCoordDb and caught its error')
+    assert.equal(rt.state.questions.a, undefined, 'pending question card must still close when coordDb throws in resetBotLoops')
+  } finally {
+    rt.existingCoordDb = origExisting
+    rt.notifyTurnLifecycle = origNotify
+  }
   emit('a', 'turn/end', { turn: 5, reason: { kind: 'completed' } })
 })

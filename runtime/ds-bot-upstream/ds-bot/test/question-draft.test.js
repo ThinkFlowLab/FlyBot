@@ -49,7 +49,7 @@ const bundle = await build({
   platform: 'browser',
   write: false,
   logLevel: 'silent',
-  external: ['react', 'react-dom'],
+  external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
 
 function loadHarness(localStorage = memoryStorage()) {
@@ -94,7 +94,7 @@ function loadHarness(localStorage = memoryStorage()) {
     HTMLTextAreaElement: class {},
     HTMLSelectElement: class {},
     HTMLElement: class {},
-    require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
+    require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : { MarkdownText: ({ text }) => react.createElement('span', { className: 'md' }, text) }),
   })
   const mount = (Component, props) => {
     const instance = {
@@ -283,6 +283,39 @@ test('unready roster never falsely rescues active drafts', () => {
 
 // -------------------------------------------------------------------------
 // 3. Component integration: PendingQuestion (inline + dock) & DraftKeeper
+
+test('a withheld IM question shows one notice as it moves between dock and transcript', () => {
+  const h = loadHarness()
+  const sessionId = 'chief'
+  const callId = 'call-1'
+  const actions = {}
+  const countNotices = (node, notice) => {
+    if (typeof node === 'string') return Number(node === notice)
+    if (Array.isArray(node)) return node.reduce((sum, child) => sum + countNotices(child, notice), 0)
+    if (typeof node?.type === 'function') return countNotices(h.mount(node.type, node.props).render(), notice)
+    return node == null ? 0 : countNotices(node.props.children, notice)
+  }
+  for (const [imWithheld, platform] of [
+    [{ reason: 'unroutable', platform: 'feishu' }, 'Feishu / Lark'],
+    [{ reason: 'mixed-origin' }, 'IM'],
+    [{ reason: 'unroutable', platform: 'unknown' }, 'IM'],
+    [undefined, 'IM'],
+  ]) {
+    const question = { id: 'q-1', callId, question: 'Which option?', options: ['A', 'B'], imWithheld }
+    const roster = makeRoster({ questions: { [sessionId]: question } })
+    const notice = `This question wasn't sent to ${platform}; answer it here.`
+    const expected = imWithheld === undefined ? 0 : 1
+    for (const drawn of [false, true]) {
+      const dock = h.mount(h.QuestionDock, {
+        sessionId, actions, useRoster: pick => pick(roster),
+        useCards: pick => pick(drawn ? { [sessionId]: { [callId]: 1 } } : {}),
+      }).render()
+      const inline = drawn ? h.mount(h.AskUserCell, { sessionId, callId, roster, actions }).render() : null
+      assert.equal(countNotices(dock, notice), drawn ? 0 : expected)
+      assert.equal(countNotices(inline, notice), drawn ? expected : 0)
+    }
+  }
+})
 
 test('inline + dock PendingQuestion share one draft, survive virtual scroll / chat switch, and rescue once on interruption', async () => {
   const h = loadHarness()

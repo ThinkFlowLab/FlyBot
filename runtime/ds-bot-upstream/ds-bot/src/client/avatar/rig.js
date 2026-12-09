@@ -68,7 +68,7 @@ export function* rigSteps(model, { view = VIEW, cell = model.cell ?? 0.05 } = {}
     // The surface's own directions at the spot: the eye's width and height lie along them.
     const u = norm(cross([0, 1, 0], n))
     const v = cross(n, u)
-    return { p, u, v, size: model.eye ?? 1, w: 10, h: 23 }
+    return { p, n, u, v, size: model.eye ?? 1, w: 10, h: 23 }
   })
   const box = (wx, wy) => [50 + (wx - cx) * scale, 50 - (wy - cy) * scale]
   const outline = loops.map((loop) => {

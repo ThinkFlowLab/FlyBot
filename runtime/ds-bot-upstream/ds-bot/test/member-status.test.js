@@ -171,6 +171,40 @@ test('a member\'s line runs a clock from its turn\'s start or its approval\'s', 
   assert.equal(flat(MemberState({ entry: { state: 'idle' }, bot: { id: 'a', name: 'Anvil', role: 'Writer' }, room: { id: 'r1' }, roster: team })), 'Writer')
 })
 
+// The board's open tasks of an idle member, the most urgent first; never another
+// member's, another group's or a finished one.
+test('an idle member\'s line shows its most urgent open task in this group, or else its role', () => {
+  const flat = node => (node === null || node === '' ? '' : typeof node === 'string' ? node
+    : node.props.at !== undefined ? `{${node.props.at}}` : node.children.map(flat).join(''))
+  const writer = { id: 'a', name: 'Anvil', role: 'Writer' }
+  const line = (tasks, entry = { state: 'idle' }) => MemberState({ entry, bot: writer, room: { id: 'r1', tasks }, roster: team })
+  const tasks = {
+    t1: { id: 't1', botId: 'a', status: 'active', goal: 'Draft the intro', startedAt: 100, updatedAt: 5_000 },
+    t2: { id: 't2', botId: 'a', status: 'blocked', goal: 'Fix the build', startedAt: 200, updatedAt: 5_000, blocked: { at: 900, cause: 'stopped' } },
+    t3: { id: 't3', botId: 'a', status: 'review', goal: 'Check the links', startedAt: 300, updatedAt: 5_000 },
+  }
+  const blocked = line(tasks)
+  assert.equal(flat(blocked), 'Blocked · Fix the build+2{900}')
+  assert.equal(blocked.props.className, 'bt-member-state bt-mw-ask')
+  const { t2: _blocked, ...rest } = tasks
+  assert.equal(flat(line(rest)), 'Awaiting review · Check the links+1{300}')
+  assert.equal(line(rest).props.className, 'bt-member-state')
+  // The count sits outside the cut text, so a long goal never hides it.
+  assert.deepEqual(plain(line(rest).children[1]), plain({ type: 'span', props: { className: 'bt-member-more' }, children: ['+1'] }))
+  // A block the Bot reported itself runs its clock from the task's start.
+  assert.equal(flat(line({ t4: { id: 't4', botId: 'a', status: 'blocked', goal: 'Wait for keys', startedAt: 400, updatedAt: 5_000 } })), 'Blocked · Wait for keys{400}')
+  const elsewhere = {
+    t5: { id: 't5', botId: 'b', status: 'active', goal: 'Not mine', startedAt: 100 },
+    t6: { id: 't6', botId: 'a', status: 'done', goal: 'Finished', startedAt: 100 },
+    t7: { id: 't7', botId: 'a', status: 'cancelled', goal: 'Dropped', startedAt: 100 },
+  }
+  assert.equal(flat(line(elsewhere)), 'Writer')
+  assert.equal(MemberState({ entry: { state: 'idle' }, bot: { id: 'a', name: 'Anvil' }, room: { id: 'r1', tasks: elsewhere } }), null)
+  // Work and approvals here still say what the member does now.
+  assert.equal(flat(line(tasks, { state: 'work', doing: { roomId: 'r1', tool: 'pwsh', since: 1_000 } })), 'Running shell commands…{1000}')
+  assert.equal(flat(line(tasks, { state: 'ask', approvals: [{ at: 2_000 }] })), 'Waiting for your approval{2000}')
+})
+
 test('roomApprovals combines this group\'s tool approvals and computer app asks in order without cross-room leakage (#1623)', () => {
   const room = team.roomsById.r1
   const work = {
@@ -204,4 +238,15 @@ test('roomApprovals combines this group\'s tool approvals and computer app asks 
   assert.ok(capsule)
   capsule.props.onClick()
   assert.deepEqual(calls, [['approval', 'r1']])
+})
+
+test('an idle member\'s open tasks of one status show the oldest first, as on the board', () => {
+  const flat = node => (node === null || node === '' ? '' : typeof node === 'string' ? node
+    : node.props.at !== undefined ? `{${node.props.at}}` : node.children.map(flat).join(''))
+  const tasks = {
+    t1: { id: 't1', botId: 'a', status: 'active', goal: 'Newer', startedAt: 700, updatedAt: 100 },
+    t2: { id: 't2', botId: 'a', status: 'active', goal: 'Older', startedAt: 300, updatedAt: 9_000 },
+  }
+  const line = MemberState({ entry: { state: 'idle' }, bot: { id: 'a', name: 'Anvil' }, room: { id: 'r1', tasks }, roster: team })
+  assert.equal(flat(line), 'In progress · Older+1{300}')
 })

@@ -59,6 +59,92 @@
   height:13px;
 }
 
+/* ---------- Structured quote blocks inside sent user bubbles ---------- */
+.dsb-ublocks{
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+  min-width:0;
+}
+.dsb-ubody-part{
+  white-space:pre-wrap;
+  word-break:break-word;
+}
+.dsb-uquote{
+  margin:0;
+  padding:6px 10px 6px 8px;
+  display:flex;
+  align-items:flex-start;
+  gap:6px;
+  border-radius:8px;
+  border-left:2.5px solid color-mix(in srgb,currentColor 40%,transparent);
+  background:color-mix(in srgb,currentColor 11%,transparent);
+  font-size:.91em;
+  line-height:1.5;
+  min-width:0;
+}
+.dsb-dsh-user-bubble .dsb-uquote{
+  border-left-color:var(--bt-accent);
+  background:color-mix(in srgb,var(--bt-accent) 9%,transparent);
+}
+body[data-ds-dark-theme] .dsb-dsh-user-bubble .dsb-uquote{
+  background:color-mix(in srgb,var(--bt-accent) 16%,transparent);
+}
+.dsb-uquote-mark{
+  flex:none;
+  font:700 16px/15px Georgia,"Times New Roman",serif;
+  opacity:.65;
+  margin-top:2px;
+  user-select:none;
+}
+.dsb-dsh-user-bubble .dsb-uquote-mark{
+  color:var(--bt-accent);
+  opacity:.95;
+}
+.dsb-uquote-body{
+  min-width:0;
+  flex:1 1 auto;
+  display:flex;
+  flex-direction:column;
+  align-items:flex-start;
+  gap:3px;
+}
+.dsb-uquote-text{
+  min-width:0;
+  width:100%;
+  opacity:.84;
+  white-space:pre-wrap;
+  word-break:break-word;
+}
+.dsb-uquote[data-clamped] .dsb-uquote-text{
+  display:-webkit-box;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:3;
+  overflow:hidden;
+}
+.dsb-uquote-toggle{
+  padding:1px 0;
+  border:0;
+  background:none;
+  color:inherit;
+  opacity:.68;
+  font:inherit;
+  font-size:11.5px;
+  line-height:16px;
+  font-weight:500;
+  cursor:pointer;
+}
+.dsb-uquote-toggle:hover{
+  opacity:1;
+  text-decoration:underline;
+  text-underline-offset:2px;
+}
+.dsb-uquote-toggle:focus-visible{
+  outline:2px solid var(--bt-accent);
+  outline-offset:2px;
+  border-radius:4px;
+}
+
 /* ---------- Compact clickable file & folder references ---------- */
 .dsb-file-ref{
   display:inline-flex;
@@ -255,6 +341,18 @@
   font-size:12.5px;
   color:var(--bt-danger);
 }
+.dsb-fb-hint{
+  margin:0;
+  font-size:12px;
+  line-height:17px;
+  color:var(--bt-ink-3);
+}
+.dsb-fb-confirmed{
+  font-size:12px;
+  line-height:18px;
+  color:var(--bt-green);
+  white-space:nowrap;
+}
 .dsb-fb-foot{
   display:flex;
   align-items:center;
@@ -338,10 +436,27 @@
   gap:8px;
   pointer-events:none;
 }
-.md_markdown .md-code-bar .md-copy{
-  position:static;
+.md_markdown .md-code-actions{
+  display:inline-flex;
+  align-items:center;
+  gap:4px;
   margin-left:auto;
   pointer-events:auto;
+}
+.md_markdown .md-code-bar .md-copy,
+.md_markdown .md-code-bar .md-wrap{
+  position:static;
+  pointer-events:auto;
+}
+.md_markdown .md-code[data-wrap] pre{
+  white-space:pre-wrap;
+  overflow-wrap:anywhere;
+  word-break:break-word;
+}
+.md_markdown .md-code-bar .md-wrap[aria-pressed=true]{
+  opacity:1;
+  background:color-mix(in srgb,var(--bt-accent) 16%,var(--bt-main));
+  color:var(--bt-accent);
 }
 .md_markdown .md-code-lang{
   font-family:var(--bt-mono,ui-monospace,"SF Mono",Menlo,Consolas,monospace);

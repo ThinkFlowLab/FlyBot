@@ -1,0 +1,68 @@
+{
+  "allowed": {
+    "desktopCardDock": {
+      "dock:app-access:component:MemoAppAccessDock": 1,
+      "dock:approval:component:MemoApprovalDock": 2,
+      "dock:btw:component:MemoBtwDock": 1,
+      "dock:classic-plan:component:MemoClassicPlanReviewDock": 1,
+      "dock:classic-question:component:MemoClassicQuestionDock": 1,
+      "dock:computer-handoff:component:MemoComputerHandoffDock": 1,
+      "dock:connector:component:MemoConnectorDock": 1,
+      "dock:handoff:component:MemoHandoffDock": 1,
+      "dock:learning:component:MemoLearningDock": 1,
+      "dock:mail:component:MemoMailDock": 1,
+      "dock:member:component:MemoMemberDock": 1,
+      "dock:model-choice:component:MemoModelChoiceDock": 1,
+      "dock:question:component:MemoQuestionDock": 1,
+      "dock:secret:component:MemoSecretDock": 1,
+      "dock:widget:component:MemoWidgetDock": 1
+    },
+    "desktopChatRoot": {
+      "component:ClassicSessionBar": 1,
+      "component:ClassicStatsFooter": 1,
+      "component:TextSelectionOverlay": 1,
+      "ident:composer": 1,
+      "ident:transcript": 1,
+      "tag:div.dsb-classic-panels": 1,
+      "tag:div.dsb-dropzone": 1
+    },
+    "desktopClassicConv": {
+      "ident:composer": 1,
+      "ident:transcript": 1
+    },
+    "desktopComposerRoot": {
+      "component:CardDock": 2,
+      "component:Composer": 1,
+      "component:MemoSubagentReadOnlyBar": 1,
+      "dock:queue:component:MemoDesktopQueueDock": 1
+    },
+    "desktopComposerWrap": {
+      "component:ComposerMenu": 1,
+      "component:FailedSendBar": 1,
+      "tag:div.dsb-composer": 1,
+      "tag:div.dsb-composer-notice": 1,
+      "tag:p.dsb-composer-error": 1
+    },
+    "dshComposerDock": {
+      "activity:Nothing": 1,
+      "btw:BtwDock": 1,
+      "usage:Nothing": 1
+    },
+    "dshInputDock": {
+      "bot-computer-app:AppAccessDock": 1,
+      "bot-computer-handoff:ComputerHandoffDock": 1,
+      "bot-connector:ConnectorDock": 1,
+      "bot-handoff:HandoffDock": 1,
+      "bot-learning:LearningDock": 1,
+      "bot-mail:MailDock": 1,
+      "bot-members:MemberDock": 1,
+      "bot-model:ModelChoiceDock": 1,
+      "bot-paste:PasteDock": 1,
+      "bot-question:QuestionDock": 1,
+      "bot-secret:SecretDock": 1,
+      "bot-view:WidgetDock": 1,
+      "queue:SessionQueueDock": 1
+    }
+  },
+  "forbiddenLegacy": {}
+}

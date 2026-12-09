@@ -14,9 +14,11 @@ export class JsonRpcPeer {
     this.closed = undefined
   }
 
-  // The process ended: every request still waiting fails.
+  // The process ended: every request still waiting fails, and any request made
+  // after this point fails at once instead of hanging for its full timeout.
   close(error = new Error('the connection closed')) {
-    for (const [, call] of this.pending) call.reject(error)
+    this.closeError ??= error
+    for (const [, call] of this.pending) call.reject(this.closeError)
     this.pending.clear()
     this.closed?.()
   }
@@ -49,7 +51,8 @@ export class JsonRpcPeer {
     try { this.notificationHandler?.(message.method, message.params, message) } catch { /* one bad notice is dropped */ }
   }
 
-  request(method, params, { signal, timeout = 120_000, onReply } = {}) {
+  request(method, params, { signal, timeout = 120_000, onReply, onSent } = {}) {
+    if (this.closeError !== undefined) return Promise.reject(this.closeError)
     if (signal?.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
     const id = ++this.nextId
     return new Promise((resolve, reject) => {
@@ -63,14 +66,39 @@ export class JsonRpcPeer {
         this.pending.delete(id)
         call.reject(signal.reason ?? new Error('aborted'))
       }
+      let sent = false
+      const markSent = () => {
+        if (sent) return
+        sent = true
+        onSent?.()
+      }
+      const wrappedOnReply = onReply === undefined && onSent === undefined
+        ? undefined
+        : (result, error) => {
+            markSent()
+            onReply?.(result, error)
+          }
+      call.onReply = wrappedOnReply
       this.pending.set(id, call)
       if (timeout > 0) timer = setTimeout(() => { if (this.pending.delete(id)) call.reject(new Error(`${method} timed out`)) }, timeout)
       if (signal !== undefined) signal.addEventListener('abort', onAbort, { once: true })
       try {
-        this.write({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) })
+        if (this.write.length >= 2) {
+          this.write({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) }, (err) => {
+            if (err) {
+              if (this.pending.delete(id)) call.reject(err)
+              return
+            }
+            markSent()
+          })
+        } else {
+          this.write({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) })
+          markSent()
+        }
       } catch (error) {
         this.pending.delete(id)
         call.reject(error)
+        return
       }
     })
   }
@@ -86,7 +114,9 @@ export function wireProcess(child, peer) {
   // ends what waits on it; an unheard stream error would take DS Bot down.
   child.stdin.on('error', () => {})
   child.stdout.setEncoding('utf8')
-  child.stdout.on('data', lineSplitter(line => peer.handleLine(line)))
+  const split = lineSplitter(line => peer.handleLine(line))
+  child.stdout.on('data', split)
+  child.stdout.on('end', () => split('\n'))
 }
 
 // A waitable event stream attached to one CLI session/thread: the engine pushes

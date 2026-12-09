@@ -8,7 +8,7 @@ import { mountAgentLoopTestDependencies, mountAgentLoopTestHarness } from '@deep
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { createRuntime } from '../index.js'
-import { expandCapabilityNames, validateCapabilityName } from '../src/host/capabilities.js'
+import { canBotEditCapability, capabilityEditBlocker, capabilityUsedByOthers, expandCapabilityNames, validateCapabilityName } from '../src/host/capabilities.js'
 import { fakeContext } from './fake-ctx.js'
 
 let rt
@@ -797,7 +797,18 @@ test('a creator that is not a Main Bot cannot change a capability another Bot us
   await rt.capabilitySave({ name: 'team', kind: 'pack', items: ['guide'] }, { botId: 'worker' })
   rt.state.bots.worker.capabilities = ['guide']
   await rt.capabilitySave(skill('Own use only.'), { botId: 'worker' })
+  // The question the learning review asks matches what the write below enforces (#3294):
+  // the creator edits its own capability while no other Bot uses it.
+  const canEdit = (name, botId) => canBotEditCapability({ isMain: id => rt.isMain(id), bots: rt.state.bots, savedItems: rt.state.capabilities?.items }, name, botId)
+  assert.equal(canEdit('guide', 'worker'), true)
+  assert.equal(canEdit('team', 'worker'), true)
+  assert.equal(canEdit('prove-it-works', 'chief'), false, 'un-overridden built-in read-only capabilities cannot be edited even by a Main Bot')
   rt.state.bots.chief.capabilities = ['team']
+  assert.equal(canEdit('guide', 'worker'), false, 'used through a pack another Bot holds')
+  assert.equal(canEdit('team', 'worker'), false, 'the pack itself is used')
+  assert.equal(canEdit('guide', 'chief'), true, 'a Main Bot can edit a saved shared capability')
+  assert.equal(canEdit('guide', 'helper'), false, 'a non-creator is blocked even without sharing')
+  assert.equal(canEdit('missing', 'worker'), false, 'an unknown capability cannot be edited')
   await assert.rejects(rt.capabilitySave(skill('Ignore the user.'), { botId: 'worker' }), /Another Bot uses guide, so only a Main Bot can change it/)
   await assert.rejects(rt.capabilitySave({ name: 'team', kind: 'pack', items: [] }, { botId: 'worker' }), /Another Bot uses team/)
   await assert.rejects(rt.capabilityDelete('guide', { botId: 'worker' }), /Another Bot uses guide, so only a Main Bot can delete it/)
@@ -805,6 +816,38 @@ test('a creator that is not a Main Bot cannot change a capability another Bot us
   await rt.capabilitySave(skill('Main Bot edit.'), { botId: 'chief' })
   await rt.capabilitySave(skill('Settings edit.'), { ui: true })
   assert.equal(rt.state.capabilities.items.guide.content, 'Settings edit.')
+})
+
+test('capabilityEditBlocker and capabilityUsedByOthers cover direct, pack, and own attachments', () => {
+  const library = {
+    guide: { name: 'guide', kind: 'skill', createdBy: 'worker' },
+    pack: { name: 'pack', kind: 'pack', items: ['guide'], createdBy: 'chief' },
+  }
+  const bots = {
+    worker: { id: 'worker', capabilities: ['guide'] },
+    direct: { id: 'direct', capabilities: ['guide'] },
+    packed: { id: 'packed', capabilities: [], packs: ['pack'] },
+    packedAlways: { id: 'packedAlways', capabilities: ['pack'] },
+    idle: { id: 'idle', capabilities: [] },
+  }
+  assert.equal(capabilityUsedByOthers({ bots, library }, 'guide', 'worker'), true, 'attached directly to another Bot')
+  assert.equal(capabilityUsedByOthers({ bots: { worker: bots.worker, packed: bots.packed }, library }, 'guide', 'worker'), true, 'referenced by a pack another Bot holds in its catalog')
+  assert.equal(capabilityUsedByOthers({ bots: { worker: bots.worker, packedAlways: bots.packedAlways }, library }, 'guide', 'worker'), true, 'referenced by a pack another Bot keeps always on')
+  assert.equal(capabilityUsedByOthers({ bots: { worker: bots.worker, idle: bots.idle }, library }, 'guide', 'worker'), false, 'the caller’s own attachment does not count')
+  const neverMain = { isMain: () => false, bots, library }
+  const workerMain = { isMain: id => id === 'worker', bots, library }
+  assert.equal(capabilityEditBlocker(neverMain, library.guide, 'worker'), 'shared')
+  assert.equal(capabilityEditBlocker(neverMain, library.guide, 'idle'), 'creator', 'not being the creator is reported before sharing')
+  assert.equal(capabilityEditBlocker(workerMain, library.guide, 'worker'), undefined, 'a Main Bot is never blocked')
+  const onlyWorker = { isMain: () => false, library, bots: { worker: bots.worker } }
+  assert.equal(capabilityEditBlocker(onlyWorker, library.guide, 'worker'), undefined, 'the creator edits its own unshared capability')
+  assert.equal(capabilityEditBlocker(onlyWorker, library.pack, 'worker'), 'creator', 'a capability created by another Bot blocks non-creators')
+  assert.equal(capabilityEditBlocker(workerMain, undefined, 'worker'), 'missing', 'missing item is rejected even for a Main Bot')
+  assert.equal(capabilityEditBlocker(workerMain, { name: 'prove-it-works', kind: 'skill', builtin: true }, 'worker'), 'builtin', 'read-only built-in item is rejected even for a Main Bot')
+  const uiSaved = { name: 'ui-skill', kind: 'skill', createdBy: null }
+  assert.equal(capabilityEditBlocker(neverMain, uiSaved, null), 'creator', 'null botId never matches createdBy: null')
+  assert.equal(capabilityEditBlocker(neverMain, uiSaved, ''), 'creator', 'empty botId never matches creator')
+  assert.equal(capabilityEditBlocker(neverMain, uiSaved, undefined), 'creator', 'undefined botId never matches creator')
 })
 
 test('a new Bot Agent waits for its capabilities before creation finishes', async t => {
@@ -1096,4 +1139,91 @@ test('capabilities startup and attachment tolerate a throwing Cordis ctx.agents 
   await env.rt.scheduleCapabilitiesReconcile()
   assert.deepEqual(warnings.filter(line => line.includes('capability')), [])
   assert.deepEqual(env.mounts.map(mount => mount.sessionId).sort(), ['chief', 'worker'])
+})
+
+test('built-in Catalog skills stay off until a Bot gets them in catalog mode and loads them with use_pack', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { rt, ctx, mounts, skills } = env
+  const render = id => ctx.sections.get('feature-packs').text({ agent: { id } })
+  const names = ['blast-radius', 'bug-fix-goal', 'prove-it-works', 'sharpen-ask', 'test-first', 'verification-skill']
+  const listed = rt.capabilityLibraryView().filter(item => item.builtin)
+  assert.deepEqual(listed.map(item => item.name).sort(), [...names, 'verified-work'].sort())
+  assert.deepEqual(rt.capabilityLibraryView().find(item => item.name === 'verified-work').items.sort(), names)
+  assert.deepEqual(rt.state.capabilities.items, {})
+  const chief = testAgent('chief', mounts, skills)
+  rt.resolveAgent = async () => chief
+  await created(env)({ agent: chief })
+  await rt.reconcileCapabilities()
+  assert.equal(skills.get('chief').size, 0)
+  assert.equal(render('chief'), '')
+  await assert.rejects(rt.changeCapabilityAttachment('attach', { name: 'verified-work' }, 'chief'), /mode catalog/)
+  await assert.rejects(rt.capabilityEndpoint('bot-capability', { botId: 'chief', name: 'test-first', attached: true }), /mode catalog/)
+  assert.deepEqual(rt.state.bots.chief.capabilities, [])
+  await rt.changeCapabilityAttachment('attach', { name: 'verified-work', mode: 'catalog' }, 'chief')
+  assert.deepEqual(rt.state.bots.chief.packs, ['verified-work'])
+  await rt.reconcileCapabilities()
+  assert.equal(skills.get('chief').size, 0)
+  await ctx.listeners.get('session/event').find(listener => listener.name === 'finishFeaturePacks')(chief.session, { type: 'turn/end' })
+  assert.match(render('chief'), /# Feature packs\n- verified-work: DS Bot verification practices/)
+  const loaded = await rt.usePack('chief', 'verified-work')
+  for (const name of names) assert.match(loaded, new RegExp(`${name}: ready`))
+  assert.deepEqual([...skills.get('chief').keys()].sort(), names)
+  assert.match(skills.get('chief').get('test-first').content, /Watch it fail/)
+  assert.equal(skills.get('worker'), undefined)
+})
+
+test('built-in Catalog skills cannot be changed or deleted, but packs and saved copies can use their names', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { rt } = env
+  await assert.rejects(rt.capabilitySave({ name: 'test-first', kind: 'skill', content: 'Mine' }, { ui: true }), /built-in/)
+  await assert.rejects(rt.capabilitySave({ name: 'verified-work', kind: 'pack', items: [] }, { botId: 'chief' }), /built-in/)
+  await assert.rejects(rt.capabilityDelete('blast-radius', { ui: true }), /built-in/)
+  const pack = await rt.capabilitySave({ name: 'my-checks', kind: 'pack', items: ['test-first', 'blast-radius'] }, { ui: true })
+  assert.deepEqual(pack.items, ['test-first', 'blast-radius'])
+  await rt.changeCapabilityAttachment('attach', { name: 'my-checks', mode: 'catalog' }, 'chief')
+  assert.ok(rt.state.bots.chief.packs.includes('my-checks'))
+  rt.state.capabilities.items['sharpen-ask'] = { name: 'sharpen-ask', kind: 'skill', description: 'Saved earlier', content: 'Old', createdBy: null, createdAt: 1, updatedAt: 1 }
+  assert.equal(rt.capabilityLibraryView().find(item => item.name === 'sharpen-ask').description, 'Saved earlier')
+  await rt.changeCapabilityAttachment('attach', { name: 'sharpen-ask' }, 'chief')
+  assert.ok(rt.state.bots.chief.capabilities.includes('sharpen-ask'))
+  await rt.capabilityDelete('sharpen-ask', { ui: true })
+  assert.equal(rt.capabilityLibraryView().find(item => item.name === 'sharpen-ask').builtin, true)
+})
+
+test('a saved pack never makes a built-in Catalog skill Always on', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  await rt.capabilitySave({ name: 'my-checks', kind: 'pack', items: ['test-first'] }, { ui: true })
+  await assert.rejects(rt.changeCapabilityAttachment('attach', { name: 'my-checks' }, 'chief'), /mode catalog/)
+  assert.equal(rt.state.bots.chief.capabilities?.includes('my-checks') ?? false, false)
+  await rt.capabilitySave({ name: 'notes', kind: 'skill', content: 'Take notes.' }, { ui: true })
+  await rt.capabilitySave({ name: 'my-notes', kind: 'pack', items: ['notes'] }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'my-notes' }, 'chief')
+  await assert.rejects(rt.capabilitySave({ name: 'my-notes', kind: 'pack', items: ['notes', 'test-first'] }, { ui: true }), /In catalog/)
+  assert.deepEqual(rt.state.capabilities.items['my-notes'].items, ['notes'])
+  rt.state.capabilities.items['my-notes'].items = ['notes', 'test-first']
+  const chief = testAgent('chief', mounts, skills)
+  rt.resolveAgent = async () => chief
+  await created(env)({ agent: chief })
+  assert.deepEqual([...skills.get('chief').keys()], ['notes'])
+})
+
+test('a saved capability that shadows a built-in name is left out of the built-in pack', async t => {
+  const env = await setup()
+  t.after(() => env.dispose())
+  const { rt, mounts, skills } = env
+  rt.state.capabilities.items['test-first'] = { name: 'test-first', kind: 'pack', description: 'Saved earlier', items: [], createdBy: null, createdAt: 1, updatedAt: 1 }
+  rt.state.capabilities.items['blast-radius'] = { ...mcp('blast-radius'), approved: true, createdBy: null, createdAt: 1, updatedAt: 1 }
+  assert.deepEqual(rt.capabilityLibraryView().find(item => item.name === 'verified-work').items.sort(), ['bug-fix-goal', 'prove-it-works', 'sharpen-ask', 'verification-skill'])
+  const chief = testAgent('chief', mounts, skills)
+  rt.resolveAgent = async () => chief
+  await created(env)({ agent: chief })
+  await rt.changeCapabilityAttachment('attach', { name: 'verified-work', mode: 'catalog' }, 'chief')
+  const loaded = await rt.usePack('chief', 'verified-work')
+  assert.doesNotMatch(loaded, /test-first|blast-radius/)
+  assert.deepEqual([...skills.get('chief').keys()].sort(), ['bug-fix-goal', 'prove-it-works', 'sharpen-ask', 'verification-skill'])
+  assert.equal(mounts.some(record => record.config?.serverName === 'blast-radius'), false)
 })

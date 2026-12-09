@@ -64,6 +64,50 @@ test('validateReleaseNotes accepts string[] and { intro, items, outro } and reje
   ]), /non-empty/)
 })
 
+test('validateReleaseNotes enforces plain, scannable user-facing copy for v0.4.7+ while keeping older entries untouched', () => {
+  // Valid v0.4.7+ entry passes.
+  const ok = validateReleaseNotes([
+    {
+      version: '0.4.7',
+      date: '2026-12-04',
+      notes: {
+        zh: { intro: '更稳更快，新增托盘状态与多项改进。', items: ['系统托盘直接显示近期 Bot 状态与快捷操作'] },
+        en: { intro: 'Faster and steadier with tray Bot status.', items: ['System tray now shows recent Bot status and quick actions'] },
+      },
+    },
+  ])
+  assert.equal(ok[0].version, '0.4.7')
+
+  // Rejects internal technical jargon on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['收口客户端 Blob/ObjectURL 内存并改走 kernel32 API'] } },
+  ]), /internal technical jargon/)
+
+  // Rejects semicolon-stacked multi-clause items on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['新增托盘状态；升级排版并修复报错'] } },
+  ]), /semicolons/)
+
+  // Rejects overly long items or intros on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['这是一条明显过长塞满太多信息的面向用户更新日志条目导致用户在弹窗里一屏看不完还要一直往下翻页滚动才能读完'] } },
+  ]), /too long/)
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: { intro: '这是一段过长的开场介绍文字写了一大堆东西已经超过弹窗一屏简洁导语的上限了', items: ['短句'] } } },
+  ]), /intro is too long/)
+
+  // Rejects more than 7 items on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['一', '二', '三', '四', '五', '六', '七', '八'] } },
+  ]), /max 7/)
+
+  // Historical entries <= 0.4.6 remain accepted without rewriting history.
+  const legacy = validateReleaseNotes([
+    { version: '0.4.6', date: '2026-12-03', notes: { zh: ['历史条目含分号；以及 SQLite 等技术词'] } },
+  ])
+  assert.equal(legacy[0].version, '0.4.6')
+})
+
 test('parseChangelog skips [Unreleased], strips download blocks/HTML/PR citations, and preserves angle-bracket tokens inside backticks', () => {
   const md = [
     '# Changelog',
@@ -172,13 +216,18 @@ function startHost({ home, appVersion = '0.3.10' }) {
 
 test('host: fresh install records lastSeenVersion silently without pending release notes', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-rn-fresh-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   const prevEnv = process.env.DS_BOT_APP_VERSION
   delete process.env.DS_BOT_APP_VERSION
   t.after(() => { if (prevEnv === undefined) delete process.env.DS_BOT_APP_VERSION; else process.env.DS_BOT_APP_VERSION = prevEnv })
 
-  const { ctx, rt } = startHost({ home: dir, appVersion: '0.3.10' })
-  t.after(() => ctx.dispose())
+  const started = startHost({ home: dir, appVersion: '0.3.10' })
+  ctx = started.ctx
+  const { rt } = started
   const res = await rt.channelCall('state', {})
   assert.equal(res.ok, true)
   assert.deepEqual(res.value.releaseNotes, { current: '0.3.10', lastSeenVersion: '0.3.10', pending: [] })
@@ -188,7 +237,11 @@ test('host: fresh install records lastSeenVersion silently without pending relea
 
 test('host: legacy team without lastSeenVersion shows only current release and claims once across concurrent calls', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-rn-legacy-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'state.json'), JSON.stringify({
     version: 1,
@@ -204,8 +257,9 @@ test('host: legacy team without lastSeenVersion shows only current release and c
     revision: 3,
   }))
 
-  const { ctx, rt } = startHost({ home: dir, appVersion: '0.3.10' })
-  t.after(() => ctx.dispose())
+  const started = startHost({ home: dir, appVersion: '0.3.10' })
+  ctx = started.ctx
+  const { rt } = started
   const stateRes = await rt.channelCall('state', {})
   assert.equal(stateRes.ok, true)
   assert.deepEqual(stateRes.value.releaseNotes, { current: '0.3.10', lastSeenVersion: null, pending: ['0.3.10'] })
@@ -234,7 +288,13 @@ test('host: legacy team without lastSeenVersion shows only current release and c
 
 test('host: multi-version upgrade reports only current release; downgrade stays silent and preserves lastSeenVersion', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-rn-multi-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  let down
+  t.after(async () => {
+    await down?.ctx.dispose()
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(dir, 'state.json'), JSON.stringify({
     version: 1,
     lastSeenVersion: '0.3.8',
@@ -254,7 +314,9 @@ test('host: multi-version upgrade reports only current release; downgrade stays 
   process.env.DS_BOT_APP_VERSION = '0.3.10'
   t.after(() => { if (prevEnv === undefined) delete process.env.DS_BOT_APP_VERSION; else process.env.DS_BOT_APP_VERSION = prevEnv })
 
-  const { ctx, rt } = startHost({ home: dir, appVersion: '0.3.9' })
+  const started = startHost({ home: dir, appVersion: '0.3.9' })
+  ctx = started.ctx
+  const { rt } = started
   const res = await rt.channelCall('state', {})
   assert.equal(res.ok, true)
   // DS_BOT_APP_VERSION takes precedence over package fallback, and pending holds only current.
@@ -281,8 +343,7 @@ test('host: multi-version upgrade reports only current release; downgrade stays 
     revision: 4,
   }))
   process.env.DS_BOT_APP_VERSION = '0.3.9'
-  const down = startHost({ home: dir, appVersion: '0.3.9' })
-  t.after(() => down.ctx.dispose())
+  down = startHost({ home: dir, appVersion: '0.3.9' })
   const downRes = await down.rt.channelCall('state', {})
   assert.deepEqual(downRes.value.releaseNotes, { current: '0.3.9', lastSeenVersion: '0.3.10', pending: [] })
   const downClaim = await down.rt.channelCall('release-notes-claim', { version: '0.3.9' })
@@ -293,7 +354,11 @@ test('host: multi-version upgrade reports only current release; downgrade stays 
 
 test('host: save failure rolls back lastSeenVersion, ELOCKLOST preserves disk value, read-only rejects claim', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-rn-fail-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(dir, 'state.json'), JSON.stringify({
     version: 1,
     lastSeenVersion: '0.3.9',
@@ -309,8 +374,9 @@ test('host: save failure rolls back lastSeenVersion, ELOCKLOST preserves disk va
     revision: 1,
   }))
 
-  const { ctx, rt } = startHost({ home: dir, appVersion: '0.3.10' })
-  t.after(() => ctx.dispose())
+  const started = startHost({ home: dir, appVersion: '0.3.10' })
+  ctx = started.ctx
+  const { rt } = started
   await rt.load()
 
   const realSave = rt.save
@@ -340,7 +406,11 @@ test('host: save failure rolls back lastSeenVersion, ELOCKLOST preserves disk va
 
   // A host against a home locked by another live process is read-only and blocked from claiming.
   const roDir = mkdtempSync(join(tmpdir(), 'dsb-rn-ro-'))
-  t.after(() => rmSync(roDir, { recursive: true, force: true }))
+  let ro
+  t.after(async () => {
+    await ro?.ctx.dispose()
+    rmSync(roDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(roDir, 'state.json'), JSON.stringify({
     version: 1,
     lastSeenVersion: '0.3.9',
@@ -361,8 +431,7 @@ test('host: save failure rolls back lastSeenVersion, ELOCKLOST preserves disk va
     token: 'other-live-host',
     since: Date.now(),
   }))
-  const ro = startHost({ home: roDir, appVersion: '0.3.10' })
-  t.after(() => ro.ctx.dispose())
+  ro = startHost({ home: roDir, appVersion: '0.3.10' })
   const roClaim = await ro.rt.channelCall('release-notes-claim', { version: '0.3.10' })
   assert.equal(roClaim.ok, false)
   assert.equal(roClaim.error.code, 'bot/read-only')
@@ -586,6 +655,13 @@ test('ReleaseNotesDialog shows only current version (never older ones), renders 
   assert.match(dialog.textContent, /Thanks!/)
   assert.doesNotMatch(dialog.textContent, /Earlier B|Earlier versions|Hide earlier/)
   assert.ok(dialog.querySelector('a.bt-rn-link'))
+  const scrim = dom.window.document.querySelector('.bt-scrim')
+  assert.ok(scrim, 'ReleaseNotesDialog renders backdrop scrim')
+  assert.equal(Boolean(scrim.inert), false, 'scrim inside Dialog mask must stay non-inert so backdrop click-to-close works')
+  assert.equal(prevBtn.inert, true, 'background sibling outside Dialog mask is isolated with inert')
+  await act(async () => { scrim.click() })
+  assert.deepEqual(closed, ['release-notes'])
+  closed.length = 0
 
   // Escape closes only ReleaseNotesDialog, not underlying Settings layer.
   await act(async () => {

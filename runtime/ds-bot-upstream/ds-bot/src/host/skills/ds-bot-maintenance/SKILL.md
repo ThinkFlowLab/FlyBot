@@ -9,7 +9,7 @@ Operational runbook for Main Bots diagnosing, inspecting, upgrading, backing up,
 
 ## Safety Red Lines
 
-- **Online vs. offline boundary:** While the host is running, limit actions to read-only Bot tools (`list_bots`, `list_bot_models`, `list_secrets`, `bot_recall`) and read-only checks on logs and configs.
+- **Online vs. offline boundary:** While the host is running, use read-only Bot tools (`list_bots`, `list_bot_models`, `list_secrets`, `bot_recall`) and read-only checks on logs and configs; install, remove, or toggle DSH plugin bundles through `plugin_manager` (which DS Bot gates with user approval and slot/consent sync) rather than editing profile files directly.
 - **No live state mutation:** NEVER create, edit, delete, or overwrite `<DSH_HOME>`, `bot/state.json`, `bot/secrets.json`, `bot/ledger/`, `sessions/*.jsonl`, `profiles/`, or `cordis.patch.yml` behind a running host.
 - **Lock awareness:** Respect `bot/state.lock` (15s heartbeat, 60s stale window). Damaged state files are quarantined as `state.json.broken-<ts>`.
 - **Zero secret exposure:** NEVER read, print, commit, or transmit `bot/secrets.json` (mode `0o600`, plaintext by default; at-rest encryption is opt-in, and `DS_BOT_SECRETS_PASSPHRASE` / `DS_BOT_SECRETS_PASSPHRASE_FILE` only unlock an already-encrypted store), `.env` keys, tokens, cookies, or `credentials/`. Use `list_secrets` for names and presence only.

@@ -16,6 +16,7 @@ import {
   indexRoster,
   partForRoster,
   pendingFailedByChat,
+  persistPrefs,
   pruneRemovedChatDrafts,
   seenKeyOf,
   startComputerBridge,
@@ -34,6 +35,14 @@ function makeStorage(initial = {}) {
     removeItem: k => { map.delete(k) },
   }
 }
+
+test('the cached team default Agent preset is available before the first roster pull', () => {
+  const storage = makeStorage()
+  persistPrefs({ defaultBotPreset: 'research' }, storage)
+  assert.equal(createTeamStore({ storage }).roster.getSnapshot().prefs.defaultBotPreset, 'research')
+  persistPrefs({}, storage)
+  assert.equal(createTeamStore({ storage }).roster.getSnapshot().prefs.defaultBotPreset, undefined)
+})
 
 test('team-core roster helpers resolve multi-part bots, rooms, and seenKey consistently', () => {
   const indexed = indexRoster({
@@ -68,8 +77,9 @@ test('team-core pull serializes out-of-order replies, short-circuits unchanged l
     if (callCount === 1) return p1.promise
     if (callCount === 2) return p2.promise
     if (callCount === 3) {
-      return { revision: 2, unchanged: true, liveKey: 'lk-2', connectors: [{ id: 'c1' }] }
+      return { revision: 2, unchanged: true, liveKey: 'lk-2b', botTails: { 'bot-a': { lastAt: 100, preview: 'Saved reply' } } }
     }
+    if (callCount === 4) return { revision: 2, unchanged: true, liveKey: 'lk-2b' }
     return {
       revision: 3,
       modelsKey: 'm1',
@@ -111,6 +121,10 @@ test('team-core pull serializes out-of-order replies, short-circuits unchanged l
   assert.equal(await first, false)
   assert.equal(store.roster.getSnapshot().revision, 2)
 
+  // A cold tail can arrive after the roster without a state revision change.
+  assert.equal(await pull(), true)
+  assert.deepEqual(store.roster.getSnapshot().botTails, { 'bot-a': { lastAt: 100, preview: 'Saved reply' } })
+
   // Same liveKey + unchanged revision returns false without touching roster.
   const beforeSnap = store.roster.getSnapshot()
   assert.equal(await pull(), false)
@@ -122,16 +136,62 @@ test('team-core pull serializes out-of-order replies, short-circuits unchanged l
   assert.deepEqual(hydratedLog, [2, 3])
   assert.equal(JSON.parse(storage.getItem('ds-bot:prefs')).theme, 'ember')
 
-  // diffLiveRosterFields detects boolean, nullable, and JSON live fields including speech & memoryReviews.
+  // diffLiveRosterFields detects boolean, nullable, and JSON live fields including speech, memoryReviews & cloudAuth.
   const diff = diffLiveRosterFields(
-    { readOnly: 'locked', speech: true, memoryReviews: { 'bot-a': { status: 'pending' } } },
-    { readOnly: null, speech: false, memoryReviews: {} },
+    { readOnly: 'locked', speech: true, memoryReviews: { 'bot-a': { status: 'pending' } }, cloudAuth: { signedIn: false, user: null } },
+    { readOnly: null, speech: false, memoryReviews: {}, cloudAuth: { signedIn: true, user: { id: 'u1', displayName: 'Ada' } } },
   )
   assert.deepEqual(diff, {
     readOnly: 'locked',
     speech: true,
     memoryReviews: { 'bot-a': { status: 'pending' } },
+    cloudAuth: { signedIn: false, user: null },
   })
+})
+
+test('team-core pull propagates cloudAuth sign-in and sign-out across unchanged-revision live pulls', async () => {
+  const storage = makeStorage()
+  const store = createTeamStore({ storage })
+  const responses = [
+    {
+      revision: 1,
+      modelsKey: 'm1',
+      liveKey: 'lk-signed-in',
+      bots: [{ id: 'bot-a', sessionId: 'bot-a', parts: ['bot-a'] }],
+      rooms: [],
+      agents: [],
+      sections: [],
+      cloudAuth: { signedIn: true, user: { id: 'u1', displayName: 'Ada' } },
+    },
+    {
+      revision: 1,
+      unchanged: true,
+      liveKey: 'lk-signed-out',
+      cloudAuth: { signedIn: false, user: null },
+    },
+    {
+      revision: 1,
+      unchanged: true,
+      liveKey: 'lk-signed-in-2',
+      cloudAuth: { signedIn: true, user: { id: 'u2', displayName: 'Grace' } },
+    },
+  ]
+  const { pull } = createTeamPull({
+    call: async () => responses.shift(),
+    store,
+    storage,
+  })
+  assert.equal(await pull(), true)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.signedIn, true)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.user?.displayName, 'Ada')
+
+  assert.equal(await pull(), true)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.signedIn, false)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.user, null)
+
+  assert.equal(await pull(), true)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.signedIn, true)
+  assert.equal(store.roster.getSnapshot().cloudAuth?.user?.displayName, 'Grace')
 })
 
 test('team-core session store and feed controller deduplicate replays and manage reconnect state', async () => {
@@ -187,6 +247,35 @@ test('team-core session store and feed controller deduplicate replays and manage
     assert.equal(sessionStore.connection.getSnapshot().status, 'reconnecting')
     feedCb('hello', { revision: 1, resumed: true })
     assert.equal(sessionStore.connection.getSnapshot().status, 'connected')
+  } finally {
+    stop()
+  }
+})
+
+test('feed messages and group notices advance activity only with valid event times', () => {
+  const store = createTeamStore({ storage: makeStorage() })
+  const sessionStore = createSessionStore({ store })
+  let onFeed
+  const feed = createFeedController({ store, sessionStore, openFeed: cb => { onFeed = cb; return () => {} } })
+  const stop = feed.start()
+  try {
+    const emit = {
+      bot: time => onFeed('message', { sessionId: 'bot', item: { kind: 'bot', text: 'Reply', time } }),
+      room: time => onFeed('notice', { roomId: 'room', kind: 'group', text: 'Reply', time }),
+    }
+    for (const [id, send] of Object.entries(emit)) {
+      const updatedAt = () => sessionStore.sessions.getSnapshot().byId[id]?.updatedAt
+      for (const time of [undefined, 0, -1, Number.NaN, Infinity]) {
+        send(time)
+        assert.equal(updatedAt(), undefined)
+      }
+      sessionStore.editRow(id, row => ({ ...row, updatedAt: Number.NaN }))
+      send(300)
+      assert.equal(updatedAt(), 300)
+      send(Number.NaN)
+      send(100)
+      assert.equal(updatedAt(), 300)
+    }
   } finally {
     stop()
   }
@@ -919,4 +1008,27 @@ test('team-core actions stageImage and stageFile forward optional AbortSignal to
     payload: { mediaType: 'image/jpeg', data: 'BAUG' },
     signal: undefined,
   })
+})
+
+test('team-core sends include a request ID and retry an unconfirmed Web send with the returned ID', async () => {
+  const calls = []
+  const actions = teamActions({
+    call: async (endpoint, payload) => {
+      assert.equal(endpoint, 'send')
+      calls.push(payload)
+      if (calls.length === 1) {
+        throw Object.assign(new Error('Not stored yet'), { code: 'bot/unavailable', details: { requestId: 'host-id' } })
+      }
+      return true
+    },
+    after: p => p,
+    partFor: id => `${id}-part`,
+  })
+  assert.equal(await actions.send('bot-a', 'hello'), true)
+  assert.ok(calls[0].requestId)
+  assert.deepEqual(calls[1], { ...calls[0], requestId: 'host-id' })
+  assert.equal(await actions.send('bot-a', 'hello'), true)
+  assert.notEqual(calls[2].requestId, calls[0].requestId)
+  assert.equal(await actions.send('bot-a', 'hello', { requestId: 'explicit-id' }), true)
+  assert.equal(calls[3].requestId, 'explicit-id')
 })

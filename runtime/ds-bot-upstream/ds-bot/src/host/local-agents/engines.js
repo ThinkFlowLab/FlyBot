@@ -7,7 +7,9 @@ import { chmodSync, mkdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, posix, resolve, win32 } from 'node:path'
 import { bareToolName, metaToolName, metaToolTextName } from '../../shared/meta-tools.js'
+import { probeAntigravityQuota, probeClaudeQuota, probeCodexQuota, probeGrokQuota } from './quota.js'
 import { isInjectedGitConfigEnvKey } from '../git-config-env.js'
+import { isBundledExecutable } from './discover.js'
 
 export const KINDS = ['acp', 'codex', 'claude']
 export const PROFILE_SEPARATOR = '@'
@@ -35,6 +37,8 @@ const QODER_CN_SIGN_IN = { file: ['.qoder-cn', '.auth', 'user'] }
 const CLIS = {
   'devin-cli': {
     name: 'Devin CLI', kind: 'acp', command: 'devin', args: ['acp'], version: ['--version'], signIn: 'devin auth login',
+    // A warm Devin runtime keeps the original MCP bridge even after session/load.
+    sessionPerProcess: true,
     // `devin auth status` fetches remote team settings and can time out offline;
     // `devin auth logout` deletes credentials.toml, which requires top-level `windsurf_api_key`.
     signedIn: {
@@ -48,8 +52,8 @@ const CLIS = {
       },
     },
   },
-  'claude-code': { name: 'Claude Code', kind: 'claude', command: 'claude', args: [], version: ['--version'], signIn: 'claude', profileEnv: 'CLAUDE_CONFIG_DIR', defaultConfigDir: ['.claude'], signedIn: { args: ['auth', 'status'], fallback: { file: ['.claude', '.credentials.json'], envDir: 'CLAUDE_CONFIG_DIR' } } },
-  'codex-cli': { name: 'Codex CLI', kind: 'codex', command: 'codex', args: ['app-server', '--listen', 'stdio://'], version: ['--version'], signIn: 'codex login', profileEnv: 'CODEX_HOME', defaultConfigDir: ['.codex'], signedIn: { args: ['login', 'status'] } },
+  'claude-code': { name: 'Claude Code', kind: 'claude', command: 'claude', args: [], version: ['--version'], signIn: 'claude', profileEnv: 'CLAUDE_CONFIG_DIR', defaultConfigDir: ['.claude'], quota: { probe: probeClaudeQuota }, signedIn: { args: ['auth', 'status'], fallback: { file: ['.claude', '.credentials.json'], envDir: 'CLAUDE_CONFIG_DIR' } } },
+  'codex-cli': { name: 'Codex CLI', kind: 'codex', command: 'codex', args: ['app-server', '--listen', 'stdio://'], version: ['--version'], signIn: 'codex login', profileEnv: 'CODEX_HOME', defaultConfigDir: ['.codex'], quota: { probe: probeCodexQuota }, signedIn: { args: ['login', 'status'] } },
   'cursor-cli': {
     name: 'Cursor CLI', kind: 'acp', command: 'cursor-agent', args: ['acp'], version: ['--version'], signIn: 'cursor-agent login',
     // `cursor-agent status` validates over the network and requires either both OAuth
@@ -77,14 +81,30 @@ const CLIS = {
   'gemini-cli': { name: 'Gemini CLI', kind: 'acp', command: 'gemini', args: ['--acp'], version: ['--version'], signIn: 'gemini', signedIn: { file: ['.gemini', 'oauth_creds.json'] } },
   'antigravity': {
     name: 'Antigravity', kind: 'acp', command: 'agy', args: ['acp'], version: ['--version'], signIn: 'agy acp --login',
-    // macOS stores credentials in Keychain by default; Windows, Linux, and
-    // file-backed setups write ~/.gemini/antigravity-acp/acp_token.json.
+    // agy retries a silent model stream after its own ten-minute timeout without
+    // an ACP update first. A running prompt with no active tool gets this much
+    // past the idle deadline so the backoff and the retried reply can still land.
+    turnIdleGraceMs: 2 * 60_000,
+    quota: { minVersion: '1.5.20', probe: probeAntigravityQuota },
+    // Antigravity stores OAuth credentials via go-keyring: macOS Keychain
+    // (`gemini` / `antigravity`) on macOS and Windows Credential Manager
+    // (`gemini:antigravity`) on Windows. When the OS keyring is unavailable or
+    // locked, it falls back to file-backed token storage.
     signedIn: {
       macKeychain: { service: 'gemini', account: 'antigravity' },
       fallback: {
-        platformFile: {
-          default: { path: ['.gemini', 'antigravity-acp', 'acp_token.json'] },
-          stringGroups: [[['refresh_token']]],
+        winCred: { target: 'gemini:antigravity' },
+        fallback: {
+          platformFile: {
+            default: { path: ['.gemini', 'antigravity-cli', 'antigravity-oauth-token'] },
+            stringGroups: [[['refresh_token']], [['token', 'refresh_token']]],
+          },
+          fallback: {
+            platformFile: {
+              default: { path: ['.gemini', 'antigravity-acp', 'acp_token.json'] },
+              stringGroups: [[['refresh_token']], [['token', 'refresh_token']]],
+            },
+          },
         },
       },
     },
@@ -92,19 +112,39 @@ const CLIS = {
     // models.availableModels. The ACP reply can be a partial snapshot while the CLI
     // is still fetching its catalog (#2145), so the probe merges both sources.
     modelsArgs: ['models'],
+    // Dynamic ACP MCP servers in agy hit a 16 KiB eager schema ceiling and hard-
+    // disable tools past the cap (#2212). Keeping tools/list under 13.5 KiB leaves
+    // headroom for Go JSON escaping while exposing deferred tools progressively.
+    mcpSchemaBudget: 13_500,
     cwdPerProcess: true,
+    // A shared agy process can route a session's team tool through another bridge.
+    sessionPerProcess: true,
     modes: {
       'read-only': ['default'],
       'workspace-write': ['accept-edits'],
       'danger-full-access': ['auto'],
     },
   },
-  'opencode': { name: 'OpenCode', kind: 'acp', command: 'opencode', args: ['acp'], version: ['--version'], signIn: 'opencode auth login' },
+  // `opencode auth logout` leaves an empty object in auth.json, so the file alone is not proof of a session.
+  // 2.x keeps its login in its own SQLite database; `auth.json` is a v1 leftover it neither
+  // writes nor deletes, so the probe reads the database first and only falls back to the file
+  // when no 2.x database exists. See probeOpenCodeAuth.
+  'opencode': {
+    name: 'OpenCode', kind: 'acp', command: 'opencode', args: ['acp'], version: ['--version'], signIn: 'opencode auth login', modelScopedThoughtLevels: true,
+    signedIn: { openCodeAuth: true },
+  },
   'cline': { name: 'Cline', kind: 'acp', command: 'cline', args: ['--acp'], version: ['--version'], signIn: 'cline auth', env: { CLINE_SESSION_BACKEND_MODE: 'local' } },
   'kilo': { name: 'Kilo CLI', kind: 'acp', command: 'kilo', commands: ['kilo', 'kilocode'], args: ['acp'], version: ['--version'], signIn: 'kilo auth' },
   'goose': { name: 'Goose', kind: 'acp', command: 'goose', args: ['acp'], version: ['--version'], signIn: 'goose configure' },
-  'grok-cli': { name: 'Grok CLI', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok' },
-  'kimi-cli': { name: 'Kimi CLI', kind: 'acp', command: 'kimi', args: ['acp'], version: ['--version'], signIn: 'kimi login' },
+  'grok-cli': { name: 'Grok CLI', kind: 'acp', command: 'grok', args: ['agent', 'stdio'], version: ['--version'], signIn: 'grok', quota: { probe: probeGrokQuota }, signedIn: { grokAuth: true } },
+  // One route over two installs: Kimi Code 2.x reads KIMI_CODE_HOME then ~/.kimi-code, and
+  // Kimi CLI 1.x keeps its login in KIMI_SHARE_DIR (~/.kimi). See probeKimiAuth.
+  'kimi-cli': {
+    name: 'Kimi CLI', kind: 'acp', command: 'kimi', args: ['acp'], version: ['--version'], signIn: 'kimi login',
+    // A warm Kimi process keeps the old MCP endpoint on session/load (#3119).
+    sessionPerProcess: true,
+    signedIn: { kimiAuth: true },
+  },
   'qwen-code': { name: 'Qwen Code', kind: 'acp', command: 'qwen', args: ['--acp'], version: ['--version'], signIn: 'qwen', signedIn: { file: ['.qwen', 'oauth_creds.json'] } },
   'codebuddy': {
     name: 'CodeBuddy Code', kind: 'acp', command: 'codebuddy', commands: ['codebuddy', 'codebuddy-code'], args: ['--acp'], version: ['--version'], signIn: 'codebuddy',
@@ -155,8 +195,11 @@ function quotePowerShellSingle(value) {
 // Isolated profile specs include their config directory environment variable so the user
 // signs into that profile instead of the default global account.
 export function signInFor(spec, path, { platform = process.platform } = {}) {
-  const base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
-  if (!base) return undefined
+  let base = spec?.signInBy?.[executableCommand(path)] ?? spec?.signIn
+  if (!base || (typeof path === 'string' && hasControlChars(path))) return undefined
+  if (platform === 'win32' && isBundledExecutable(spec.command, path)) {
+    base = `& ${quotePowerShellSingle(path)}${base.slice(spec.command.length)}`
+  }
   if (spec?.profile === true && spec.profileEnvKey && spec.profileDir) {
     const key = String(spec.profileEnvKey)
     if (!ENV_KEY_RE.test(key) || hasControlChars(String(spec.profileDir))) return undefined
@@ -326,6 +369,38 @@ export function validateProfileEnv(raw) {
     clean[key] = rawValue
   }
   return clean
+}
+
+// A configured folder can be gone (deleted, or a drive that is not mounted), and a CLI cannot start
+// in one: take the first candidate that really is a folder, and the last one when none is, so the
+// caller still gets a usable path instead of an ENOENT from spawn.
+export async function firstExistingFolder(candidates, isFolder) {
+  const list = (candidates ?? []).filter(folder => typeof folder === 'string' && folder !== '')
+  if (list.length === 0) return undefined
+  if (typeof isFolder !== 'function') return list[0]
+  for (const folder of list) {
+    if (await isFolder(folder).catch(() => false)) return folder
+  }
+  return list.at(-1)
+}
+
+// Where a local Agent's CLI starts: the folder DS Bot gives the Session, unless that folder is gone
+// (deleted, or a drive that is not mounted) — then where the Session really is, then the caller's
+// fallbacks. A path that does not exist would make `spawn` fail with ENOENT mid-turn.
+export async function cliStartFolder({
+  sessionId,
+  session,
+  resolveSession,
+  readSessionHeader,
+  sessionFolder,
+  isFolder,
+  fallbacks = [],
+}) {
+  const cold = session === undefined && typeof readSessionHeader === 'function'
+  const header = cold ? await readSessionHeader(sessionId) : session?.header
+  if (session === undefined && !cold && typeof resolveSession === 'function') session = await resolveSession(sessionId)
+  const folder = sessionFolder?.(cold ? { id: sessionId, header } : session)
+  return firstExistingFolder([folder, header?.cwd, ...fallbacks], isFolder)
 }
 
 export function profileEnvFor(baseRoute, profileDir, extraEnv = {}, { platform = process.platform } = {}) {
@@ -548,7 +623,7 @@ export function validateCustom({ name, command, args }) {
 export const MODES = {
   'read-only': { acp: ['ask', 'plan', 'read-only', 'readonly'], claude: 'plan', codex: 'read-only' },
   'workspace-write': { acp: ['accept-edits', 'accept_edits', 'acceptEdits'], claude: 'acceptEdits', codex: 'workspace-write' },
-  'danger-full-access': { acp: ['bypass', 'bypassPermissions', 'bypass-permissions', 'yolo', 'full-access', 'auto-approve'], claude: 'bypassPermissions', codex: 'danger-full-access' },
+  'danger-full-access': { acp: ['bypass', 'bypassPermissions', 'bypass-permissions', 'yolo', 'full-access', 'auto-approve', 'full_access'], claude: 'bypassPermissions', codex: 'danger-full-access' },
 }
 export const acpMode = (preset, advertised, modes) => {
   const wanted = modes?.[preset] ?? MODES[preset]?.acp ?? []

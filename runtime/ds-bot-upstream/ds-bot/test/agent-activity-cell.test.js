@@ -132,3 +132,27 @@ test('a running step whose reply text started feeds no local action', () => {
   assert.equal(notes.filter(note => note.id.startsWith('agent:') && note.entry).length, 0, JSON.stringify(notes))
   effects = []
 })
+
+test('a running subagent step updates text live-note length in place without flashing null and clears on unmount', () => {
+  const notes = []
+  const stepData = thinkStep({
+    status: 'running',
+    blocks: [
+      { kind: 'reasoning', text: '▸ Subagent (Probe Reader · research): Read hello.txt' },
+      { kind: 'text', text: 'Launched subagent.' },
+    ],
+  })
+  const props = {
+    ...propsFor(stepData, { thinking: false }),
+    actions: { noteLive: (sessionId, id, entry) => notes.push({ sessionId, id, entry }) },
+  }
+  AssistantCell(props)
+  const unmount = mount()
+  const textNotes = notes.filter(note => note.id.startsWith('text:'))
+  assert.equal(textNotes.length, 1)
+  assert.equal(textNotes[0].entry.text, true)
+  assert.equal(textNotes[0].entry.len, 'Launched subagent.'.length)
+  unmount()
+  const afterUnmount = notes.filter(note => note.id.startsWith('text:'))
+  assert.equal(afterUnmount.at(-1)?.entry, null)
+})

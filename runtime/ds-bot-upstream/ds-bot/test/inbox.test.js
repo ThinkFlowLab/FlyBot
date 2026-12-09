@@ -1,6 +1,227 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { openHost, team } from './inbox-team.js'
+
+test('the roster maps current group member sessions independently of credential blocks', async (t) => {
+  const state = team()
+  state.rooms.desk.segments = { writer: [{ sessionId: 'desk-writer-old' }] }
+  state.rooms.desk.sessions.former = 'desk-former'
+  const { call, ctx, rt } = openHost(t, state)
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  const roster = await call('state')
+  assert.equal(roster.ok, true)
+  const desk = roster.value.rooms.find(room => room.id === 'desk')
+  assert.equal(desk.memberSessions?.writer, 'desk-writer')
+  assert.equal(desk.memberSessions?.former, undefined)
+  assert.ok(!Object.values(desk.memberSessions).includes('desk-writer-old'))
+
+  rt.retireGroupSession(rt.roomOf('desk'), 'writer')
+  await rt.save()
+  const next = await call('state')
+  assert.equal(next.value.rooms.find(room => room.id === 'desk').memberSessions?.writer, undefined)
+})
+
+test('concurrent group Retries share the cold Session window and release it after delivery', { timeout: 3000 }, async (t) => {
+  const state = team()
+  const target = { roomId: 'desk', sessionId: 'desk-writer' }
+  state.bots.writer.blocked = { code: 'LOCAL_AGENT_ERROR', at: 50, ...target }
+  const { ctx, rt } = openHost(t, state)
+  await rt.load()
+  const bot = rt.botOf('writer')
+  const resolving = Promise.withResolvers()
+  const cold = Promise.withResolvers()
+  const flushing = Promise.withResolvers()
+  const flushed = Promise.withResolvers()
+  const delivered = []
+  rt.ensureCapabilities = async () => {}
+  rt.resolveAgent = async id => {
+    assert.equal(id, target.sessionId)
+    resolving.resolve()
+    await cold.promise
+    return { session: { id }, followup: message => delivered.push(message.source) }
+  }
+  ctx.sessions = { flush: async () => {
+    // DSH can claim the input and the turn can fail again before delivery finishes flushing.
+    rt.forgetDelivery(delivered.at(-1).exchangeId)
+    flushing.resolve()
+    await flushed.promise
+  } }
+
+  const first = rt.resumeBot(bot, target)
+  await resolving.promise
+  const second = rt.resumeBot(bot, target)
+  cold.resolve()
+  await flushing.promise
+  flushed.resolve()
+  await Promise.all([first, second])
+  assert.equal(delivered.length, 1)
+  assert.equal(delivered[0].role, 'room')
+
+  const resolveAgent = rt.resolveAgent
+  rt.resolveAgent = async () => { throw new Error('Session temporarily unavailable') }
+  await assert.rejects(rt.resumeBot(bot, target), /Session temporarily unavailable/)
+  rt.resolveAgent = resolveAgent
+  await rt.resumeBot(bot, target)
+  assert.equal(delivered.length, 2, 'a later retry can proceed after a failed dispatch')
+})
+
+test('cold load removes and persists stale group blocks before emitting the roster', async (t) => {
+  const state = team()
+  const failure = { code: 'QUOTA', at: 50 }
+  const valid = { ...failure, roomId: 'desk', sessionId: 'desk-writer' }
+  state.bots.writer.blocked = valid
+  state.bots.chief.blocked = { ...failure, roomId: 'desk' }
+  state.rooms.desk.sessions.chief = 'desk-chief'
+  for (const [id, roomId, sessionId] of [
+    ['gone', 'deleted-room', 'old-gone'], ['former', 'desk', 'desk-former'], ['stale', 'desk', 'desk-stale-old'],
+  ]) {
+    state.bots[id] = { ...state.bots.writer, id, sessionId: id, name: id, blocked: { ...failure, roomId, sessionId } }
+  }
+  state.rooms.desk.members.push('stale')
+  state.rooms.desk.sessions.former = 'desk-former'
+  state.rooms.desk.sessions.stale = 'desk-stale-current'
+  const { rt, call } = openHost(t, state)
+  await rt.load()
+  const roster = await call('state')
+  assert.equal(roster.ok, true, JSON.stringify(roster.error))
+  const persisted = JSON.parse(readFileSync(rt.statePath, 'utf8')).bots
+  const projected = Object.fromEntries(roster.value.bots.map(bot => [bot.id, bot]))
+  for (const bots of [rt.state.bots, persisted, projected]) {
+    assert.deepEqual(['gone', 'former', 'stale'].map(id => bots[id].blocked), [undefined, undefined, undefined])
+    assert.deepEqual(bots.writer.blocked, valid)
+    assert.deepEqual(bots.coder.blocked, state.bots.coder.blocked)
+    assert.deepEqual(bots.chief.blocked, { ...failure, roomId: 'desk', sessionId: 'desk-chief' })
+  }
+  const blockedItems = rt.inboxView().items.filter(item => item.kind === 'blocked')
+  assert.deepEqual(blockedItems.map(item => item.botId).sort(), ['chief', 'coder', 'writer'])
+})
+
+test('retiring a group member Session clears its block before the replacement runs', async (t) => {
+  const state = team()
+  const failure = { code: 'QUOTA', at: 50 }
+  const oldBlock = { ...failure, roomId: 'desk', sessionId: 'desk-writer' }
+  state.bots.writer.blocked = oldBlock
+  state.rooms.side = {
+    id: 'side', name: 'Side', named: true, members: ['writer', 'chief'], admin: 'chief', mode: 'everyone', sessions: { writer: 'side-writer' },
+  }
+  const { rt, ctx, call } = openHost(t, state)
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  await rt.load()
+  const bot = rt.botOf('writer')
+  const room = rt.roomOf('desk')
+  const inboxBlock = () => rt.inboxView().items.find(item => item.id === 'blocked:writer')
+  const rosterBlock = async () => {
+    const response = await call('state')
+    assert.equal(response.ok, true, JSON.stringify(response.error))
+    return response.value.bots.find(item => item.id === bot.id).blocked
+  }
+  assert.equal(inboxBlock()?.sessionId, oldBlock.sessionId)
+  assert.deepEqual(await rosterBlock(), oldBlock)
+  rt.retireGroupSession(room, bot.id)
+  await rt.save()
+  assert.equal(inboxBlock(), undefined)
+  assert.equal(await rosterBlock(), undefined)
+  assert.equal(JSON.parse(readFileSync(rt.statePath, 'utf8')).bots.writer.blocked, undefined)
+
+  const bind = sessionId => {
+    room.sessions[bot.id] = sessionId
+    rt.groupOwners.set(sessionId, { roomId: room.id, botId: bot.id })
+  }
+  bind('desk-writer-2')
+  rt.lateRoomReply = async () => {}
+  const session = { id: 'desk-writer-2' }
+  for (const listener of ctx.listeners.get('session/event')) listener(session, { type: 'turn/start', data: { turn: 1 } })
+  for (const listener of ctx.listeners.get('session/event')) listener(session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  assert.equal(await rosterBlock(), undefined)
+
+  for (const blocked of [{ ...failure, roomId: 'side', sessionId: 'side-writer' }, { ...failure, sessionId: 'writer' }]) {
+    bind('desk-writer-next')
+    bot.blocked = blocked
+    rt.retireGroupSession(room, bot.id)
+    assert.deepEqual(await rosterBlock(), blocked)
+  }
+})
+
+test('a blocking group failure stays in its member session through Inbox Retry and recovery', async (t) => {
+  const { ctx, rt, call } = openHost(t)
+  await rt.load()
+  rt.lateRoomFailure = async () => {}
+  rt.lateRoomReply = async () => {}
+  const bot = rt.botOf('writer')
+  let turnNumber = 0
+  const turn = (id, reason) => {
+    const session = { id, requestHeader: () => ({ config: { provider: 'deepseek' } }) }
+    const number = ++turnNumber
+    for (const listener of ctx.listeners.get('session/event')) listener(session, { type: 'turn/start', data: { turn: number } })
+    for (const listener of ctx.listeners.get('session/event')) listener(session, { type: 'turn/end', data: { turn: number, reason } })
+  }
+  turn('desk-writer', { kind: 'error', error: { code: 'LOCAL_AGENT_ERROR', message: 'Agent exited unexpectedly' } })
+  assert.equal(bot.blocked?.code, 'LOCAL_AGENT_ERROR')
+  assert.deepEqual([bot.blocked.roomId, bot.blocked.sessionId], ['desk', 'desk-writer'])
+  const item = rt.inboxView().items.find(entry => entry.id === 'blocked:writer')
+  assert.deepEqual([item.roomId, item.sessionId], ['desk', 'desk-writer'])
+  turn('writer', { kind: 'completed' })
+  assert.equal(bot.blocked.roomId, 'desk', 'a DM completion must not clear a group block')
+
+  const deliveries = []
+  let checkEnqueueAfterRemoval = false
+  rt.deliver = async target => {
+    if (checkEnqueueAfterRemoval) rt.deletingRooms.add('desk')
+    if (target.shouldEnqueue?.() !== false) deliveries.push(target)
+  }
+  rt.releaseKickoff = async () => assert.fail('group retry must not release a DM greeting')
+  assert.equal((await call('resume', { botId: item.botId, roomId: item.roomId, sessionId: item.sessionId })).ok, true)
+  assert.deepEqual(deliveries.map(({ toId, roomId, sessionId, role }) => [toId, roomId, sessionId, role]), [['writer', 'desk', 'desk-writer', 'room']])
+  checkEnqueueAfterRemoval = true
+  await call('resume', { botId: item.botId, roomId: item.roomId, sessionId: item.sessionId })
+  assert.equal(deliveries.length, 1, 'deletion started while resolving the target must prevent enqueue')
+  rt.deletingRooms.delete('desk')
+  turn('desk-writer', { kind: 'completed' })
+  assert.equal(bot.blocked, undefined)
+  assert.ok(!rt.inboxView().items.some(entry => entry.id === 'blocked:writer'))
+})
+
+test('removing a member or deleting its group clears only that group block', async (t) => {
+  for (const action of ['update-room', 'delete-room']) {
+    const state = team()
+    state.rooms.desk.members.push('coder')
+    state.bots.writer.blocked = { code: 'QUOTA', at: 50, roomId: 'desk', sessionId: 'desk-writer' }
+    const { ctx, rt, call } = openHost(t, state)
+    ctx.workspaceRegistry = { archiveSession: async () => {} }
+    await rt.load()
+    assert.ok(rt.inboxView().items.some(entry => entry.id === 'blocked:writer'))
+    const result = await call(action, { id: 'desk', ...(action === 'update-room' ? { remove: ['writer'] } : {}) })
+    assert.equal(result.ok, true, JSON.stringify(result.error))
+    assert.equal(rt.botOf('writer').blocked, undefined)
+    assert.equal(rt.botOf('coder').blocked.code, 'RATE_LIMIT')
+    assert.ok(!rt.inboxView().items.some(entry => entry.id === 'blocked:writer'))
+    rt.deliver = async () => assert.fail('stale group retry must not dispatch')
+    await call('resume', { botId: 'writer', roomId: 'desk', sessionId: 'desk-writer' })
+  }
+})
+
+test('provider repair keeps clearing group and legacy DM blocks and releasing held greetings', async (t) => {
+  const state = team()
+  const block = { code: 'MISSING_CREDENTIAL', provider: 'deepseek', at: 50 }
+  state.bots.writer.blocked = { ...block, roomId: 'desk', sessionId: 'desk-writer' }
+  state.bots.coder.blocked = block
+  const { rt } = openHost(t, state)
+  await rt.load()
+  assert.deepEqual(rt.botOf('writer').blocked, state.bots.writer.blocked)
+  assert.equal(rt.inboxView().items.find(item => item.id === 'blocked:coder').sessionId, 'coder-p2')
+  const greetings = []
+  rt.releaseKickoff = async bot => { greetings.push(bot.id); return false }
+  rt.unblockBots({ keyed: new Set(['deepseek']) })
+  assert.deepEqual(greetings.sort(), ['coder', 'writer'])
+  assert.equal(rt.botOf('writer').blocked, undefined)
+  assert.equal(rt.botOf('coder').blocked, undefined)
+  const delivered = []
+  rt.deliver = async ({ toId, role }) => { delivered.push([toId, role]) }
+  await rt.resumeBot(rt.botOf('coder'))
+  assert.deepEqual(delivered, [['coder', 'continue']])
+  await rt.save()
+})
 
 test('the inbox lists what waits on the user, by group, the longest wait first', async (t) => {
   const { rt, call } = openHost(t)
@@ -8,10 +229,10 @@ test('the inbox lists what waits on the user, by group, the longest wait first',
   const inbox = rt.inboxView()
   assert.deepEqual(inbox.items.map(item => item.id), [
     'connector:con-1', 'secret:sec-1', 'question:q-own', 'question:q-group', 'goal:goal-1', 'mail:mail-1',
-    'room-paused:desk', 'paused:work-1', 'blocked:coder',
+    'room-paused:desk', 'blocked:coder',
   ])
-  assert.deepEqual(inbox.counts, { decide: 6, fix: 3, suggest: 0 })
-  assert.equal(inbox.count, 9)
+  assert.deepEqual(inbox.counts, { decide: 6, fix: 2, suggest: 0 })
+  assert.equal(inbox.count, 8)
   const byId = Object.fromEntries(inbox.items.map(item => [item.id, item]))
   // A card asked in a group belongs to that group and the member who asked it.
   assert.deepEqual(
@@ -28,7 +249,8 @@ test('the inbox lists what waits on the user, by group, the longest wait first',
   assert.equal(byId['goal:goal-1'].text, 'Ship the release')
   assert.equal(byId['goal:goal-1'].botId, 'chief')
   assert.deepEqual([byId['room-paused:desk'].roomId, byId['room-paused:desk'].limit], ['desk', 40])
-  assert.deepEqual([byId['paused:work-1'].botId, byId['paused:work-1'].to, byId['paused:work-1'].reason, byId['paused:work-1'].text], ['chief', 'writer', 'ask_back', 'Which version is this for?'])
+  // Paused / needs_verification works are no longer surfaced as inbox pause cards.
+  assert.equal(byId['paused:work-1'], undefined)
   assert.deepEqual([byId['blocked:coder'].text, byId['blocked:coder'].status], ['RATE_LIMIT', 429])
   // Every window reads the same list with the live state.
   const state = await call('state', {})

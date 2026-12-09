@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { createLocale } from '../../app/ui/src/locale.js'
 import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -8,8 +9,9 @@ const REST_MS = 400
 
 async function load() {
   const code = await loadClientBundle(`
-    export { APPEARANCE_PAGE_CSS, AppearancePage, BackgroundEditor, CODE_FONT_PRESETS, ColorsSection, FontField, UI_FONT_PRESETS } from './src/client/appearance-page.js'
+    export { APPEARANCE_PAGE_CSS, AppearancePage, BackgroundEditor, ChatBackgroundSection, CODE_FONT_PRESETS, ColorsSection, FontField, UI_FONT_PRESETS } from './src/client/appearance-page.js'
     export { triggerColorMorph } from './src/client/appearance.js'
+    export { ensureLocale, installLocale } from './src/client/i18n.js'
   `)
   const harness = makeStatefulReact()
   const mod = { exports: {} }
@@ -38,13 +40,46 @@ const byLabel = (tree, label) => find(tree, node => node.props?.['aria-label'] =
 const textOfNode = node => (typeof node === 'string' || typeof node === 'number' ? String(node) : Array.isArray(node) ? node.map(textOfNode).join('') : (node?.children ?? []).map(textOfNode).join(''))
 const kindButton = (tree, kind) => find(tree, node => node.props?.['data-kind'] === kind)
 
+// Node has no animation frames: give the page timer-backed ones for the test, and put
+// back exactly what was there (including "nothing") afterwards.
 function withDocument(t) {
-  const before = { document: globalThis.document, FileReader: globalThis.FileReader }
+  const names = ['document', 'FileReader', 'requestAnimationFrame', 'cancelAnimationFrame']
+  const before = Object.fromEntries(names.map(name => [name, globalThis[name]]))
   globalThis.document = { body: { hasAttribute: () => false } }
-  t.after(() => Object.assign(globalThis, before))
+  globalThis.requestAnimationFrame = run => setTimeout(() => run(performance.now()), 0)
+  globalThis.cancelAnimationFrame = id => clearTimeout(id)
+  t.after(() => {
+    for (const name of names) {
+      if (before[name] === undefined) delete globalThis[name]
+      else globalThis[name] = before[name]
+    }
+  })
 }
 
 const GRADIENT = { kind: 'gradient', from: '#223344', to: '#445566', angle: 90 }
+
+const keyEvent = key => ({ key, preventDefault() {}, stopPropagation() {} })
+
+test('Chinese group background settings distinguish the image sizing label from the fit option', async (t) => {
+  withDocument(t)
+  const { harness, ChatBackgroundSection, ensureLocale, installLocale } = await load()
+  await ensureLocale('zh')
+  t.after(installLocale(createLocale('zh', { storage: null })))
+  t.after(() => harness.unmount())
+  const owner = { id: 'room', background: { kind: 'image', image: 'a'.repeat(64) } }
+  const saves = []
+  const tree = harness.render(harness.React.createElement(ChatBackgroundSection, {
+    owner, ownerKind: 'room', Section, run: p => p,
+    actions: { setChatBackground: change => saves.push(change) },
+  }))
+  const choices = find(tree, node => node.props?.role === 'group' && textOfNode(node).includes('铺满'))
+  const buttons = choices.children.filter(node => node.type === 'button')
+  assert.deepEqual(buttons.map(textOfNode), ['铺满', '适应', '平铺'])
+  assert.equal(choices.props['aria-label'], '显示方式')
+  assert.ok(find(tree, node => node.type === 'span' && textOfNode(node) === '显示方式'))
+  buttons[1].props.onClick()
+  assert.deepEqual(saves, [{ roomId: owner.id, background: { ...owner.background, fit: 'contain' } }])
+})
 
 test('a background slider that rests after "None" was picked changes nothing', async (t) => {
   withDocument(t)
@@ -53,7 +88,7 @@ test('a background slider that rests after "None" was picked changes nothing', a
   const save = (background) => { saves.push(background); return new Promise(() => {}) }
   const draw = value => harness.render(harness.React.createElement(BackgroundEditor, { value, save, actions: {}, run: p => p, Row, Choice }))
   const tree = draw(GRADIENT)
-  byLabel(tree, 'Dim').props.onChange({ target: { value: '40' } })
+  byLabel(tree, 'Dim').props.onKeyDown(keyEvent('PageUp'))
   kindButton(tree, 'none').props.onClick()
   await sleep(REST_MS)
   assert.deepEqual(saves, [null])
@@ -65,8 +100,11 @@ test('a kind picked right after a slider keeps what the slider set', async (t) =
   const { harness, BackgroundEditor } = await load()
   const saves = []
   const save = (background) => { saves.push(background); return new Promise(() => {}) }
-  const tree = harness.render(harness.React.createElement(BackgroundEditor, { value: GRADIENT, save, actions: {}, run: p => p, Row, Choice }))
-  byLabel(tree, 'Surface opacity').props.onChange({ target: { value: '90' } })
+  const draw = () => harness.render(harness.React.createElement(BackgroundEditor, { value: GRADIENT, save, actions: {}, run: p => p, Row, Choice }))
+  let tree = draw()
+  byLabel(tree, 'Surface opacity').props.onKeyDown(keyEvent('End'))
+  tree = draw()
+  byLabel(tree, 'Surface opacity').props.onKeyDown(keyEvent('PageDown'))
   await sleep(REST_MS)
   // The opacity is sent and not back yet when the color is picked.
   kindButton(tree, 'color').props.onClick()
@@ -101,10 +139,15 @@ test('a picture still uploading gives way to a kind picked meanwhile; one that l
   // Dim moved while another picture uploads: the picture lands with it.
   harness.unmount()
   saves.length = 0
-  const again = harness.render(harness.React.createElement(BackgroundEditor, { value: GRADIENT, save, actions, run: p => p, Row, Choice }))
+  const drawAgain = () => harness.render(harness.React.createElement(BackgroundEditor, { value: GRADIENT, save, actions, run: p => p, Row, Choice }))
+  let again = drawAgain()
   find(again, node => node.type === 'input' && node.props?.type === 'file').props.onChange({ target: { files: [file], value: 'x' } })
   await sleep(5)
-  byLabel(again, 'Dim').props.onChange({ target: { value: '40' } })
+  byLabel(again, 'Dim').props.onKeyDown(keyEvent('PageUp'))
+  for (let i = 0; i < 3; i += 1) {
+    again = drawAgain()
+    byLabel(again, 'Dim').props.onKeyDown(keyEvent('ArrowRight'))
+  }
   await sleep(REST_MS)
   uploaded({ id: 'b'.repeat(64) })
   await sleep(5)

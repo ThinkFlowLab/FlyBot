@@ -6,7 +6,7 @@
 //   1. Release milestone gate (default):
 //      node scripts/check-release-milestone.mjs --version v0.4.2 [--repo Fei-Craft/DS-Bot]
 //        [--ignore-pr <num>] [--base-ref origin/main] [--head-ref origin/dev]
-//        [--allow-open] [--hotfix] [--allow-missing-token] [--json]
+//        [--allow-open] [--hotfix] [--daily-train] [--allow-missing-token] [--json]
 //   2. PR merge guard (--mode pr-guard):
 //      node scripts/check-release-milestone.mjs --mode pr-guard --pr <num> --current-version 0.4.1
 //        [--repo Fei-Craft/DS-Bot] [--allow-missing-token] [--json]
@@ -17,6 +17,26 @@ import { fileURLToPath } from 'node:url'
 export const DEFAULT_REPO = 'Fei-Craft/DS-Bot'
 export const DEFAULT_API_BASE = 'https://api.github.com'
 export const PRODUCT_OK_LABEL = 'needs-product-ok'
+export const UI_SLOT_APPROVED_LABEL = 'ui-slot-approved'
+export const COMPOSER_SLOT_ALLOWLIST_FILE = 'ds-bot/test/composer-slot-allowlist.json'
+export const UI_ARCH_DEBT_FILE = 'ds-bot/test/ui-architecture-debt.json'
+export const UI_GUARD_ENFORCEMENT_FILES = Object.freeze([
+  'ds-bot/scripts/composer-slot-guard.mjs',
+  'ds-bot/test/composer-slot-guard.test.js',
+  'app/test/composer-slot-guard.test.mjs',
+  'scripts/check-release-milestone.mjs',
+  '.github/workflows/pr-merge-guard.yml',
+])
+export const RELEASE_BLOCKER_LABEL = 'release-blocker'
+export const P0_LABEL = 'p0'
+
+function itemHasLabel(item, targetLower) {
+  const labels = Array.isArray(item?.labels) ? item.labels : []
+  return labels.some((l) => {
+    const name = typeof l === 'string' ? l : String(l?.name ?? '')
+    return name.trim().toLowerCase() === targetLower
+  })
+}
 
 const SEMVER_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u
 const CLOSING_KEYWORD_RE = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:\s*:\s*|\s+)(?:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+))?#(\d+)\b/giu
@@ -108,8 +128,226 @@ export function extractClosingIssueNumbers(text, repo = DEFAULT_REPO) {
   return numbers
 }
 
+const REVERT_COMMIT_RE = /^\s*This reverts commit ([0-9a-f]{7,40})\b/gimu
+const REVERT_PREFIX_RE = /^(?:Revert|Reapply)\s+"/u
+const THIS_REVERTS_LINE_RE = /^\s*This reverts commit [^\r\n]*$/iu
+const BLOCKQUOTE_LINE_RE = /^\s*>/u
+const STRIPPED_LINE_BOUNDARY = '\x1f'
+
+function readGitCommitSubject(refSha, cwd = process.cwd(), cache = null) {
+  if (!refSha || !/^[0-9a-f]{7,40}$/iu.test(refSha)) return ''
+  const key = refSha.toLowerCase()
+  if (cache?.has(key)) return cache.get(key)
+  const subjectRes = spawnSync('git', ['show', '-s', '--format=%s', key], {
+    cwd,
+    encoding: 'utf8',
+  })
+  const subject = subjectRes.status === 0 ? (subjectRes.stdout || '').trim() : ''
+  cache?.set(key, subject)
+  return subject
+}
+
 /**
- * Collect issue numbers closed by commits in `baseRef..headRef` in a local git checkout.
+ * Strip the leading quoted original-subject span from a Git-generated `Revert "..."` /
+ * `Reapply "..."` subject line (including nested reverts, subjects containing unescaped
+ * literal double quotes, bulleted squash lines, and edited subjects with trailing
+ * explanations), while preserving any author-written text outside the quoted span
+ * (e.g. a trailing `Fixes #N` explanation or commit body).
+ */
+function stripRevertSubjectSpan(line, targetSubjects = []) {
+  let cursor = line.replace(/^\s*(?:[-*]\s+)?/u, '')
+  let openQuotes = 0
+  while (true) {
+    const match = REVERT_PREFIX_RE.exec(cursor)
+    if (!match) break
+    cursor = cursor.slice(match[0].length)
+    openQuotes += 1
+  }
+  if (openQuotes === 0) return line
+
+  // 1. When we know the reverted commit's verified original subject from git history,
+  // match and consume it literally so unescaped inner double quotes (e.g. `fix: handle
+  // "Ready" label (Fixes #201)`) never truncate the quoted span early, even if the
+  // author also wrote quotes in a trailing explanation.
+  if (targetSubjects.length > 0) {
+    const sorted = [...targetSubjects].filter(Boolean).sort((a, b) => b.length - a.length)
+    for (const subject of sorted) {
+      let strippedSubject = subject
+      let remainingQuotes = openQuotes
+      while (remainingQuotes > 1) {
+        const inner = REVERT_PREFIX_RE.exec(strippedSubject)
+        if (!inner) break
+        strippedSubject = strippedSubject.slice(inner[0].length)
+        remainingQuotes -= 1
+      }
+      const closing = '"'.repeat(remainingQuotes)
+      if (cursor.startsWith(strippedSubject + closing)) {
+        const remainder = cursor.slice(strippedSubject.length + closing.length)
+        if (/^(?:\s*\(#\d+\))?[^\S\r\n]*$/u.test(remainder)) return ''
+        return remainder
+      }
+    }
+  }
+
+  // 2. Fail-closed fallback when no verified target subject is available (e.g. PR titles
+  // without a known target SHA): consume through the rightmost `"` on the line so inner
+  // quotes inside the reverted subject can never be mistaken for the closing quote and
+  // leak a reverted `Fixes #N`. Author-written closing keywords in the body or after the
+  // last quote are still preserved.
+  const lastQuote = cursor.lastIndexOf('"')
+  if (lastQuote === -1) return ''
+  const remainder = cursor.slice(lastQuote + 1)
+  if (/^(?:\s*\(#\d+\))?[^\S\r\n]*$/u.test(remainder)) return ''
+  return remainder
+}
+
+/**
+ * Strip auto-generated `Revert "<original subject>"` / `Reapply "<original subject>"` spans
+ * (including edited subjects with trailing explanations, GitHub squash PR suffixes ` (#N)`,
+ * bulleted squash lists, and merge-commit PR title lines), `This reverts commit <sha>.`
+ * lines, and Markdown `>` blockquote lines so quoted original subjects or PR descriptions
+ * never leak reverted closing keywords while author-written `Fixes #N` outside the quoted
+ * span or in commit bodies still count.
+ *
+ * Stripped lines are replaced with a non-whitespace boundary sentinel (`\x1f`) rather than
+ * deleted so surrounding lines (e.g. `## Follow-up fix` above a blockquote and `#123` below)
+ * can never be joined across a removed line into a spurious closing directive.
+ */
+function stripRevertBoilerplate(body, targetSubjects = []) {
+  return body
+    .split(/\r?\n/u)
+    .map((line) => {
+      if (THIS_REVERTS_LINE_RE.test(line) || BLOCKQUOTE_LINE_RE.test(line)) {
+        return STRIPPED_LINE_BOUNDARY
+      }
+      const cleaned = stripRevertSubjectSpan(line, targetSubjects)
+      return cleaned.trim() === '' ? STRIPPED_LINE_BOUNDARY : cleaned
+    })
+    .join('\n')
+}
+
+function isShaInSet(sha, shaSet) {
+  if (!sha || !shaSet || shaSet.size === 0) return false
+  const needle = String(sha).trim().toLowerCase()
+  if (needle.length < 7) return false
+  if (shaSet.has(needle)) return true
+  for (const entry of shaSet) {
+    if (entry.startsWith(needle) || needle.startsWith(entry)) return true
+  }
+  return false
+}
+
+/**
+ * Inspect `baseRef..headRef` chronologically (`git log --reverse`) to collect effective closing
+ * issue numbers and effective reverted commit SHAs (respecting revert and re-revert chains).
+ * Never throws when git history or refs are unavailable.
+ */
+export function collectGitRangeState({
+  baseRef = 'origin/main',
+  headRef = 'HEAD',
+  repo = DEFAULT_REPO,
+  cwd = process.cwd(),
+} = {}) {
+  const empty = { closingIssues: new Set(), revertedShas: new Set() }
+  if (!headRef || !baseRef) return empty
+  // --topo-order guarantees parents are listed before their children once reversed, so a
+  // revert is always processed strictly after its target even across skewed committer clocks
+  // (the default date order can emit a parent after its child inside merge topologies).
+  const res = spawnSync('git', ['log', '--reverse', '--topo-order', '--format=%H%x1f%B%x1e', `${baseRef}..${headRef}`], {
+    cwd,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  })
+  if (res.status !== 0 || !res.stdout) return empty
+
+  const commits = []
+  const bySha = new Map()
+  const externalReverts = new Map()
+
+  const findCommit = (refSha) => {
+    const exact = bySha.get(refSha)
+    if (exact) return exact
+    let matched = null
+    for (const c of commits) {
+      if (c.sha.startsWith(refSha)) {
+        if (matched !== null) return null
+        matched = c
+      }
+    }
+    return matched
+  }
+
+  const toggleTarget = (refSha, visited = new Set()) => {
+    if (!refSha || visited.has(refSha)) return
+    visited.add(refSha)
+    const target = findCommit(refSha)
+    if (target) {
+      target.active = !target.active
+      for (const nested of target.revertedTargets) {
+        toggleTarget(nested, visited)
+      }
+      return
+    }
+    externalReverts.set(refSha, (externalReverts.get(refSha) || 0) + 1)
+  }
+
+  for (const record of res.stdout.split('\x1e')) {
+    if (!record) continue
+    const sep = record.indexOf('\x1f')
+    if (sep <= 0) continue
+    const sha = record.slice(0, sep).trim().toLowerCase()
+    const body = record.slice(sep + 1)
+    if (!/^[0-9a-f]{7,40}$/u.test(sha)) continue
+    const revertedTargets = []
+    for (const match of body.matchAll(REVERT_COMMIT_RE)) {
+      revertedTargets.push(match[1].toLowerCase())
+    }
+    const entry = {
+      sha,
+      subject: body.split(/\r?\n/u, 1)[0] || '',
+      body,
+      revertedTargets,
+      active: true,
+    }
+    commits.push(entry)
+    bySha.set(sha, entry)
+    for (const targetSha of revertedTargets) {
+      toggleTarget(targetSha)
+    }
+  }
+
+  const externalSubjectCache = new Map()
+
+  const closingIssues = new Set()
+  const revertedShas = new Set()
+  for (const c of commits) {
+    if (!c.active) {
+      revertedShas.add(c.sha)
+    } else {
+      // Strip auto-quoted Revert/Reapply subject lines (including GitHub squash/merge
+      // revert PR titles), `This reverts commit` trailers, and Markdown quote lines
+      // while keeping author-written closing keywords in commit bodies intact.
+      const targetSubjects = []
+      for (const refSha of c.revertedTargets) {
+        const target = findCommit(refSha)
+        const subject = target?.subject || readGitCommitSubject(refSha, cwd, externalSubjectCache)
+        if (subject) targetSubjects.push(subject)
+      }
+      const text = stripRevertBoilerplate(c.body, targetSubjects)
+      for (const num of extractClosingIssueNumbers(text, repo)) {
+        closingIssues.add(num)
+      }
+    }
+  }
+  for (const [sha, count] of externalReverts.entries()) {
+    if (count % 2 === 1) revertedShas.add(sha)
+  }
+  return { closingIssues, revertedShas }
+}
+
+/**
+ * Collect effective issue numbers closed by commits in `baseRef..headRef` in a local git checkout
+ * (excluding commits reverted later in the same range).
  * Never throws when git history or refs are unavailable (returns an empty Set).
  */
 export function collectClosingIssuesFromGit({
@@ -118,14 +356,7 @@ export function collectClosingIssuesFromGit({
   repo = DEFAULT_REPO,
   cwd = process.cwd(),
 } = {}) {
-  if (!headRef || !baseRef) return new Set()
-  const res = spawnSync('git', ['log', '--format=%B', `${baseRef}..${headRef}`], {
-    cwd,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
-  })
-  if (res.status !== 0 || !res.stdout) return new Set()
-  return extractClosingIssueNumbers(res.stdout, repo)
+  return collectGitRangeState({ baseRef, headRef, repo, cwd }).closingIssues
 }
 
 function isCommitAncestor(commitSha, headRef, cwd = process.cwd()) {
@@ -159,10 +390,12 @@ export function evaluateReleaseMilestone({
   targetVersion,
   milestones = [],
   openItems = null,
+  releaseBlockerItems = null,
   ignorePrNumber = null,
   resolvedIssueNumbers = [],
   allowOpen = false,
   hotfix = false,
+  dailyTrain = false,
   skipPrerelease = true,
 }) {
   const parsed = parseSemver(targetVersion)
@@ -206,6 +439,100 @@ export function evaluateReleaseMilestone({
     }
   }
 
+  const ignoreNum = Number.isSafeInteger(ignorePrNumber) && ignorePrNumber > 0 ? ignorePrNumber : null
+  const resolvedSet = new Set(
+    [...(resolvedIssueNumbers || [])].map(Number).filter(n => Number.isSafeInteger(n) && n > 0),
+  )
+
+  const formatList = (list) => list.map(item => (
+    item.number > 0
+      ? `  - [${item.type}] #${String(item.number)} ${item.title}${item.url ? ` (${item.url})` : ''}`
+      : `  - ${item.title}`
+  )).join('\n')
+
+  if (dailyTrain) {
+    const blockingByNumber = new Map()
+    const resolvedByNumber = new Map()
+
+    const inspectCandidate = (item, requireBlockerLabel) => {
+      if (!item || item.state === 'closed') return
+      const num = Number(item.number)
+      if (!Number.isSafeInteger(num) || num <= 0) return
+      const isPr = Boolean(item.pull_request)
+      if (ignoreNum !== null && num === ignoreNum && isPr) return
+
+      const entry = {
+        number: num,
+        title: String(item.title || '').trim(),
+        type: isPr ? 'PR' : 'Issue',
+        url: String(item.html_url || ''),
+      }
+
+      if (!isPr && resolvedSet.has(num)) {
+        resolvedByNumber.set(num, entry)
+        return
+      }
+
+      const isBlocker = !requireBlockerLabel
+        || itemHasLabel(item, RELEASE_BLOCKER_LABEL)
+        || itemHasLabel(item, P0_LABEL)
+      if (isBlocker) {
+        blockingByNumber.set(num, entry)
+      }
+    }
+
+    if (Array.isArray(releaseBlockerItems)) {
+      for (const item of releaseBlockerItems) inspectCandidate(item, false)
+    }
+    if (Array.isArray(openItems)) {
+      for (const item of openItems) inspectCandidate(item, true)
+    }
+
+    const blockingItems = [...blockingByNumber.values()].sort((a, b) => a.number - b.number)
+    const resolvedPendingMain = [...resolvedByNumber.values()].sort((a, b) => a.number - b.number)
+
+    if (blockingItems.length > 0) {
+      const detail = `\n${formatList(blockingItems)}`
+      const resolvedNote = resolvedPendingMain.length > 0
+        ? `\nAlready fixed in release branch (pending auto-close on merge to main):\n${formatList(resolvedPendingMain)}`
+        : ''
+      if (allowOpen) {
+        return {
+          ok: true,
+          skipped: false,
+          allowedOpen: true,
+          reason: 'release-blockers-allowed',
+          message: `Warning (--allow-open): Daily release train ${parsed.tag} has ${String(blockingItems.length)} blocking issue/PR(s):${detail}${resolvedNote}`,
+          blockingItems,
+          resolvedPendingMain,
+          milestone,
+        }
+      }
+      return {
+        ok: false,
+        skipped: false,
+        reason: 'release-blockers-remaining',
+        message: `Daily release train ${parsed.tag} is blocked by ${String(blockingItems.length)} open release-blocker/P0 item(s):${detail}${resolvedNote}`,
+        blockingItems,
+        resolvedPendingMain,
+        milestone,
+      }
+    }
+
+    const resolvedSuffix = resolvedPendingMain.length > 0
+      ? `\nResolved in release branch (will auto-close on merge to main):\n${formatList(resolvedPendingMain)}`
+      : ''
+    return {
+      ok: true,
+      skipped: false,
+      reason: 'daily-train-clean',
+      message: `Daily release train ${parsed.tag} passed (0 release-blocker/P0 items, ${String(resolvedPendingMain.length)} fixed pending merge to main).${resolvedSuffix}`,
+      blockingItems: [],
+      resolvedPendingMain,
+      milestone,
+    }
+  }
+
   if (milestone === null) {
     if (allowOpen) {
       return {
@@ -231,10 +558,6 @@ export function evaluateReleaseMilestone({
   }
 
   const reportedOpenCount = Number(milestone.open_issues ?? 0)
-  const ignoreNum = Number.isSafeInteger(ignorePrNumber) && ignorePrNumber > 0 ? ignorePrNumber : null
-  const resolvedSet = new Set(
-    [...(resolvedIssueNumbers || [])].map(Number).filter(n => Number.isSafeInteger(n) && n > 0),
-  )
 
   let blockingItems = []
   const resolvedPendingMain = []
@@ -277,12 +600,6 @@ export function evaluateReleaseMilestone({
   const accountedExemptions = ignoredSelfPrCount + resolvedPendingMain.length
   const expectedMinBlocking = Math.max(0, reportedOpenCount - accountedExemptions)
   const effectiveCount = Math.max(blockingItems.length, expectedMinBlocking)
-
-  const formatList = (list) => list.map(item => (
-    item.number > 0
-      ? `  - [${item.type}] #${String(item.number)} ${item.title}${item.url ? ` (${item.url})` : ''}`
-      : `  - ${item.title}`
-  )).join('\n')
 
   if (effectiveCount > 0) {
     const detail = blockingItems.length > 0 ? `\n${formatList(blockingItems)}` : ''
@@ -347,10 +664,232 @@ export function resolveActiveDevMilestone(currentVersion, milestones = []) {
   return candidates[0] ?? null
 }
 
+function normalizeAllowedCounts(entry, { allowArray = false } = {}) {
+  if (Array.isArray(entry)) {
+    if (!allowArray) return { map: {}, invalid: true }
+    const map = {}
+    for (const slot of entry) map[String(slot)] = 1
+    return { map, invalid: false }
+  }
+  if (entry && typeof entry === 'object') return { map: entry, invalid: false }
+  return { map: {}, invalid: entry !== undefined }
+}
+
+function isNonNegativeInt(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0
+}
+
+/**
+ * Extract normalized touched paths from PR file records, capturing both `filename`
+ * and `previous_filename` so renames of protected guard files cannot hide.
+ */
+export function collectPrTouchedPaths(prFiles = []) {
+  const paths = new Set()
+  for (const entry of prFiles ?? []) {
+    if (typeof entry === 'string') {
+      if (entry) paths.add(entry.replaceAll('\\', '/'))
+      continue
+    }
+    if (entry?.filename) paths.add(String(entry.filename).replaceAll('\\', '/'))
+    if (entry?.previous_filename) paths.add(String(entry.previous_filename).replaceAll('\\', '/'))
+  }
+  return [...paths]
+}
+
+/**
+ * Evaluate whether a PR expands the closed composer-slot allowlist, increases UI architecture debt,
+ * or modifies/deletes/renames any UI-guard enforcement file.
+ *
+ * Shrinking allowlists / lowering debt is always allowed. Any expansion, read error, truncated
+ * PR file list (>3000 files), or modification to enforcement files fails closed unless the PR
+ * explicitly carries the maintainer `ui-slot-approved` label (and read/truncation errors fail
+ * closed regardless of label).
+ */
+export function evaluateUiGuardChanges({
+  changedFiles = [],
+  truncatedFileList = false,
+  baseAllowlist = null,
+  baseAllowlistError = false,
+  headAllowlist = null,
+  allowlistTouched = false,
+  baseDebt = null,
+  baseDebtError = false,
+  headDebt = null,
+  debtTouched = false,
+  uiSlotApprovedVerified = null,
+  labels = [],
+} = {}) {
+  const normalizedLabels = labels.map(l => (typeof l === 'string' ? l : String(l?.name ?? ''))).filter(Boolean)
+  const hasUiSlotLabel = normalizedLabels.some(name => name.toLowerCase() === UI_SLOT_APPROVED_LABEL)
+  // When the workflow verifies label actor permissions (`uiSlotApprovedVerified` is boolean),
+  // only an admin/maintain/owner actor can satisfy `ui-slot-approved`.
+  const hasUiSlotApproved = hasUiSlotLabel && uiSlotApprovedVerified !== false
+  const files = new Set(collectPrTouchedPaths(changedFiles))
+  const reasons = []
+  const expandedSlots = []
+  const increasedDebt = []
+
+  if (truncatedFileList) {
+    reasons.push({
+      code: 'ui-guard-file-list-truncated',
+      message: 'PR file list was truncated by the GitHub API (>= 3000 files); split the PR so UI guard paths can be verified completely.',
+    })
+  }
+
+  if (allowlistTouched) {
+    if (baseAllowlistError) {
+      reasons.push({
+        code: 'ui-guard-read-error',
+        message: `Failed to read base ${COMPOSER_SLOT_ALLOWLIST_FILE}; refusing fail-open merge.`,
+      })
+    } else if (
+      !headAllowlist
+      || typeof headAllowlist !== 'object'
+      || Array.isArray(headAllowlist)
+      || !headAllowlist.allowed
+      || typeof headAllowlist.allowed !== 'object'
+      || Array.isArray(headAllowlist.allowed)
+    ) {
+      reasons.push({
+        code: 'ui-slot-allowlist-expansion',
+        message: `${COMPOSER_SLOT_ALLOWLIST_FILE} was deleted or has an invalid schema; restore a valid allowlist.`,
+      })
+    } else {
+      const baseAllowed = baseAllowlist?.allowed ?? {}
+      const headAllowed = headAllowlist.allowed
+      let invalidCount = false
+      for (const [surface, headEntry] of Object.entries(headAllowed)) {
+        const baseNorm = normalizeAllowedCounts(baseAllowed[surface], { allowArray: true })
+        const headNorm = normalizeAllowedCounts(headEntry, { allowArray: false })
+        if (headNorm.invalid) {
+          invalidCount = true
+          expandedSlots.push(`${surface}:<invalid-schema>`)
+          continue
+        }
+        for (const [slot, count] of Object.entries(headNorm.map)) {
+          const prev = Number(baseNorm.map[slot] ?? 0)
+          if (!isNonNegativeInt(count)) {
+            invalidCount = true
+            expandedSlots.push(`${surface}:${slot} (<invalid:${String(count)}>)`)
+          } else if (count > prev) {
+            expandedSlots.push(`${surface}:${slot} (${prev}->${count})`)
+          }
+        }
+      }
+      const baseLegacy = baseAllowlist?.forbiddenLegacy ?? {}
+      const headLegacy = headAllowlist.forbiddenLegacy ?? {}
+      if (headLegacy !== null && (typeof headLegacy !== 'object' || Array.isArray(headLegacy))) {
+        invalidCount = true
+        expandedSlots.push('forbiddenLegacy:<invalid-schema>')
+      } else {
+        for (const [surface, headMap] of Object.entries(headLegacy ?? {})) {
+          if (!headMap || typeof headMap !== 'object' || Array.isArray(headMap)) {
+            invalidCount = true
+            expandedSlots.push(`forbiddenLegacy:${surface}:<invalid-schema>`)
+            continue
+          }
+          const baseMap = baseLegacy[surface] ?? {}
+          for (const [slot, count] of Object.entries(headMap)) {
+            const prev = Number(baseMap[slot] ?? 0)
+            if (!isNonNegativeInt(count)) {
+              invalidCount = true
+              expandedSlots.push(`forbiddenLegacy:${surface}:${slot} (<invalid:${String(count)}>)`)
+            } else if (count > prev) {
+              expandedSlots.push(`forbiddenLegacy:${surface}:${slot} (${prev}->${count})`)
+            }
+          }
+        }
+      }
+      if (invalidCount) {
+        reasons.push({
+          code: 'ui-slot-allowlist-expansion',
+          message: `${COMPOSER_SLOT_ALLOWLIST_FILE} contains non-integer or invalid counts (${expandedSlots.join(', ')}); fix the schema before merging.`,
+        })
+      } else if (expandedSlots.length > 0 && !hasUiSlotApproved) {
+        reasons.push({
+          code: 'ui-slot-allowlist-expansion',
+          message: `PR expands composer-slot allowlist (${expandedSlots.join(', ')}). Persistent status belongs in DynamicIsland; adding a composer-adjacent slot requires maintainer-verified "${UI_SLOT_APPROVED_LABEL}" label.`,
+        })
+      }
+    }
+  }
+
+  if (debtTouched) {
+    if (baseDebtError) {
+      reasons.push({
+        code: 'ui-guard-read-error',
+        message: `Failed to read base ${UI_ARCH_DEBT_FILE}; refusing fail-open merge.`,
+      })
+    } else if (!headDebt || typeof headDebt !== 'object' || Array.isArray(headDebt)) {
+      reasons.push({
+        code: 'ui-debt-increase',
+        message: `${UI_ARCH_DEBT_FILE} was deleted or is invalid JSON; restore a valid debt baseline.`,
+      })
+    } else {
+      let invalidDebtCount = false
+      for (const [kind, headFiles] of Object.entries(headDebt)) {
+        if (!headFiles || typeof headFiles !== 'object' || Array.isArray(headFiles)) {
+          invalidDebtCount = true
+          increasedDebt.push(`${kind}:<invalid-schema>`)
+          continue
+        }
+        const baseFiles = baseDebt?.[kind] ?? {}
+        for (const [file, headValues] of Object.entries(headFiles)) {
+          if (!headValues || typeof headValues !== 'object' || Array.isArray(headValues)) {
+            invalidDebtCount = true
+            increasedDebt.push(`${kind}:${file}:<invalid-schema>`)
+            continue
+          }
+          const baseValues = baseFiles[file] ?? {}
+          for (const [value, count] of Object.entries(headValues)) {
+            const prev = Number(baseValues[value] ?? 0)
+            if (!isNonNegativeInt(count)) {
+              invalidDebtCount = true
+              increasedDebt.push(`${kind}:${file}:${value} (<invalid:${String(count)}>)`)
+            } else if (count > prev) {
+              increasedDebt.push(`${kind}:${file}:${value} (${prev}->${count})`)
+            }
+          }
+        }
+      }
+      if (invalidDebtCount) {
+        reasons.push({
+          code: 'ui-debt-increase',
+          message: `${UI_ARCH_DEBT_FILE} contains non-integer or invalid counts (${increasedDebt.join(', ')}); fix the schema before merging.`,
+        })
+      } else if (increasedDebt.length > 0 && !hasUiSlotApproved) {
+        reasons.push({
+          code: 'ui-debt-increase',
+          message: `PR increases UI architecture debt (${increasedDebt.join(', ')}). Use canonical ui/ carriers instead of raising ${UI_ARCH_DEBT_FILE} (requires maintainer-verified "${UI_SLOT_APPROVED_LABEL}" if intentional).`,
+        })
+      }
+    }
+  }
+
+  const touchedEnforcement = UI_GUARD_ENFORCEMENT_FILES.filter(f => files.has(f))
+  if (touchedEnforcement.length > 0 && !hasUiSlotApproved) {
+    reasons.push({
+      code: 'ui-guard-enforcement-modified',
+      message: `PR modifies UI guard enforcement files (${touchedEnforcement.join(', ')}) and requires maintainer-verified "${UI_SLOT_APPROVED_LABEL}" label.`,
+    })
+  }
+
+  return {
+    ok: reasons.length === 0,
+    hasUiSlotApproved,
+    expandedSlots,
+    increasedDebt,
+    touchedEnforcement,
+    reasons,
+  }
+}
+
 /**
  * Pure PR merge-guard evaluation:
  *   1. Blocks any PR carrying the `needs-product-ok` label.
  *   2. Blocks any PR targeting `dev` whose Milestone is ahead of the active `dev` release Milestone.
+ *   3. Blocks any PR expanding the composer-slot allowlist, raising UI architecture debt,
+ *      or editing composer-slot-guard alongside composer mount files without `ui-slot-approved`.
  */
 export function evaluatePrMergeGuard({
   baseRef,
@@ -358,6 +897,7 @@ export function evaluatePrMergeGuard({
   prMilestoneTitle = null,
   currentVersion,
   milestones = [],
+  uiGuard = null,
 }) {
   const normalizedLabels = labels.map(l => (typeof l === 'string' ? l : String(l?.name ?? ''))).filter(Boolean)
   const reasons = []
@@ -368,6 +908,11 @@ export function evaluatePrMergeGuard({
       code: 'needs-product-ok',
       message: `PR has the "${PRODUCT_OK_LABEL}" label and requires maintainer product sign-off before merging.`,
     })
+  }
+
+  const uiGuardVerdict = uiGuard ? evaluateUiGuardChanges({ ...uiGuard, labels: normalizedLabels }) : null
+  if (uiGuardVerdict && !uiGuardVerdict.ok) {
+    reasons.push(...uiGuardVerdict.reasons)
   }
 
   let activeMilestone = null
@@ -402,6 +947,8 @@ export function evaluatePrMergeGuard({
       ok: false,
       blockedByProductOk: hasNeedsProductOk,
       blockedByFutureMilestone: reasons.some(r => r.code === 'future-milestone'),
+      blockedByUiGuard: Boolean(uiGuardVerdict && !uiGuardVerdict.ok),
+      uiGuard: uiGuardVerdict,
       activeMilestone,
       prMilestone: prMilestoneParsed?.tag ?? prMilestoneTitle ?? null,
       reasons,
@@ -413,6 +960,8 @@ export function evaluatePrMergeGuard({
     ok: true,
     blockedByProductOk: false,
     blockedByFutureMilestone: false,
+    blockedByUiGuard: false,
+    uiGuard: uiGuardVerdict,
     activeMilestone,
     prMilestone: prMilestoneParsed?.tag ?? prMilestoneTitle ?? null,
     reasons: [],
@@ -492,6 +1041,7 @@ async function isIssueFixedInDevViaTimeline({
   headRef,
   cwd,
   checkAncestry,
+  revertedShas = null,
 }) {
   const base = apiBase.replace(/\/+$/u, '')
   const allowedOrigin = new URL(base).origin
@@ -515,18 +1065,22 @@ async function isIssueFixedInDevViaTimeline({
       { token, allowedOrigin, fetchImpl },
     )
     if (!pr?.merged || !pr.merged_at) continue
-    const closedByBody = extractClosingIssueNumbers(`${pr.title || ''}\n${pr.body || ''}`, repo)
+    // Timeline PR titles may quote the original PR title rather than a single referenced
+    // commit subject, so always use fail-closed quote stripping here (no commit-subject guess).
+    const closedByBody = extractClosingIssueNumbers(stripRevertBoilerplate(`${pr.title || ''}\n${pr.body || ''}`), repo)
     if (!closedByBody.has(issueNumber)) continue
     if (checkAncestry) {
-      // Must be merged into headRef (e.g. dev) AND NOT already present on baseRef (main),
-      // so an issue reopened after an earlier shipped release is never falsely exempted by its old PR.
+      // Must be merged into headRef (e.g. dev), NOT already present on baseRef (main), and NOT
+      // reverted later within baseRef..headRef, so reopened or reverted fixes are never falsely
+      // exempted or auto-closed.
       if (
         isCommitAncestor(pr.merge_commit_sha, headRef, cwd)
         && (!baseRef || !isCommitAncestor(pr.merge_commit_sha, baseRef, cwd))
+        && !isShaInSet(pr.merge_commit_sha, revertedShas)
       ) {
         return true
       }
-    } else if (pr.base?.ref === 'dev') {
+    } else if (pr.base?.ref === 'dev' && !isShaInSet(pr.merge_commit_sha, revertedShas)) {
       return true
     }
   }
@@ -545,6 +1099,7 @@ export async function runReleaseMilestoneCheck({
   resolvedIssueNumbers = null,
   allowOpen = false,
   hotfix = false,
+  dailyTrain = false,
   allowMissingToken = false,
   fetchImpl = globalThis.fetch,
 }) {
@@ -554,15 +1109,20 @@ export async function runReleaseMilestoneCheck({
       targetVersion: version,
       milestones: [],
       openItems: [],
+      releaseBlockerItems: [],
       ignorePrNumber,
       allowOpen,
       hotfix,
+      dailyTrain,
     })
   }
 
   const base = apiBase.replace(/\/+$/u, '')
   let milestones
   let openItems = []
+  let releaseBlockerItems = []
+  let gitClosingIssues = []
+  let gitRevertedShas = new Set()
   const resolvedSet = new Set(
     [...(resolvedIssueNumbers || [])].map(Number).filter(n => Number.isSafeInteger(n) && n > 0),
   )
@@ -573,20 +1133,45 @@ export async function runReleaseMilestoneCheck({
       { token, fetchImpl },
     )
 
+    if (headRef) {
+      const rangeState = collectGitRangeState({ baseRef, headRef, repo, cwd })
+      gitClosingIssues = [...rangeState.closingIssues].sort((a, b) => a - b)
+      gitRevertedShas = rangeState.revertedShas
+      for (const num of rangeState.closingIssues) resolvedSet.add(num)
+    }
+
     const milestone = findMilestoneForVersion(milestones, parsed.tag)
     if (milestone !== null && Number(milestone.open_issues ?? 0) > 0 && !hotfix) {
       openItems = await paginateGitHub(
         `${base}/repos/${repo}/issues?milestone=${String(milestone.number)}&state=open&per_page=100`,
         { token, fetchImpl },
       )
+    }
 
-      const openNonPrIssues = openItems.filter(item => item && item.state !== 'closed' && !item.pull_request)
-      if (openNonPrIssues.length > 0 && headRef) {
-        const fromGit = collectClosingIssuesFromGit({ baseRef, headRef, repo, cwd })
-        for (const num of fromGit) resolvedSet.add(num)
+    if (dailyTrain && !hotfix) {
+      releaseBlockerItems = await paginateGitHub(
+        `${base}/repos/${repo}/issues?state=open&labels=${encodeURIComponent(RELEASE_BLOCKER_LABEL)}&per_page=100`,
+        { token, fetchImpl },
+      )
+    }
 
+    if (!hotfix && headRef) {
+      // Discover closing PRs via timeline for all open non-PR issues in the target milestone
+      // and (in dailyTrain mode) all open release-blocker issues, while keeping blocking logic
+      // strictly controlled by evaluateReleaseMilestone.
+      const candidateIssues = new Map()
+      for (const item of openItems) {
+        if (item && item.state !== 'closed' && !item.pull_request) candidateIssues.set(Number(item.number), item)
+      }
+      if (dailyTrain) {
+        for (const item of releaseBlockerItems) {
+          if (item && item.state !== 'closed' && !item.pull_request) candidateIssues.set(Number(item.number), item)
+        }
+      }
+
+      if (candidateIssues.size > 0) {
         const hasLocalHead = spawnSync('git', ['rev-parse', '--verify', `${headRef}^{commit}`], { cwd, encoding: 'utf8' }).status === 0
-        for (const issue of openNonPrIssues) {
+        for (const issue of candidateIssues.values()) {
           const num = Number(issue.number)
           if (resolvedSet.has(num)) continue
           const fixedInDev = await isIssueFixedInDevViaTimeline({
@@ -599,6 +1184,7 @@ export async function runReleaseMilestoneCheck({
             headRef,
             cwd,
             checkAncestry: hasLocalHead,
+            revertedShas: gitRevertedShas,
           })
           if (fixedInDev) resolvedSet.add(num)
         }
@@ -614,21 +1200,42 @@ export async function runReleaseMilestoneCheck({
         message: `Skipping milestone API check due to restricted/missing token (${err.message}).`,
         blockingItems: [],
         resolvedPendingMain: [],
+        gitClosingIssues,
         milestone: null,
       }
     }
     throw err
   }
 
-  return evaluateReleaseMilestone({
-    targetVersion: version,
-    milestones,
-    openItems,
-    ignorePrNumber,
-    resolvedIssueNumbers: [...resolvedSet],
-    allowOpen,
-    hotfix,
-  })
+  return {
+    ...evaluateReleaseMilestone({
+      targetVersion: version,
+      milestones,
+      openItems,
+      releaseBlockerItems,
+      ignorePrNumber,
+      resolvedIssueNumbers: [...resolvedSet],
+      allowOpen,
+      hotfix,
+      dailyTrain,
+    }),
+    gitClosingIssues,
+  }
+}
+
+async function fetchRepoJsonContent({ base, repoSlug, filePath, ref, token, allowedOrigin, fetchImpl }) {
+  try {
+    const encodedPath = filePath.split('/').map(encodeURIComponent).join('/')
+    const { data } = await fetchJson(
+      `${base}/repos/${repoSlug}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
+      { token, allowedOrigin, fetchImpl },
+    )
+    if (!data || Array.isArray(data) || !data.content) return { value: null, error: false }
+    return { value: JSON.parse(Buffer.from(data.content, 'base64').toString('utf8')), error: false }
+  } catch (err) {
+    if (err instanceof GitHubApiError && err.status === 404) return { value: null, error: false }
+    return { value: null, error: true }
+  }
 }
 
 export async function runPrMergeGuard({
@@ -643,10 +1250,48 @@ export async function runPrMergeGuard({
   const base = apiBase.replace(/\/+$/u, '')
   const allowedOrigin = new URL(base).origin
   try {
-    const [{ data: pr }, milestones] = await Promise.all([
+    const [{ data: pr }, milestones, prFiles] = await Promise.all([
       fetchJson(`${base}/repos/${repo}/pulls/${String(prNumber)}`, { token, allowedOrigin, fetchImpl }),
       paginateGitHub(`${base}/repos/${repo}/milestones?state=open&per_page=100`, { token, fetchImpl }),
+      paginateGitHub(`${base}/repos/${repo}/pulls/${String(prNumber)}/files?per_page=100`, { token, fetchImpl }),
     ])
+    const changedFiles = collectPrTouchedPaths(prFiles)
+    const truncatedFileList = Number.isInteger(pr?.changed_files) && prFiles.length < pr.changed_files
+    const allowlistTouched = changedFiles.includes(COMPOSER_SLOT_ALLOWLIST_FILE)
+    const debtTouched = changedFiles.includes(UI_ARCH_DEBT_FILE)
+    const enforcementTouched = UI_GUARD_ENFORCEMENT_FILES.some(f => changedFiles.includes(f))
+
+    let uiGuard = null
+    if (truncatedFileList || allowlistTouched || debtTouched || enforcementTouched) {
+      const baseRef = String(pr?.base?.sha || pr?.base?.ref || 'dev')
+      const headRepoSlug = pr?.head?.repo?.full_name || repo
+      const headRef = String(pr?.head?.sha || '')
+      const baseAllow = allowlistTouched
+        ? await fetchRepoJsonContent({ base, repoSlug: repo, filePath: COMPOSER_SLOT_ALLOWLIST_FILE, ref: baseRef, token, allowedOrigin, fetchImpl })
+        : { value: null, error: false }
+      const headAllow = allowlistTouched && headRef
+        ? await fetchRepoJsonContent({ base, repoSlug: headRepoSlug, filePath: COMPOSER_SLOT_ALLOWLIST_FILE, ref: headRef, token, allowedOrigin, fetchImpl })
+        : { value: null, error: false }
+      const baseD = debtTouched
+        ? await fetchRepoJsonContent({ base, repoSlug: repo, filePath: UI_ARCH_DEBT_FILE, ref: baseRef, token, allowedOrigin, fetchImpl })
+        : { value: null, error: false }
+      const headD = debtTouched && headRef
+        ? await fetchRepoJsonContent({ base, repoSlug: headRepoSlug, filePath: UI_ARCH_DEBT_FILE, ref: headRef, token, allowedOrigin, fetchImpl })
+        : { value: null, error: false }
+      uiGuard = {
+        changedFiles,
+        truncatedFileList,
+        allowlistTouched,
+        baseAllowlist: baseAllow.value,
+        baseAllowlistError: baseAllow.error,
+        headAllowlist: headAllow.error ? null : headAllow.value,
+        debtTouched,
+        baseDebt: baseD.value,
+        baseDebtError: baseD.error,
+        headDebt: headD.error ? null : headD.value,
+      }
+    }
+
     return {
       ...evaluatePrMergeGuard({
         baseRef: String(pr?.base?.ref || ''),
@@ -654,6 +1299,7 @@ export async function runPrMergeGuard({
         prMilestoneTitle: pr?.milestone?.title ?? null,
         currentVersion,
         milestones,
+        uiGuard,
       }),
       headSha: String(pr?.head?.sha || ''),
       baseRef: String(pr?.base?.ref || ''),
@@ -685,6 +1331,7 @@ export function parseCliArgs(argv, env = process.env) {
     headRef: '',
     allowOpen: false,
     hotfix: false,
+    dailyTrain: false,
     allowMissingToken: false,
     json: false,
     apiBase: env.GITHUB_API_URL || DEFAULT_API_BASE,
@@ -702,6 +1349,7 @@ export function parseCliArgs(argv, env = process.env) {
     else if (arg === '--api-base') opts.apiBase = argv[++i] ?? DEFAULT_API_BASE
     else if (arg === '--allow-open') opts.allowOpen = true
     else if (arg === '--hotfix') opts.hotfix = true
+    else if (arg === '--daily-train') opts.dailyTrain = true
     else if (arg === '--allow-missing-token') opts.allowMissingToken = true
     else if (arg === '--json') opts.json = true
     else throw new Error(`Unknown argument: ${arg}`)
@@ -749,6 +1397,7 @@ async function main(argv) {
         headRef: opts.headRef,
         allowOpen: opts.allowOpen,
         hotfix: opts.hotfix,
+        dailyTrain: opts.dailyTrain,
         allowMissingToken: opts.allowMissingToken,
       })
     } else {

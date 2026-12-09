@@ -80,6 +80,7 @@ export function ContextMenu({ menu, roster, actions, useWork, useSessions, leavi
   const isMainBot = isMainOf(roster, menu.id)
   const isTile = roster.mainBotId === menu.id
   const mainCount = (roster.mainBotIds ?? []).length
+  const isPrivate = bot?.private === true
   const deleteLabel = armedDelete
     ? t('Click again to delete')
     : (room ? t('Delete group') : t('Delete'))
@@ -95,8 +96,8 @@ export function ContextMenu({ menu, roster, actions, useWork, useSessions, leavi
       bot ? [t('Edit Bot'), GearIcon, () => actions.openSettings('bots', bot.id)] : null,
       room ? [t('Group settings'), GearIcon, () => actions.openSettings('groups', room.id)] : null,
       room ? [t('Rename group'), PencilIcon, () => actions.renameBot(room.id)] : null,
-      bot ? [t('Duplicate'), DuplicateIcon, async () => { const copy = await actions.duplicateBot(bot.id); actions.openSession(copy.id) }] : null,
-      bot && !isMainBot ? [t('Make Main Bot'), StarLineIcon, () => actions.setMain(bot.id, true)] : null,
+      bot && !isPrivate ? [t('Duplicate'), DuplicateIcon, async () => { const copy = await actions.duplicateBot(bot.id); actions.openSession(copy.id) }] : null,
+      bot && !isMainBot && !isPrivate ? [t('Make Main Bot'), StarLineIcon, () => actions.setMain(bot.id, true)] : null,
       bot && isMainBot && mainCount > 1 ? [t('Remove Main Bot role'), StarLineIcon, () => actions.setMain(bot.id, false)] : null,
     ],
     [
@@ -249,7 +250,10 @@ function AgentMenu({ menu, roster, actions, leaving }) {
     : [
         [
           [t('Rename'), PencilIcon, () => actions.beginAgentRename(menu.id)],
-        ],
+          typeof actions.forkSession === 'function'
+            ? [t('Fork session'), DuplicateIcon, () => actions.forkSession(menu.id)]
+            : null,
+        ].filter(Boolean),
         [
           [t('Archive'), TrashIcon, () => actions.archiveAgentSession(agent.id, menu.id), true],
         ],

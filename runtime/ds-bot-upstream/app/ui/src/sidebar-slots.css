@@ -1,4 +1,5 @@
-.dsb-conversation-seat:not([hidden]){display:contents}
+.dsb-conversation-seat{position:relative;display:flex;flex-direction:column;flex:1 1 0%;min-width:0;min-height:0;height:100%}
+.dsb-conversation-seat[hidden]{display:none}
 .dsb-sidebar-plugin-panel{flex:1 1 auto;min-height:0;min-width:0;overflow:auto;margin-top:var(--dsb-band);padding:12px}
 .dsb-sidebar-plugin-panel-head{display:flex;justify-content:flex-end;margin-bottom:8px}
 .dsb-side-foot:has(> .dsb-sidebar-footer-actions:not(:empty)){display:grid;grid-template-columns:auto minmax(0,1fr)}

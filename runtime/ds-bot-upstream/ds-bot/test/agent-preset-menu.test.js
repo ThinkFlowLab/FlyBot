@@ -79,13 +79,28 @@ test('the trigger and the Bot hint read one directory', () => {
   assert.equal(presetHint(bot, [{ id: 'standard', name: 'Standard' }], ''), 'This preset is not in the profile anymore. Pick another one.')
 })
 
-test('the default follows the directory, and the hint says the same', () => {
+test('the default follows the directory and dsBotDefault metadata, and the hint says the same', () => {
   const plain = { ...bot, agentPreset: undefined }
   const plainSettings = () => walk(BotSettingsForm({ bot: plain, roster, actions: {}, run: fn => fn }))
-  assert.equal(triggerName(menu({ value: undefined, presets: [{ id: 'standard', name: 'Standard' }] })), 'Default (Standard)')
+  assert.equal(triggerName(menu({ value: undefined, presets: [{ id: 'standard', name: 'Standard' }] })), 'DS Bot default (Standard)')
   assert.equal(presetHint(plain, [{ id: 'standard', name: 'Standard' }], ''), 'The standard agent preset')
   assert.equal(triggerName(menu({ value: undefined, presets: [{ id: 'ptc', name: 'PTC' }] })), 'Default (DSH default)')
   assert.equal(presetHint(plain, [{ id: 'ptc', name: 'PTC' }], ''), 'The default for new tasks in DeepSeek Harness.')
+  const fallback = {
+    id: 'standard', name: 'Standard',
+    effective: { id: 'ops-ptc', name: 'OPS (PTC)', usable: true },
+    fallbackReason: 'Missing service',
+  }
+  const fallbackCatalog = [{ id: 'standard', name: 'Standard', broken: 'Missing service' }, { id: 'ops-ptc', name: 'OPS (PTC)' }]
+  assert.equal(triggerName(menu({ value: undefined, presets: fallbackCatalog, dsBotDefault: fallback })), 'DS Bot default (Standard)')
+  assert.equal(presetHint(plain, fallbackCatalog, '', fallback), 'Using OPS (PTC) because Standard is unavailable (Missing service).')
+  const unusable = {
+    id: 'standard', name: 'Standard',
+    effective: { id: 'research', name: 'Research', usable: false, problem: 'Cannot use research for a Bot.' },
+  }
+  const errorTrigger = trigger(menu({ value: undefined, presets: [{ id: 'research', name: 'Research' }], dsBotDefault: unusable }))
+  assert.equal(errorTrigger.props['data-error'], true)
+  assert.equal(presetHint(plain, [{ id: 'research', name: 'Research' }], '', unusable), 'Cannot use research for a Bot.')
   assert.equal(triggerName(menu({ value: undefined, presets: null })), 'Default')
   // The window has no directory yet, so the settings row says so.
   assert.equal(hint(plainSettings()), 'Loading…')

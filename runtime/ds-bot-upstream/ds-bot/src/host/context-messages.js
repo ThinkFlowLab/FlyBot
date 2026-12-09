@@ -16,6 +16,7 @@ export const CONTEXT_ONLY_SOURCE_KINDS = new Set([
   'runtime-context',
   'time-context',
   'ds-bot-time-context',
+  'agent-instructions',
   'bot-memory',
   'skill-catalog',
   'compact-checkpoint',
@@ -27,8 +28,14 @@ export const CONTEXT_ONLY_SOURCE_KINDS = new Set([
   MEMORY_RECALL_SOURCE,
 ])
 
+export const CONTEXT_ONLY_SOURCE_FORMS = new Set([
+  'snapshot',
+  'instructions',
+  'catalog',
+])
+
 export const isSilentBotSource = source => source?.kind === SOURCE_KIND
-  && (source?.silent === true || ['note', 'cancelled', 'stopped'].includes(source?.role))
+  && (source?.silent === true || ['note', 'cancelled', 'stopped', 'update'].includes(source?.role))
 
 export const isClockSource = source => CLOCK_SOURCE_KINDS.has(source?.kind)
 
@@ -48,7 +55,7 @@ export const isSnapshotContextSource = source => !INCREMENTAL_CONTEXT_KINDS.has(
   || source?.kind === GROUP_MEMORY_SOURCE
 )
 
-export const isContextOnlySource = source => source?.form === 'snapshot'
+export const isContextOnlySource = source => CONTEXT_ONLY_SOURCE_FORMS.has(source?.form)
   || CONTEXT_ONLY_SOURCE_KINDS.has(source?.kind)
   || isSilentBotSource(source)
 

@@ -20,6 +20,7 @@ const { outputFiles } = await build({
     contents: [
       "export { QUICK_EDGES, effectsTier, fitSegmented, reducedEffects, reducedMotion, useGlide, useViewport } from './src/client/motion.js'",
       "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'",
+      "export { DSH_SHELL_CSS } from './src/client/styles-dsh.js'",
       "export { SettingsDialog } from './src/client/settings.js'",
       "export { BotMark } from './src/client/mark.js'",
     ].join('\n'),
@@ -205,11 +206,12 @@ test('useViewport listens to the visual viewport only while enabled', () => {
 })
 
 test('botOwnCss preserves effects tokens, backdrop relief and off-tier rules while stripping shell selectors', () => {
-  const { SHELL_CSS, botOwnCss } = loadClient().exports
+  const { SHELL_CSS, DSH_SHELL_CSS, botOwnCss } = loadClient().exports
   assert.match(SHELL_CSS, /@keyframes bt-veil-in\{from\{opacity:0;filter:var\(--bt-fx-blur-6,blur\(6px\)\)\}\}/)
   const own = botOwnCss(SHELL_CSS)
   assert.match(own, /body\[data-bt-effects=reduced\],body\[data-bt-effects=off\],body\[data-bt-os=windows\]\{--dsw-menu-backdrop-filter:none;--dsw-mask-blur:none;/)
-  assert.match(SHELL_CSS, /body\[data-bt-os=windows\] :is\(\[data-bt-composer\],[^)]*\)\{-webkit-backdrop-filter:none!important;backdrop-filter:none!important\}/)
+  assert.match(SHELL_CSS, /body :is\(\[data-bt-composer\],\.bt-to-bottom\)\{-webkit-backdrop-filter:none!important;backdrop-filter:none!important\}/)
+  assert.match(DSH_SHELL_CSS, /body :is\(\[data-composer-card\],\[class\*="_toBottomSlot"\]>button\)\{-webkit-backdrop-filter:none!important;backdrop-filter:none!important\}/)
   assert.match(own, /body\[data-bt-effects=reduced\] :is\(\.bt-badge-alert,/)
   // The system setting beats the lively ride: same selector, later rule.
   const ride = SHELL_CSS.indexOf('body[data-bt-motion=lively] .bt-badge-alert{right:auto')

@@ -19,6 +19,15 @@ export interface DeviceRecord {
 }
 
 const MAX_DEVICES = 100_000
+const LAST_SEEN_TOUCH_MS = 3_600_000
+const SAVE_DEBOUNCE_MS = 30_000
+
+export interface DeviceStoreOptions {
+  /** Only persist lastSeen updates after this interval so reconnects do not rewrite the full table. */
+  lastSeenTouchMs?: number
+  /** Debounce interval before flushing dirty state to disk. */
+  saveDebounceMs?: number
+}
 
 /**
  * The devices the Server has seen. A device claims its id with its first token;
@@ -28,10 +37,15 @@ const MAX_DEVICES = 100_000
 export class DeviceStore {
   private readonly devices = new Map<string, DeviceRecord>()
   private readonly file?: string
+  private readonly lastSeenTouchMs: number
+  private readonly saveDebounceMs: number
   private saveTimer?: ReturnType<typeof setTimeout>
+  private dirty = false
 
-  constructor(file?: string) {
+  constructor(file?: string, options: DeviceStoreOptions = {}) {
     this.file = file
+    this.lastSeenTouchMs = options.lastSeenTouchMs ?? LAST_SEEN_TOUCH_MS
+    this.saveDebounceMs = options.saveDebounceMs ?? SAVE_DEBOUNCE_MS
     if (file === undefined) return
     try {
       const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, DeviceRecord>
@@ -54,19 +68,21 @@ export class DeviceStore {
   }
 
   /** Checks a hello and records the device on first sight. */
-  admit(deviceId: string, role: 'host' | 'client', identityKey: string, accessToken: string): DeviceRecord {
+  admit(deviceId: string, role: 'host' | 'client', identityKey: string, accessToken: string, now = Date.now()): DeviceRecord {
     const tokenHash = hash(accessToken)
     const known = this.devices.get(deviceId)
     if (known !== undefined) {
       if (known.role !== role || known.identityKey !== identityKey || !sameHash(known.tokenHash, tokenHash)) {
         throw new LinkError('AUTH_INVALID')
       }
-      known.lastSeen = Date.now()
-      this.scheduleSave()
+      if (now - known.lastSeen >= this.lastSeenTouchMs) {
+        known.lastSeen = now
+        this.scheduleSave()
+      }
       return known
     }
     if (this.devices.size >= MAX_DEVICES) throw new LinkError('SERVER_FULL')
-    const record: DeviceRecord = { role, identityKey, tokenHash, firstSeen: Date.now(), lastSeen: Date.now() }
+    const record: DeviceRecord = { role, identityKey, tokenHash, firstSeen: now, lastSeen: now }
     this.devices.set(deviceId, record)
     this.scheduleSave()
     return record
@@ -75,16 +91,26 @@ export class DeviceStore {
   flush(): void {
     if (this.saveTimer !== undefined) clearTimeout(this.saveTimer)
     this.saveTimer = undefined
-    if (this.file === undefined) return
+    if (this.file === undefined || !this.dirty) return
     mkdirSync(dirname(this.file), { recursive: true })
     const temp = `${this.file}.tmp`
     writeFileSync(temp, `${JSON.stringify(Object.fromEntries(this.devices))}\n`, { mode: 0o600 })
     renameSync(temp, this.file)
+    this.dirty = false
   }
 
   private scheduleSave(): void {
+    this.dirty = true
     if (this.file === undefined || this.saveTimer !== undefined) return
-    this.saveTimer = setTimeout(() => this.flush(), 1_000)
+    this.saveTimer = setTimeout(() => {
+      try {
+        this.flush()
+      } catch (error) {
+        console.warn('DS Bot link Server: failed to persist device store; will retry:', error instanceof Error ? error.message : String(error))
+        // Keep dirty=true and retry on the next debounce window rather than crashing the relay.
+        this.scheduleSave()
+      }
+    }, this.saveDebounceMs)
     this.saveTimer.unref()
   }
 }

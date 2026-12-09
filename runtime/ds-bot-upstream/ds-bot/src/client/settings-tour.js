@@ -89,7 +89,7 @@ const SECTION_TOURS = {
   ],
   phone: [
     { target: 'phone-pair', title: 'Pair a phone', cue: 'Click "Turn on & pair" to show a one-time QR code, then scan it on your phone.' },
-    { target: 'phone-server', title: 'Server', cue: 'Click "Edit" here only if you host your own relay server.' },
+    { target: 'phone-server', title: 'Connection mode', cue: 'Choose official relay, a custom relay server, Tailscale mesh, or an SSH tunnel.' },
   ],
   api: [
     { target: 'api-switch', title: 'Enable local API server', cue: 'Turn on this switch so other local agents can reach your Bots.' },

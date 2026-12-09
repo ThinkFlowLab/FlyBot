@@ -7,8 +7,9 @@
 // by PATCH. The tiny protobuf codec below implements only this frame shape.
 // Protocol ported from @larksuiteoapi/node-sdk (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
+import { createChatQueue, discardBody, fetchTimeoutOf, fetchWithDeadline, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes, readJson } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
+import { closeOrTerminate, socketClass } from './socket.js'
 
 const TEXT_LIMIT = 4000
 const SOCKET_TIMEOUT = 30_000
@@ -157,6 +158,10 @@ export default {
     let botOpenId = ''
     // Split data frames reassemble by (sum, seq) until all parts arrive.
     const parts = new Map()
+    // Two events of one chat run in arrival order: a slow image download on the
+    // first must not let the second overtake it into onMessage, while chats
+    // unrelated to it still run freely.
+    const inOrder = createChatQueue()
 
     // Inbound downloads share the expiry check: a socket that only receives
     // still needs a live token. Callers wait on the one in-flight refresh —
@@ -187,8 +192,14 @@ export default {
       .then(bearer => resource(env, apiBase(env, fields), bearer, messageId, key, resourceType, resourceType === 'image' ? IMAGE_LIMIT : FILE_LIMIT, stopping.signal))
       .catch(() => undefined)
 
-    const dispatch = async (type, body) => {
-      const payload = JSON.parse(body.toString('utf8'))
+    // The key both inbound branches hand to the core: the message event takes
+    // the chat id, the card action the open_chat_id of where its card sits,
+    // whichever shape the frame arrived in. The listener reads it before
+    // queueing so only one chat serializes.
+    const inboundKey = payload => String(payload?.event?.context?.open_chat_id ?? payload?.event?.message?.chat_id ?? '')
+
+    const dispatch = async (type, payload) => {
+      if (stopped) return
       if (type === 'event' && payload.header?.event_type === 'im.message.receive_v1') {
         const event = payload.event ?? {}
         const message = event.message ?? {}
@@ -239,6 +250,7 @@ export default {
           else env.log?.warn?.('ds-bot im: feishu %s download failed for %s', String(message.message_type), String(message.message_id ?? ''))
         }
         const sender = event.sender?.sender_id?.open_id ?? event.sender?.user_id ?? ''
+        if (stopped) return
         await handlers.onMessage({
           chat: { key: String(message.chat_id ?? ''), kind: direct ? 'direct' : 'group', title: String(message.chat_id ?? '') },
           sender: { id: String(sender), name: String(sender) },
@@ -250,6 +262,7 @@ export default {
         const event = payload.event ?? {}
         const action = event.action ?? event.actions?.[0] ?? {}
         const data = action.value ?? action.action_data?.value ?? action.action_data ?? {}
+        if (stopped) return
         await handlers.onAction({
           chat: { key: String(event.context?.open_chat_id ?? event.message?.chat_id ?? ''), kind: 'direct', title: '' },
           sender: { id: String(event.operator?.open_id ?? event.user_id ?? ''), name: '' },
@@ -267,6 +280,16 @@ export default {
     }
     let openFailures = 0
     let gatewayRefusals = 0
+    // The gateway endpoint lookup of one generation, aborted the moment that
+    // generation ends: without it stop() (or a superseding retry) left an
+    // unanswered fetch hanging until the server or the OS gave up on it, and
+    // its late answer could still steer a connection that no longer existed.
+    let endpointAbort
+    const supersedeEndpoint = () => {
+      endpointAbort?.abort()
+      endpointAbort = new AbortController()
+      return endpointAbort
+    }
     const pruneParts = (now = Date.now()) => {
       for (const [id, entry] of parts) {
         if (now - entry.at > PARTS_TTL_MS) parts.delete(id)
@@ -275,11 +298,12 @@ export default {
     const retry = (gen, error, delay = retryDelay(openFailures)) => {
       if (stopped || generation !== gen) return
       generation += 1
+      supersedeEndpoint()
       clearSocketTimers()
       pruneParts()
       const previous = socket
       socket = undefined
-      try { previous?.close(4001, 'reconnect') } catch { /* already gone */ }
+      closeOrTerminate(previous, 4001, 'reconnect')
       handlers.onStatus({ state: 'retrying', error })
       clearTimeout(reconnectTimer)
       reconnectTimer = setTimeout(() => { if (!stopped) void open() }, delay)
@@ -289,16 +313,70 @@ export default {
     const open = async () => {
       if (stopped) return
       const gen = ++generation
+      const endpoint = supersedeEndpoint()
       let url
       let pingEvery = 90_000
       try {
-        const answer = await postAppCredentials(env, `${apiBase(env, fields)}/callback/ws/endpoint`,
-          { AppID: appId, AppSecret: appSecret }, { locale: 'zh', 'user-agent': 'DS-Bot' })
-        const body = await answer.json().catch(() => ({}))
+        // The endpoint lookup is bounded end to end: both stop() and a
+        // superseding generation abort it through the parent signals, while
+        // fetchWithDeadline's own timer covers the response headers AND the
+        // body read — a bare stopping signal used to bypass the timeout
+        // entirely, so a server that accepted the request and stalled (even
+        // after flushing headers and a partial JSON body) hung the connection
+        // in connecting until stop().
+        const endpointAnswer = await fetchWithDeadline(
+          env.fetch,
+          `${apiBase(env, fields)}/callback/ws/endpoint`,
+          {
+            method: 'POST',
+            redirect: 'manual',
+            headers: { 'content-type': 'application/json', locale: 'zh', 'user-agent': 'DS-Bot' },
+            body: JSON.stringify({ AppID: appId, AppSecret: appSecret }),
+            signal: AbortSignal.any([stopping.signal, endpoint.signal]),
+          },
+          async (answer, deadlineSignal) => {
+            // An unexpected redirect means the credentials were forwarded to
+            // a stranger: refused permanently, like postAppCredentials.
+            if (answer.status >= 300 && answer.status < 400) {
+              const error = new Error('Feishu/Lark returned an unexpected redirect; app credentials were not forwarded.')
+              error.status = answer.status
+              error.permanent = true
+              throw error
+            }
+            // A permanent refusal is decided by the status line alone: when
+            // the body read itself fails or is truncated, the 4xx must not
+            // fall back to the generic retry path — re-authenticating against
+            // a definitive rejection only stalls the connection in retrying
+            // forever. The same permanent error the parsed path raises below
+            // is rethrown here, without the message the body never delivered.
+            let parsed
+            try {
+              parsed = await readJson(answer, { allowInvalid: true, signal: deadlineSignal })
+            } catch (error) {
+              if (answer.status >= 400 && answer.status < 500 && answer.status !== 429) {
+                const refused = new Error(`Feishu answered ${answer.status}`)
+                refused.status = answer.status
+                refused.permanent = true
+                throw refused
+              }
+              throw error
+            }
+            if (answer.ok && !parsed.ok) {
+              throw new Error(`Feishu returned an invalid JSON endpoint response (HTTP ${answer.status})`)
+            }
+            return {
+              ok: answer.ok,
+              status: answer.status,
+              body: parsed.value && typeof parsed.value === 'object' ? parsed.value : {},
+            }
+          },
+          fetchTimeoutOf(env),
+        )
+        const { ok, status, body } = endpointAnswer
         url = body.data?.URL
-        if (!answer.ok || url === undefined || (body.code !== undefined && body.code !== 0)) {
+        if (!ok || url === undefined || (body.code !== undefined && body.code !== 0)) {
           const deniedByPolicy = isPolicyDenial(body.msg)
-          if (deniedByPolicy && answer.status === 200 && body.code === undefined) {
+          if (deniedByPolicy && status === 200 && body.code === undefined) {
             const delay = GATEWAY_RETRY_DELAYS[gatewayRefusals]
             if (delay !== undefined) {
               if (stopped || generation !== gen) return
@@ -307,10 +385,10 @@ export default {
               return
             }
           }
-          const reason = deniedByPolicy ? POLICY_ERROR : (body.msg ?? `Feishu answered ${answer.status}`)
+          const reason = deniedByPolicy ? POLICY_ERROR : (body.msg ?? `Feishu answered ${status}`)
           const error = new Error(deniedByPolicy || body.code === undefined ? reason : `${reason} (code ${body.code})`)
-          error.status = answer.status
-          error.permanent = answer.ok || (answer.status >= 400 && answer.status < 500 && answer.status !== 429)
+          error.status = status
+          error.permanent = ok || (status >= 400 && status < 500 && status !== 429)
           throw error
         }
         pingEvery = pingInterval(body.data?.ClientConfig?.PingInterval) ?? pingEvery
@@ -331,7 +409,11 @@ export default {
       try {
         const id = Number(new URL(url).searchParams.get('service_id') ?? 0)
         service = Number.isSafeInteger(id) && id >= 0 ? id : 0
-        next = new env.WebSocket(url)
+        // `ws` loads lazily, so the constructor is asynchronous in shape even
+        // though it stays synchronous for a test's own class.
+        const Socket = await socketClass(env)
+        if (stopped || generation !== gen) return
+        next = new Socket(url)
         next.binaryType = 'arraybuffer'
         socket = next
       } catch (error) {
@@ -394,7 +476,25 @@ export default {
           frame.payload = Buffer.concat([...held.received.keys()].sort((a, b) => a - b).map(s => held.received.get(s)))
           parts.delete(messageId)
         }
-        void dispatch(type, frame.payload).catch(error => env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error))
+        // The frame is already ACKed above: the queue behind a slow download
+        // must never delay the protocol, only the chat's own delivery.
+        let payload
+        try { payload = JSON.parse(frame.payload.toString('utf8')) } catch (error) {
+          env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error)
+          return
+        }
+        // Valid JSON is not necessarily an event object: a null or scalar
+        // payload must not throw inside the socket listener.
+        if (payload === null || typeof payload !== 'object') {
+          env.log?.warn?.('ds-bot im: feishu event failed: payload is not an object')
+          return
+        }
+        const key = inboundKey(payload)
+        // A frame with no chat at all orders nothing, so keyless events do not
+        // wait on each other in a shared empty-key queue.
+        const task = () => dispatch(type, payload)
+        void (key === '' ? task() : inOrder(key, task))
+          .catch(error => env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error))
       })
       next.addEventListener('open', () => {
         if (!current()) return
@@ -509,10 +609,14 @@ export default {
         })
         return { messageId: String(sent?.data?.message_id ?? '') }
       },
-      edit: async (chat, messageId, { text, buttons }) => {
+      edit: async (chat, messageId, { text, buttons, sentLength }) => {
+        // `send` spreads a long reply over several messages and returns the last one, so
+        // the edit has to describe that message's own chunk. Slicing the whole reply to
+        // the limit wrote the head of it into the last message, over that message's tail.
+        const last = editedBody(text, sentLength)
         await rest(`/open-apis/im/v1/messages/${messageId}`, {
           method: 'PATCH',
-          body: { msg_type: 'interactive', content: card(toMarkdown(text).slice(0, TEXT_LIMIT), buttons) },
+          body: { msg_type: 'interactive', content: card(toMarkdown(last), buttons) },
         })
       },
       stop: () => {
@@ -524,7 +628,7 @@ export default {
         parts.clear()
         const previous = socket
         socket = undefined
-        try { previous?.close(1000, 'stop') } catch { /* not open */ }
+        closeOrTerminate(previous, 1000, 'stop')
       },
     }
   },
@@ -596,12 +700,13 @@ function imageMediaType(bytes) {
   throw new Error('Feishu returned an unsupported image format')
 }
 
-async function postAppCredentials(env, url, payload, headers = {}) {
+async function postAppCredentials(env, url, payload, headers = {}, { signal } = {}) {
   const response = await env.fetch(url, {
     method: 'POST',
     redirect: 'manual',
     headers: { 'content-type': 'application/json', ...headers },
     body: JSON.stringify(payload),
+    ...(signal !== undefined ? { signal } : {}),
   })
   if (response.status >= 300 && response.status < 400) {
     void response.body?.cancel().catch(() => {})
@@ -660,4 +765,79 @@ async function resource(env, base, token, messageId, key, type, limit = FILE_LIM
     return undefined
   }
   return got.bytes === undefined ? undefined : new Uint8Array(got.bytes.buffer, got.bytes.byteOffset, got.bytes.byteLength)
+}
+
+// The body an edit has to write. `send` spreads a long reply over several messages and
+// answers with the last one, so the edit belongs to that message's own chunk. A settled
+// card arrives as the card plus `\n— <answer>`: cutting the combined text again moves
+// every boundary, and a card already near the limit comes out as the answer alone. Cut
+// the part that was already sent, then append what came after it, giving up the tail of
+// the card only when the answer needs the room.
+function editedBody(text, sentLength) {
+  const whole = String(text ?? '')
+  if (sentLength === undefined || sentLength >= whole.length) return chunkMarkdown(whole, TEXT_LIMIT).at(-1) ?? ''
+  const sent = whole.slice(0, Math.max(0, sentLength))
+  const tail = whole.slice(Math.max(0, sentLength))
+  const room = TEXT_LIMIT - Array.from(tail).length
+  if (room <= 0) return Array.from(tail).slice(-TEXT_LIMIT).join('')
+  const head = chunkMarkdown(sent, TEXT_LIMIT).at(-1) ?? ''
+  let kept = Array.from(head).slice(0, room).join('')
+  // Reserving room for the answer can cut away the closing fence of a card that ends in a
+  // code block. Only that case is repaired: the block has to be closed in `head` and left
+  // open by the trim. A card that was already inside a fence (opened in an earlier chunk),
+  // and a card the trim never touched, are left exactly as they were.
+  const before = openFence(head)
+  const after = openFence(kept)
+  if (before === null && after !== null) kept = keepFence(head, after, room)
+  return kept + tail
+}
+
+// The last fence still open at the end of `text`, with where its line starts, or null
+// when every block is closed. A closing fence repeats the marker and carries no info
+// string; a backtick fence whose info string holds a backtick (```` ```npm test``` ````)
+// is an inline code span and opens nothing (CommonMark §4.5). Lines are matched without
+// their CR so a card written on Windows closes where it looks closed.
+function openFence(text) {
+  let open = null
+  let start = null
+  let offset = 0
+  for (const raw of text.split('\n')) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw.endsWith('\r') ? raw.slice(0, -1) : raw)
+    if (fence) {
+      if (!open) {
+        if (fence[1][0] === '~' || !fence[2].includes('`')) {
+          open = fence[1]
+          start = offset
+        }
+      } else if (fence[1][0] === open[0] && fence[1].length >= open.length && fence[2].trim() === '') {
+        open = null
+        start = null
+      }
+    }
+    offset += raw.length + 1
+  }
+  return start === null ? null : { start, marker: open }
+}
+
+// The trim cut into a block that was closed before it. The block is what the card asks
+// about — an approval card without its command is worthless — so it is carried whole and
+// the prose before it gives way. When the block alone is over budget it is closed again
+// on a whole line, and only a block with no room left at all is dropped.
+function keepFence(head, { start, marker }, room) {
+  const block = Array.from(head.slice(start))
+  if (block.length <= room) {
+    const prefix = Array.from(head.slice(0, start)).slice(0, room - block.length).join('')
+    // A fence has to start its own line, so the prose stops at the last line break.
+    return prefix.slice(0, prefix.lastIndexOf('\n') + 1) + block.join('')
+  }
+  const closing = `\n${marker}`
+  // A long answer can leave less room than the closing marker itself. There is then no
+  // room for the block at all, and a negative end offset for `slice` would drop that
+  // many characters from the tail instead of keeping none.
+  if (room - closing.length > 0) {
+    const body = Array.from(head.slice(start)).slice(0, room - closing.length).join('')
+    const cut = body.lastIndexOf('\n')
+    if (cut > 0) return body.slice(0, cut) + closing
+  }
+  return Array.from(head.slice(0, start).trimEnd()).slice(0, room).join('')
 }

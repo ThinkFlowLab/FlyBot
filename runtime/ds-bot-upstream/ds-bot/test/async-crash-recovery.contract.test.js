@@ -168,6 +168,10 @@ async function bootRealWorkerRuntime(home, { llmHandler, onSessionEvent, registe
   installCoordDb(rt)
   installAdapter(rt)
   installResume(rt)
+  // This crash harness never installs parts.js and therefore contains no earlier
+  // conversation parts. Declare that boundary explicitly; production recovery must
+  // still treat a missing/unreadable earlier-part query as unknown, never as absent.
+  rt.hasHeldPartDelivery = async () => 'absent'
 
   // Forward real DSH session lifecycle events to `dsh-adapter.js` (same contract as `turns.js`).
   const openTurnBySession = new Map()

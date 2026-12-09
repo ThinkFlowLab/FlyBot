@@ -16,8 +16,8 @@ const LISTABLE_PROTOCOLS = new Set([...PROTOCOLS, 'google-generative-ai'])
 // DeepSeek's Messages endpoint when neither the profile nor $DEEPSEEK_BASE_URL names one.
 const DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/anthropic'
 // What an empty capacity field is worth on each adapter family, shown beside the field.
-const PI_AI_DEFAULTS = { contextWindow: 1000000, maxTokens: 128000, input: ['text'] }
-const DEEPSEEK_DEFAULTS = { contextWindow: 1000000, maxTokens: 256000, input: ['text'] }
+export const PI_AI_DEFAULTS = { contextWindow: 128000, maxTokens: 16384, input: ['text'] }
+export const DEEPSEEK_DEFAULTS = { contextWindow: 128000, maxTokens: 16384, input: ['text'] }
 const MAX_MODELS = 500
 // pi-ai guesses compatibility from the endpoint hostname and treats any unrecognized
 // gateway as OpenAI's own server (sending the `developer` role, `store: false`, and
@@ -93,6 +93,18 @@ function normalizeReasoningEfforts(raw) {
     else if (typeof wire === 'string' && wire.trim() !== '') mapped[level] = wire.trim()
   }
   return Object.keys(mapped).some(level => level !== 'off') ? mapped : undefined
+}
+
+function reasoningLevelsFromModelInfo(info) {
+  const efforts = info?.reasoning?.efforts
+  if (!Array.isArray(efforts) || efforts.length === 0) return undefined
+  const levels = []
+  for (const effort of efforts) {
+    const id = typeof effort?.id === 'string' ? effort.id : ''
+    if (!THINKING_LEVELS.has(id) || levels.includes(id)) continue
+    levels.push(id)
+  }
+  return levels.some(level => level !== 'off') ? levels : undefined
 }
 
 function openaiReasoningEfforts(info) {
@@ -522,12 +534,16 @@ export function install(rt) {
     await settings.mutate(PI_AI, [{ op: 'set', path: entry?.settingsPath ?? ['providers', provider], value: profile }], map.get(PI_AI)?.revision)
     if (key !== undefined) await credentials.set(ref, key)
     rt.dropCatalog()
+    rt.contextRuntime?.clearWindowCache?.()
+    rt.contextRuntime?.clearLearnedCeiling?.(provider)
     return providersView()
   }
 
   function customProfile(body, known, protocols = PROTOCOLS) {
     if (!protocols.includes(body.api)) throw invalid(`The protocol must be one of ${protocols.join(', ')}`)
-    const models = Array.isArray(body.models) ? body.models.slice(0, MAX_MODELS).map(model => modelEntry(model, known)) : []
+    const rawModels = Array.isArray(body.models) ? body.models : []
+    if (rawModels.length > MAX_MODELS) throw invalid(`At most ${MAX_MODELS} models can be kept`)
+    const models = rawModels.map(model => modelEntry(model, known))
     if (models.length === 0) throw invalid('Add at least one model')
     if (new Set(models.map(model => model.id)).size !== models.length) throw invalid('Two models have the same id')
     const name = typeof body.name === 'string' ? body.name.trim().slice(0, 80) : ''
@@ -540,6 +556,11 @@ export function install(rt) {
       models,
     }
   }
+
+  // Cached unmodified catalog reasoning level ids per `provider\0modelId`, observed only
+  // when the user layer has no explicit reasoningEfforts override on that model. Stores
+  // supported level ids (never fabricated wire spellings) or `false` for non-reasoning.
+  const nativeCatalogLevels = new Map()
 
   // The models an endpoint (or a provider DSH ships) says it serves. The key typed for
   // the question goes with it and is not stored.
@@ -629,7 +650,7 @@ export function install(rt) {
       displayName: { value: '', placeholder: '' },
       baseURL: { value: '', placeholder: '', env: [] },
       api: { value: '', choices: protocolsOf(section) },
-      models: { user: null, overrides: null, inherited: [], installed: [], served: [], defaults: PI_AI_DEFAULTS, reasoningLevels: reasoningLevelsOf(section), levelsOnly: false, listable: true },
+      models: { user: null, overrides: null, inherited: [], installed: [], served: [], defaults: PI_AI_DEFAULTS, reasoningLevels: reasoningLevelsOf(section), levelsOnly: false, listable: true, maxModels: MAX_MODELS },
       retry: { ...retryShapeOf(section, ['providers', '_', 'retryPolicy']) ?? retryShapeOf(undefined, []), value: null, inherited: null },
     }
   }
@@ -696,11 +717,89 @@ export function install(rt) {
       ? (Array.isArray(base.models) ? base.models : schemaDefault(section, ['models']) ?? [])
       : (Array.isArray(base.models) ? base.models : [])
     const number = (value, fallback) => (typeof value === 'number' && value > 0 ? value : fallback)
+    const rawInheritedPiAi = family === 'pi-ai' ? (() => {
+      try {
+        const rows = ctx.get?.('configEditor')?.configuration?.()
+        const row = Array.isArray(rows) ? rows.find(item => item?.entry?.options?.id === PI_AI) : undefined
+        return row?.inherited && typeof row.inherited === 'object' ? row.inherited : undefined
+      } catch {
+        return undefined
+      }
+    })() : undefined
+    const rawBasePiAi = rawInheritedPiAi?.providers?.[entry.provider]
+    const baseDefaultWindow = family === 'pi-ai'
+      ? (rawInheritedPiAi !== undefined
+          ? (rawBasePiAi?.defaultContextWindow !== undefined ? number(base.defaultContextWindow, undefined) : undefined)
+          : (base.defaultContextWindow !== 1_000_000 ? number(base.defaultContextWindow, undefined) : undefined))
+      : number(base.defaultContextWindow, undefined)
+    const baseDefaultMaxTokens = family === 'pi-ai'
+      ? (rawInheritedPiAi !== undefined
+          ? (rawBasePiAi?.defaultMaxTokens !== undefined ? number(base.defaultMaxTokens, undefined) : undefined)
+          : (base.defaultMaxTokens !== 128_000 ? number(base.defaultMaxTokens, undefined) : undefined))
+      : number(base.defaultMaxTokens, undefined)
+    const explicitDefaultWindow = number(user.defaultContextWindow, baseDefaultWindow)
+    const explicitDefaultMaxTokens = number(user.defaultMaxTokens, baseDefaultMaxTokens)
     const defaults = family === 'deepseek'
-      ? { contextWindow: number(profile?.defaultContextWindow, DEEPSEEK_DEFAULTS.contextWindow), maxTokens: number(profile?.maxTokens, DEEPSEEK_DEFAULTS.maxTokens), input: DEEPSEEK_DEFAULTS.input }
-      : { contextWindow: number(profile?.defaultContextWindow, PI_AI_DEFAULTS.contextWindow), maxTokens: number(profile?.defaultMaxTokens, PI_AI_DEFAULTS.maxTokens), input: Array.isArray(profile?.defaultInput) && profile.defaultInput.length > 0 ? profile.defaultInput : PI_AI_DEFAULTS.input }
+      ? {
+          contextWindow: explicitDefaultWindow ?? number(profile?.defaultContextWindow, DEEPSEEK_DEFAULTS.contextWindow),
+          maxTokens: number(user.maxTokens, number(base.maxTokens, number(profile?.maxTokens, DEEPSEEK_DEFAULTS.maxTokens))),
+          input: DEEPSEEK_DEFAULTS.input,
+        }
+      : {
+          // DSH's llm-pi-ai schema fills 1,000,000 / 128,000 on `value` when neither
+          // user nor base declared defaults; surface DS Bot's conservative defaults instead.
+          contextWindow: explicitDefaultWindow ?? (profile?.defaultContextWindow !== 1_000_000 ? number(profile?.defaultContextWindow, PI_AI_DEFAULTS.contextWindow) : PI_AI_DEFAULTS.contextWindow),
+          maxTokens: explicitDefaultMaxTokens ?? (profile?.defaultMaxTokens !== 128_000 ? number(profile?.defaultMaxTokens, PI_AI_DEFAULTS.maxTokens) : PI_AI_DEFAULTS.maxTokens),
+          input: Array.isArray(profile?.defaultInput) && profile.defaultInput.length > 0 ? profile.defaultInput : PI_AI_DEFAULTS.input,
+        }
     const retry = fields.includes('retryPolicy') ? retryShapeOf(section, sectionPath(entry, 'retryPolicy')) : undefined
-    const reasoningLevels = family === 'pi-ai' && declared ? reasoningLevelsOf(section) : []
+    const isBuiltInGemini = !declared && entry.provider === 'google'
+    const isGemini = api === 'google-generative-ai' || isBuiltInGemini
+    const rawLevels = family === 'pi-ai' ? reasoningLevelsOf(section) : []
+    const reasoningLevels = isBuiltInGemini
+      ? rawLevels.filter(level => ['minimal', 'low', 'medium', 'high'].includes(level))
+      : rawLevels
+    // Surface each built-in pi-ai model's native supported reasoning level ids (without
+    // guessing wire spellings) so the editor can show inherited reasoning state and write
+    // `false` when disabled. Verified non-reasoning models carry `reasoningLevels: false`
+    // to distinguish them from unknown cold-start state over an existing override.
+    const nativeReasoning = new Map()
+    if (family === 'pi-ai' && !declared && !isNew) {
+      const explicitIds = new Set()
+      if (user.modelOverrides && typeof user.modelOverrides === 'object') {
+        for (const [id, override] of Object.entries(user.modelOverrides)) {
+          if (override && typeof override === 'object' && Object.hasOwn(override, 'reasoningEfforts') && override.reasoningEfforts !== undefined) {
+            explicitIds.add(id)
+          }
+        }
+      }
+      if (Array.isArray(user.models)) {
+        for (const item of user.models) {
+          if (item && typeof item === 'object' && typeof item.id === 'string' && Object.hasOwn(item, 'reasoningEfforts') && item.reasoningEfforts !== undefined) {
+            explicitIds.add(item.id)
+          }
+        }
+      }
+      const ids = [...new Set([...installed.slice(0, MAX_MODELS).map(model => model.id), ...catalog.map(model => model.id)])]
+      const toQuery = []
+      for (const id of ids) {
+        const cacheKey = `${entry.provider}\u0000${id}`
+        if (nativeCatalogLevels.has(cacheKey)) {
+          nativeReasoning.set(id, nativeCatalogLevels.get(cacheKey))
+        } else if (!explicitIds.has(id) && typeof ctx.llm.resolveModelInfo === 'function') {
+          toQuery.push([id, cacheKey])
+        }
+      }
+      if (toQuery.length > 0) {
+        await Promise.all(toQuery.map(async ([id, cacheKey]) => {
+          const info = await ctx.llm.resolveModelInfo(entry.provider, id).catch(() => undefined)
+          if (info === undefined) return
+          const levels = reasoningLevelsFromModelInfo(info) ?? false
+          nativeCatalogLevels.set(cacheKey, levels)
+          nativeReasoning.set(id, levels)
+        }))
+      }
+    }
     return {
       id: entry.provider,
       name: entry.displayName,
@@ -732,12 +831,20 @@ export function install(rt) {
           ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
           ...(model.maxTokens ? { maxTokens: model.maxTokens } : {}),
           ...(model.inputModalities ? { input: [...model.inputModalities] } : {}),
+          ...(nativeReasoning.has(model.id) ? { reasoningLevels: nativeReasoning.get(model.id) } : {}),
         })),
-        served: catalog.map(model => ({ id: model.id, ref: model.ref, name: model.name, ...(model.input ? { input: model.input } : {}) })),
+        served: catalog.map(model => ({
+          id: model.id,
+          ref: model.ref,
+          name: model.name,
+          ...(model.input ? { input: model.input } : {}),
+          ...(nativeReasoning.has(model.id) ? { reasoningLevels: nativeReasoning.get(model.id) } : {}),
+        })),
         defaults,
         reasoningLevels,
-        levelsOnly: api === 'google-generative-ai',
+        levelsOnly: isGemini,
         listable,
+        maxModels: MAX_MODELS,
       },
       retry: retry === undefined ? null : {
         ...retry,
@@ -861,6 +968,10 @@ export function install(rt) {
       if (newKey !== undefined) await credentials.set(newKey.ref, newKey.value)
     } finally {
       if (ops.length > 0 || dropRef !== undefined || newKey !== undefined) rt.dropCatalog()
+      if (ops.length > 0) {
+        rt.contextRuntime?.clearWindowCache?.()
+        rt.contextRuntime?.clearLearnedCeiling?.(provider)
+      }
     }
     return providerDetail(provider)
   }
@@ -923,6 +1034,8 @@ export function install(rt) {
     if (new Set(models.map(model => model.id)).size !== models.length) throw invalid('Two models have the same id')
     await settings.mutate(PI_AI, [{ op: 'set', path: [...entry.settingsPath, 'models'], value: models }], section?.revision)
     rt.dropCatalog()
+    rt.contextRuntime?.clearWindowCache?.()
+    rt.contextRuntime?.clearLearnedCeiling?.(provider)
     return providersView()
   }
 
@@ -944,6 +1057,8 @@ export function install(rt) {
       if (info.configured && info.writable) await credentials.unset(ref)
     }
     rt.dropCatalog()
+    rt.contextRuntime?.clearWindowCache?.()
+    rt.contextRuntime?.clearLearnedCeiling?.(provider)
     return providersView()
   }
 

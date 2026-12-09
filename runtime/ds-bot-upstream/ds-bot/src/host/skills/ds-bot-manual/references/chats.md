@@ -8,15 +8,15 @@ To change a group's photo, open **Settings → Team → Group chats**, select th
 
 Use **Settings → Group chats** to inspect and change groups. In a chat's **+** menu, **Reference a chat** adds another chat as context. **Set a goal** starts a staged group goal. Type /side for a side question without interrupting the main work.
 
-- `delegate_work` delegates a concrete task or question to another Bot as a tracked work (#W…), whose final reply returns automatically and closes the work. Use `ask_back` when blocked, `answer_work` to unblock, `cancel_work` to silently cancel without waking the target, and `note_bot` for silent FYI updates that never wake the target. In a group `delegate_work` reaches only that group's members.
+- `delegate_work` assigns a concrete task or question to one Bot. In a Bot chat, the work has a `W…` reference. Use `ask_back` when blocked, `answer_work` to unblock, `cancel_work` to cancel silently, and `note_bot` to share an update without waking the target. In a group, assign work to a member of that group. The member's final reply returns the result to its caller.
 - `create_group` is Main Bot only. It joins the creator as admin unless another admin is named. It takes an optional avatar for the group's photo.
 - `update_group` changes name, notice, photo, members, admin, reply mode or work_dir. A Main Bot can manage any group; the group's admin can manage its group, but only a Main Bot can change its working folder or sidebar section.
 - `post_to_group` posts from outside a group. A plain update is visible without waking anyone. `intent: "notice"` keeps even @names passive. Use `intent: "request"` to start a discussion as Main Bot or admin, or name the members who should answer. A Main Bot can post to any group.
 - `delete_group` archives a group and is Main Bot only. Use it only when the user asks.
 - `group_goal` manages staged goals. The admin normally runs it. Load goal-grill before starting: align objective, acceptance, constraints, stages and assigned tasks with the user.
-- `group_task` manages the group's shared task board. `group_todo` manages its checklist. These are not scheduled reminders.
+- `group_task` tracks what members are working on and their progress on the shared task board. `group_todo` manages the group's shared checklist.
 
-By default the admin answers ordinary group messages. @Name chooses who answers. In everyone mode, members answer in order with the admin first. Bots can hand work to members with @Name. Do not send the same assignment through several routes.
+By default the admin answers ordinary user messages. In everyone mode, members answer in order with the admin first. Users can address members with `@Name` to choose who answers. Mentions in a Bot's reply are for display only. A Bot uses `delegate_work` to assign work to a group member. Send each assignment once.
 
 `delegate_work` addresses one member; other names in its goal or answer are not recipients. Results return to the caller once. Its summary is visible but calls nobody. To start distinct follow-up work from a result turn, pass its reference as the follow_up_to argument (`G…` in a group or `W…` in a Bot chat).
 
@@ -28,4 +28,4 @@ Long conversations either condense older content into checkpoints or move to a f
 
 Group folder changes can require user approval. Group membership does not grant private Bot access. If a Bot does not answer, check mentions, membership, admin and reply mode with `list_bots`. If a goal is blocked, report the failed acceptance check rather than advancing stages. Moving to a new part is not deletion of old history.
 
-Sources: README.md (Group chats); src/host/prompt.js, tools.js, goals.js, tasks.js; docs/plans/2026-11-01-group-goal.md; docs/plans/2026-11-12-group-task-board.md.
+Sources: README.md (Group chats), src/host/prompt.js, tools.js, goals.js, and docs/plans/2026-11-01-group-goal.md.

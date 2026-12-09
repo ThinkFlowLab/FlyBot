@@ -5,10 +5,12 @@
 // the chat. These rules are pure so tests can drive them; the DOM side lives in
 // frame-watch.js.
 import { STORAGE } from './storage.js'
+import { PANEL_MINIMUMS, panelMinWidthOf } from './side-apps.js'
 
 export const MIN_CHAT = 420
 export const RAIL_WIDTH = 88
-export const PANEL_MIN = { details: 320, browser: 360, side: 320, workspace: 360 }
+// What each panel view needs besides the chat; side-apps.js owns the unified registry.
+export const PANEL_MIN = PANEL_MINIMUMS
 // The shell collapses its own sidebar below this width.
 export const DSH_NARROW = 1024
 // What the shell's collapsed track takes from the window. A phone-width shell parks the
@@ -55,7 +57,7 @@ export function frameLayout({ viewport, sidebarWidth, pref, drawer = false, pane
   let occupied = left === 'open' ? sidebarWidth : left === 'hidden' ? 0 : RAIL_WIDTH
   let panelState = 'none'
   if (panel !== null) {
-    const need = (PANEL_MIN[panel.view] ?? PANEL_MIN.details) + MIN_CHAT
+    const need = panelMinWidthOf(panel.view) + MIN_CHAT
     if (occupied + need <= viewport) panelState = 'shown'
     else if (panel.yielded === true) {
       // A panel the user asks to see takes the column's room: it falls back to

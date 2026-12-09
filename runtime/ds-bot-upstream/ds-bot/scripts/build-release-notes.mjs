@@ -15,6 +15,67 @@ export const RELEASE_NOTES_OUTPUT = join(PLUGIN, 'src', 'shared', 'release-notes
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/u
 const LOCALE_KEY = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/u
 const FALLBACK_MAX_ITEMS = 8
+const USER_COPY_GUARD_SINCE = '0.4.7'
+const MAX_USER_ITEMS = 7
+const MAX_INTRO_CHARS = { zh: 32, default: 110 }
+const MAX_ITEM_CHARS = { zh: 48, default: 130 }
+// Internal implementation jargon, OS/syscall errors, and dev-only terms that must never
+// appear in user-facing in-app "What's new" notes (keep developer detail in CHANGELOG.md).
+const DISALLOWED_USER_JARGON = [
+  /\bObjectURL\b/iu,
+  /\bBlob\/ObjectURL\b/iu,
+  /\bLiveMark\b/u,
+  /\btools\/change\b/iu,
+  /\bkernel32\b/iu,
+  /\bsetTypeOfService\b/u,
+  /\b(?:EINVAL|EPERM|ENOENT|EACCES|EBUSY|EPIPE|DT_UNKNOWN)\b/u,
+  /\bSessionPool\b/u,
+  /\bErrorBoundary\b/u,
+  /\bSQLite\b/iu,
+  /\bWAL\b/u,
+  /\brAF\b/u,
+  /\bCDP\b/u,
+  /reading\s+['"][^'"]+['"]/iu,
+  /写租约|懒加载|掩码|收口|硬线|竞态|句柄/u,
+]
+
+function isZhLocale(locale) {
+  return /^zh(?:-|$)/iu.test(String(locale ?? ''))
+}
+
+function validateUserFacingLocaleNote(note, locale, label) {
+  if (note.items.length > MAX_USER_ITEMS) {
+    throw new Error(`${label}.items has ${note.items.length} items (max ${MAX_USER_ITEMS} for in-app release notes; keep it scannable on one screen)`)
+  }
+  const zh = isZhLocale(locale)
+  const maxIntro = zh ? MAX_INTRO_CHARS.zh : MAX_INTRO_CHARS.default
+  const maxItem = zh ? MAX_ITEM_CHARS.zh : MAX_ITEM_CHARS.default
+
+  const checkText = (text, fieldLabel, maxLen) => {
+    if (text.length > maxLen) {
+      throw new Error(`${fieldLabel} is too long (${text.length} chars, max ${maxLen}): keep user-facing release notes short and plain`)
+    }
+    if (/[;；]/u.test(text)) {
+      throw new Error(`${fieldLabel} stacks multiple clauses with semicolons; write one concise sentence per item`)
+    }
+    for (const pattern of DISALLOWED_USER_JARGON) {
+      const match = pattern.exec(text)
+      if (match) {
+        throw new Error(`${fieldLabel} contains internal technical jargon "${match[0]}"; describe the user-visible change in plain language`)
+      }
+    }
+  }
+
+  if (note.intro !== undefined) {
+    checkText(note.intro, `${label}.intro`, maxIntro)
+  }
+  for (let i = 0; i < note.items.length; i += 1) {
+    checkText(note.items[i], `${label}.items[${i}]`, maxItem)
+  }
+  if (note.outro !== undefined) {
+    checkText(note.outro, `${label}.outro`, maxIntro)
+  }
+}
 
 /** Strip Markdown formatting and trailing PR/issue/author citations into clean user-facing text. */
 export function cleanChangelogLine(raw) {
@@ -174,11 +235,15 @@ export function validateReleaseNotes(entries) {
       throw new Error(`${prefix}.notes must define at least one locale`)
     }
     const notes = {}
+    const enforceUserCopyGuard = compareSemver(version, USER_COPY_GUARD_SINCE) >= 0
     for (const locale of locales) {
       if (!LOCALE_KEY.test(locale)) {
         throw new Error(`${prefix}.notes has invalid locale key "${locale}"`)
       }
       notes[locale] = normalizeLocaleNote(entry.notes[locale], `${prefix}.notes.${locale}`)
+      if (enforceUserCopyGuard) {
+        validateUserFacingLocaleNote(notes[locale], locale, `${prefix}.notes.${locale}`)
+      }
     }
     if (notes.en === undefined && notes.zh === undefined) {
       throw new Error(`${prefix}.notes must include at least "en" or "zh"`)

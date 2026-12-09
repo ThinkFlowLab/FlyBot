@@ -2,39 +2,52 @@
 // folder when the CLI pins shell commands to its process cwd), ACP over stdio.
 // A process multiplexes sessions: each DS Bot Session maps to one ACP session,
 // created or resumed with our loopback MCP server attached.
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { stripVTControlCharacters } from 'node:util'
+import { redactSecretsForLog } from '../../shared/secret-mask.js'
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
 import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutable, launchOf, probeEnv, runProbeCommand, spawnAgent, terminateChild } from './discover.js'
 import { EFFORT_ORDER, acpMode, isMetaToolCall, sortEfforts } from './engines.js'
+import { stdioBridgePath } from './mcp-bridge.js'
 
 const CLIENT = { name: 'ds-bot', version: '1' }
 // DS Bot's loopback MCP server, which carries the Bot's team tools.
 const MCP_SERVER = 'dsbot'
 const AUTH_ERROR = /not signed in|not logged in|login required|unauthorized|authentication/i
 const TIMEOUT_ERROR = /timed out|timeout/i
+// One switch in the per-model walk gets a bounded share of the walk's total
+// budget, so a single slow answer cannot starve the models behind it (#2564).
+const MODEL_EFFORT_PROBE_REQUEST_MS = 5_000
+const MODEL_EFFORT_PROBE_BUDGET_MS = 20_000
+const MODEL_EFFORT_PROBE_INTERNAL_ERRORS = 3
 const CANCEL_ACK_TIMEOUT_MS = 3_000
-const BUNDLED_MCP_STDIO = join(dirname(fileURLToPath(import.meta.url)), 'mcp-stdio.js')
+const STDERR_KEEP_CHARS = 4_000
+const STDERR_SUMMARY_LINES = 5
+const STDERR_SUMMARY_CHARS = 600
+const EXIT_DRAIN_GRACE_MS = 250
 
-const extractedBridges = new Map()
-// Electron's ASAR reader does not span external CLI processes spawned by Node:
-// extract the bridge once per process into a private 0700 temp directory.
-export function stdioBridgePath(source = BUNDLED_MCP_STDIO) {
-  if (!/\.asar[\\/]/u.test(source)) return source
-  const cached = extractedBridges.get(source)
-  if (cached !== undefined && existsSync(cached)) return cached
-  const dir = mkdtempSync(join(tmpdir(), 'dsb-mcp-'))
-  try { chmodSync(dir, 0o700) } catch {}
-  const target = join(dir, 'mcp-stdio.mjs')
-  writeFileSync(target, readFileSync(source), { flag: 'wx', mode: 0o600 })
-  extractedBridges.set(source, target)
-  process.once('exit', () => { try { rmSync(dir, { recursive: true, force: true }) } catch {} })
-  return target
+function summarizeStderr(raw) {
+  if (typeof raw !== 'string' || raw === '') return ''
+  const lines = stripVTControlCharacters(raw)
+    .split(/\r?\n/)
+    .map(line => line.split('\r').at(-1).trim())
+    .filter(Boolean)
+  if (lines.length === 0) return ''
+  const joined = redactSecretsForLog(lines.slice(-STDERR_SUMMARY_LINES).join(' | '))
+  return joined.length > STDERR_SUMMARY_CHARS
+    ? `${joined.slice(0, STDERR_SUMMARY_CHARS - 1).trimEnd()}…`
+    : joined
 }
 
 const EFFORT_NAMES = { off: 'Off', none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max' }
+// Config arrays a session or the catalog applied, stamped with the shared
+// catalog generation at the time they were applied. discoveredModels() compares
+// the stamps to parse against the fresher config rather than a stale session
+// snapshot, while unstamped ad-hoc arrays keep the session-first fallback.
+const configStamps = new WeakMap()
+const replyMcpAttached = new WeakMap()
 const TOOL_CALL_CACHE_MAX = 100
 const REPORTED_TOOL_CALLS_MAX = 1_000
 
@@ -47,7 +60,7 @@ const REPORTED_TOOL_CALLS_MAX = 1_000
 const modeRefused = (name, preset) => Object.assign(new Error(`${name} did not switch to a ${preset} mode, so the turn did not start. Pick a permission preset for this Session.`), { code: 'LOCAL_AGENT_MODE' })
 
 export class AcpEngine {
-  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts, cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS, onListedUpdate, catalog } = {}) {
+  constructor(route, engine, { findExecutable, defaultEfforts = new Map(), sessionEfforts, cancelAckTimeoutMs = CANCEL_ACK_TIMEOUT_MS, closeTimeoutMs = 15_000, unloadWaitTimeoutMs = 30_000, onListedUpdate, catalog } = {}) {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
@@ -55,12 +68,20 @@ export class AcpEngine {
     this.ownsSessionEfforts = sessionEfforts === undefined
     this.sessionEfforts = sessionEfforts ?? new Map()
     this.cancelAckTimeoutMs = cancelAckTimeoutMs
+    this.closeTimeoutMs = closeTimeoutMs
+    this.unloadWaitTimeoutMs = unloadWaitTimeoutMs
     this.onListedUpdate = onListedUpdate
     this.hasModelConfig = false
     this.child = undefined
     this.peer = undefined
     this.starting = undefined
     this.sessions = new Map()
+    this.retainedMcps = new Map()
+    this.inFlightClaimCloses = new Map()
+    this.sessionGenerations = new WeakMap()
+    this.closingUnloads = new WeakMap()
+    this.inFlightCloses = new WeakMap()
+    this.wedgedUnloads = new WeakMap()
     this.caps = {}
     // What the CLI listed: its modes, config options and model variants. None of it
     // is per-process state — every worker of a cwdPerProcess engine runs the same
@@ -68,17 +89,36 @@ export class AcpEngine {
     // or bare answer from one process cannot erase what another already listed
     // (#2145). A probe's temporary worker gets no catalog: its evidence reaches
     // the family only through the guarded sync in listModels().
-    this.catalog = catalog ?? { listed: { modes: [], configOptions: [], models: [] }, writeEpoch: 0, invalidateEpoch: 0 }
+    this.catalog = catalog ?? { listed: { modes: [], configOptions: [], models: [] }, writeEpoch: 0, invalidateEpoch: 0, configGeneration: 0 }
+    // Config evidence is ordered by send time, not by what the catalog has
+    // applied so far: every open()/setOption() mints its own strictly
+    // increasing sequence synchronously before its first await, and every
+    // unsolicited config notification mints its own on arrival — strictly
+    // newer than every request sent before it. A captured-at-apply counter
+    // cannot order concurrent requests at all: two in-flight requests would
+    // read the same value and whichever replied first would win, rejecting
+    // the semantically newer one (#2564). Per-model and shared-config slots
+    // record the sequence of the evidence they last applied, so a late reply
+    // — from any session — can restore neither what a newer complete snapshot
+    // cleared for that model nor the shared config slot itself, while
+    // sessions working on different models never block each other.
+    this.catalog.configGeneration ??= 0
+    this.catalog.nextConfigSeq ??= 0
+    this.catalog.modelAppliedSeq ??= new Map()
+    this.catalog.configAppliedSeq ??= 0
+    this.catalog.configModelSeq ??= 0
     this.listed = this.catalog.listed
     // The commands each agent session lists, by the agent's session id.
     this.commands = new Map()
-    // For CLIs whose commands follow their process cwd (`cwdPerProcess`): one
-    // worker AcpEngine per resolved workspace folder.
+    // Workers isolate either a CLI's process cwd or a session's MCP connection.
+    this.usesWorkers = Boolean(engine?.cwdPerProcess || engine?.sessionPerProcess)
     this.workers = new Map()
     this.sessionWorkers = new Map()
     this.pendingOpens = new Map()
     this.probeWorkers = new Set()
-    // Lifecycle state for a child worker owned by a `cwdPerProcess` coordinator:
+    this.recoveryWorkers = new Set()
+    this.sessionOwner = new WeakMap()
+    // Lifecycle state for a child worker owned by this coordinator:
     // a worker stays alive iff !retired && (inFlight > 0 || committed.size > 0 || keepWarm).
     this.committed = new Map()
     this.inFlight = 0
@@ -105,11 +145,12 @@ export class AcpEngine {
     if (worker.retired) return false
     worker.retired = true
     for (const [key, entry] of this.workers) if (entry === worker) this.workers.delete(key)
+    worker.closeRetainedMcps()
     return true
   }
 
   maybeRetireWorker(worker) {
-    if (worker.retired || worker.inFlight > 0 || worker.committed.size > 0 || worker.keepWarm) return false
+    if (worker.retired || worker.inFlight > 0 || worker.committed.size > 0 || worker.recoveryWorkers.size > 0 || worker.keepWarm) return false
     return this.detachWorker(worker)
   }
 
@@ -120,23 +161,329 @@ export class AcpEngine {
       if (this.sessionWorkers.get(dshSessionId) === worker) this.sessionWorkers.delete(dshSessionId)
       if (forget && !entry.ephemeral && !this.hasPersistentSession(worker)) worker.keepWarm = false
     }
-    if (expectedSession === undefined || worker.sessions.get(dshSessionId) === expectedSession) {
-      worker.forget(dshSessionId)
+    if (expectedSession === undefined || worker.sessions.get(dshSessionId) === expectedSession || worker.sessionOwner.has(expectedSession)) {
+      worker.forget(dshSessionId, { expectedSession })
     }
     return this.maybeRetireWorker(worker) ? worker : undefined
   }
 
-  spawnWorker(cwd, { isolated = false } = {}) {
+  knownCommands() {
+    if (this.commands.size > 0) return [...this.commands.values()].at(-1)
+    for (const worker of this.workers.values()) {
+      if (worker.commands.size > 0) return [...worker.commands.values()].at(-1)
+    }
+    return this.catalog.commands
+  }
+
+  spawnIsolatedWorker(cwd) {
+    const catalogClone = {
+      ...this.catalog,
+      listed: {
+        modes: [...(this.catalog.listed?.modes ?? [])],
+        configOptions: [...(this.catalog.listed?.configOptions ?? [])],
+        models: [...(this.catalog.listed?.models ?? [])],
+      },
+      modelAppliedSeq: new Map(this.catalog.modelAppliedSeq ?? []),
+      commands: this.catalog.commands ? [...this.catalog.commands] : undefined,
+    }
+    const worker = this.spawnWorker(this.engine.cwdPerProcess && cwd ? resolve(cwd) : undefined, {
+      isolatedEfforts: true,
+      catalog: catalogClone,
+    })
+    const known = this.knownCommands()
+    if (known !== undefined) worker.commands.set('__inherited__', [...known])
+    return worker
+  }
+
+  bumpSessionGeneration(peer, acpSessionId) {
+    if (peer === undefined || typeof acpSessionId !== 'string' || acpSessionId === '') return undefined
+    let map = this.sessionGenerations.get(peer)
+    if (map === undefined) {
+      map = new Map()
+      this.sessionGenerations.set(peer, map)
+    }
+    const next = (map.get(acpSessionId) ?? 0) + 1
+    map.set(acpSessionId, next)
+    return next
+  }
+
+  isSessionGenerationCurrent(peer, acpSessionId, generation) {
+    if (generation === undefined || peer === undefined || typeof acpSessionId !== 'string' || acpSessionId === '') return true
+    return this.sessionGenerations.get(peer)?.get(acpSessionId) === generation
+  }
+
+  isRetainedEntryCurrent(dshSessionId, expectedEntry) {
+    if (expectedEntry === undefined) return true
+    const key = String(dshSessionId)
+    const entry = this.retainedMcps.get(key)
+    return entry === expectedEntry
+      && entry.closing === undefined
+      && entry.unloadPromise === undefined
+      && !this.hasPendingUnload(entry.peer, entry.cliSessionId)
+      && entry.peer === this.peer
+      && this.peer?.closeError === undefined
+      && entry.mcp?.server?.listening === true
+      && entry.mcp.closed !== true
+  }
+
+  matchesPinned(dshSessionId, { expectedPeer, expectedRetainedEntry } = {}) {
+    if (this.retired) return false
+    const selfPeerOk = expectedPeer === undefined || (this.peer === expectedPeer && expectedPeer.closeError === undefined)
+    const selfRetainedOk = expectedRetainedEntry === undefined || this.isRetainedEntryCurrent(dshSessionId, expectedRetainedEntry)
+    if (selfPeerOk && selfRetainedOk) return true
+    const recovery = this.sessionWorkers.get(String(dshSessionId))
+    if (recovery !== undefined && recovery !== this && !recovery.retired && this.recoveryWorkers.has(recovery)) {
+      return recovery.matchesPinned(dshSessionId, { expectedPeer, expectedRetainedEntry })
+    }
+    return false
+  }
+
+  isSessionPeerCurrent(session) {
+    if (this.peer === undefined || this.peer.closeError !== undefined) return false
+    return session?._peer === undefined || session._peer === this.peer
+  }
+
+  hasPendingUnload(peer, cliSessionId) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return false
+    const set = this.closingUnloads.get(peer)?.get(cliSessionId)
+    return set !== undefined && set.size > 0
+  }
+
+  markUnloadWedged(peer, cliSessionId) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return
+    let set = this.wedgedUnloads.get(peer)
+    if (set === undefined) {
+      set = new Set()
+      this.wedgedUnloads.set(peer, set)
+    }
+    set.add(cliSessionId)
+    // The unload barrier lives in closingUnloads/wedgedUnloads; the old retained
+    // MCP listener on the wedged peer will never be reclaimed again, so close it now.
+    this.retireRetainedForSession(peer, cliSessionId)
+  }
+
+  clearUnloadWedged(peer, cliSessionId) {
+    const set = this.wedgedUnloads.get(peer)
+    if (set === undefined) return
+    set.delete(cliSessionId)
+    if (set.size === 0) this.wedgedUnloads.delete(peer)
+  }
+
+  isUnloadWedged(peer, cliSessionId) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return false
+    return this.wedgedUnloads.get(peer)?.has(cliSessionId) === true
+  }
+
+  maybeRetireRecoveryWorker(worker, dshSessionId) {
+    if (!this.recoveryWorkers.has(worker)) return undefined
+    if (worker.inFlight > 0 || worker.sessions.size > 0 || worker.retainedMcps.size > 0 || worker.recoveryWorkers.size > 0 || worker.keepWarm) return undefined
+    this.recoveryWorkers.delete(worker)
+    worker.retired = true
+    if (dshSessionId !== undefined && this.sessionWorkers.get(dshSessionId) === worker) {
+      this.sessionWorkers.delete(dshSessionId)
+    }
+    for (const [sid, w] of this.sessionWorkers) if (w === worker) this.sessionWorkers.delete(sid)
+    return worker
+  }
+
+  retireIdleRecoveryTree(worker, dshSessionId) {
+    if (!this.recoveryWorkers.has(worker)) return false
+    const key = dshSessionId === undefined ? undefined : String(dshSessionId)
+    if (key !== undefined) {
+      const nested = worker.sessionWorkers.get(key)
+      if (nested !== undefined && nested !== worker && worker.recoveryWorkers.has(nested)) {
+        worker.retireIdleRecoveryTree(nested, key)
+      }
+    }
+    if (worker.inFlight > 0 || worker.sessions.size > 0 || worker.retainedMcps.size > 0 || worker.recoveryWorkers.size > 0) {
+      return false
+    }
+    worker.keepWarm = false
+    const retired = this.maybeRetireRecoveryWorker(worker, key)
+    if (retired !== undefined) {
+      void retired.close().catch(() => {})
+      return true
+    }
+    return false
+  }
+
+  async openInRecoveryWorker(dshSessionId, openArgs) {
+    const key = String(dshSessionId)
+    let worker = this.sessionWorkers.get(key)
+    if (worker === undefined || worker.retired || !this.recoveryWorkers.has(worker)) {
+      worker = this.spawnWorker(openArgs.cwd ? resolve(openArgs.cwd) : undefined)
+      this.recoveryWorkers.add(worker)
+      this.sessionWorkers.set(key, worker)
+    }
+    worker.inFlight += 1
+    try {
+      const session = await worker.open(dshSessionId, openArgs)
+      if (openArgs.ephemeral !== true) worker.keepWarm = true
+      this.sessionOwner.set(session, worker)
+      this.sessionWorkers.set(key, worker)
+      this.caps.image = worker.caps.image
+      return session
+    } finally {
+      worker.inFlight -= 1
+      const retired = this.maybeRetireRecoveryWorker(worker, key)
+      if (retired !== undefined) await retired.close().catch(() => {})
+    }
+  }
+
+  trackUnload(peer, cliSessionId, promise) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return promise
+    let bySession = this.closingUnloads.get(peer)
+    if (bySession === undefined) {
+      bySession = new Map()
+      this.closingUnloads.set(peer, bySession)
+    }
+    let set = bySession.get(cliSessionId)
+    if (set === undefined) {
+      set = new Set()
+      bySession.set(cliSessionId, set)
+    }
+    set.add(promise)
+    return promise.finally(() => {
+      set.delete(promise)
+      if (set.size === 0 && bySession.get(cliSessionId) === set) bySession.delete(cliSessionId)
+    })
+  }
+
+  startSessionClose(peer, cliSessionId, generation, { onSettled } = {}) {
+    // Deduplicate in-flight `session/close` per `(peer, cliSessionId, generation)`
+    // so a retry after local timeout reuses the first RPC instead of queuing a
+    // second `session/close` that could outlive the first and block reopen.
+    let bySession = this.inFlightCloses.get(peer)
+    const existing = bySession?.get(cliSessionId)
+    if (existing !== undefined && existing.generation === generation) {
+      if (onSettled !== undefined) {
+        void existing.promise.then((unloaded) => { onSettled(unloaded) })
+      }
+      return existing.promise
+    }
+    // Keep the underlying JSON-RPC entry alive until the CLI actually answers or
+    // the peer exits so the unload barrier never lifts while a delayed
+    // `session/close` can still race with a subsequent `session/load`.
+    const rpc = peer.request('session/close', { sessionId: cliSessionId }, { timeout: 0 })
+    let entry
+    const settled = rpc.then(
+      () => {
+        if (peer === this.peer && this.isSessionGenerationCurrent(peer, cliSessionId, generation)) {
+          this.commands.delete(cliSessionId)
+          this.sessionEfforts.delete(cliSessionId)
+          this.retireRetainedForSession(peer, cliSessionId, generation)
+        }
+        return true
+      },
+      () => peer !== this.peer || peer.closeError !== undefined,
+    )
+    const tracked = this.trackUnload(peer, cliSessionId, settled).finally(() => {
+      if (bySession?.get(cliSessionId) === entry) bySession.delete(cliSessionId)
+    })
+    void tracked.then((unloaded) => {
+      if (unloaded) this.clearUnloadWedged(peer, cliSessionId)
+    })
+    if (bySession === undefined) {
+      bySession = new Map()
+      this.inFlightCloses.set(peer, bySession)
+    }
+    entry = { generation, promise: tracked }
+    bySession.set(cliSessionId, entry)
+    if (onSettled !== undefined) {
+      void tracked.then((unloaded) => { onSettled(unloaded) })
+    }
+    return tracked
+  }
+
+  awaitSessionClose(promise, timeout = this.closeTimeoutMs) {
+    if (!(timeout > 0)) return promise
+    let timer
+    return Promise.race([
+      promise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), timeout)
+      }),
+    ]).finally(() => { clearTimeout(timer) })
+  }
+
+  async waitForUnload(peer, cliSessionId, { signal, timeout = this.unloadWaitTimeoutMs } = {}) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return
+    const deadline = timeout > 0 ? Date.now() + timeout : undefined
+    for (;;) {
+      signal?.throwIfAborted()
+      const set = this.closingUnloads.get(peer)?.get(cliSessionId)
+      if (set === undefined || set.size === 0) return
+      const remaining = deadline === undefined ? 0 : deadline - Date.now()
+      if (deadline !== undefined && remaining <= 0) {
+        throw Object.assign(new Error('session/close timed out'), { code: 'LOCAL_AGENT_TIMEOUT' })
+      }
+      let timer
+      let onAbort
+      try {
+        await Promise.race([
+          Promise.allSettled(set),
+          new Promise((_, reject) => {
+            onAbort = () => reject(signal.reason ?? new Error('aborted'))
+            signal?.addEventListener('abort', onAbort, { once: true })
+            if (deadline !== undefined) {
+              timer = setTimeout(() => reject(Object.assign(new Error('session/close timed out'), { code: 'LOCAL_AGENT_TIMEOUT' })), remaining)
+            }
+          }),
+        ])
+      } finally {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+      }
+    }
+  }
+
+  trackClaimClose(dshSessionId, promise) {
+    if (dshSessionId === undefined) return promise
+    const key = String(dshSessionId)
+    let set = this.inFlightClaimCloses.get(key)
+    if (set === undefined) {
+      set = new Set()
+      this.inFlightClaimCloses.set(key, set)
+    }
+    set.add(promise)
+    return promise.finally(() => {
+      set.delete(promise)
+      if (set.size === 0 && this.inFlightClaimCloses.get(key) === set) this.inFlightClaimCloses.delete(key)
+    })
+  }
+
+  async waitForClaimCloses(dshSessionId) {
+    const key = String(dshSessionId)
+    for (;;) {
+      const set = this.inFlightClaimCloses.get(key)
+      if (set === undefined || set.size === 0) return
+      await Promise.allSettled(set)
+    }
+  }
+
+  retireRetainedForSession(peer, cliSessionId, generation) {
+    if (peer === undefined || typeof cliSessionId !== 'string' || cliSessionId === '') return
+    for (const [key, entry] of this.retainedMcps) {
+      if (entry.peer !== peer || entry.cliSessionId !== cliSessionId) continue
+      if (generation !== undefined && entry.generation !== undefined && entry.generation > generation) continue
+      this.retainedMcps.delete(key)
+      entry.mcp?.close()
+    }
+  }
+
+  spawnWorker(cwd, { isolated = false, isolatedEfforts = isolated, catalog } = {}) {
     return new AcpEngine(
       this.route,
-      { ...this.engine, cwdPerProcess: false, ...(cwd ? { spawnCwd: cwd } : {}) },
+      { ...this.engine, cwdPerProcess: false, sessionPerProcess: false, ...(cwd ? { spawnCwd: cwd } : {}) },
       {
         findExecutable: this.findExecutable,
         defaultEfforts: new Map(this.defaultEfforts),
-        sessionEfforts: this.sessionEfforts,
+        ...(isolatedEfforts ? {} : { sessionEfforts: this.sessionEfforts }),
         cancelAckTimeoutMs: this.cancelAckTimeoutMs,
-        onListedUpdate: update => this.remember(update),
-        ...(isolated ? {} : { catalog: this.catalog }),
+        closeTimeoutMs: this.closeTimeoutMs,
+        unloadWaitTimeoutMs: this.unloadWaitTimeoutMs,
+        ...(catalog !== undefined ? {} : { onListedUpdate: (update, configSeq, extra) => this.remember(update, { ...(configSeq === undefined ? {} : { configSeq }), ...extra }) }),
+        ...(isolated ? {} : { catalog: catalog ?? this.catalog }),
       },
     )
   }
@@ -150,7 +497,13 @@ export class AcpEngine {
   }
 
   workerOf(session, dshSessionId = session?.dshSessionId) {
-    return session?._worker ?? (dshSessionId !== undefined ? this.sessionWorkers.get(dshSessionId) : undefined)
+    if (this.usesWorkers) {
+      return session?._worker ?? (dshSessionId !== undefined ? this.sessionWorkers.get(dshSessionId) : undefined)
+    }
+    const recovery = session !== undefined
+      ? this.sessionOwner.get(session)
+      : (dshSessionId !== undefined ? this.sessionWorkers.get(String(dshSessionId)) : undefined)
+    return recovery !== undefined && this.recoveryWorkers.has(recovery) ? recovery : undefined
   }
 
   async ensure({ probe = false } = {}) {
@@ -172,32 +525,104 @@ export class AcpEngine {
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
     this.bin = bin
     const spawnCwd = this.engine.spawnCwd && existsSync(this.engine.spawnCwd) ? this.engine.spawnCwd : undefined
-    const child = spawnAgent(bin, this.engine.args ?? [], {
+    let args = this.engine.args ?? []
+    if (this.engine.id === 'devin-cli' && args.length === 1 && args[0] === 'acp') {
+      // A shared Devin daemon retains the old bridge across launcher restarts.
+      // Older versions only run in-process and do not accept this flag.
+      const controller = this.launchProbe = new AbortController()
+      const help = launchOf(bin, ['acp', '--help'])
+      try {
+        const result = await runProbeCommand(help.file, help.args, {
+          env: probeEnv(this.engine.env ?? {}), spawnOptions: help.options, timeoutMs: 5_000, signal: controller.signal,
+        })
+        controller.signal.throwIfAborted()
+        const helpText = (result.stdout + result.stderr).trim()
+        if (!result.ok || !helpText) {
+          throw new Error(`Could not check Devin ACP options: ${result.error?.message ?? 'empty help output'}`)
+        }
+        if (/--process-model\b/u.test(helpText)) args = [...args, '--process-model=in-process']
+      } finally {
+        if (this.launchProbe === controller) this.launchProbe = undefined
+      }
+    }
+    const child = spawnAgent(bin, args, {
       ...(spawnCwd !== undefined ? { cwd: spawnCwd } : {}),
       env: (probe ? probeEnv : cleanEnv)(this.engine.env ?? {}),
-      stdio: ['pipe', 'pipe', 'inherit'],
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     })
     this.child = child
-    const peer = this.peer = new JsonRpcPeer(line => child.stdin.write(`${JSON.stringify(line)}\n`))
+    let stderr = ''
+    child.stderr?.setEncoding('utf8')
+    child.stderr?.on('data', (chunk) => {
+      stderr = `${stderr}${chunk}`.slice(-STDERR_KEEP_CHARS)
+    })
+    const readStderr = () => summarizeStderr(stderr)
+    this.lastStderr = readStderr
+    const exitError = (base) => {
+      const detail = readStderr()
+      return Object.assign(
+        new Error(detail === '' ? base : `${base}: ${detail}`),
+        { code: 'LOCAL_AGENT_EXIT' },
+      )
+    }
+    const peer = this.peer = new JsonRpcPeer((line, onWritten) => {
+      if (child.stdin.destroyed || child.stdin.writableEnded || !child.stdin.writable) {
+        if (onWritten !== undefined) throw new Error(`${this.engine.name} stdin is closed`)
+        return
+      }
+      child.stdin.write(`${JSON.stringify(line)}\n`, (err) => {
+        onWritten?.(err ?? undefined)
+      })
+    })
     wireProcess(child, peer)
+    let settledExit = false
+    let exitDrainTimer
     const gone = (error) => {
-      peer.close(error)
+      if (settledExit) return
+      settledExit = true
+      clearTimeout(exitDrainTimer)
       // A process close() let go of must not take the one that replaced it along.
-      if (this.child !== child) return
+      if (this.child !== child) {
+        this.closeRetainedMcps(peer)
+        peer.close(error)
+        return
+      }
       this.child = undefined
       this.peer = undefined
+      this.closeRetainedMcps(peer)
+      const runningWithoutPendingPrompt = []
       for (const session of this.sessions.values()) {
         session.dead = true
+        if (session.running && session.pendingPrompt === undefined) runningWithoutPendingPrompt.push(session)
+      }
+      peer.close(error)
+      for (const session of runningWithoutPendingPrompt) {
         session.push({ type: 'error', error })
       }
     }
-    child.on('exit', (code, signal) => gone(new Error(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`)))
+    const onProcessEnded = (code, signal) => {
+      gone(exitError(`${this.engine.name} exited${signal ? ` (${signal})` : code !== null ? ` (${code})` : ''}`))
+    }
+    // Wait for `close` so buffered stdout JSON-RPC replies/errors and stderr lines drain
+    // first; cap the wait after `exit` in case a grandchild keeps a stdio descriptor open.
+    child.on('exit', (code, signal) => {
+      if (settledExit) return
+      exitDrainTimer = setTimeout(() => onProcessEnded(code, signal), EXIT_DRAIN_GRACE_MS)
+      exitDrainTimer.unref?.()
+    })
+    child.on('close', (code, signal) => onProcessEnded(code, signal))
     // A CLI that cannot start at all (a broken install, a missing interpreter)
     // raises 'error', never 'exit'; unheard it takes the host down.
-    child.on('error', error => gone(Object.assign(new Error(`${this.engine.name} could not start: ${error.message}`), { code: 'LOCAL_AGENT_EXIT' })))
-    peer.notificationHandler = (method, params) => this.onNotice(method, params)
-    peer.requestHandler = (method, params) => this.onRequest(method, params)
+    child.on('error', error => gone(exitError(`${this.engine.name} could not start: ${error.message}`)))
+    peer.notificationHandler = (method, params) => {
+      if (this.peer !== peer) return
+      this.onNotice(method, params, peer)
+    }
+    peer.requestHandler = (method, params) => {
+      if (this.peer !== peer) return Promise.reject({ code: -32603, message: 'stale peer' })
+      return this.onRequest(method, params, peer)
+    }
     try {
       const reply = await peer.request('initialize', {
         protocolVersion: 1,
@@ -241,6 +666,17 @@ export class AcpEngine {
       acpSessionId: undefined,
       dead: false,
       modes: [],
+      // Per-session ordering of config snapshots: only a notification for THIS
+      // session can make an in-flight RPC reply semantically older. One shared
+      // counter across parallel opens would let two sessions steal each other's
+      // config and discard each other's perfectly valid replies. Partial notices
+      // (such as mode-only updates) advance only their own categories in
+      // configGenerations so unrelated in-flight switches (model, thought_level)
+      // still apply.
+      configGeneration: 0,
+      configGenerations: new Map(),
+      modelChangeGeneration: 0,
+      thoughtGenerationsByModel: new Map(),
       toolCalls: new Map(),
       reportedToolCalls: new Set(),
       failedToolCalls: new Set(),
@@ -257,13 +693,15 @@ export class AcpEngine {
     return session
   }
 
-  onNotice(method, params) {
+  onNotice(method, params, peer = this.peer) {
     // Devin lists a session's commands before it answers session/new, so they are
     // kept by the agent's session id rather than on a session not known yet.
     if (params?.update?.sessionUpdate === 'available_commands_update') {
-      this.commands.set(params.sessionId, (params.update.availableCommands ?? []).map(command => command?.name).filter(Boolean))
+      const names = (params.update.availableCommands ?? []).map(command => command?.name).filter(Boolean)
+      this.commands.set(params.sessionId, names)
+      this.catalog.commands = names
     }
-    const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
+    const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId && (peer === undefined || entry._peer === undefined || entry._peer === peer))
     if (session === undefined) return
     this.noteMode(session, method, params?.update)
     if (session.promptTurn?.cancelled) return
@@ -321,6 +759,19 @@ export class AcpEngine {
         }
         if (call.status !== 'pending' && !['read', 'search', 'think'].includes(call.kind)) session.cwd = undefined
         const team = ownToolCall(call)
+        const asyncSubagent = !team && isAsyncSubagentCall(call)
+        if (!team && session.promptTurn !== undefined) {
+          if (asyncSubagent && id !== undefined) {
+            if (update.status === 'failed') {
+              session.promptTurn.asyncSubagents.delete(id)
+            } else {
+              const label = subagentLabel(call) || session.promptTurn.asyncSubagents.get(id) || ''
+              session.promptTurn.asyncSubagents.set(id, label)
+            }
+          } else if (terminal && update.status !== 'failed' && isSubagentClearCall(call)) {
+            session.promptTurn.asyncSubagents.clear()
+          }
+        }
         const described = describeCall(call)
         const reported = id !== undefined && session.reportedToolCalls.has(id)
         const markReported = () => {
@@ -356,7 +807,13 @@ export class AcpEngine {
         }
         // The CLI can resume thinking without another activity event; once the
         // last tracked call ends, the live indicator must stop naming that call.
-        if (terminal && known !== undefined && session.toolCalls.size === 0) session.push({ type: 'idle' })
+        // Only an async subagent launch that just completed transitions to a
+        // waiting status; unrelated later tools return to idle normally.
+        if (terminal && session.toolCalls.size === 0) {
+          const waiting = asyncSubagent && update.status !== 'failed' ? waitingSubagentStatus(session.promptTurn) : undefined
+          if (waiting !== undefined) session.push({ type: 'status', text: waiting, waiting: true })
+          else if (known !== undefined) session.push({ type: 'idle' })
+        }
         break
       }
       case 'plan':
@@ -383,16 +840,65 @@ export class AcpEngine {
       }
       case 'config_option_update': {
         if (Array.isArray(update.configOptions)) {
-          session.configOptions = update.configOptions
-          session.modes = update.modes?.availableModes ?? configOptionsOf(update.configOptions, 'mode')?.options ?? session.modes
           if (update.configOptions.length > 0) {
-            this.remember(update)
-            this.onListedUpdate?.(update)
+            const complete = isCompleteConfigSnapshot(update.configOptions)
+            const prevConfig = session.configOptions
+            const prevModel = currentModelOf(prevConfig)
+            const incomingModel = currentModelOf(update.configOptions)
+            const modelChanged = incomingModel !== undefined && prevModel !== undefined && incomingModel !== prevModel
+            const merged = mergeConfigOptions(prevConfig, update.configOptions, { complete })
+            session.configOptions = merged
+            session.modes = update.modes?.availableModes ?? configOptionsOf(update.configOptions, 'mode')?.options ?? session.modes
+            // A complete notification carries the CLI's full state as of now
+            // and supersedes every in-flight config request on this session; a
+            // partial notification (such as a mode-only update) advances only
+            // the categories it actually carries so an in-flight model switch
+            // can still deliver its model and thought_level (#2564). Model
+            // changes and explicit per-model `thought_level` updates are
+            // tracked separately so a model-only notice confirming a new model
+            // invalidates prior-model and model-less thought_level replies
+            // without discarding the new model's own thought_level when the
+            // switch reply arrives.
+            if (complete) {
+              session.configGeneration = (session.configGeneration ?? 0) + 1
+            } else {
+              session.configGenerations ??= new Map()
+              const bumped = new Set()
+              for (const option of update.configOptions) {
+                const key = configOptionKey(option)
+                if (key !== undefined && !bumped.has(key)) {
+                  bumped.add(key)
+                  session.configGenerations.set(key, (session.configGenerations.get(key) ?? 0) + 1)
+                }
+              }
+              if (modelChanged) {
+                session.modelChangeGeneration = (session.modelChangeGeneration ?? 0) + 1
+              }
+              if (bumped.has('thought_level')) {
+                session.thoughtGenerationsByModel ??= new Map()
+                const thoughtModel = currentModelOf(merged) ?? ''
+                session.thoughtGenerationsByModel.set(thoughtModel, (session.thoughtGenerationsByModel.get(thoughtModel) ?? 0) + 1)
+              }
+            }
+            const configSeq = (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
+            const contextModel = contextModelOf(update.configOptions, merged)
+            const rememberOpts = contextModel !== undefined ? { configSeq, contextModel } : { configSeq }
+            this.remember(update, rememberOpts)
+            const stamp = configStamps.get(update.configOptions) ?? configStamps.get(prevConfig)
+            if (!complete && stamp !== undefined && merged !== prevConfig) configStamps.set(merged, stamp)
+            this.onListedUpdate?.(update, configSeq, contextModel !== undefined ? { contextModel } : undefined)
             // Notices carry the config but no model variants, so the catalog is
             // parsed from what the CLI has listed so far, not this update alone:
             // parsing it bare would drop the per-model thinking tiers (#2145).
-            const discovered = modelsFromProbe({ configOptions: update.configOptions, models: { availableModels: this.listed.models } })
-            if (discovered.length > 0) session.push({ type: 'models', models: discovered })
+            if (complete || configOptionsOf(update.configOptions, 'model') !== undefined || configOptionsOf(update.configOptions, 'thought_level') !== undefined) {
+              const discovered = this.modelsFromListing({ configOptions: merged, models: { availableModels: this.listed.models } }, session.cwd)
+              if (discovered.length > 0) session.push({
+                type: 'models', models: discovered, liveModel: this.observedModel(merged),
+              })
+            }
+          } else {
+            session.configOptions = update.configOptions
+            session.modes = update.modes?.availableModes ?? session.modes
           }
         }
         break
@@ -404,9 +910,9 @@ export class AcpEngine {
 
   // Agent → client requests: permission prompts bridge to the approval tool;
   // the rest are refused — we hold no editor or terminal of our own.
-  onRequest(method, params) {
+  onRequest(method, params, peer = this.peer) {
     if (method === 'session/request_permission') {
-      const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId)
+      const session = [...this.sessions.values()].find(entry => entry.acpSessionId === params?.sessionId && (peer === undefined || entry._peer === undefined || entry._peer === peer))
       if (session === undefined) return Promise.reject({ code: -32603, message: 'unknown session' })
       if (session.running && !session.promptTurn?.cancelled) session.promptTurn?.onProgress?.()
       const options = (params?.options ?? []).map(option => ({ optionId: option.optionId, name: option.name, kind: option.kind }))
@@ -443,11 +949,19 @@ export class AcpEngine {
 
   async openInWorker(dshSessionId, openArgs) {
     const ephemeral = openArgs.ephemeral === true
-    const existing = ephemeral ? this.activeWorker() : undefined
-    const key = openArgs.cwd ? resolve(openArgs.cwd) : ''
+    const cwd = openArgs.cwd ? resolve(openArgs.cwd) : ''
+    // Each new bridge needs a fresh Devin runtime, even when opens overlap.
+    const key = this.engine.sessionPerProcess ? Symbol(dshSessionId) : cwd
+    const pinned = openArgs.expectedPeer !== undefined || openArgs.expectedRetainedEntry !== undefined
+    const existing = !pinned && ephemeral && this.engine.cwdPerProcess && !this.engine.sessionPerProcess ? this.activeWorker() : undefined
     let worker = existing ?? this.workers.get(key)
+    if (pinned) {
+      if (worker === undefined || !worker.matchesPinned(dshSessionId, openArgs)) {
+        throw Object.assign(new Error(`${this.engine.name} expected peer is no longer active`), { code: 'LOCAL_AGENT_PEER_MISMATCH' })
+      }
+    }
     if (worker === undefined) {
-      worker = this.spawnWorker(key)
+      worker = this.spawnWorker(this.engine.cwdPerProcess ? cwd : undefined)
       this.workers.set(key, worker)
     }
     const openToken = { forgotten: false }
@@ -473,7 +987,7 @@ export class AcpEngine {
         ? this.uncommitSession(prevWorker, dshSessionId, { forget: true })
         : undefined
       worker.committed.set(dshSessionId, { session, ephemeral })
-      if (!ephemeral) worker.keepWarm = true
+      if (!ephemeral && this.engine.cwdPerProcess && !this.engine.sessionPerProcess) worker.keepWarm = true
       session._worker = worker
       this.sessionWorkers.set(dshSessionId, worker)
       this.caps.image = worker.caps.image
@@ -524,31 +1038,48 @@ export class AcpEngine {
         const reply = await peer.request('session/new', { cwd, mcpServers: serversFor(mcp, mode) }, { timeout: 60_000 })
         if (mcp !== undefined) this.caps.mcpMode = mode
         this.recordDefaultEffort(reply, '')
+        if (reply !== null && typeof reply === 'object') replyMcpAttached.set(reply, mcp !== undefined && mode !== 'none')
         return reply
       } catch (error) {
         lastError = error
         const text = String(error?.message ?? error)
-        if (mcp === undefined || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text) || i === modes.length - 1) throw error
+        if (peer.closeError !== undefined || error?.code === 'LOCAL_AGENT_EXIT' || mcp === undefined || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text) || i === modes.length - 1) throw error
       }
     }
     throw lastError
   }
 
   // Resumes an ACP session across the same MCP transport fallback ladder as newSession.
-  async loadSession(peer, { cwd, mcp, resumeId, resumeOnly = false }) {
+  async loadSession(peer, { cwd, mcp, resumeId, resumeOnly = false, checkPinned }) {
     const modes = this.mcpModes(mcp)
-    for (let i = 0; i < modes.length; i++) {
-      const mode = modes[i]
+    let index = 0
+    let busyRetries = 0
+    while (index < modes.length) {
+      const mode = modes[index]
+      checkPinned?.()
       try {
         const reply = await peer.request('session/load', { cwd, mcpServers: serversFor(mcp, mode), sessionId: resumeId }, { timeout: 30_000 })
         if (mcp !== undefined) this.caps.mcpMode = mode
-        return { reply, loaded: true }
+        return { reply, loaded: true, mcpAttached: mcp !== undefined && mode !== 'none' }
       } catch (error) {
+        // A previous Devin process may still be releasing this saved session.
+        // Retry the same bridge; switching transports or sessions cannot release the lock.
+        if (this.engine.id === 'devin-cli' && error?.code === -32015) {
+          if (busyRetries >= 6) throw error
+          await delay(100 * 2 ** busyRetries)
+          busyRetries++
+          if (peer.closeError) throw peer.closeError
+          continue
+        }
         const text = String(error?.message ?? error)
-        if (AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
-        if (i === modes.length - 1) {
+        if (peer.closeError !== undefined || error?.code === 'LOCAL_AGENT_EXIT' || AUTH_ERROR.test(text) || TIMEOUT_ERROR.test(text)) throw error
+        if (++index === modes.length) {
           if (resumeOnly) throw Object.assign(new Error('the saved local agent session could not be resumed'), { code: 'LOCAL_AGENT_SESSION_LOST' })
-          return { reply: await this.newSession(peer, { cwd, mcp }), loaded: false }
+          const reply = await this.newSession(peer, { cwd, mcp })
+          const mcpAttached = reply !== null && typeof reply === 'object' && replyMcpAttached.has(reply)
+            ? replyMcpAttached.get(reply)
+            : (mcp !== undefined && this.caps.mcpMode !== 'none')
+          return { reply, loaded: false, mcpAttached }
         }
       }
     }
@@ -556,33 +1087,176 @@ export class AcpEngine {
 
   // A new or resumed ACP session for one DS Bot Session.
   async open(dshSessionId, openArgs) {
-    if (this.engine.cwdPerProcess) return this.openInWorker(dshSessionId, openArgs)
-    const { cwd, mcp, resumeId, resumeOnly = false, preset, model } = openArgs
-    const peer = await this.ensure()
-    const session = this.sessionFor(dshSessionId)
+    if (this.usesWorkers) return this.openInWorker(dshSessionId, openArgs)
+    const { cwd, mcp, resumeId, resumeOnly = false, expectedPeer, expectedRetainedEntry, preset, model, onAttach, signal } = openArgs
+    const recoveryKey = String(dshSessionId)
+    const existingRecovery = this.sessionWorkers.get(recoveryKey)
+    if (existingRecovery !== undefined && existingRecovery !== this && !existingRecovery.retired && this.recoveryWorkers.has(existingRecovery)) {
+      const pinnedToRecovery = (expectedPeer !== undefined || expectedRetainedEntry !== undefined)
+        && existingRecovery.matchesPinned(dshSessionId, { expectedPeer, expectedRetainedEntry })
+      const sharedStillBlocked = resumeId !== undefined && this.peer !== undefined && this.peer.closeError === undefined
+        && (this.hasPendingUnload(this.peer, resumeId) || this.isUnloadWedged(this.peer, resumeId))
+      if (pinnedToRecovery || (expectedPeer === undefined && expectedRetainedEntry === undefined && (sharedStillBlocked || existingRecovery.hasRetainedMcp(recoveryKey, { cliSessionId: resumeId })))) {
+        return this.openInRecoveryWorker(dshSessionId, openArgs)
+      }
+    }
+    const checkPinned = () => {
+      if ((expectedPeer !== undefined && (this.retired || this.peer !== expectedPeer || expectedPeer.closeError !== undefined))
+        || (expectedRetainedEntry !== undefined && !this.isRetainedEntryCurrent(dshSessionId, expectedRetainedEntry))) {
+        throw Object.assign(new Error(`${this.engine.name} expected peer is no longer active`), { code: 'LOCAL_AGENT_PEER_MISMATCH' })
+      }
+    }
+    signal?.throwIfAborted()
+    checkPinned()
+    const hadWarmPeer = this.peer !== undefined || this.starting !== undefined
+    // The catalog send-time sequence is minted synchronously, before the first
+    // yield point: it orders the evidence this request's reply carries against
+    // every other in-flight request and notification, whoever replies first.
+    const configSeq = (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
+    const peer = expectedPeer ?? await this.ensure()
+    signal?.throwIfAborted()
+    checkPinned()
+    let session
     try {
-      const { reply, loaded } = resumeId !== undefined
-        ? await this.loadSession(peer, { cwd, mcp, resumeId, resumeOnly })
-        : { reply: await this.newSession(peer, { cwd, mcp }), loaded: false }
+      if (resumeId !== undefined) {
+        if (this.isUnloadWedged(peer, resumeId)) {
+          if (expectedPeer !== undefined || expectedRetainedEntry !== undefined) {
+            throw Object.assign(new Error(`${this.engine.name} expected peer unload timed out`), { code: 'LOCAL_AGENT_PEER_MISMATCH' })
+          }
+          return this.openInRecoveryWorker(dshSessionId, openArgs)
+        }
+        try {
+          await this.waitForUnload(peer, resumeId, { signal })
+        } catch (error) {
+          if (error?.code === 'LOCAL_AGENT_TIMEOUT') {
+            this.markUnloadWedged(peer, resumeId)
+            if (expectedPeer !== undefined || expectedRetainedEntry !== undefined) {
+              throw Object.assign(new Error(`${this.engine.name} expected peer unload timed out`), { code: 'LOCAL_AGENT_PEER_MISMATCH' })
+            }
+            return this.openInRecoveryWorker(dshSessionId, openArgs)
+          }
+          throw error
+        }
+        signal?.throwIfAborted()
+        checkPinned()
+        if (this.retired || peer.closeError !== undefined || (this.peer !== undefined && this.peer !== peer)) {
+          throw Object.assign(new Error(`${this.engine.name} session closed`), { code: 'LOCAL_AGENT_EXIT' })
+        }
+      }
+      session = this.sessionFor(dshSessionId)
+      this.sessionOwner.delete(session)
+      session._peer = peer
+      const readConfigOrder = captureConfigOrder(session)
+      let reply
+      let loaded = false
+      let mcpAttached = false
+      if (resumeId !== undefined) {
+        const gen = this.bumpSessionGeneration(peer, resumeId)
+        session._generation = gen
+        const retained = this.retainedMcps.get(String(dshSessionId))
+        if (retained !== undefined && retained.peer === peer && retained.cliSessionId === resumeId) {
+          retained.generation = gen
+        }
+        openArgs.onGeneration?.({ peer, worker: this, cliSessionId: resumeId, generation: gen })
+        if (mcp !== undefined && this.caps.mcpMode !== 'none') {
+          onAttach?.({ peer, worker: this, cliSessionId: resumeId, mcp, generation: gen })
+        }
+        let res
+        try {
+          res = await this.loadSession(peer, { cwd, mcp, resumeId, resumeOnly, checkPinned })
+        } catch (error) {
+          if (mcp !== undefined && !TIMEOUT_ERROR.test(String(error?.message ?? error))) {
+            onAttach?.(undefined)
+          }
+          throw error
+        }
+        reply = res?.reply
+        loaded = res?.loaded === true
+        mcpAttached = res?.mcpAttached === true
+      } else {
+        reply = await this.newSession(peer, { cwd, mcp })
+        mcpAttached = reply !== null && typeof reply === 'object' && replyMcpAttached.has(reply)
+          ? replyMcpAttached.get(reply)
+          : (mcp !== undefined && this.caps.mcpMode !== 'none')
+      }
       session.acpSessionId = reply?.sessionId ?? resumeId
+      session.mcpAttached = mcpAttached === true
+      if (session.acpSessionId !== undefined && (resumeId === undefined || session.acpSessionId !== resumeId)) {
+        session._generation = this.bumpSessionGeneration(peer, session.acpSessionId)
+      }
+      if (session.mcpAttached && session.acpSessionId !== undefined && mcp !== undefined) {
+        onAttach?.({ peer, worker: this, cliSessionId: session.acpSessionId, mcp, generation: session._generation })
+      } else if (mcp !== undefined) {
+        onAttach?.(undefined)
+      }
       session.cwd = cwd
       session.resumed = loaded
-      const loadedEffort = configOptionsOf(reply?.configOptions ?? [], 'thought_level')?.currentValue
+      // The reply is semantically older than any complete config notification
+      // processed for this session since the request went out: it must not roll
+      // the session config back nor restore evidence the notification cleared.
+      // Partial notices (e.g. mode-only) supersede only the categories they carry.
+      const hasReplyConfig = Array.isArray(reply?.configOptions) && reply.configOptions.length > 0
+      const order = readConfigOrder()
+      const configStale = hasReplyConfig && order.wholeStale
+      const appliedConfig = hasReplyConfig
+        ? applyReplyConfig(session.configOptions, reply.configOptions, order)
+        : undefined
+      const effectiveReply = appliedConfig?.anyCategoryStale && !configStale
+        ? { ...reply, configOptions: appliedConfig.replyConfig }
+        : reply
+      const prevSessionConfig = session.configOptions
+      const nextSessionConfig = hasReplyConfig ? appliedConfig.sessionConfig : session.configOptions
+      const rememberConfig = hasReplyConfig && !configStale ? appliedConfig.rememberConfig : reply?.configOptions
+      const rememberReply = hasReplyConfig && rememberConfig !== reply.configOptions
+        ? { ...reply, configOptions: rememberConfig }
+        : reply
+      const contextModel = hasReplyConfig && !configStale ? contextModelOf(rememberConfig, nextSessionConfig) : undefined
+      // A stale reply's own tiers are outdated: the live session config the
+      // newer notification left behind is the authoritative read instead (#2564).
+      const loadedEffort = configOptionsOf((configStale ? session.configOptions : effectiveReply?.configOptions) ?? [], 'thought_level')?.currentValue
       // Some agents list nothing on session/load: the session reads what this CLI
-      // listed before rather than guessing a mode or model list.
-      const listed = this.remember(reply)
-      session.configOptions = listed.configOptions
+      // listed before rather than guessing a mode or model list. The config is
+      // per-session state: a fresh reply's own config wins, the notice's newer
+      // config stands over a stale reply, and only a reply without config falls
+      // back to what the catalog holds.
+      const listed = this.remember(rememberReply, {
+        configStale,
+        configSeq,
+        ...(contextModel !== undefined ? { contextModel } : {}),
+      })
+      session.configOptions = hasReplyConfig
+        ? appliedConfig.sessionConfig
+        : (session.configOptions ?? listed.configOptions)
+      if (hasReplyConfig && !configStale && configStamps.get(appliedConfig.sessionConfig) === undefined) {
+        const stamp = configStamps.get(rememberConfig) ?? configStamps.get(prevSessionConfig)
+        if (stamp !== undefined) configStamps.set(appliedConfig.sessionConfig, stamp)
+      }
       session.modes = listed.modes
       session.models = listed.models
       // The preset maps to a mode only once the agent has listed its own.
       const mode = acpMode(preset, session.modes, this.engine.modes)
       session.modeId = configOptionsOf(reply?.configOptions ?? [], 'mode')?.currentValue ?? reply?.modes?.currentModeId
-      const applied = mode !== undefined && await this.setOption(session, 'mode', mode, { strict: true }).then(() => session.modeId === mode, () => false)
+      signal?.throwIfAborted()
+      const applied = mode !== undefined && await this.setOption(session, 'mode', mode, { strict: true, signal }).then(
+        () => session.modeId === mode,
+        (error) => {
+          if (signal?.aborted) throw error
+          return false
+        },
+      )
+      signal?.throwIfAborted()
       session.requiredPreset = openArgs.requiredPreset
       // A required mode the agent does not take fails the turn: its own mode may
       // allow more than the Session does.
       if (openArgs.requiredPreset?.() !== undefined && !applied) {
-        if (this.caps.close) await peer.request('session/close', { sessionId: session.acpSessionId }, { timeout: 15_000 }).catch(() => {})
+        let closed = false
+        if (this.caps.close && this.peer === peer && peer.closeError === undefined
+          && this.isSessionGenerationCurrent(peer, session.acpSessionId, session._generation)) {
+          closed = await this.awaitSessionClose(this.startSessionClose(peer, session.acpSessionId, session._generation))
+        }
+        if (closed) {
+          onAttach?.(undefined, { unloaded: true })
+        }
         throw modeRefused(this.engine.name, preset)
       }
       // A model the agent does not take fails the turn: going on would answer with a
@@ -590,15 +1264,24 @@ export class AcpEngine {
       const modelKey = model !== undefined && model !== 'default' ? model : ''
       let modelReply
       if (modelKey !== '') {
-        modelReply = await this.setOption(session, 'model', modelKey).catch((error) => {
+        modelReply = await this.setOption(session, 'model', modelKey, { signal }).catch((error) => {
+          if (signal?.aborted || peer.closeError !== undefined || this.peer === undefined || error?.code === 'LOCAL_AGENT_EXIT') throw error
           throw Object.assign(new Error(`${this.engine.name} did not switch to the model ${modelKey}: ${error?.message ?? error}. Pick another model in the Bot's settings.`), { code: 'LOCAL_AGENT_MODEL' })
         })
       }
+      signal?.throwIfAborted()
       const switchedEffort = configOptionsOf(modelReply?.configOptions ?? [], 'thought_level')?.currentValue
+      const initialModel = currentModelOf(reply?.configOptions)
+      const switchedModel = currentModelOf(modelReply?.configOptions)
+      session.liveModel = switchedModel !== undefined
+        ? this.observedModel(modelReply.configOptions, modelKey)
+        : this.observedModel(reply?.configOptions)
       if (!loaded) {
         const freshDefault = switchedEffort ?? configOptionsOf(session.configOptions ?? [], 'thought_level')?.currentValue
         if (freshDefault !== undefined && modelKey !== '') this.defaultEfforts.set(modelKey, freshDefault)
-        session.defaultEffort = freshDefault ?? this.defaultEfforts.get(modelKey) ?? this.defaultEfforts.get('')
+        const activeModel = switchedModel ?? currentModelOf(session.configOptions)
+        const switchedToOtherTierless = initialModel !== undefined && activeModel !== undefined && activeModel !== initialModel && freshDefault === undefined
+        session.defaultEffort = freshDefault ?? this.defaultEfforts.get(modelKey) ?? (switchedToOtherTierless ? undefined : this.defaultEfforts.get(''))
         session.effort = undefined
         this.setSessionEffort(session.acpSessionId, undefined)
       } else {
@@ -610,17 +1293,47 @@ export class AcpEngine {
         session.effort = currentEffort !== undefined && currentEffort !== session.defaultEffort ? currentEffort : undefined
         this.setSessionEffort(session.acpSessionId, session.effort)
       }
+      checkPinned()
+      const staleRecovery = this.sessionWorkers.get(recoveryKey)
+      if (staleRecovery !== undefined && staleRecovery !== this && this.recoveryWorkers.has(staleRecovery)) {
+        this.retireIdleRecoveryTree(staleRecovery, recoveryKey)
+      }
       return session
     } catch (error) {
-      if (this.sessions.get(dshSessionId) === session) this.sessions.delete(dshSessionId)
+      if (session !== undefined && this.sessions.get(dshSessionId) === session) this.sessions.delete(dshSessionId)
+      if (expectedPeer === undefined && expectedRetainedEntry === undefined && hadWarmPeer && this.peer === undefined && !this.retired && openArgs._retriedDeadPeer !== true && error?.code === 'LOCAL_AGENT_EXIT') {
+        return this.open(dshSessionId, { ...openArgs, _retriedDeadPeer: true })
+      }
       throw error
     }
   }
 
-  async setOption(session, category, value, { strict = false } = {}) {
+  async setOption(session, category, value, { strict = false, signal } = {}) {
+    // The generation is captured synchronously, before the first yield point:
+    // even a notification processed while this call was still awaiting its peer
+    // is semantically newer than the reply this request will bring back.
+    const readConfigOrder = captureConfigOrder(session)
+    // The catalog send-time sequence is minted the same way, synchronously
+    // before the first yield point: the evidence the reply this request will
+    // bring back is older than anything — a later request's reply, or a
+    // notification — whose sequence is newer, never older than what another
+    // in-flight request will apply merely because it happened to land first
+    // (#2564).
+    const configSeq = (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value, { strict })
+    if (worker !== undefined && worker !== this) return worker.setOption(session, category, value, { strict, signal })
+    signal?.throwIfAborted()
+    if (this.retired) {
+      throw Object.assign(new Error(`${this.engine.name} worker is closed`), { code: 'LOCAL_AGENT_EXIT' })
+    }
+    if (session?.dead === true || session?._aborted === true || session?._peer?.closeError !== undefined || (this.peer !== undefined && session?._peer !== undefined && session._peer !== this.peer)) {
+      throw Object.assign(new Error(`${this.engine.name} session closed`), { code: 'LOCAL_AGENT_EXIT' })
+    }
     const peer = await this.ensure()
+    signal?.throwIfAborted()
+    if (session?.dead === true || session?._aborted === true || session?._peer?.closeError !== undefined || (this.peer !== undefined && session?._peer !== undefined && session._peer !== peer)) {
+      throw Object.assign(new Error(`${this.engine.name} session closed`), { code: 'LOCAL_AGENT_EXIT' })
+    }
     // A bare acknowledgement counts only if no mode notice came since this request went out.
     const onReplySince = (notices = session.modeNotices ?? 0) => (result, error) => {
       if (error === undefined) this.modeFromReply(session, result, category === 'mode' && (session.modeNotices ?? 0) === notices ? value : undefined)
@@ -628,35 +1341,74 @@ export class AcpEngine {
     const onReply = onReplySince()
     const option = configOptionsOf(session.configOptions ?? [], category)
     if (category === 'model' && option === undefined && !this.hasModelConfig && (session.models?.length ?? 0) > 0) {
-      await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply })
+      await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply, signal })
       return
     }
     try {
       const configId = option?.id ?? category
-      const reply = await peer.request('session/set_config_option', { sessionId: session.acpSessionId, configId, value }, { timeout: 15_000, onReply })
+      const reply = await peer.request('session/set_config_option', { sessionId: session.acpSessionId, configId, value }, { timeout: 15_000, onReply, signal })
       if (Array.isArray(reply?.configOptions)) {
-        session.configOptions = reply.configOptions
-        this.remember(reply)
+        // A late reply whose request predates a newer complete config
+        // notification for this same session must overwrite neither the
+        // session's own config nor the shared catalog's upsert/prune/clear
+        // state (#2564). A partial notice (e.g. mode-only) supersedes only the
+        // categories it updated while letting fresh categories from this reply
+        // (such as model and thought_level) apply cleanly.
+        const order = readConfigOrder()
+        const configStale = order.wholeStale
+        const appliedConfig = applyReplyConfig(session.configOptions, reply.configOptions, order)
+        const prevSessionConfig = session.configOptions
+        if (!configStale && reply.configOptions.length > 0) session.configOptions = appliedConfig.sessionConfig
+        const rememberConfig = appliedConfig.rememberConfig
+        const rememberReply = rememberConfig !== reply.configOptions
+          ? { ...reply, configOptions: rememberConfig }
+          : reply
+        const contextModel = !configStale && reply.configOptions.length > 0
+          ? contextModelOf(rememberConfig, session.configOptions)
+          : undefined
+        const effectiveReply = appliedConfig.anyCategoryStale && !configStale
+          ? { ...reply, configOptions: appliedConfig.replyConfig }
+          : reply
+        this.remember(rememberReply, {
+          configStale,
+          configSeq,
+          ...(contextModel !== undefined ? { contextModel } : {}),
+        })
+        if (!configStale && reply.configOptions.length > 0 && configStamps.get(appliedConfig.sessionConfig) === undefined) {
+          const stamp = configStamps.get(rememberConfig) ?? configStamps.get(prevSessionConfig)
+          if (stamp !== undefined) configStamps.set(appliedConfig.sessionConfig, stamp)
+        }
+        // remember() can rebuild listed.models with fresh evidence; the session's
+        // snapshot must not keep pointing at the pre-merge list.
+        session.models = this.listed.models
+        // Callers read the reply's config as the state they asked for. A stale
+        // reply must not hand them its outdated snapshot: what the session
+        // actually runs is the live config the newer notification left (#2564).
+        if (configStale && Array.isArray(session.configOptions)) return { ...reply, configOptions: session.configOptions }
+        if (appliedConfig.anyCategoryStale && Array.isArray(appliedConfig.replyConfig)) return effectiveReply
       }
       return reply
     } catch (error) {
+      if (signal?.aborted || session?._aborted === true) throw error
       // Agents from before configOptions take model or mode via the legacy request.
       if (category === 'model' && option === undefined && !this.hasModelConfig) {
-        await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply })
+        await peer.request('session/set_model', { sessionId: session.acpSessionId, modelId: value }, { timeout: 15_000, onReply, signal })
         return
       }
       if (category !== 'mode') throw error
-      await peer.request('session/set_mode', { sessionId: session.acpSessionId, modeId: value }, { timeout: 15_000, onReply: onReplySince() }).catch((modeError) => { if (strict) throw modeError })
+      await peer.request('session/set_mode', { sessionId: session.acpSessionId, modeId: value }, { timeout: 15_000, onReply: onReplySince(), signal }).catch((modeError) => { if (strict) throw modeError })
     }
   }
 
   // The CLI may switch its own mode mid-session: a Session that requires one gets it
   // back before every prompt; the send site checks it held.
-  async holdMode(session) {
+  async holdMode(session, signal) {
     for (let attempt = 0; attempt < 2 && !this.modeHeld(session); attempt++) {
+      signal?.throwIfAborted()
+      if (this.retired || session?.dead === true || session?._aborted === true) break
       const mode = acpMode(session.requiredPreset(), session.modes, this.engine.modes)
       if (mode === undefined) break
-      await this.setOption(session, 'mode', mode, { strict: true }).catch(() => {})
+      await this.setOption(session, 'mode', mode, { strict: true, signal }).catch(() => {})
     }
   }
 
@@ -720,19 +1472,34 @@ export class AcpEngine {
     signal?.throwIfAborted()
   }
 
-  async prompt(session, blocks, { signal, effort, onProgress } = {}) {
+  async prompt(session, blocks, { signal, effort, onProgress, onDispatch } = {}) {
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.prompt(session, blocks, { signal, effort, onProgress })
+    if (worker !== undefined && worker !== this) return worker.prompt(session, blocks, { signal, effort, onProgress, onDispatch })
+    const checkSessionActive = (expectedPeer) => {
+      signal?.throwIfAborted()
+      if (this.retired) {
+        throw Object.assign(new Error(`${this.engine.name} worker is closed`), { code: 'LOCAL_AGENT_EXIT' })
+      }
+      if (session?.dead === true
+        || session?._aborted === true
+        || session?._peer?.closeError !== undefined
+        || (expectedPeer !== undefined && session?._peer !== undefined && session._peer !== expectedPeer)
+        || (this.peer !== undefined && session?._peer !== undefined && session._peer !== this.peer)) {
+        throw Object.assign(new Error(`${this.engine.name} session closed`), { code: 'LOCAL_AGENT_EXIT' })
+      }
+    }
     // ACP notices have no turn id. Give cancellation a bounded grace period
     // before accepting notices for another prompt on the same session.
     await this.waitForPrompt(session, signal)
-    signal?.throwIfAborted()
+    checkSessionActive()
     const peer = await this.ensure()
+    checkSessionActive(peer)
     if (configOptionsOf(session.configOptions ?? [], 'thought_level') !== undefined || session.defaultEffort !== undefined || session.effort !== undefined) {
       const current = session.effort ?? session.defaultEffort
       const target = effort ?? session.defaultEffort
       if (target !== undefined && target !== current) {
-        const applied = await this.setOption(session, 'thought_level', target).then(() => true, () => false)
+        const applied = await this.setOption(session, 'thought_level', target, { signal }).then(() => true, () => false)
+        checkSessionActive(peer)
         if (applied) {
           session.effort = effort !== undefined && effort !== session.defaultEffort ? effort : undefined
           this.setSessionEffort(session.acpSessionId, session.effort)
@@ -744,10 +1511,12 @@ export class AcpEngine {
         session.push({ type: 'effort', defaultEffort: session.defaultEffort, effort: undefined })
       }
     }
-    await this.holdMode(session)
-    signal?.throwIfAborted()
+    await this.holdMode(session, signal)
+    checkSessionActive(peer)
     // Checked here, with nothing awaited before the send: the mode is the one it goes out in.
     if (!this.modeHeld(session)) throw modeRefused(this.engine.name, session.requiredPreset())
+    if (peer.closeError !== undefined) throw peer.closeError
+    signal?.throwIfAborted()
     const turn = session.promptTurn = {
       cancelled: false,
       controller: new AbortController(),
@@ -757,11 +1526,12 @@ export class AcpEngine {
       sawStepWork: false,
       openToolCalls: new Set(),
       closedToolCalls: new Set(),
+      asyncSubagents: new Map(),
     }
     const onAbort = () => { turn.cancelled = true }
     signal?.addEventListener('abort', onAbort, { once: true })
     session.running = true
-    const reply = session.pendingPrompt = peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: acpPrompt(blocks) }, { signal: turn.controller.signal, timeout: 0, onReply: () => { turn.replied = true } })
+    const reply = session.pendingPrompt = peer.request('session/prompt', { sessionId: session.acpSessionId, prompt: acpPrompt(blocks) }, { signal: turn.controller.signal, timeout: 0, onReply: () => { turn.replied = true }, onSent: onDispatch })
     reply.then(
       (result) => {
         if (turn.cancelled) return
@@ -772,8 +1542,24 @@ export class AcpEngine {
         const usage = usageOf(result?.usage, calls)
         session.push({ type: 'done', reason: result?.stopReason ?? 'end_turn', ...(usage ? { usage } : {}) })
       },
-      error => { if (!turn.cancelled) session.push({ type: 'error', error }) },
+      error => {
+        if (!turn.cancelled) {
+          const rawMsg = String(error?.message ?? error ?? '')
+          const detail = (this.peer !== peer || /^(?:internal error|request failed)$/i.test(rawMsg.trim()))
+            ? (this.lastStderr?.() ?? '')
+            : ''
+          const enriched = detail !== '' && !rawMsg.includes(detail)
+            ? Object.assign(new Error(`${rawMsg}: ${detail}`), {
+                ...(error?.code === undefined ? {} : { code: error.code }),
+                ...(error?.data === undefined ? {} : { data: error.data }),
+                ...(error?.status === undefined ? {} : { status: error.status }),
+              })
+            : error
+          session.push({ type: 'error', error: enriched })
+        }
+      },
     ).finally(() => {
+      if (session.pendingPrompt === reply) session.pendingPrompt = undefined
       if (session.promptTurn === turn) session.running = false
       signal?.removeEventListener('abort', onAbort)
     })
@@ -787,90 +1573,420 @@ export class AcpEngine {
     return session.running === true
   }
 
-  // A tool call of the running prompt has started and not yet completed or failed.
+  // A tool call (or an async background subagent) of the running prompt is still active.
   toolRunning(session) {
     const turn = session?.promptTurn
-    return session?.running === true && turn !== undefined && !turn.cancelled && turn.openToolCalls.size > 0
+    return session?.running === true && turn !== undefined && !turn.cancelled
+      && (turn.openToolCalls.size > 0 || (turn.asyncSubagents?.size ?? 0) > 0)
   }
 
   // The agent's own compaction, through the command it lists for it. False when it
   // lists none: it then condenses only on its own.
-  compact(session) {
+  compact(session, { signal } = {}) {
     const worker = this.workerOf(session)
-    if (worker !== undefined && worker !== this) return worker.compact(session)
+    if (worker !== undefined && worker !== this) return worker.compact(session, { signal })
     // A loaded session may list nothing again: what this CLI listed last stands in.
-    const listed = this.commands.get(session.acpSessionId) ?? [...this.commands.values()].at(-1) ?? []
+    const listed = this.commands.get(session.acpSessionId) ?? [...this.commands.values()].at(-1) ?? this.catalog.commands ?? []
     if (!listed.includes('compact')) return false
-    this.prompt(session, [{ type: 'text', text: '/compact' }], {}).catch(() => {})
+    this.prompt(session, [{ type: 'text', text: '/compact' }], { signal }).catch(() => {})
     return true
   }
 
   // A one-off session leaves the agent's list when it is done.
-  async closeSession(session) {
-    if (this.engine.cwdPerProcess) {
+  // Returns true once the session is confirmed unloaded on its owning peer (or
+  // that peer has already exited/been replaced), false if the peer is still
+  // alive and unload could not be confirmed.
+  async closeSession(session, { forget = false } = {}) {
+    if (this.usesWorkers) {
       const worker = this.workerOf(session)
-      if (worker === undefined) return
-      await worker.closeSession(session)
-      const retired = this.uncommitSession(worker, session.dshSessionId, { expectedSession: session })
-      if (retired !== undefined) await retired.close().catch(() => {})
-      return
+      if (worker === undefined) return true
+      const unloaded = await worker.closeSession(session, { forget })
+      const retired = this.uncommitSession(worker, session.dshSessionId, { forget, expectedSession: session })
+      if (retired !== undefined) {
+        await retired.close().catch(() => {})
+        return true
+      }
+      return unloaded
     }
-    if (session?.acpSessionId === undefined) return
-    this.commands.delete(session.acpSessionId)
-    this.sessionEfforts.delete(session.acpSessionId)
-    if (this.caps.close) await this.peer?.request('session/close', { sessionId: session.acpSessionId }, { timeout: 15_000 }).catch(() => {})
+    const recoveryWorker = this.workerOf(session)
+    if (recoveryWorker !== undefined && recoveryWorker !== this) {
+      const unloaded = await recoveryWorker.closeSession(session, { forget })
+      if (forget) {
+        if (recoveryWorker.recoveryWorkers.size === 0) recoveryWorker.keepWarm = false
+        recoveryWorker.forget(session.dshSessionId, { expectedSession: session })
+      }
+      const retired = this.maybeRetireRecoveryWorker(recoveryWorker, session?.dshSessionId === undefined ? undefined : String(session.dshSessionId))
+      if (retired !== undefined) {
+        await retired.close().catch(() => {})
+        return true
+      }
+      return unloaded
+    }
+    if (session?.acpSessionId === undefined) return true
+    if (!this.isSessionPeerCurrent(session)) return true
+    const peer = session._peer ?? this.peer
+    if (!this.isSessionGenerationCurrent(peer, session.acpSessionId, session._generation)) return false
+    if (!this.caps.close) return false
+    return this.awaitSessionClose(this.startSessionClose(peer, session.acpSessionId, session._generation))
+  }
+
+  abortSession(session) {
+    const worker = this.workerOf(session)
+    if (worker !== undefined && worker !== this) { worker.abortSession(session); return }
+    if (session !== undefined) session._aborted = true
+    const turn = session?.promptTurn
+    if (turn !== undefined) {
+      turn.cancelled = true
+      turn.controller.abort(new Error('the ACP session was closed'))
+    }
   }
 
   cancel(session) {
     const worker = this.workerOf(session)
     if (worker !== undefined && worker !== this) { worker.cancel(session); return }
-    if (session.promptTurn !== undefined) session.promptTurn.cancelled = true
-    this.peer?.notify('session/cancel', { sessionId: session.acpSessionId })
+    if (session?.promptTurn !== undefined) session.promptTurn.cancelled = true
+    if (session?.acpSessionId !== undefined && this.isSessionPeerCurrent(session)) {
+      this.peer.notify('session/cancel', { sessionId: session.acpSessionId })
+    }
   }
 
   // The adapter stopped reading this session: a later open starts a new queue, or
   // the pump that waits on this one would swallow its first event.
-  forget(dshSessionId) {
-    if (this.engine.cwdPerProcess) {
+  forget(dshSessionId, { expectedSession } = {}) {
+    if (this.usesWorkers) {
       const pending = this.pendingOpens.get(dshSessionId)
       if (pending !== undefined) {
         for (const token of pending) token.forgotten = true
       }
       const worker = this.sessionWorkers.get(dshSessionId)
       if (worker === undefined) return
-      const retired = this.uncommitSession(worker, dshSessionId, { forget: true })
+      const retired = this.uncommitSession(worker, dshSessionId, { forget: true, expectedSession })
       if (retired !== undefined) void retired.close().catch(() => {})
       return
     }
+    const recoveryWorker = expectedSession !== undefined
+      ? this.sessionOwner.get(expectedSession)
+      : this.sessionWorkers.get(String(dshSessionId))
+    if (recoveryWorker !== undefined && recoveryWorker !== this && this.recoveryWorkers.has(recoveryWorker)) {
+      recoveryWorker.forget(dshSessionId, { expectedSession })
+      const retired = this.maybeRetireRecoveryWorker(recoveryWorker, String(dshSessionId))
+      if (retired !== undefined) void retired.close().catch(() => {})
+      if (expectedSession !== undefined) return
+    }
     const session = this.sessions.get(dshSessionId)
+    if (expectedSession !== undefined && session !== expectedSession) return
+    if (session !== undefined) session._aborted = true
     const turn = session?.promptTurn
     if (turn !== undefined) {
       turn.cancelled = true
       turn.controller.abort(new Error('the ACP session was closed'))
     }
-    if (session?.acpSessionId !== undefined) {
+    if (session?.acpSessionId !== undefined && (session._peer === undefined || session._peer === this.peer)) {
       this.commands.delete(session.acpSessionId)
       this.sessionEfforts.delete(session.acpSessionId)
     }
     this.sessions.delete(dshSessionId)
   }
 
+  closeRetainedMcps(onlyPeer) {
+    for (const [key, entry] of this.retainedMcps) {
+      if (onlyPeer !== undefined && entry.peer !== onlyPeer) continue
+      this.retainedMcps.delete(key)
+      entry.mcp?.close()
+    }
+  }
+
+  retainMcp(dshSessionId, session, mcp, { cliSessionId, servedToolSig } = {}) {
+    if (this.engine.sessionPerProcess || this.retired) return false
+    const key = String(dshSessionId)
+    if (this.engine.cwdPerProcess) {
+      const worker = this.workerOf(session, dshSessionId)
+      if (worker === undefined || worker.retired) return false
+      return worker.retainMcp(key, session, mcp, { cliSessionId, servedToolSig })
+    }
+    const recoveryWorker = this.workerOf(session, key)
+    if (recoveryWorker !== undefined && recoveryWorker !== this) {
+      if (recoveryWorker.retired) return false
+      return recoveryWorker.retainMcp(key, session, mcp, { cliSessionId, servedToolSig })
+    }
+    const effectiveCliId = typeof cliSessionId === 'string' && cliSessionId !== ''
+      ? cliSessionId
+      : typeof session?.acpSessionId === 'string' && session.acpSessionId !== ''
+        ? session.acpSessionId
+        : undefined
+    if (session === undefined || session.dead === true || session.mcpAttached !== true
+      || effectiveCliId === undefined || !this.isSessionPeerCurrent(session)
+      || !this.isSessionGenerationCurrent(this.peer, effectiveCliId, session._generation)
+      || mcp?.server?.listening !== true || mcp.closed === true) {
+      return false
+    }
+    const prev = this.retainedMcps.get(key)
+    if (prev !== undefined && prev.mcp !== mcp) prev.mcp.close()
+    mcp.detach()
+    this.retainedMcps.set(key, { mcp, peer: this.peer, cliSessionId: effectiveCliId, servedToolSig, generation: session._generation })
+    return true
+  }
+
+  async claimRetainedMcp(dshSessionId, { cwd, cliSessionId, signal, canClaim, onClaimed } = {}) {
+    if (this.engine.sessionPerProcess) return undefined
+    const key = String(dshSessionId)
+    if (this.engine.cwdPerProcess) {
+      const target = this.workers.get(cwd ? resolve(cwd) : '')
+      await Promise.all(
+        [...this.workers.values()]
+          .filter(worker => worker !== target)
+          .map(worker => worker.closeRetainedSession(key).catch(() => {})),
+      )
+      if (canClaim?.() === false) return undefined
+      if (target === undefined || target.retired) return undefined
+      return target.claimRetainedMcp(key, { cliSessionId, signal, canClaim, onClaimed })
+    }
+    const recoveryWorker = this.sessionWorkers.get(key)
+    if (recoveryWorker !== undefined && recoveryWorker !== this && !recoveryWorker.retired) {
+      const claimedFromRecovery = await recoveryWorker.claimRetainedMcp(key, { cliSessionId, signal, canClaim, onClaimed })
+      if (claimedFromRecovery !== undefined || canClaim?.() === false) return claimedFromRecovery
+    }
+    if (this.inFlightClaimCloses.has(key)) {
+      await this.waitForClaimCloses(key)
+      if (canClaim?.() === false) return undefined
+    }
+    let entry = this.retainedMcps.get(key)
+    if (entry?.closing !== undefined) {
+      await entry.closing.catch(() => {})
+      if (canClaim?.() === false) return undefined
+      entry = this.retainedMcps.get(key)
+    }
+    if (entry !== undefined && (entry.unloadPromise !== undefined || this.hasPendingUnload(entry.peer, entry.cliSessionId))) {
+      if (this.isUnloadWedged(entry.peer, entry.cliSessionId)) return undefined
+      try {
+        await this.waitForUnload(entry.peer, entry.cliSessionId, { signal })
+      } catch (error) {
+        if (error?.code === 'LOCAL_AGENT_TIMEOUT') {
+          this.markUnloadWedged(entry.peer, entry.cliSessionId)
+          return undefined
+        }
+        throw error
+      }
+      if (canClaim?.() === false) return undefined
+      entry = this.retainedMcps.get(key)
+    }
+    if (entry === undefined) return undefined
+    const validStoredId = typeof entry.cliSessionId === 'string' && entry.cliSessionId !== ''
+    const validClaimId = typeof cliSessionId === 'string' && cliSessionId !== ''
+    const cliCompatible = validStoredId && validClaimId && entry.cliSessionId === cliSessionId
+    if (entry.peer === this.peer && this.peer?.closeError === undefined && entry.mcp?.server?.listening === true && entry.mcp.closed !== true && cliCompatible) {
+      if (canClaim?.() === false) return undefined
+      const claimed = {
+        dshSessionId: key,
+        mcp: entry.mcp,
+        servedToolSig: entry.servedToolSig,
+        peer: entry.peer,
+        cliSessionId: entry.cliSessionId,
+        worker: this,
+        generation: entry.generation,
+      }
+      if (onClaimed !== undefined) {
+        const attached = onClaimed(claimed)
+        if (attached === false) return undefined
+      }
+      if (this.retainedMcps.get(key) === entry) this.retainedMcps.delete(key)
+      return claimed
+    }
+    if (entry.peer === this.peer && this.peer?.closeError === undefined && validStoredId && entry.mcp?.server?.listening === true && entry.mcp.closed !== true) {
+      await this.closeRetainedSession(key)
+      return undefined
+    }
+    if (this.retainedMcps.get(key) === entry) this.retainedMcps.delete(key)
+    entry.mcp?.close()
+    return undefined
+  }
+
+  reRetainMcp(dshSessionId, claimed, mcp, { servedToolSig } = {}) {
+    if (this.engine.sessionPerProcess || this.retired || claimed === undefined) return false
+    const key = String(dshSessionId)
+    const target = claimed.worker ?? this
+    if (target !== this) return target.reRetainMcp(key, { ...claimed, worker: target }, mcp, { servedToolSig })
+    const { peer, cliSessionId, generation } = claimed
+    if (peer === undefined || this.peer !== peer || peer.closeError !== undefined) return false
+    if (typeof cliSessionId !== 'string' || cliSessionId === '') return false
+    if (!this.isSessionGenerationCurrent(peer, cliSessionId, generation)) return false
+    if (mcp?.server?.listening !== true || mcp.closed === true) return false
+    const prev = this.retainedMcps.get(key)
+    if (prev !== undefined && prev.mcp !== mcp) prev.mcp.close()
+    mcp.detach()
+    this.retainedMcps.set(key, { mcp, peer, cliSessionId, servedToolSig, generation })
+    return true
+  }
+
+  async closeClaimedSession(claimed) {
+    if (this.engine.sessionPerProcess || claimed === undefined) return true
+    const target = claimed.worker ?? this
+    if (target !== this) return target.closeClaimedSession({ ...claimed, worker: target })
+    const { peer, cliSessionId, generation } = claimed
+    if (target.retired || peer === undefined || target.peer !== peer || peer.closeError !== undefined) return true
+    if (!target.isSessionGenerationCurrent(peer, cliSessionId, generation)) return false
+    if (!target.caps.close || typeof cliSessionId !== 'string' || cliSessionId === '') return false
+    const rpcTracked = target.startSessionClose(peer, cliSessionId, generation)
+    return target.trackClaimClose(claimed.dshSessionId, target.awaitSessionClose(rpcTracked))
+  }
+
+  retainedMcpEntry(dshSessionId, { cwd, cliSessionId } = {}) {
+    if (this.engine.sessionPerProcess) return undefined
+    const key = String(dshSessionId)
+    if (this.engine.cwdPerProcess) {
+      const worker = this.workers.get(cwd ? resolve(cwd) : '')
+      return worker !== undefined && !worker.retired ? worker.retainedMcpEntry(key, { cliSessionId }) : undefined
+    }
+    const recoveryWorker = this.sessionWorkers.get(key)
+    if (recoveryWorker !== undefined && recoveryWorker !== this && !recoveryWorker.retired) {
+      const recoveryEntry = recoveryWorker.retainedMcpEntry(key, { cliSessionId })
+      if (recoveryEntry !== undefined) return recoveryEntry
+    }
+    const entry = this.retainedMcps.get(key)
+    if (entry === undefined || entry.closing !== undefined || entry.unloadPromise !== undefined || this.hasPendingUnload(entry.peer, entry.cliSessionId)) return undefined
+    if (typeof entry.cliSessionId !== 'string' || entry.cliSessionId === '') return undefined
+    if (cliSessionId !== undefined && entry.cliSessionId !== cliSessionId) return undefined
+    if (entry.peer === this.peer
+      && this.peer?.closeError === undefined
+      && entry.mcp?.server?.listening === true
+      && entry.mcp.closed !== true) {
+      return { peer: entry.peer, entry }
+    }
+    return undefined
+  }
+
+  retainedMcpPeer(dshSessionId, opts = {}) {
+    return this.retainedMcpEntry(dshSessionId, opts)?.peer
+  }
+
+  hasRetainedMcp(dshSessionId, opts = {}) {
+    return this.retainedMcpEntry(dshSessionId, opts) !== undefined
+  }
+
+  async closeRetainedSession(dshSessionId, { unloadedTarget, excludeMcp, onUnloaded } = {}) {
+    if (this.engine.sessionPerProcess) return true
+    const key = String(dshSessionId)
+    if (this.engine.cwdPerProcess) {
+      const results = await Promise.all([...this.workers.values()].map(worker => worker.closeRetainedSession(key, {
+        unloadedTarget,
+        excludeMcp,
+        onUnloaded: () => {
+          if (this.maybeRetireWorker(worker)) void worker.close().catch(() => {})
+          onUnloaded?.()
+        },
+      })))
+      return results.every(Boolean)
+    }
+    const recoveryWorker = this.sessionWorkers.get(key)
+    let recoveryClosed = true
+    if (recoveryWorker !== undefined && recoveryWorker !== this && this.recoveryWorkers.has(recoveryWorker)) {
+      const retireRecoveryIfIdle = () => {
+        if (recoveryWorker.inFlight === 0 && recoveryWorker.sessions.size === 0
+          && recoveryWorker.retainedMcps.size === 0 && recoveryWorker.recoveryWorkers.size === 0) {
+          recoveryWorker.keepWarm = false
+        }
+        const retired = this.maybeRetireRecoveryWorker(recoveryWorker, key)
+        if (retired !== undefined) {
+          void retired.close().catch(() => {})
+          onUnloaded?.()
+        } else if (recoveryWorker.retainedMcps.size === 0 && recoveryWorker.recoveryWorkers.size === 0) {
+          onUnloaded?.()
+        }
+      }
+      recoveryClosed = await recoveryWorker.closeRetainedSession(key, {
+        unloadedTarget,
+        excludeMcp,
+        onUnloaded: retireRecoveryIfIdle,
+      })
+      if (recoveryClosed && recoveryWorker.inFlight === 0 && recoveryWorker.sessions.size === 0
+        && recoveryWorker.retainedMcps.size === 0 && recoveryWorker.recoveryWorkers.size === 0) {
+        recoveryWorker.keepWarm = false
+      }
+      const retired = this.maybeRetireRecoveryWorker(recoveryWorker, key)
+      if (retired !== undefined) await retired.close().catch(() => {})
+    }
+    if (this.inFlightClaimCloses.has(key)) {
+      await this.waitForClaimCloses(key)
+    }
+    const entry = this.retainedMcps.get(key)
+    if (entry === undefined) return recoveryClosed
+    if (excludeMcp !== undefined && entry.mcp === excludeMcp) return false
+    if (entry.closing !== undefined) {
+      if (onUnloaded !== undefined && entry.unloadPromise !== undefined) {
+        void entry.unloadPromise.then((unloaded) => { if (unloaded) onUnloaded() })
+      }
+      return entry.closing
+    }
+    if (entry.peer !== this.peer || this.peer === undefined || this.peer.closeError !== undefined) {
+      if (this.retainedMcps.get(key) === entry) this.retainedMcps.delete(key)
+      entry.mcp?.close()
+      onUnloaded?.()
+      return true
+    }
+    const targetUnloaded = unloadedTarget !== undefined
+      && entry.peer === unloadedTarget.peer
+      && entry.cliSessionId === unloadedTarget.cliSessionId
+      && (unloadedTarget.generation === undefined || entry.generation === unloadedTarget.generation)
+    if (targetUnloaded) {
+      if (this.retainedMcps.get(key) === entry) this.retainedMcps.delete(key)
+      entry.mcp?.close()
+      onUnloaded?.()
+      return true
+    }
+    if (!this.isSessionGenerationCurrent(entry.peer, entry.cliSessionId, entry.generation)) {
+      return false
+    }
+    if (!this.caps.close || typeof entry.cliSessionId !== 'string' || entry.cliSessionId === '') {
+      return false
+    }
+    const peer = entry.peer
+    let unloadPromise = entry.unloadPromise
+    if (unloadPromise === undefined) {
+      unloadPromise = this.startSessionClose(peer, entry.cliSessionId, entry.generation, {
+        onSettled: (unloaded) => {
+          if (unloaded) {
+            if (this.retainedMcps.get(key) === entry) this.retainedMcps.delete(key)
+            entry.mcp?.close()
+            onUnloaded?.()
+          }
+        },
+      }).finally(() => {
+        if (entry.unloadPromise === unloadPromise) entry.unloadPromise = undefined
+      })
+      entry.unloadPromise = unloadPromise
+    } else if (onUnloaded !== undefined) {
+      void unloadPromise.then((unloaded) => { if (unloaded) onUnloaded() })
+    }
+    const tracked = this.awaitSessionClose(unloadPromise).finally(() => {
+      if (entry.closing === tracked) entry.closing = undefined
+    })
+    entry.closing = tracked
+    return tracked
+  }
+
   async close({ forceKillAfterMs } = {}) {
+    this.launchProbe?.abort(new Error(`${this.engine.name} closed`))
+    this.closeRetainedMcps()
     for (const pending of this.pendingOpens.values()) {
       for (const token of pending) token.forgotten = true
     }
     this.pendingOpens.clear()
     const toClose = new Set(this.probeWorkers)
     this.probeWorkers.clear()
-    for (const worker of [...this.workers.values()]) {
+    for (const worker of this.workers.values()) {
       this.detachWorker(worker)
       toClose.add(worker)
     }
     this.workers.clear()
+    for (const worker of this.recoveryWorkers) {
+      this.detachWorker(worker)
+      toClose.add(worker)
+    }
+    this.recoveryWorkers.clear()
     this.sessionWorkers.clear()
     await Promise.all([...toClose].map(worker => worker.close({ forceKillAfterMs }).catch(() => {})))
     for (const session of this.sessions.values()) {
-      if (session?.acpSessionId !== undefined) this.sessionEfforts.delete(session.acpSessionId)
+      if (session?.acpSessionId !== undefined && (session._peer === undefined || session._peer === this.peer)) this.sessionEfforts.delete(session.acpSessionId)
     }
     this.sessions.clear()
     this.commands.clear()
@@ -893,12 +2009,13 @@ export class AcpEngine {
     this.catalog.invalidateEpoch += 1
     this.catalog.writeEpoch += 1
     this.listed.models = []
+    this.catalog.modelThoughtOptions = undefined
     for (const worker of this.workers.values()) {
       if (worker.catalog !== this.catalog) worker.invalidateListed()
     }
   }
 
-  remember(reply, { epoch } = {}) {
+  remember(reply, { epoch, configSeq, configStale = false, contextModel } = {}) {
     // A probe passes the generation it started in. After an invalidation its
     // evidence is from before the refresh and drops entirely; after ordinary
     // concurrent writes only its replacing slots (config, modes) drop, while
@@ -906,55 +2023,377 @@ export class AcpEngine {
     // listing is additive either way and losing it would re-degrade notices.
     const preRefresh = epoch !== undefined && epoch.invalidate !== this.catalog.invalidateEpoch
     if (preRefresh) return this.listed
+    if (reply?.modelThoughtOptions !== undefined) {
+      this.catalog.modelThoughtOptions = reply.modelThoughtOptions
+      this.catalog.modelThoughtWorkspace = reply.modelThoughtWorkspace
+    }
     const stale = epoch !== undefined && epoch.write !== this.catalog.writeEpoch
-    const configOptions = !stale && Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
+    // The sequence orders config evidence by send time: requests mint theirs
+    // synchronously before their first await, notifications mint theirs on
+    // arrival — strictly newer than every request sent before them. Anything
+    // remembered without one (a probe's reply, a legacy catalog sync) mints
+    // its own here on arrival. Two concurrent requests can therefore never
+    // share a sequence, and the semantically newer one applies no matter
+    // which reply lands first (#2564).
+    const seq = configSeq ?? (this.catalog.nextConfigSeq = (this.catalog.nextConfigSeq ?? 0) + 1)
+    // The shared config slot applies only evidence at least as new as what it
+    // last applied: a late reply can never roll it back to a stale snapshot,
+    // and configStale still stops a reply whose request predates a newer
+    // notification for that same session. A model-switching reply is ordered
+    // against `configModelSeq` so an intervening partial `thought_level`-only
+    // notice for the old model cannot strand the shared config on the old
+    // model's thinking levels. Per-model evidence is ordered separately, by
+    // the per-model applied sequence below.
+    const rawReplyConfig = Array.isArray(reply?.configOptions) && reply.configOptions.length > 0 ? reply.configOptions : undefined
+    const hasOwnModel = rawReplyConfig !== undefined && configOptionsOf(rawReplyConfig, 'model') !== undefined
+    const catalogModel = currentModelOf(this.listed.configOptions)
+    const switchesCatalogModel = hasOwnModel
+      && currentModelOf(rawReplyConfig) !== undefined
+      && catalogModel !== undefined
+      && currentModelOf(rawReplyConfig) !== catalogModel
+    const configOutdated = configStale || seq < (switchesCatalogModel ? (this.catalog.configModelSeq ?? 0) : (this.catalog.configAppliedSeq ?? 0))
+    const rawSharedConfig = !stale && !configOutdated ? rawReplyConfig : undefined
+    const contextModelId = typeof contextModel === 'string'
+      ? contextModel.trim() || undefined
+      : scalarValueOf(contextModel?.id).trim() || undefined
+    // A thought-only update carries no `model` selector of its own: never merge
+    // the originating session's cached model selector into the shared catalog,
+    // and merge its `thought_level` into the shared catalog only when its
+    // contextual model matches the shared catalog's selected model (or when
+    // neither side selects a model). Otherwise record it strictly as per-model
+    // effort evidence below.
+    const dropMismatchedThought = rawSharedConfig !== undefined
+      && !hasOwnModel
+      && configOptionsOf(rawSharedConfig, 'thought_level') !== undefined
+      && (contextModelId !== undefined || catalogModel !== undefined)
+      && contextModelId !== catalogModel
+    const filteredSharedConfig = dropMismatchedThought
+      ? rawSharedConfig.filter(option => configOptionKey(option) !== 'thought_level')
+      : rawSharedConfig
+    const configOptions = filteredSharedConfig !== undefined && filteredSharedConfig.length > 0
+      ? filteredSharedConfig
+      : undefined
+    // seq orders per-model effort evidence, so a late reply — from any
+    // session — cannot restore what a newer complete snapshot already cleared
+    // or refreshed for that model (#2564).
+    const rawConfig = !stale ? rawReplyConfig : undefined
+    const appliedSeqs = this.catalog.modelAppliedSeq ??= new Map()
+    const stampModel = modelId => appliedSeqs.set(modelId, seq)
+    const evidenceFresh = modelId => seq >= (appliedSeqs.get(modelId) ?? 0)
     if (configOptionsOf(configOptions ?? [], 'model') !== undefined) this.hasModelConfig = true
     const rawModes = !stale ? reply?.modes?.availableModes ?? configOptionsOf(configOptions ?? [], 'mode')?.options : undefined
     const modes = Array.isArray(rawModes) && rawModes.length > 0 ? rawModes : undefined
     const rawModels = reply?.models?.availableModels
     const models = Array.isArray(rawModels) && rawModels.length > 0 ? rawModels : undefined
+    let wrote = false
     if (configOptions !== undefined || modes !== undefined || models !== undefined) {
-      if (!stale) this.catalog.writeEpoch += 1
+      if (!stale) {
+        this.catalog.writeEpoch += 1
+        wrote = true
+      }
       // Variant evidence merges by union within an invalidation epoch: the CLI
       // can answer mid-build with a partial catalog (#2145), and a partial
       // answer must not erase what a fuller one already listed. The config
       // keeps last-write-wins: its entries are the CLI's select state, and
       // variant families it omits still surface through the parse. A real
       // removal joins with the next invalidation, which clears this state.
-      if (configOptions !== undefined) this.listed.configOptions = configOptions
+      if (configOptions !== undefined) {
+        const complete = isCompleteConfigSnapshot(configOptions)
+        const hasModelOrThought = complete
+          || hasOwnModel
+          || configOptionsOf(configOptions, 'thought_level') !== undefined
+        const prevCatalog = this.listed.configOptions
+        const nextCatalog = mergeConfigOptions(prevCatalog, configOptions, { complete })
+        this.listed.configOptions = nextCatalog
+        if (hasModelOrThought) {
+          this.catalog.configAppliedSeq = Math.max(this.catalog.configAppliedSeq ?? 0, seq)
+          if (complete || hasOwnModel) this.catalog.configModelSeq = Math.max(this.catalog.configModelSeq ?? 0, seq)
+          this.catalog.configGeneration = (this.catalog.configGeneration ?? 0) + 1
+          configStamps.set(nextCatalog, this.catalog.configGeneration)
+          if (configOptions !== nextCatalog) configStamps.set(configOptions, this.catalog.configGeneration)
+        } else {
+          const prevStamp = configStamps.get(prevCatalog)
+          if (prevStamp !== undefined && nextCatalog !== prevCatalog) configStamps.set(nextCatalog, prevStamp)
+        }
+      }
       if (modes !== undefined) this.listed.modes = modes
-      if (models !== undefined) this.listed.models = unionById(this.listed.models, models)
+      if (models !== undefined) this.listed.models = unionById(this.listed.models, models, { stale })
+    }
+    // A model-scoped CLI (OpenCode) records per-model evidence in
+    // catalog.modelThoughtOptions through its probe instead: the upserts below
+    // would write inert entries its parse never reads, so they apply only to
+    // engines whose evidence lives on the shared catalog entries (#2564).
+    if (!this.engine.modelScopedThoughtLevels && rawConfig !== undefined) {
+      // Per-model effort evidence applies even when the shared config slot above
+      // was outdated for this session: the snapshot can still be the freshest
+      // knowledge the catalog has for the model it names, and only the per-model
+      // generation decides whether it is semantically older than what landed.
+      const effortEvidence = liveModelEffortEvidence(rawConfig, contextModel)
+      if (effortEvidence !== undefined && evidenceFresh(effortEvidence.modelId) && !liveEvidenceSuppressed(this.listed.models, rawConfig, effortEvidence, this.listed.configOptions)) {
+        if (!wrote) {
+          this.catalog.writeEpoch += 1
+          wrote = true
+        }
+        // A live update can name a model the CLI's own catalog never listed:
+        // the entry created for it is a synthetic inference, flagged so the
+        // variant catalog can prune it later without ever pruning a model
+        // the CLI itself listed (#2564).
+        this.listed.models = upsertModelEffortEvidence(this.listed.models, { ...effortEvidence, synthetic: true })
+        stampModel(effortEvidence.modelId)
+      }
+      if (isClearingShape(rawConfig)) {
+        const modelId = scalarValueOf(configOptionsOf(rawConfig, 'model')?.currentValue).trim()
+        if (modelId !== '' && evidenceFresh(modelId)) {
+          if (!wrote) {
+            this.catalog.writeEpoch += 1
+            wrote = true
+          }
+          // A complete snapshot that shows no thought_level is the newest word
+          // on this model: it always records an explicit empty effort list —
+          // even when the model never had a catalog entry before — so the
+          // parse never falls back to the shared session-wide thought_level
+          // for it, and older in-flight replies can neither re-add the efforts
+          // it no longer offers nor resurrect them through the fallback
+          // (#2564). The CLI's own native efforts are never touched: the
+          // upsert leaves a native entry alone.
+          this.listed.models = upsertModelEffortEvidence(this.listed.models, { modelId, efforts: [], synthetic: true })
+          stampModel(modelId)
+        }
+      }
+    }
+    // A reply that carries models but no config still prunes: the variants the
+    // listing itself just delivered are what retire the synthetic base entries.
+    if (!this.engine.modelScopedThoughtLevels && (rawConfig !== undefined || models !== undefined)) {
+      this.listed.models = pruneSyntheticBaseEntries(this.listed.models, this.listed.configOptions)
     }
     return this.listed
+  }
+
+  observedModel(options = [], selected) {
+    if (!this.engine.modelScopedThoughtLevels || !Array.isArray(options)) return undefined
+    const current = configOptionsOf(options, 'model')?.currentValue
+    if (current !== undefined && (current === selected || Array.isArray(configOptionsOf(options, 'thought_level')?.options))) return current
   }
 
   discoveredModels(session) {
     const seen = new Set()
     const availableModels = []
-    for (const list of [session?.models, this.listed.models]) {
-      if (!Array.isArray(list)) continue
-      for (const entry of list) {
-        const id = String(entry?.modelId ?? entry?.id ?? '')
-        if (id === '' || seen.has(id)) continue
-        seen.add(id)
-        availableModels.push(entry)
-      }
+    // The session's snapshot can go stale behind the catalog's enriched entries;
+    // the union keeps extra ids the session alone knows while fresher _meta
+    // evidence in the catalog wins per entry (#2564). A synthetic inference the
+    // current catalog no longer carries is dropped before the union at all:
+    // whether it was pruned when the CLI's <base>-<tier> variants arrived or
+    // never had evidence, the stale snapshot must not resurrect it — even when
+    // the CLI's entries carry no efforts of their own and the tier vocabulary
+    // the prune relies on cannot come from them (#2564). An empty catalog (post-
+    // invalidation) proves nothing, so it keeps the union as it is.
+    const catalogModels = Array.isArray(this.listed.models) ? this.listed.models : []
+    const sessionModels = Array.isArray(session?.models) && catalogModels.length > 0
+      ? session.models.filter((entry) => {
+          if (entry?._meta?.[SYNTHETIC_BASE_ENTRY] !== true) return true
+          return catalogModels.some(listed => catalogEntryId(listed) === catalogEntryId(entry))
+        })
+      : session?.models
+    const sessionConfig = session?.configOptions
+    const catalogConfig = this.listed.configOptions
+    // Config snapshots are stamped when the catalog applies them: for shared-
+    // config engines, the parse uses the fresher of the session's and the
+    // catalog's config so a stale session config cannot revive what a newer
+    // complete CLI config no longer offers. For model-scoped engines (OpenCode),
+    // thought_level in configOptions belongs exclusively to the session's own
+    // selected model, so a non-empty sessionConfig must never be replaced by
+    // another session's catalogConfig (#2564).
+    const hasSessionConfig = Array.isArray(sessionConfig) && sessionConfig.length > 0
+    const config = !hasSessionConfig
+      ? (catalogConfig ?? sessionConfig)
+      : (!this.engine.modelScopedThoughtLevels && catalogConfig !== undefined
+        && (configStamps.get(catalogConfig) ?? 0) > (configStamps.get(sessionConfig) ?? 0)
+        ? catalogConfig
+        : sessionConfig)
+    const union = pruneSyntheticBaseEntries(unionById(sessionModels, this.listed.models), config)
+    for (const entry of union) {
+      if (seen.has(catalogEntryId(entry))) continue
+      seen.add(catalogEntryId(entry))
+      availableModels.push(entry)
     }
-    return modelsFromProbe({
-      configOptions: session?.configOptions ?? this.listed.configOptions,
+    return this.modelsFromListing({
+      configOptions: config,
       models: availableModels.length > 0 ? { availableModels } : undefined,
+    }, session?.cwd)
+  }
+
+  modelsFromListing(reply, workspace) {
+    return modelsFromProbe(reply, {
+      modelScopedThoughtLevels: this.engine.modelScopedThoughtLevels,
+      modelThoughtOptions: reply?.modelThoughtOptions ?? (this.hasProbedThoughtOptions(workspace) ? this.catalog.modelThoughtOptions : undefined),
     })
   }
 
-  async probeOnOwnPeer({ cwd, mcp, probe }) {
+  hasProbedThoughtOptions(workspace, targets = []) {
+    const options = this.catalog.modelThoughtOptions
+    return options !== undefined && this.catalog.modelThoughtWorkspace === workspace && targets.every(target => options.has(target))
+  }
+
+  async probeThoughtOptions(peer, reply, { target, previousThoughtOptions }) {
+    const model = configOptionsOf(reply.configOptions ?? [], 'model')
+    const modelThoughtOptions = new Map(previousThoughtOptions)
+    if (model?.currentValue === undefined) return modelThoughtOptions
+    const deadline = Date.now() + MODEL_EFFORT_PROBE_BUDGET_MS
+    modelThoughtOptions.set(model.currentValue, configOptionsOf(reply.configOptions, 'thought_level')?.options ?? [])
+    for (const entry of model.options ?? []) {
+      const value = entry.value ?? entry.id
+      if (typeof value !== 'string' || modelThoughtOptions.has(value)) continue
+      if (target !== undefined && value !== target) continue
+      const remaining = deadline - Date.now()
+      if (remaining <= 0 || this.peer !== peer) break
+      try {
+        const switched = await peer.request('session/set_config_option', {
+          sessionId: reply.sessionId, configId: model.id, value,
+        }, { timeout: Math.min(MODEL_EFFORT_PROBE_REQUEST_MS, remaining) })
+        if (!Array.isArray(switched?.configOptions)) {
+          // A bare acknowledgement carries no per-model state: model switching
+          // cannot be observed this way, so the walk stops after one request.
+          break
+        }
+        const configOptions = switched.configOptions
+        if (configOptionsOf(configOptions, 'model')?.currentValue !== value) continue
+        modelThoughtOptions.set(value, configOptionsOf(configOptions, 'thought_level')?.options ?? [])
+      } catch (error) {
+        if (this.peer !== peer) break
+        // The method itself does not exist: every later candidate would fail
+        // the same way, so one request is the whole answer.
+        if (error?.code === -32601) break
+        // After a timeout the session may sit on the model the switch was
+        // still applying: what a later switch would report can no longer be
+        // trusted, so the walk ends here and the missing models stay
+        // unprobed, free for a targeted retry (#2564).
+        if (TIMEOUT_ERROR.test(String(error?.message ?? error))) break
+      }
+    }
+    return modelThoughtOptions
+  }
+
+  // Some ACP agents expose `thought_level` only after the session leaves a
+  // non-reasoning default model. A cold probe cannot use that default snapshot
+  // as evidence for every model, so it walks the model select once on its
+  // temporary session and records what each target actually offers — pinned
+  // onto the catalog entries themselves, the shape non-scoped parses read.
+  async probeModelEffortEvidence(peer, reply, target) {
+    const configOptions = reply?.configOptions ?? []
+    const modelOption = configOptionsOf(configOptions, 'model')
+    const thought = configOptionsOf(configOptions, 'thought_level')
+    if (hasModelSpecificEffortEvidence(reply, thought)) return reply
+    const candidates = []
+    const seen = new Set()
+    for (const entry of modelOption?.options ?? []) {
+      const id = optionValueOf(entry)
+      if (id === '' || seen.has(id)) continue
+      seen.add(id)
+      candidates.push({ id, name: optionNameOf(entry) })
+    }
+    if (candidates.length === 0 || reply?.sessionId === undefined) return reply
+
+    // The model the session already runs needs no switch: its thought levels are
+    // the snapshot's own. They count as evidence only once a switch proves the
+    // CLI answers per model — otherwise the snapshot may be one session-wide
+    // default that must not be pinned on this model (#2564).
+    const currentModelId = scalarValueOf(modelOption?.currentValue)
+    const currentEfforts = effortEvidenceOf(thought?.options ?? [])
+    const targetIndex = candidates.findIndex(candidate => candidate.id === target && target !== currentModelId)
+    if (targetIndex > 0) candidates.unshift(...candidates.splice(targetIndex, 1))
+    let supported = false
+    let internalErrors = 0
+
+    const evidence = []
+    const deadline = Date.now() + MODEL_EFFORT_PROBE_BUDGET_MS
+    for (const candidate of candidates) {
+      if (candidate.id === currentModelId) continue
+      const remaining = deadline - Date.now()
+      if (remaining <= 0 || this.peer !== peer) break
+      try {
+        const switched = await peer.request('session/set_config_option', {
+          sessionId: reply.sessionId,
+          configId: modelOption?.id ?? 'model',
+          value: candidate.id,
+        }, { timeout: Math.min(MODEL_EFFORT_PROBE_REQUEST_MS, remaining) })
+        internalErrors = 0
+        if (!Array.isArray(switched?.configOptions)) {
+          // A bare acknowledgement carries no per-model state: model switching
+          // cannot be observed this way, so the walk stops after one request.
+          break
+        }
+        const switchedOptions = switched.configOptions
+        const switchedModel = configOptionsOf(switchedOptions, 'model')
+        if (scalarValueOf(switchedModel?.currentValue) !== candidate.id) continue
+        supported = true
+        evidence.push({ modelId: candidate.id, name: candidate.name, efforts: effortEvidenceOf(configOptionsOf(switchedOptions, 'thought_level')?.options ?? []) })
+      } catch (error) {
+        if (this.peer !== peer) break
+        // The method itself does not exist: every later candidate would fail
+        // the same way, so one request is the whole answer.
+        if (error?.code === -32601) break
+        // After a timeout the session may sit on the model the switch was
+        // still applying, so the walk ends here rather than recording what a
+        // state it cannot trust (#2564).
+        if (TIMEOUT_ERROR.test(String(error?.message ?? ''))) break
+        // Some peers fail every switch with the same internal error. Give an
+        // isolated failure room to recover without scanning the whole catalog.
+        internalErrors = error?.code === -32603 ? internalErrors + 1 : 0
+        if (internalErrors >= MODEL_EFFORT_PROBE_INTERNAL_ERRORS) break
+      }
+    }
+
+    // One model needs no walk at all: nothing can differ from it.
+    if (candidates.length <= 1) supported = true
+    // Once one switch proved the CLI answers per model, the default model's own
+    // levels count as evidence even when empty: `[]` vs a switched model's list
+    // is exactly the per-model variation that pins unprobed models to `[]`, so a
+    // bare or timed-out switch late in the walk cannot let the shared fallback
+    // flatten a reasoning model's tiers onto the non-reasoning default (#2564).
+    if (supported && candidates.some(candidate => candidate.id === currentModelId)) {
+      const current = candidates.find(candidate => candidate.id === currentModelId)
+      evidence.push({ modelId: current.id, name: current.name, efforts: currentEfforts })
+    }
+    if (evidence.length === 0) return reply
+
+    // The walk proved the levels differ per model, so nothing may inherit the
+    // snapshot's shared list: a model the walk never reached (budget, dead peer,
+    // a failed switch) gets an explicit empty list that blocks the shared
+    // fallback. Selecting it later still lets a live config notice fill it in.
+    const distinctEfforts = new Set(evidence.map(item => JSON.stringify(item.efforts.map(effort => effort.id))))
+    if (distinctEfforts.size >= 2) {
+      for (const candidate of candidates) {
+        if (!evidence.some(item => item.modelId === candidate.id)) {
+          evidence.push({ modelId: candidate.id, name: candidate.name, efforts: [] })
+        }
+      }
+    }
+    return withModelEffortEvidence(reply, evidence)
+  }
+
+  async probeOnOwnPeer({ cwd, mcp, probe, target, previousThoughtOptions }) {
     const peer = await this.ensure({ probe })
     const listing = this.probeModelsListing()
     const reply = await this.newSession(peer, { cwd, mcp })
+    // The CLI's own listing merges in before the non-scoped effort walk decides
+    // whether variant evidence already covers the catalog: without it an
+    // `agy models` answer could never spare the walk.
+    let evidence = mergeModelEvidence(reply, await listing)
     if (reply?.sessionId !== undefined) {
-      this.commands.delete(reply.sessionId)
-      if (this.caps.close) await peer.request('session/close', { sessionId: reply.sessionId }, { timeout: 15_000 }).catch(() => {})
+      try {
+        if (this.engine.modelScopedThoughtLevels) {
+          evidence.modelThoughtOptions = await this.probeThoughtOptions(peer, evidence, { target, previousThoughtOptions })
+        } else {
+          evidence = await this.probeModelEffortEvidence(peer, evidence, target).catch(() => evidence)
+        }
+      } finally {
+        this.commands.delete(reply.sessionId)
+        // A dead or replaced peer must not be asked for one more request: it
+        // would sit out the close timeout on a connection that is already gone.
+        if (this.caps.close && this.peer === peer) await peer.request('session/close', { sessionId: reply.sessionId }, { timeout: 15_000 }).catch(() => {})
+      }
     }
-    return mergeModelEvidence(reply, await listing)
+    return evidence
   }
 
   // Some CLIs advertise their catalog in two places at once: the ACP session reply
@@ -980,16 +2419,16 @@ export class AcpEngine {
   }
 
   // Models (and per-model thinking levels) the agent advertises on a probe session.
-  async listModels({ cwd, mcp }) {
+  async listModels({ cwd, mcp, workspace, target, publishModels, publishWorkspaceModels }) {
     const epoch = this.catalogEpoch()
-    const fresherModels = () => modelsFromProbe({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models } })
+    const fresherModels = modelThoughtOptions => this.modelsFromListing({ configOptions: this.listed.configOptions, models: { availableModels: this.listed.models }, modelThoughtOptions }, workspace)
     if (this.engine.cwdPerProcess) {
-      const live = this.activeWorker()
+      const live = this.engine.sessionPerProcess ? undefined : this.activeWorker()
       if (live !== undefined) {
         live.inFlight += 1
         try {
-          const target = live.engine.spawnCwd && existsSync(live.engine.spawnCwd) ? live.engine.spawnCwd : cwd
-          const models = await live.listModels({ cwd: target, mcp })
+          const liveCwd = live.engine.spawnCwd && existsSync(live.engine.spawnCwd) ? live.engine.spawnCwd : cwd
+          const models = await live.listModels({ cwd: liveCwd, mcp, target })
           if (this.catalogEpochMatches(epoch)) {
             this.caps.image = live.caps.image
             if (live.catalog !== this.catalog) {
@@ -1011,12 +2450,16 @@ export class AcpEngine {
       const temp = this.spawnWorker(cwd, { isolated: true })
       this.probeWorkers.add(temp)
       try {
-        const reply = await temp.probeOnOwnPeer({ cwd, mcp, probe: true })
-        const models = modelsFromProbe(reply)
+        const reply = await temp.probeOnOwnPeer({ cwd, mcp, probe: true, target })
+        const models = this.modelsFromListing(reply)
         if (this.catalogEpochMatches(epoch)) {
           this.caps.image = temp.caps.image
           this.remember(reply, { epoch })
-          return models
+          // The adapter caches what this returns, so it must be the merged
+          // catalog — where native per-model efforts survive the probe's own
+          // observed evidence — not the probe's bare parse (#2564).
+          const merged = fresherModels()
+          return merged.length > 0 ? merged : models
         }
         // Even when fresher writes landed mid-probe the evidence unions in; only
         // an invalidation discards a probe wholesale (see remember()).
@@ -1028,35 +2471,50 @@ export class AcpEngine {
         await temp.close({ forceKillAfterMs: PROBE_FORCE_KILL_AFTER_MS }).catch(() => {})
       }
     }
-    // Reuse an already-running live peer when present. Otherwise run the probe in
-    // an isolated temporary process with probeEnv so a concurrent live session open
-    // never inherits MISE_OFFLINE=1 on the shared engine peer.
-    if (this.peer !== undefined || this.starting !== undefined) {
-      const probe = await this.probeOnOwnPeer({ cwd, mcp, probe: false })
-      const stale = !this.catalogEpochMatches(epoch)
+    // Reuse a live peer unless the probe switches models. Without a live peer,
+    // isolate probeEnv so a concurrent session never inherits MISE_OFFLINE=1.
+    if (!this.engine.modelScopedThoughtLevels && (this.peer !== undefined || this.starting !== undefined)) {
+      const probe = await this.probeOnOwnPeer({ cwd, mcp, probe: false, target })
       this.remember(probe, { epoch })
-      if (stale) {
-        const fresher = fresherModels()
-        if (fresher.length > 0) return fresher
-      }
-      return modelsFromProbe(probe)
+      // The merged catalog the probe's evidence just enriched is what the
+      // adapter caches; a stale epoch falls back to the probe's own parse.
+      const merged = fresherModels()
+      return merged.length > 0 ? merged : this.modelsFromListing(probe)
     }
     const temp = new AcpEngine(
       this.route,
-      { ...this.engine, cwdPerProcess: false },
+      { ...this.engine, cwdPerProcess: false, sessionPerProcess: false },
       { findExecutable: this.findExecutable, defaultEfforts: new Map(this.defaultEfforts), sessionEfforts: this.sessionEfforts, cancelAckTimeoutMs: this.cancelAckTimeoutMs },
     )
     this.probeWorkers.add(temp)
     try {
-      const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true })
+      if (this.engine.modelScopedThoughtLevels) {
+        const previousThoughtOptions = this.hasProbedThoughtOptions(workspace) ? this.catalog.modelThoughtOptions : undefined
+        const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true, target, previousThoughtOptions })
+        if (publishWorkspaceModels !== undefined) {
+          const models = this.modelsFromListing(probe)
+          publishWorkspaceModels(probe.modelThoughtOptions)
+          return models
+        }
+        probe.modelThoughtWorkspace = workspace
+        const stale = !this.catalogEpochMatches(epoch)
+        const fresher = stale ? fresherModels(probe.modelThoughtOptions) : []
+        const models = fresher.length > 0 ? fresher : this.modelsFromListing(probe)
+        if (publishModels?.(models) !== false) {
+          this.remember(probe, { epoch })
+          if (!stale) this.caps.image = temp.caps.image
+        }
+        return models
+      }
+      const probe = await temp.probeOnOwnPeer({ cwd, mcp, probe: true, target })
       const stale = !this.catalogEpochMatches(epoch)
       this.remember(probe, { epoch })
-      if (!stale) {
-        this.caps.image = temp.caps.image
-        return modelsFromProbe(probe)
-      }
+      if (!stale) this.caps.image = temp.caps.image
+      // The adapter caches what this returns, so it must be the merged
+      // catalog — where native per-model efforts survive the probe's own
+      // observed evidence — not the probe's bare parse (#2564).
       const fresher = fresherModels()
-      return fresher.length > 0 ? fresher : modelsFromProbe(probe)
+      return fresher.length > 0 ? fresher : this.modelsFromListing(probe)
     } finally {
       this.probeWorkers.delete(temp)
       await temp.close({ forceKillAfterMs: PROBE_FORCE_KILL_AFTER_MS }).catch(() => {})
@@ -1080,14 +2538,205 @@ function acpPrompt(blocks) {
 const tierSuffixOf = (id, vocabulary) => vocabulary.find(token => id.endsWith(`-${token}`))
 
 const catalogEntryId = entry => String(entry?.modelId ?? entry?.id ?? entry?.value ?? entry?.name ?? '')
-function unionById(previous = [], next = []) {
-  const seen = new Set()
-  const out = []
-  for (const entry of [...previous, ...next]) {
+const optionValueOf = entry => String(typeof entry === 'string' ? entry : entry?.id ?? entry?.value ?? entry?.name ?? '')
+const optionNameOf = entry => String(typeof entry === 'string' ? entry : entry?.name ?? entry?.label ?? optionValueOf(entry))
+const scalarValueOf = value => typeof value === 'string' ? value : String(value ?? '')
+
+function effortEvidenceOf(options = []) {
+  return options.map((entry) => {
+    const id = optionValueOf(entry).trim()
+    const name = optionNameOf(entry).trim()
+    return {
+      id,
+      name: name || id,
+      ...(typeof entry === 'object' && entry?.description ? { description: String(entry.description) } : {}),
+    }
+  }).filter(entry => entry.id !== '')
+}
+
+function upsertModelEffortEvidence(availableModels, { modelId, name, efforts, synthetic = false }) {
+  const entries = [...availableModels]
+  const index = entries.findIndex(entry => catalogEntryId(entry) === modelId)
+  if (index === -1) {
+    entries.push({
+      modelId,
+      name: name ?? modelId,
+      _meta: {
+        reasoningEfforts: efforts,
+        [OBSERVED_EFFORTS]: true,
+        ...(synthetic ? { [SYNTHETIC_BASE_ENTRY]: true } : {}),
+      },
+    })
+    return entries
+  }
+  const entry = entries[index]
+  // The upserted evidence is always DS Bot's own observation, so it must never
+  // overwrite the CLI's native per-model list (same rule as mergeCatalogEntry).
+  if (Array.isArray(entry?._meta?.reasoningEfforts) && entry._meta[OBSERVED_EFFORTS] !== true) return entries
+  entries[index] = { ...entry, _meta: { ...entry?._meta, reasoningEfforts: efforts, [OBSERVED_EFFORTS]: true } }
+  return entries
+}
+
+function withModelEffortEvidence(reply, evidence) {
+  let availableModels = [...(reply?.models?.availableModels ?? [])]
+  for (const item of evidence) availableModels = upsertModelEffortEvidence(availableModels, { ...item, synthetic: true })
+  return { ...reply, models: { ...reply?.models, availableModels } }
+}
+
+// `_meta` flag on reasoningEfforts DS Bot itself observed (a probe walk or a live
+// config notice). The CLI's own per-model lists carry no flag, so they stay
+// authoritative and a session-wide thought_level snapshot can never overwrite
+// them (Grok), while observed evidence may be refreshed by newer observations.
+const OBSERVED_EFFORTS = 'reasoningEffortsObserved'
+// `_meta` flag on a base entry DS Bot itself inferred — created by the effort
+// upsert because the CLI's own models catalog never listed it. Only these may
+// be pruned once `<base>-<tier>` variants arrive; a real CLI-listed model that
+// merely carries observed efforts must never be pruned (#2564). The flag
+// clears as soon as the CLI's own listing confirms the entry.
+const SYNTHETIC_BASE_ENTRY = 'syntheticBaseEntry'
+
+const effortVocabulary = thought => [...new Set([...EFFORT_ORDER, ...effortEvidenceOf(thought?.options ?? []).map(entry => entry.id)])]
+
+// baseId -> Set(tier) for every CLI-listed catalog entry whose id ends in a
+// known level token. Entries synthesized solely to hold observed efforts are
+// skipped so a separate selectable model like `example-high` never masquerades
+// as a variant of `example`. Shared by the probe's skip decision and the
+// live-evidence guard.
+function variantGroupsOf(available, vocabulary) {
+  const groups = new Map()
+  for (const entry of available) {
+    if (entry?._meta?.[SYNTHETIC_BASE_ENTRY] === true) continue
     const id = catalogEntryId(entry)
-    if (id === '' || seen.has(id)) continue
-    seen.add(id)
-    out.push(entry)
+    const tier = tierSuffixOf(id, vocabulary)
+    if (tier === undefined || id.length <= tier.length + 1) continue
+    const baseId = id.slice(0, -(tier.length + 1))
+    const tiers = groups.get(baseId) ?? new Set()
+    tiers.add(tier)
+    groups.set(baseId, tiers)
+  }
+  return groups
+}
+
+function hasModelSpecificEffortEvidence(reply, thought) {
+  const available = reply?.models?.availableModels ?? []
+  if (available.some(entry => Array.isArray(entry?._meta?.reasoningEfforts))) return true
+  const groups = variantGroupsOf(available, effortVocabulary(thought))
+  // The exact predicate modelsFromProbe parses on: variants count as evidence
+  // when the model config itself lists their base. A looser read would skip the
+  // walk for variant families the config does not even offer (OpenCode).
+  const configBases = (configOptionsOf(reply?.configOptions ?? [], 'model')?.options ?? []).map(entry => optionValueOf(entry))
+  return configBases.some(base => groups.has(base))
+}
+
+// The live session-wide thought_level must not be written onto the catalog when:
+// the model already carries the CLI's own per-model list (Grok), or the catalog
+// speaks in `<base>-<tier>` variants — a synthetic bare entry would pollute it
+// (Antigravity).
+function liveEvidenceSuppressed(availableModels, configOptions, { modelId }, catalogConfigOptions) {
+  const entries = Array.isArray(availableModels) ? availableModels : []
+  const existing = entries.find(entry => catalogEntryId(entry) === modelId)
+  if (Array.isArray(existing?._meta?.reasoningEfforts) && existing._meta[OBSERVED_EFFORTS] !== true) return true
+  const thought = configOptionsOf(configOptions ?? [], 'thought_level')
+  const groups = variantGroupsOf(entries, effortVocabulary(thought))
+  if (groups.has(modelId)) return true
+  const modelOption = configOptionsOf(configOptions ?? [], 'model') ?? configOptionsOf(catalogConfigOptions ?? [], 'model')
+  const configBases = (modelOption?.options ?? []).map(entry => optionValueOf(entry))
+  return configBases.some(base => groups.has(base))
+}
+
+// A live config update that arrives before the CLI's own variant catalog can add
+// a synthetic bare base entry. Once the `<base>-<tier>` variants themselves are
+// listed, that entry only pollutes the parse as an untiered duplicate, so it is
+// dropped. Native entries never carry the synthetic flag, and an entry whose
+// variants never arrive is kept — it is the only evidence for that model.
+function pruneSyntheticBaseEntries(availableModels, configOptions) {
+  const entries = Array.isArray(availableModels) ? availableModels : []
+  const thought = configOptionsOf(configOptions ?? [], 'thought_level')
+  const groups = variantGroupsOf(entries, effortVocabulary(thought))
+  if (groups.size === 0) return entries
+  return entries.filter((entry) => {
+    const id = catalogEntryId(entry)
+    return !(entry?._meta?.[SYNTHETIC_BASE_ENTRY] === true && groups.has(id))
+  })
+}
+
+// The shape that proves a model has no thought levels at all: a complete live
+// config snapshot — carrying both the model and the mode select, as a full
+// session/new, session/set_config_option or full update does — that shows no
+// thought_level. A partial update proves nothing.
+function isClearingShape(configOptions) {
+  if (!Array.isArray(configOptions)) return false
+  if (configOptionsOf(configOptions, 'model') === undefined || configOptionsOf(configOptions, 'mode') === undefined) return false
+  if (configOptionsOf(configOptions, 'thought_level') !== undefined) return false
+  return scalarValueOf(configOptionsOf(configOptions, 'model')?.currentValue).trim() !== ''
+}
+
+function liveModelEffortEvidence(configOptions, contextModel) {
+  const model = configOptionsOf(configOptions ?? [], 'model')
+  const thought = configOptionsOf(configOptions ?? [], 'thought_level')
+  const contextId = typeof contextModel === 'string' ? contextModel : contextModel?.id
+  const contextName = typeof contextModel === 'object' && contextModel !== null ? contextModel.name : undefined
+  const modelId = scalarValueOf(model?.currentValue ?? contextId).trim()
+  const efforts = effortEvidenceOf(thought?.options ?? [])
+  if (modelId === '' || efforts.length === 0) return undefined
+  const own = (model?.options ?? []).find(entry => optionValueOf(entry) === modelId)
+  return { modelId, name: optionNameOf(own ?? contextName ?? modelId), efforts }
+}
+
+// An entry the CLI's own listing confirms is no longer a synthetic inference,
+// so the prune flag clears even when the listing carries no effort evidence.
+function confirmCatalogEntry(entry) {
+  if (entry?._meta?.[SYNTHETIC_BASE_ENTRY] !== true) return entry
+  const meta = { ...entry._meta }
+  delete meta[SYNTHETIC_BASE_ENTRY]
+  return { ...entry, _meta: meta }
+}
+
+function mergeCatalogEntry(previous, next, { stale = false } = {}) {
+  const nextMeta = next?._meta
+  if (!Array.isArray(nextMeta?.reasoningEfforts)) return confirmCatalogEntry(previous)
+  const nextObserved = nextMeta[OBSERVED_EFFORTS] === true
+  const previousNative = Array.isArray(previous?._meta?.reasoningEfforts) && previous._meta[OBSERVED_EFFORTS] !== true
+  // The CLI's own per-model list is authoritative in either arrival order:
+  // DS Bot's observed or probed evidence may refresh itself, but it can never
+  // overwrite a native entry — a reply that omits availableModels must not let
+  // probed tiers widen what the CLI itself narrowed (Grok's per-model
+  // reasoningEfforts, #2564) — and a native list arriving late overrides the
+  // observed evidence that landed before it, even across a stale write.
+  if (nextObserved && previousNative) return previous
+  if (!nextObserved && previous?._meta?.[OBSERVED_EFFORTS] === true) {
+    return { ...previous, ...next, _meta: { ...nextMeta } }
+  }
+  // A write from before the catalog's latest refresh must not push its older
+  // level evidence over what a fresher answer already recorded.
+  if (stale && Array.isArray(previous?._meta?.reasoningEfforts)) return previous
+  const meta = { ...nextMeta, ...previous?._meta, reasoningEfforts: nextMeta.reasoningEfforts }
+  if (nextObserved) meta[OBSERVED_EFFORTS] = true
+  else delete meta[OBSERVED_EFFORTS]
+  // The merged entry stays a synthetic inference only when both sides are:
+  // a CLI-confirmed listing on either side clears the flag for good.
+  if (nextMeta[SYNTHETIC_BASE_ENTRY] === true && previous?._meta?.[SYNTHETIC_BASE_ENTRY] === true) meta[SYNTHETIC_BASE_ENTRY] = true
+  else delete meta[SYNTHETIC_BASE_ENTRY]
+  return {
+    ...next,
+    ...previous,
+    _meta: meta,
+  }
+}
+
+function unionById(previous = [], next = [], { stale = false } = {}) {
+  const indexes = new Map()
+  const out = []
+  for (const entry of [...(Array.isArray(previous) ? previous : []), ...(Array.isArray(next) ? next : [])]) {
+    const id = catalogEntryId(entry)
+    if (id === '') continue
+    const index = indexes.get(id)
+    if (index === undefined) {
+      indexes.set(id, out.length)
+      out.push(entry)
+    } else {
+      out[index] = mergeCatalogEntry(out[index], entry, { stale })
+    }
   }
   return out
 }
@@ -1137,19 +2786,28 @@ function mergeModelEvidence(reply, listingEntries = []) {
 // family shows at least two levels, which tells a real tier suffix from a trailing
 // word of the model's own name), and a concrete entry neither config nor family
 // explains is listed as itself.
-export function modelsFromProbe(probe) {
+const normalizeThoughtOptions = options => (options ?? []).map(entry => ({
+  id: String(entry.id ?? entry.value ?? entry.name),
+  name: String(entry.name ?? entry.id ?? entry.value),
+  ...(entry.description ? { description: String(entry.description) } : {}),
+}))
+
+export function modelsFromProbe(probe, { modelScopedThoughtLevels, modelThoughtOptions } = {}) {
   const option = configOptionsOf(probe?.configOptions ?? [], 'model')
   const available = probe?.models?.availableModels ?? []
   const thought = configOptionsOf(probe?.configOptions ?? [], 'thought_level')
-  const thoughtOptions = (thought?.options ?? []).map(entry => ({
-    id: String(entry.id ?? entry.value ?? entry.name),
-    name: String(entry.name ?? entry.id ?? entry.value),
-    ...(entry.description ? { description: String(entry.description) } : {}),
-  }))
+  const thoughtOptions = normalizeThoughtOptions(thought?.options)
+  const configBases = (option?.options ?? []).map(entry => ({ id: String(entry.id ?? entry.value ?? entry.name), name: String(entry.name ?? entry.id ?? entry.value) }))
+  if (modelScopedThoughtLevels && option !== undefined) {
+    return configBases.map((model) => {
+      const options = modelThoughtOptions?.get(model.id)
+      const efforts = sortEfforts(model.id === option.currentValue ? thoughtOptions : normalizeThoughtOptions(options))
+      return efforts.length === 0 ? model : { ...model, reasoning: { efforts } }
+    })
+  }
   const thoughtById = new Map(thoughtOptions.map(entry => [entry.id, entry]))
   const vocabulary = [...new Set([...EFFORT_ORDER, ...thoughtOptions.map(entry => entry.id)])]
   const effortOf = id => thoughtById.get(id) ?? { id, name: EFFORT_NAMES[id] ?? id }
-  const configBases = (option?.options ?? []).map(entry => ({ id: String(entry.id ?? entry.value ?? entry.name), name: String(entry.name ?? entry.id ?? entry.value) }))
 
   // Group the available entries that end in a known level token by their base id.
   const groups = new Map() // baseId -> Map(tierId -> entry)
@@ -1163,10 +2821,63 @@ export function modelsFromProbe(probe) {
   }
   const entries = available.map((entry) => {
     const id = String(entry.modelId ?? entry.id ?? entry.name)
-    const tier = tierSuffixOf(id, vocabulary)
+    // Entries synthesized only to attach observed efforts (not CLI-listed
+    // availableModels) keep exact-ID effort lookups but never participate in
+    // `<base>-<tier>` suffix grouping, so separate selectable models such as
+    // `example` and `example-high` never invent levels for each other.
+    const synthetic = entry?._meta?.[SYNTHETIC_BASE_ENTRY] === true
+    const tier = synthetic ? undefined : tierSuffixOf(id, vocabulary)
     if (tier !== undefined && id.length > tier.length + 1) groupOf(id.slice(0, -(tier.length + 1))).set(tier, entry)
-    return { entry, id, tier, baseId: tier === undefined ? undefined : id.slice(0, -(tier.length + 1)) }
+    return { entry, id, synthetic, tier, baseId: tier === undefined ? undefined : id.slice(0, -(tier.length + 1)) }
   })
+
+  // A catalog entry's own level list (the CLI's native per-model
+  // `_meta.reasoningEfforts`, or evidence DS Bot observed), normalized
+  // weak-to-strong: the CLI's own order is never trusted. An explicit empty
+  // list is evidence the model has no levels and comes back as null; a missing
+  // list is no evidence at all and comes back undefined.
+  const nativeLevelsOf = (id) => {
+    const own = entries.find(item => item.id === id)?.entry?._meta?.reasoningEfforts
+    if (!Array.isArray(own)) return undefined
+    const efforts = sortEfforts(own.map((entry) => {
+      const raw = typeof entry === 'string' ? entry : (entry?.id ?? entry?.value ?? entry?.name)
+      const effortId = String(raw ?? '').trim()
+      const label = typeof entry === 'string' ? effortId : String(entry?.name ?? entry?.label ?? raw ?? '').trim()
+      return {
+        id: effortId,
+        name: label || effortId,
+        ...(typeof entry === 'object' && entry?.description ? { description: String(entry.description) } : {}),
+      }
+    }).filter(entry => entry.id !== ''))
+    return efforts.length > 0 ? efforts : null
+  }
+  // Variant tiers and the entry's own list both count as evidence: a catalog
+  // entry that carries native efforts alongside its <base>-<tier> variants must
+  // not lose either side. The union is weak-to-strong by effort id, each id once.
+  const unionEfforts = (variantTiers, own) => {
+    if (own === undefined || own === null) return variantTiers
+    const merged = [...variantTiers]
+    const known = new Set(merged.map(effort => effort.id))
+    for (const effort of own) if (!known.has(effort.id)) merged.push(effort)
+    return sortEfforts(merged)
+  }
+  // A variant family's native evidence can sit on any of its entries: the base
+  // id itself, or attached to one concrete variant (<base>-<tier>) — folding
+  // the family must not drop either side. An explicit empty list anywhere is
+  // evidence of its own and contributes nothing to the union.
+  const familyNativeOf = (baseId) => {
+    const seen = new Map()
+    let found = false
+    const collect = (own) => {
+      if (own === undefined || own === null) return
+      found = true
+      for (const effort of own) if (!seen.has(effort.id)) seen.set(effort.id, effort)
+    }
+    collect(nativeLevelsOf(baseId))
+    const group = groups.get(baseId)
+    if (group !== undefined) for (const tier of group.keys()) collect(nativeLevelsOf(`${baseId}-${tier}`))
+    return found ? sortEfforts([...seen.values()]) : undefined
+  }
 
   const configIds = new Set(configBases.map(base => base.id))
   const variantMode = configBases.some(base => groups.has(base.id))
@@ -1175,24 +2886,8 @@ export function modelsFromProbe(probe) {
     // wins over the session-wide one — Grok's availableModels carry
     // `_meta.reasoningEfforts` (descending, and per model: grok-4.5 has no xhigh),
     // which the shared option cannot say. An explicit empty list is evidence the
-    // model has no levels; only a missing list may use the shared option. Whatever
-    // the source, the list is normalized weak-to-strong: the CLI's own order is
-    // never trusted.
-    const ownLevelsOf = (model) => {
-      const own = entries.find(entry => entry.id === model.id)?.entry?._meta?.reasoningEfforts
-      if (!Array.isArray(own)) return undefined
-      const efforts = sortEfforts(own.map((entry) => {
-        const raw = typeof entry === 'string' ? entry : (entry?.id ?? entry?.value ?? entry?.name)
-        const id = String(raw ?? '').trim()
-        const label = typeof entry === 'string' ? id : String(entry?.name ?? entry?.label ?? raw ?? '').trim()
-        return {
-          id,
-          name: label || id,
-          ...(typeof entry === 'object' && entry?.description ? { description: String(entry.description) } : {}),
-        }
-      }).filter(entry => entry.id !== ''))
-      return efforts.length > 0 ? efforts : null
-    }
+    // model has no levels; only a missing list may use the shared option.
+    const ownLevelsOf = model => nativeLevelsOf(model.id)
     const shared = sortEfforts(thoughtOptions)
     const baseModels = configBases.length > 0
       ? configBases
@@ -1213,7 +2908,7 @@ export function modelsFromProbe(probe) {
   }
   const out = configBases.map((model) => {
     // Leave defaultEffort unset so a Bot without a chosen level keeps the CLI's default.
-    const efforts = tiersOf(model.id)
+    const efforts = unionEfforts(tiersOf(model.id), familyNativeOf(model.id))
     return efforts.length > 0 ? { ...model, reasoning: { efforts } } : model
   })
 
@@ -1221,22 +2916,33 @@ export function modelsFromProbe(probe) {
   // collapsed to their base so a pick reaches it the way the config entries do.
   for (const [baseId, group] of groups) {
     if (configIds.has(baseId) || group.size < 2) continue
+    // The config already lists this family's variants explicitly: it serves
+    // the concrete tier ids as models of their own, so collapsing them into a
+    // base id would synthesize an entry the CLI does not offer — and would
+    // re-derive the pruned synthetic base in a mixed catalog (#2564).
+    let explicit = true
+    for (const tier of group.keys()) {
+      if (!configIds.has(`${baseId}-${tier}`)) { explicit = false; break }
+    }
+    if (explicit) continue
     for (const tier of group.keys()) consumed.add(`${baseId}-${tier}`)
     const first = group.values().next().value
     const stripped = String(first?.name ?? '').replace(/\s*\([^()]*\)\s*$/u, '').trim()
     out.push({
       id: baseId,
       name: stripped !== '' ? stripped : baseId,
-      reasoning: { efforts: vocabulary.filter(tier => group.has(tier)).map(effortOf) },
+      reasoning: { efforts: unionEfforts(vocabulary.filter(tier => group.has(tier)).map(effortOf), familyNativeOf(baseId)) },
     })
   }
 
   // Whatever is left over is a concrete model of its own (a single-level model
   // whose id happens to end in a level word, or a variant of a family too thin
-  // to read). It is listed as itself, untiered, rather than dropped.
-  for (const { entry, id } of entries) {
-    if (consumed.has(id) || configIds.has(id)) continue
-    out.push({ id, name: String(entry.name ?? id) })
+  // to read). It is listed as itself, with its own native levels when it carries
+  // them, rather than dropped.
+  for (const { entry, id, synthetic } of entries) {
+    if (synthetic || consumed.has(id) || configIds.has(id)) continue
+    const own = nativeLevelsOf(id)
+    out.push(own !== undefined && own !== null ? { id, name: String(entry.name ?? id), reasoning: { efforts: own } } : { id, name: String(entry.name ?? id) })
   }
 
   const seen = new Set()
@@ -1303,7 +3009,171 @@ const isAnonymousMcpPlaceholder = (call) => {
   )) return false
   return true
 }
-const configOptionsOf = (options, category) => options.find(option => (option.category ?? option.id) === category)
+const configOptionKey = option => option?.category ?? option?.id
+const configOptionsOf = (options, category) => options.find(option => configOptionKey(option) === category)
+const currentModelOf = (options) => {
+  if (!Array.isArray(options)) return undefined
+  const value = configOptionsOf(options, 'model')?.currentValue
+  if (value === undefined || value === null) return undefined
+  const id = scalarValueOf(value).trim()
+  return id === '' ? undefined : id
+}
+const isCompleteConfigSnapshot = options => Array.isArray(options)
+  && configOptionsOf(options, 'model') !== undefined
+  && configOptionsOf(options, 'mode') !== undefined
+
+function contextModelOf(configOptions, sessionConfig) {
+  if (!Array.isArray(configOptions) || configOptions.length === 0) return undefined
+  if (configOptionsOf(configOptions, 'thought_level') === undefined || configOptionsOf(configOptions, 'model') !== undefined) return undefined
+  const sessionModel = configOptionsOf(Array.isArray(sessionConfig) ? sessionConfig : [], 'model')
+  const id = scalarValueOf(sessionModel?.currentValue).trim()
+  if (id === '') return undefined
+  const own = (sessionModel?.options ?? []).find(entry => optionValueOf(entry) === id)
+  return { id, name: optionNameOf(own ?? id) }
+}
+
+function captureConfigOrder(session) {
+  const configGen = session.configGeneration ?? 0
+  const categoryGens = new Map(session.configGenerations)
+  const modelChangeGen = session.modelChangeGeneration ?? 0
+  const thoughtModelGens = new Map(session.thoughtGenerationsByModel)
+  const sentModel = currentModelOf(session.configOptions)
+  return () => {
+    const currentModel = currentModelOf(session.configOptions)
+    return {
+      wholeStale: (session.configGeneration ?? 0) > configGen,
+      isCategoryStale: key => key !== undefined && (session.configGenerations?.get(key) ?? 0) > (categoryGens.get(key) ?? 0),
+      modelChangedSinceSend: (session.modelChangeGeneration ?? 0) > modelChangeGen
+        || (sentModel !== undefined && currentModel !== undefined && currentModel !== sentModel),
+      isThoughtStaleForModel: modelId => (session.thoughtGenerationsByModel?.get(modelId) ?? 0) > (thoughtModelGens.get(modelId) ?? 0)
+        || (currentModel === undefined && (session.thoughtGenerationsByModel?.get('') ?? 0) > (thoughtModelGens.get('') ?? 0)),
+    }
+  }
+}
+
+function mergeConfigOptions(previous, incoming, { complete = isCompleteConfigSnapshot(incoming) } = {}) {
+  if (!Array.isArray(incoming) || incoming.length === 0) return previous
+  if (complete || !Array.isArray(previous) || previous.length === 0) return incoming
+  const replacements = new Map()
+  const anonymous = []
+  for (const option of incoming) {
+    const key = configOptionKey(option)
+    if (key === undefined) anonymous.push(option)
+    else replacements.set(key, option)
+  }
+  const prevModel = currentModelOf(previous)
+  const incomingModel = currentModelOf(incoming)
+  // `thought_level` is coupled to the active model: a partial update that
+  // switches to another model without supplying `thought_level` drops the
+  // previous model's thinking levels instead of carrying them across models.
+  const dropPriorThought = incomingModel !== undefined
+    && prevModel !== undefined
+    && incomingModel !== prevModel
+    && !replacements.has('thought_level')
+  const seen = new Set()
+  const merged = []
+  for (const option of previous) {
+    const key = configOptionKey(option)
+    if (dropPriorThought && key === 'thought_level') continue
+    if (key !== undefined && replacements.has(key)) {
+      if (!seen.has(key)) {
+        seen.add(key)
+        merged.push(replacements.get(key))
+      }
+    } else {
+      merged.push(option)
+    }
+  }
+  for (const [key, option] of replacements) {
+    if (!seen.has(key)) merged.push(option)
+  }
+  return [...merged, ...anonymous]
+}
+
+function applyReplyConfig(current, replyOptions, { wholeStale = false, isCategoryStale, modelChangedSinceSend = false, isThoughtStaleForModel } = {}) {
+  if (!Array.isArray(replyOptions) || replyOptions.length === 0) {
+    return { sessionConfig: current, replyConfig: replyOptions, rememberConfig: replyOptions, anyCategoryStale: false }
+  }
+  if (wholeStale) {
+    return { sessionConfig: current, replyConfig: Array.isArray(current) ? current : replyOptions, rememberConfig: replyOptions, anyCategoryStale: true }
+  }
+  const complete = isCompleteConfigSnapshot(replyOptions)
+  const currentModel = currentModelOf(current)
+  const replyModel = currentModelOf(replyOptions)
+  const modelStale = isCategoryStale?.('model') === true
+  const replyChangesModel = !modelStale
+    && replyModel !== undefined
+    && currentModel !== undefined
+    && replyModel !== currentModel
+  // `model` and `thought_level` are coupled:
+  // - When this reply advances to a different model, its `thought_level` (or
+  //   absence of one) belongs to the new model, so an intervening notice for
+  //   the old model's `thought_level` must neither discard nor backfill it.
+  // - When a newer notice already superseded `model` with another model, this
+  //   reply's `thought_level` belongs to the old model and is stale too.
+  // - When a model-only notice already confirmed this reply's own model
+  //   without supplying `thought_level` for it, the reply's `thought_level`
+  //   still applies unless a newer notice explicitly updated `thought_level`
+  //   for that same model.
+  // - A thought-only reply whose model is unknown is stale if `thought_level`
+  //   was explicitly updated or if the session's model changed while in flight.
+  const isOptionStale = (key) => {
+    if (key === undefined) return false
+    if (key === 'thought_level') {
+      if (replyChangesModel) return false
+      if (replyModel !== undefined) {
+        if (modelStale && currentModel !== undefined && replyModel !== currentModel) return true
+        if (isThoughtStaleForModel !== undefined) return isThoughtStaleForModel(replyModel) === true
+        return isCategoryStale?.('thought_level') === true
+      }
+      return isCategoryStale?.('thought_level') === true || modelChangedSinceSend === true
+    }
+    return isCategoryStale?.(key) === true
+  }
+  const fresh = []
+  const staleKeys = new Set()
+  for (const option of replyOptions) {
+    const key = configOptionKey(option)
+    if (isOptionStale(key)) staleKeys.add(key)
+    else fresh.push(option)
+  }
+  const modelMismatched = modelStale && (replyModel === undefined || replyModel !== currentModel)
+  if (complete) {
+    const keptStale = []
+    for (const option of (Array.isArray(current) ? current : [])) {
+      const key = configOptionKey(option)
+      if (key !== undefined && isOptionStale(key)) {
+        keptStale.push(option)
+      }
+    }
+    if (keptStale.length === 0 && staleKeys.size === 0) {
+      return { sessionConfig: replyOptions, replyConfig: replyOptions, rememberConfig: replyOptions, anyCategoryStale: false }
+    }
+    const combined = [...fresh, ...keptStale]
+    // When `model` was superseded by a newer partial notice for another model,
+    // `combined` splices this reply's non-model categories with that notice's
+    // model; pass only `fresh` to remember() so it never masquerades as a
+    // complete clearing snapshot for the newer model.
+    const rememberConfig = modelMismatched ? fresh : combined
+    return { sessionConfig: combined, replyConfig: combined, rememberConfig, anyCategoryStale: true }
+  }
+  const sessionConfig = fresh.length > 0 ? mergeConfigOptions(current, fresh, { complete: false }) : current
+  if (staleKeys.size === 0) {
+    return { sessionConfig, replyConfig: replyOptions, rememberConfig: replyOptions, anyCategoryStale: false }
+  }
+  const currentByKey = new Map()
+  for (const option of (Array.isArray(current) ? current : [])) {
+    const key = configOptionKey(option)
+    if (key !== undefined) currentByKey.set(key, option)
+  }
+  const replyConfig = [...fresh]
+  for (const key of staleKeys) {
+    const live = currentByKey.get(key)
+    if (live !== undefined) replyConfig.push(live)
+  }
+  const rememberConfig = modelMismatched ? fresh : replyConfig
+  return { sessionConfig, replyConfig, rememberConfig, anyCategoryStale: true }
+}
 const textOf = content => (Array.isArray(content) ? content : [content]).filter(block => block?.type === 'text').map(block => block.text).join('')
 const planText = entries => (entries ?? []).map(entry => `- ${entry.content ?? entry.title ?? ''}`).join('\n')
 const mergeCall = (known, update) => ({
@@ -1318,8 +3188,80 @@ const callOf = (session, toolCall) => mergeCall(toolCall?.toolCallId === undefin
 const CHANGE_KINDS = new Set(['edit', 'delete', 'move', 'execute'])
 const VERBS = { read: 'Read', edit: 'Edit', delete: 'Delete', move: 'Move', search: 'Search', execute: 'Run', think: 'Think', fetch: 'Fetch' }
 const inputOf = call => (call?.rawInput !== null && typeof call?.rawInput === 'object' ? call.rawInput : {})
+const callInputOf = (call) => {
+  const raw = inputOf(call)
+  if (Object.keys(raw).length > 0) return raw
+  return call?.args !== null && typeof call?.args === 'object' ? call.args : {}
+}
+const toolNameOf = call => String(call?.name ?? call?.toolName ?? call?._meta?.['cognition.ai/toolName'] ?? '').trim()
+const firstText = (...values) => values.find(value => typeof value === 'string' && value.trim() !== '')?.trim()
+const clipText = (text, max = 120) => {
+  const oneLine = String(text ?? '').replace(/\s+/g, ' ').trim()
+  return oneLine.length > max ? `${oneLine.slice(0, max - 1)}…` : oneLine
+}
+const EXPLICIT_SUBAGENT_TOOL = /^(?:invoke_subagent|subagent(?:_fork)?|spawn_(?:sub)?agent)$/i
+const GENERIC_SUBAGENT_TOOL = /^(?:agent|task)$/i
+const ASYNC_SUBAGENT_TOOL = /^invoke_subagent$/i
+const isSwarmSpawn = (name, input) => /^swarm$/i.test(name) && String(input.action ?? '').toLowerCase() === 'add'
+const hasSubagentInput = (input) => firstText(input.Role, input.role, input.TypeName, input.type_name, input.subagent_type, input.subagentType, input.Prompt, input.prompt) !== undefined
+const isSubagentCall = (call) => {
+  if (ownToolCall(call)) return false
+  const name = toolNameOf(call)
+  const input = callInputOf(call)
+  if (EXPLICIT_SUBAGENT_TOOL.test(name)) return true
+  if (GENERIC_SUBAGENT_TOOL.test(name)) return hasSubagentInput(input)
+  if (/^run_workflow$/i.test(name)) return firstText(input.Description, input.description, input.ScriptPath, input.Script) !== undefined
+  return isSwarmSpawn(name, input)
+}
+const isAsyncSubagentCall = (call) => {
+  if (ownToolCall(call)) return false
+  const name = toolNameOf(call)
+  if (ASYNC_SUBAGENT_TOOL.test(name)) return true
+  return isSwarmSpawn(name, callInputOf(call))
+}
+const isSubagentClearCall = (call) => {
+  const name = toolNameOf(call)
+  if (!/^manage_subagents$/i.test(name)) return false
+  return /^kill_?all$/i.test(String(callInputOf(call).Action ?? callInputOf(call).action ?? '').trim())
+}
+const subagentLabel = (call) => {
+  const name = toolNameOf(call)
+  const input = callInputOf(call)
+  const role = firstText(input.Role, input.role, input.name, input.Name)
+  if (role !== undefined) return clipText(role, 48)
+  const kind = firstText(input.TypeName, input.type_name, input.subagent_type, input.subagentType, input.type)
+  if (kind !== undefined) return clipText(kind, 48)
+  if (/^run_workflow$/i.test(name)) {
+    const desc = firstText(input.Description, input.description)
+    return desc !== undefined ? clipText(desc, 48) : 'workflow'
+  }
+  return ''
+}
+const describeSubagentCall = (call) => {
+  const name = toolNameOf(call)
+  const input = callInputOf(call)
+  const role = firstText(input.Role, input.role, input.name, input.Name)
+  const kind = firstText(input.TypeName, input.type_name, input.subagent_type, input.subagentType, input.type)
+  const summary = firstText(input.Description, input.description, input.brief, input.Prompt, input.prompt)
+  if (/^run_workflow$/i.test(name)) {
+    return summary ? `Subagent workflow: ${clipText(summary)}` : 'Subagent workflow'
+  }
+  const tag = role && kind && role.toLowerCase() !== kind.toLowerCase()
+    ? `${clipText(role, 48)} · ${clipText(kind, 32)}`
+    : (role ? clipText(role, 48) : kind ? clipText(kind, 32) : '')
+  const head = tag ? `Subagent (${tag})` : 'Subagent'
+  return summary ? `${head}: ${clipText(summary)}` : head
+}
+const waitingSubagentStatus = (turn) => {
+  const count = turn?.asyncSubagents?.size ?? 0
+  if (count === 0) return undefined
+  if (count > 1) return `Waiting on ${count} subagents`
+  const [label] = turn.asyncSubagents.values()
+  return label ? `Waiting on subagent · ${label}` : 'Waiting on subagent'
+}
 // One line a person can act on: what kind of action, on what.
 export const describeCall = (call) => {
+  if (isSubagentCall(call)) return describeSubagentCall(call)
   const input = inputOf(call)
   const command = input.command ?? input.cmd ?? input.CommandLine
   const target = typeof command === 'string' ? `\`${command.length > 160 ? `${command.slice(0, 157)}…` : command}\``

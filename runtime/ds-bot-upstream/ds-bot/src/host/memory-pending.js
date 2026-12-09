@@ -11,6 +11,7 @@
 // write, the files to remove, and the row that goes with them in the change log, so
 // finishing a change later is the same work as publishing it in the first place.
 import { readFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { join, relative, resolve, sep } from 'node:path'
 
 // The record inside the memory folder.
@@ -58,6 +59,20 @@ export function serialize(record) {
   return text
 }
 
+function parsePending(text) {
+  if (Buffer.byteLength(text) > MAX_BYTES) {
+    throw Object.assign(new Error(`${PENDING_FILE} is larger than a memory change record`), { code: PENDING })
+  }
+  let value
+  try {
+    value = JSON.parse(text)
+  } catch (error) {
+    throw Object.assign(new Error(`${PENDING_FILE} is not readable (${error.message})`), { code: PENDING })
+  }
+  if (!wellFormed(value)) throw Object.assign(new Error(`${PENDING_FILE} is not a memory change record`), { code: PENDING })
+  return value
+}
+
 // The record waiting to be finished, if there is one. A record that cannot be read
 // or understood is an error, not an empty record: the change it holds is unknown,
 // and a change that is half done must not be passed over.
@@ -70,17 +85,19 @@ export function read(root) {
     if (error?.code === 'ENOENT') return undefined
     throw Object.assign(new Error(`${PENDING_FILE} could not be read (${error?.code ?? error?.message})`), { code: PENDING })
   }
-  if (Buffer.byteLength(text) > MAX_BYTES) {
-    throw Object.assign(new Error(`${PENDING_FILE} is larger than a memory change record`), { code: PENDING })
-  }
-  let value
+  return parsePending(text)
+}
+
+export async function readAsync(root) {
+  const path = pendingPath(root)
+  let text
   try {
-    value = JSON.parse(text)
+    text = await readFile(path, 'utf8')
   } catch (error) {
-    throw Object.assign(new Error(`${PENDING_FILE} is not readable (${error.message})`), { code: PENDING })
+    if (error?.code === 'ENOENT') return undefined
+    throw Object.assign(new Error(`${PENDING_FILE} could not be read (${error?.code ?? error?.message})`), { code: PENDING })
   }
-  if (!wellFormed(value)) throw Object.assign(new Error(`${PENDING_FILE} is not a memory change record`), { code: PENDING })
-  return value
+  return parsePending(text)
 }
 
 const wellFormed = (value) => {

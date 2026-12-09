@@ -268,7 +268,7 @@ test('teamActions task deck, right-panel read-only task viewer, stopTask, sendTa
   actions.closeTask()
   assert.equal(ui.getSnapshot().view, 'details')
   assert.equal(ui.getSnapshot().task, null)
-  assert.equal(ui.getSnapshot().tab, 'tasks')
+  assert.equal(ui.getSnapshot().tab, null)
 
   await actions.stopTask('a', 'k_1')
   await actions.sendTask('a', 'k_1', 'Focus on API tests')

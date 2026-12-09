@@ -6,11 +6,12 @@
 // declined changes are remembered so the same idea does not come back.
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, readFileSync } from 'node:fs'
-import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { replaceFile } from './files.js'
+import { replaceFile, writeFileFlushed } from './files.js'
 import { looksLikeKey, looksSecret, writtenIn } from './memory.js'
-import { validateCapabilityName } from './capabilities.js'
+import { canBotEditCapability, validateCapabilityName } from './capabilities.js'
+import { BUILTIN_CAPABILITIES } from './catalog-skills.js'
 
 export const LEARNING = {
   minTurnMs: 3 * 60_000,
@@ -83,13 +84,16 @@ export function skillSystem() {
   ].join('\n')
 }
 
-// `learned`: this Bot's learned skills, in full. `library`: every other skill on the
-// team, by name and description. `declined`: proposals the user turned down.
-export function skillRequest({ bot, lines, learned = [], library = [], declined = [], language, limit = LEARNING.learnedMax }) {
+// `learned`: this Bot's editable learned skills, in full. `learnedCount`: total learned
+// skills counting toward `limit` (including shared ones that cannot be updated directly).
+// `library`: every other skill on the team, by name and description. `declined`: proposals the user turned down.
+export function skillRequest({ bot, lines, learned = [], learnedCount = learned.length, library = [], declined = [], language, limit = LEARNING.learnedMax }) {
   const parts = [`The Bot: ${bot.name}${bot.role ? `, ${bot.role}` : ''}.`]
   parts.push(learned.length === 0
-    ? 'This Bot has no learned skills yet.'
-    : `This Bot's learned skills (${learned.length} of ${limit}${learned.length >= limit ? '; at the limit, only update one' : ''}):\n${learned.map(skill => `<skill name="${skill.name}">\ndescription: ${skill.description}\n${skill.content}\n</skill>`).join('\n')}`)
+    ? (learnedCount === 0
+      ? 'This Bot has no learned skills yet.'
+      : `This Bot has ${learnedCount} of ${limit} learned skills${learnedCount >= limit ? ' (at the limit)' : ''}, none of which this Bot can edit directly.`)
+    : `This Bot's learned skills (${learnedCount} of ${limit}${learnedCount >= limit ? '; at the limit, only update one' : ''}):\n${learned.map(skill => `<skill name="${skill.name}">\ndescription: ${skill.description}\n${skill.content}\n</skill>`).join('\n')}`)
   if (library.length > 0) parts.push(`Other skills on the team:\n${library.map(skill => `- ${skill.name}: ${skill.description}`).join('\n')}`)
   if (declined.length > 0) parts.push(`Proposals the user declined. Do not propose them again unless this work shows something new:\n${declined.map(entry => `- ${entry.name}: ${entry.description}`).join('\n')}`)
   if (language) parts.push(`Write the description and the content in ${language}.`)
@@ -265,7 +269,7 @@ export function agentsProblem(proposal, current) {
   return undefined
 }
 
-export function skillProblem(proposal, { skills, learned, limit = LEARNING.learnedMax }) {
+export function skillProblem(proposal, { skills, learned, editable, limit = LEARNING.learnedMax }) {
   if (proposal === undefined) return 'the answer is not a JSON object'
   const { action } = proposal
   if (action === 'none') return undefined
@@ -285,9 +289,13 @@ export function skillProblem(proposal, { skills, learned, limit = LEARNING.learn
   const existing = Object.hasOwn(skills, name) ? skills[name] : undefined
   if (action === 'create') {
     if (existing !== undefined) return `${name} already exists`
+    if (Object.hasOwn(BUILTIN_CAPABILITIES, name)) return `${name} is a built-in DS Bot capability`
     if (learned.length >= limit) return `the Bot already keeps ${limit} learned skills`
   } else {
     if (existing === undefined || existing.kind !== 'skill' || !learned.includes(name)) return `${name} is not a learned skill of this Bot`
+    // Re-validated against live team state at review time: a skill another Bot came to
+    // use cannot be written by this Bot, so its update card could never be approved (#3294).
+    if (editable !== undefined && !editable(name)) return `this Bot is not allowed to change ${name}`
     if (existing.content.trim() === content && existing.description.trim() === description) return 'the update changes nothing'
   }
   return undefined
@@ -392,8 +400,13 @@ export function install(rt) {
     writing = writing.then(async () => {
       await mkdir(dirname(path), { recursive: true })
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temp, text, 'utf8')
-      await replaceFile(temp, path)
+      try {
+        await writeFileFlushed(temp, text, 'utf8')
+        await replaceFile(temp, path)
+      } catch (error) {
+        await unlink(temp).catch(() => {})
+        throw error
+      }
     }).catch(error => rt.warn('ds-bot: saving the learning state failed: %s', error?.message ?? error))
     return writing
   }
@@ -461,11 +474,25 @@ export function install(rt) {
   async function reviewSkill(bot, lines) {
     const skills = skillsOf()
     const learned = learnedOf(bot)
-    const library = Object.values(skills).filter(item => !learned.includes(item.name)).map(item => ({ name: item.name, description: item.description }))
+    const editable = name => canBotEditCapability({
+      isMain: id => rt.isMain?.(id) === true,
+      bots: state.bots,
+      savedItems: state.capabilities?.items,
+    }, name, bot.id)
+    // A learned skill this Bot cannot write (another Bot uses it directly or through a
+    // pack, or it is no longer this Bot's own) never leaves the learned list: it still
+    // belongs to the Bot and counts toward its limit. But it is not an update candidate,
+    // because approving its card would throw at write time and stall every later pass
+    // (#3294). The request lists it among the team's other skills instead, so the review
+    // still knows the class is covered; validation below re-checks permission against
+    // live state in case the model proposes an update anyway.
+    const updatable = learned.filter(editable)
+    const library = Object.values(skills).filter(item => !updatable.includes(item.name)).map(item => ({ name: item.name, description: item.description }))
     const text = skillRequest({
       bot,
       lines,
-      learned: learned.map(name => skills[name]),
+      learned: updatable.map(name => skills[name]),
+      learnedCount: learned.length,
       library,
       declined: data().declined.filter(entry => entry.kind !== 'agents'),
       language: writtenIn(lines.filter(line => line.startsWith('User: ')).map(line => line.slice(6)), rt.uiLanguage?.()),
@@ -480,7 +507,7 @@ export function install(rt) {
       rt.warn('ds-bot: the skill review of %s proposed content containing a saved secret', bot.name)
       return undefined
     }
-    const problem = skillProblem(proposal, { skills, learned, limit: settings.learnedMax })
+    const problem = skillProblem(proposal, { skills, learned, editable, limit: settings.learnedMax })
     if (problem !== undefined) {
       rt.warn('ds-bot: the skill review of %s proposed nothing usable: %s', bot.name, problem)
       return undefined
@@ -616,8 +643,9 @@ export function install(rt) {
           if (config.agentsMd !== false) {
             for (const entry of read) {
               try {
-                const agent = await rt.resolveAgent(entry.sessionId)
-                const reported = rt.sessionFolder(agent.session)
+                const reported = rt.readSessionFolder !== undefined
+                  ? await rt.readSessionFolder(entry.sessionId)
+                  : rt.sessionFolder((await rt.resolveAgent(entry.sessionId)).session)
                 if (!reported) continue
                 const folder = await rt.real(reported)
                 try { await rt.workFolder(folder) } catch { continue }
@@ -737,6 +765,15 @@ export function install(rt) {
     const id = agent?.id
     if (id === undefined) return
     started.delete(id)
+    if (rt.isIdleUnloading?.(id) !== true) noted.delete(id)
+  })
+  ctx.on?.('workspace/session-archived', ({ sessionId }) => {
+    if (typeof sessionId !== 'string') return
+    started.delete(sessionId)
+    noted.delete(sessionId)
+  })
+  rt.onSessionReleased?.((id) => {
+    started.delete(id)
     noted.delete(id)
   })
 
@@ -810,7 +847,7 @@ export function install(rt) {
       checkCurrent(await readCurrent())
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
       try {
-        await writeFile(temp, proposal.content, 'utf8')
+        await writeFileFlushed(temp, proposal.content, 'utf8')
         checkCurrent(await readCurrent())
         await replaceFile(temp, path)
       } finally {

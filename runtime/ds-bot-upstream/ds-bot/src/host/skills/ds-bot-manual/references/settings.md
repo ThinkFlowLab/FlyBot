@@ -13,7 +13,7 @@ Open **Settings** from the sidebar. Settings opens on **Overview** and groups do
 | Models → DeepSeek services | Independent DeepSeek OCR, TTS and dictation | User |
 | Team → Bots | Bot profile, model, folder, instructions, memory, privacy and access | User; supported profile fields also via Bot tools |
 | Team → Group chats | Group membership and settings | User; Main Bot or group admin via supported tools (folder and sidebar-section changes are Main Bot only) |
-| Team → Scheduled tasks | Scheduled prompts for Bots and groups | User; available schedule tools for a Bot's own chat |
+| Team → Scheduled tasks | Scheduled prompts for Bots and groups | User; a Bot can create tasks with the available tools for its own chat or current group |
 | Connect → Connectors | Service accounts, custom servers and mail | User sign-in; Bot can request a connection |
 | Connect → IM | Messaging platform connections | User |
 | Connect → Phone | Phone and browser remote access, pairing and device revocation | User |

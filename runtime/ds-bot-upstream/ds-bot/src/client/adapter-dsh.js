@@ -2,6 +2,7 @@
 // explicit `data-bt-*` contract so shared client modules never query DSH internals.
 // Never imported by the desktop app (`app/ui/src/main.js`).
 import { registerHostNodeSync } from './chat-room.js'
+import { acquireInert, releaseInert } from './overlay-hooks.js'
 
 const MIRROR_ATTRS = [
   ['data-chat-flow-key', 'data-bt-flow-key'],
@@ -10,11 +11,12 @@ const MIRROR_ATTRS = [
   ['data-slot', 'data-bt-slot'],
 ]
 const MIRROR_BY_SOURCE = new Map(MIRROR_ATTRS)
+const CENTER_SELECTORS = ['[class*="_centerCol"]', '.dshDesktopConversationSurface']
 
 // Grouped by target `data-bt-*` attribute so `stampOne` both sets AND removes flags
 // when DSH removes its source attribute/class (e.g. `data-chat-running`).
 const FLAG_RULES = [
-  ['data-bt-center', ['[class*="_centerCol"]']],
+  ['data-bt-center', CENTER_SELECTORS],
   ['data-bt-scroll', ['[data-conversation-scroll]']],
   ['data-bt-to-bottom', ['[class*="_toBottomSlot"] > button']],
   ['data-bt-flow', ['[data-chat-flow]']],
@@ -105,13 +107,44 @@ const DIRECT_FLAG_ATTRS = new Map([
 const COMPOSER_INPUT_SELS = FLAG_RULES.find(([attr]) => attr === 'data-bt-composer-input')[1]
 const TO_BOTTOM_SELS = FLAG_RULES.find(([attr]) => attr === 'data-bt-to-bottom')[1]
 
-export function installDshAdapter(doc = document) {
+export function installDshAdapter(doc = document, subscribeCovered) {
   if (!doc) return () => {}
   const root = doc.body ?? doc.documentElement
   if (!root) return () => {}
   syncDshNode(root)
   const unregisterSync = registerHostNodeSync(syncDshAncestors)
-  if (typeof MutationObserver !== 'function') return unregisterSync
+  let covered = false
+  const held = new Map()
+  const release = (column, ariaHidden) => {
+    releaseInert(column)
+    if (ariaHidden === null) removeAttrIfPresent(column, 'aria-hidden')
+    else setAttrIfChanged(column, 'aria-hidden', ariaHidden)
+    held.delete(column)
+  }
+  const syncCover = () => {
+    if (!covered && held.size === 0) return
+    const columns = new Set(covered ? root.querySelectorAll('[data-bt-center]') : [])
+    for (const [column, ariaHidden] of held) {
+      if (!columns.has(column)) release(column, ariaHidden)
+    }
+    for (const column of columns) {
+      if (held.has(column)) continue
+      held.set(column, column.getAttribute('aria-hidden'))
+      acquireInert(column)
+      setAttrIfChanged(column, 'aria-hidden', 'true')
+    }
+  }
+  const unsubscribeCovered = subscribeCovered?.(value => {
+    if (covered === value) return
+    covered = value
+    syncCover()
+  })
+  const dispose = () => {
+    unsubscribeCovered?.()
+    unregisterSync()
+    for (const [column, ariaHidden] of held) release(column, ariaHidden)
+  }
+  if (typeof MutationObserver !== 'function') return dispose
 
   const observer = new MutationObserver((records) => {
     const dirtyScrollers = new Set()
@@ -123,8 +156,7 @@ export function installDshAdapter(doc = document) {
 
         if (name === 'class') {
           const cls = typeof target.className === 'string' ? target.className : ''
-          if (cls.includes('_centerCol')) setAttrIfChanged(target, 'data-bt-center', '')
-          else if (target.hasAttribute('data-bt-center')) removeAttrIfPresent(target, 'data-bt-center')
+          syncFlag(target, 'data-bt-center', CENTER_SELECTORS)
 
           const isSlot = cls.includes('_toBottomSlot')
           const hadSlotBtn = !isSlot && target.querySelector?.(':scope > button[data-bt-to-bottom]') !== null
@@ -188,6 +220,7 @@ export function installDshAdapter(doc = document) {
       }
     }
     for (const scroller of dirtyScrollers) syncTailState(scroller)
+    syncCover()
   })
 
   observer.observe(root, {
@@ -212,7 +245,7 @@ export function installDshAdapter(doc = document) {
     ],
   })
   return () => {
-    unregisterSync()
     observer.disconnect()
+    dispose()
   }
 }

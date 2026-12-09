@@ -44,6 +44,25 @@ const buttons = node => (node === null || typeof node !== 'object' ? [] : [...(n
 const words = node => (node === null || typeof node !== 'object' ? String(node ?? '') : node.children.map(words).join(''))
 const lines = count => Array.from({ length: count }, (_, index) => `line ${index + 1}`).join('\n')
 
+test('expanding an attachment switches to mention offsets for the original text', async () => {
+  fresh()
+  const preview = '@Writer preview'
+  const text = 'literal tag\n@Writer ' + 'x'.repeat(2000)
+  const options = {
+    mentionRefs: [{ start: 0, end: 7, botId: 'writer' }],
+    whole: {
+      length: text.length, load: async () => ({ text, whole: true }),
+      mentionRefs: [{ start: 12, end: 19, botId: 'writer' }],
+    },
+  }
+  const folded = render(preview, options)
+  assert.equal(folded.shownMentionRefs[0].start, 0)
+  await buttons(folded.control)[0].props.onClick()
+  const expanded = render(preview, options)
+  assert.equal(expanded.shown, text)
+  assert.deepEqual(expanded.shownMentionRefs, options.whole.mentionRefs)
+})
+
 test('a text folds past 1,500 characters or 25 lines, and shows its first ten lines', () => {
   assert.equal(foldPreview('x'.repeat(1500)), null)
   assert.equal(foldPreview(lines(25)), null)

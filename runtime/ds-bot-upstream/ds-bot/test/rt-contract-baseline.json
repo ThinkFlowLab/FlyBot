@@ -1,0 +1,77 @@
+{
+  "overwrites": {
+    "cancelApprovals": [
+      "src/host/approvals.js",
+      "src/host/computer/index.js"
+    ],
+    "capabilityDelete": [
+      "src/host/capabilities.js",
+      "src/host/learning.js"
+    ],
+    "capabilityEndpoint": [
+      "src/host/capabilities.js",
+      "src/host/learning.js"
+    ],
+    "deleteBot": [
+      "src/host/browser-plugins.js",
+      "src/host/roster.js"
+    ],
+    "load": [
+      "src/host/btw.js",
+      "src/host/side.js",
+      "src/host/store.js"
+    ],
+    "partsOfTask": [
+      "src/host/chat-index.js",
+      "src/host/parts.js"
+    ],
+    "refresh": [
+      "src/host/btw.js",
+      "src/host/side.js",
+      "src/host/store.js"
+    ],
+    "secretsChanged": [
+      "src/host/capabilities.js",
+      "src/host/connectors/index.js",
+      "src/host/local-agents/index.js"
+    ],
+    "waitsForApproval": [
+      "src/host/approvals.js",
+      "src/host/computer/index.js"
+    ]
+  },
+  "externalHooks": {
+    "capabilityEnsureTimeoutMs": "test timing override in capabilities.js",
+    "cloudAuthFetch": "test/host fetch override in cloud-auth.js",
+    "convertOfficeToPdf": "desktop/test PDF converter hook in workspace-panel.js",
+    "coordinationTransientRetryBackoffMs": "test backoff override in dsh-adapter.js",
+    "dispatchActivationCancelTimeoutMs": "test timing override in dsh-adapter.js",
+    "dispatchActivationTimeoutMs": "test timing override in dsh-adapter.js and resume.js",
+    "dispatchFlushTimeoutMs": "test timing override in dsh-adapter.js",
+    "dshSpawn": "test spawn override in dsh-update.js",
+    "eventsIngest": "optional event-driven router hook in api/routes.js",
+    "hostIpc": "desktop Electron host IPC bridge in workspace-panel.js",
+    "imRemoveDrainProbe": "test write-drain sync-point hook in im/index.js",
+    "imRuntimeWriteBarrier": "test write-barrier hook in im/index.js",
+    "memorySnapshotBytes": "test/host memory snapshot size hook in parts.js",
+    "openConfigFile": "desktop Electron host opener in engine-settings.js",
+    "openUiPluginsDir": "desktop Electron host opener in engine-settings.js",
+    "openWorkspacePath": "desktop Electron host opener in workspace-panel.js",
+    "pushAllowLoopbackHttp": "test override allowing loopback push endpoints in phone.js",
+    "pushFetch": "test/host fetch override in phone.js",
+    "pushLookup": "test/host DNS lookup override in phone.js",
+    "resolveBundleDir": "desktop Electron host bundle directory resolver in engine-settings.js",
+    "runPluginCommand": "test command runner override in update.js",
+    "schedulerReconcileIntervalMs": "test timing override in dsh-adapter.js",
+    "schedulerRetryInitialMs": "test timing override in dsh-adapter.js",
+    "schedulerRetryMaxMs": "test timing override in dsh-adapter.js",
+    "shellDetectOptions": "test shell detection override in workspace-panel.js",
+    "watchPlatform": "test platform override in workspace-panel.js",
+    "watchWorkspaceDir": "test watcher override in workspace-panel.js",
+    "workspaceWatchDebounceMs": "test timing override in workspace-panel.js",
+    "workspaceWatchMaxWaitMs": "test timing override in workspace-panel.js",
+    "workspaceWatchOrphanGraceMs": "test timing override in workspace-panel.js",
+    "workspaceWatchPollMaxEntries": "test polling cap override in workspace-panel.js",
+    "workspaceWatchPollMs": "test polling interval override in workspace-panel.js"
+  }
+}

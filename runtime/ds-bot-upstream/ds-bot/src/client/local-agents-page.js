@@ -7,6 +7,8 @@ import { AgentLogo, shortVersion } from './agent-cards.js'
 import { PlusIcon, TrashIcon } from './icons.js'
 import { call } from './api.js'
 import { t } from './i18n.js'
+import { QuotaHoverRow } from './quota-strip.js'
+import { SelectMenu } from './ui/controls.js'
 
 
 function AgentForm({ initial, submit, close }) {
@@ -63,10 +65,15 @@ function ProfileForm({ initial, detected, submit, close }) {
         ? h('label', { className: 'bt-set-field' },
           h('span', null, t('Agent')),
           h('input', { className: 'bt-input', value: detected.find(item => item.route === initial.baseRoute)?.name ?? initial.baseRoute, disabled: true }))
-        : h('label', { className: 'bt-set-field' },
+        : h('div', { className: 'bt-set-field' },
           h('span', null, t('Agent')),
-          h('select', { className: 'bt-select', value: selectedBaseRoute, disabled: saving || detected.length === 0, onChange: event => setBaseRoute(event.target.value) },
-            detected.map(agent => h('option', { key: agent.route, value: agent.route }, agent.name)))),
+          h(SelectMenu, {
+            'aria-label': t('Agent'),
+            value: selectedBaseRoute,
+            disabled: saving || detected.length === 0,
+            options: detected.map(agent => ({ value: agent.route, label: agent.name })),
+            onChange: value => setBaseRoute(value),
+          })),
       h('label', { className: 'bt-set-field' },
         h('span', null, t('Profile name')),
         h('input', { className: 'bt-input', value: name, autoFocus: true, disabled: saving, placeholder: 'Work', maxLength: 32, onChange: event => setName(event.target.value) }))),
@@ -152,7 +159,7 @@ function ProfileRow({ profile, armed, disabled = false, onEdit, onRemove, onBlur
       }, armed ? t('Remove?') : h(TrashIcon))))
 }
 
-export function LocalAgentsPage({ run, Row, readOnly = false }) {
+export function LocalAgentsPage({ run, readOnly = false }) {
   const [view, setView] = useState(null)
   const [editing, setEditing] = useState(null) // 'new' | custom.id | 'profile:new' | 'profile:' + route
   const [armedRemove, setArmedRemove] = useState(null)
@@ -161,7 +168,7 @@ export function LocalAgentsPage({ run, Row, readOnly = false }) {
   // data is taken from the call itself.
   const load = (endpoint) => {
     setFailed(false)
-    return run(call(endpoint).then((next) => { setView(next); setFailed(false) }, (err) => { setFailed(true); throw err }))
+    return run(call(endpoint).then((next) => { setView(next); setFailed(false); return next }, (err) => { setFailed(true); throw err }))
   }
   const refresh = () => load('local-agent-refresh')
   useEffect(() => { void load('local-agents') }, [])
@@ -187,7 +194,13 @@ export function LocalAgentsPage({ run, Row, readOnly = false }) {
         h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: refresh }, t('Refresh'))),
       h('div', { className: 'bt-set-card' },
         view.detected.length === 0 ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No agent CLIs found'))) : null,
-        view.detected.map(agent => h(AgentSignInRow, { key: agent.route, agent, Row })))),
+        view.detected.map(agent => (agent.supportsQuota === true && agent.signedIn !== false
+          ? h(QuotaHoverRow, {
+            key: agent.route,
+            route: agent.route,
+            initialQuota: agent.quota ?? null,
+          }, h(AgentSignInRow, { agent }))
+          : h(AgentSignInRow, { key: agent.route, agent }))))),
     canAddProfile || profiles.length > 0 ? h('section', { key: 'profiles', className: 'bt-set-section' },
       h('div', { className: 'bt-la-sec-head' },
         h('h3', null, t('Profiles')),
@@ -198,15 +211,17 @@ export function LocalAgentsPage({ run, Row, readOnly = false }) {
         profiles.length === 0 && editing !== 'profile:new'
           ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('No profiles added')))
           : null,
-        profiles.map(profile => (editing === `profile:${profile.route}` && !readOnly
-          ? h(ProfileForm, {
-            key: profile.route,
-            initial: profile,
-            detected: view.detected,
-            close: () => setEditing(null),
-            submit: payload => call('local-agent-profile-update', payload).then(() => load('local-agents')),
-          })
-          : h(ProfileRow, {
+        profiles.map(profile => {
+          if (editing === `profile:${profile.route}` && !readOnly) {
+            return h(ProfileForm, {
+              key: profile.route,
+              initial: profile,
+              detected: view.detected,
+              close: () => setEditing(null),
+              submit: payload => call('local-agent-profile-update', payload).then(() => load('local-agents')),
+            })
+          }
+          const row = h(ProfileRow, {
             key: profile.route,
             profile,
             disabled: readOnly,
@@ -220,7 +235,11 @@ export function LocalAgentsPage({ run, Row, readOnly = false }) {
               void run(call('local-agent-profile-remove', { route: profile.route })).then(() => load('local-agents'))
             },
             onBlurRemove: () => { if (armedRemove === `profile:${profile.route}`) setArmedRemove(null) },
-          }))),
+          })
+          return profile.available !== false && profile.supportsQuota === true && profile.signedIn !== false
+            ? h(QuotaHoverRow, { key: profile.route, route: profile.route, initialQuota: profile.quota ?? null }, row)
+            : row
+        }),
         editing === 'profile:new' && !readOnly
           ? h(ProfileForm, {
             key: 'profile:new',

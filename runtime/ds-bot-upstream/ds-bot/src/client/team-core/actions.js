@@ -7,6 +7,9 @@ import { sameVersion } from '../dsh-offer.js'
 import { t } from '../i18n.js'
 import { lookOf } from '../mark.js'
 import { needsIdleSample } from '../polling.js'
+import { newSendRequestId, updateSendRequest } from '../send-request.js'
+import { FILE_TABS_MAX, closeFileTab, isFileApp, isSideApp, openFileTab, parseDescriptor, reopenBody, setTabMode, tabFromDescriptor } from '../side-apps.js'
+import { dropSession } from '../side-file-registry.js'
 import { countCards, createSource, heldCardKey } from '../sources.js'
 import { currentPart } from '../text.js'
 
@@ -149,7 +152,8 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
           : state.view === 'browser' && snap.byId[id] === undefined ? 'details'
             : state.view === 'side' && !(snap.sideChats?.[snap.byId[id]?.id] ?? []).some(chat => chat?.id === state.side) ? 'details'
               : state.view === 'task' ? 'details'
-                : state.view
+                : isFileApp(state.view) && !(state.fileTabs?.[subjectOf(snap, id)] ?? []).some(tab => tab.key === state.fileTab) ? 'details'
+                  : state.view
         return { ...state, details: id, view, task: null, renaming: false, tab: null }
       })
     },
@@ -174,9 +178,75 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     beginAgentRename: sessionId => ui.set(state => ({ ...state, renameAgent: sessionId })),
     endAgentRename: () => ui.set(state => (state.renameAgent ? { ...state, renameAgent: null } : state)),
     setPanelView: (view) => {
-      if (view !== 'details' && view !== 'browser' && view !== 'side' && view !== 'task' && view !== 'workspace') return
+      if (!isSideApp(view) && view !== 'workspace') return
       ui.set(state => (state.details && state.view !== view ? { ...state, view, ...(view === 'details' ? { tab: null } : {}), panelYield: yieldTo(state, view) } : state))
     },
+    // The Canvas and Reader tabs of a subject. A descriptor from a card, a tool result or
+    // an unconsumed open names the file; the host proves it again on every read. `auto`
+    // opens never move the user off the conversation they are in: they only touch the
+    // panel of the subject they belong to.
+    openSideApp: async (sessionId, descriptor, { auto = false, reopen = false } = {}) => {
+      const parsed = parseDescriptor(descriptor)
+      if (parsed === undefined) throw new Error('This card has no file to open.')
+      const tab = tabFromDescriptor(parsed, sessionId)
+      // A card from an earlier part reopens only after the host proves the file again against
+      // the conversation the card came from: an old card never rebinds to another folder, and
+      // a refusal leaves the panel as it was.
+      if (reopen) await call('side-app-open', reopenBody(tab))
+      const snap = roster.getSnapshot()
+      const subject = subjectOf(snap, sessionId)
+      let full = false
+      let replacedSessionId = null
+      ui.set((state) => {
+        const own = state.fileTabs?.[subject] ?? []
+        const prev = own.find(item => item.key === tab.key)
+        const result = openFileTab(own, tab)
+        full = result.full
+        if (result.full) return state
+        if (prev && prev.sessionId && tab.sessionId && prev.sessionId !== tab.sessionId) replacedSessionId = prev.sessionId
+        const keep = auto && state.details && subjectOf(snap, state.details) !== subject
+        return {
+          ...state,
+          fileTabs: { ...state.fileTabs, [subject]: result.tabs },
+          ...(keep ? {} : { details: state.details && subjectOf(snap, state.details) === subject ? state.details : sessionId, view: tab.app, fileTab: tab.key, renaming: false, tab: null, panelYield: yieldTo(state, tab.app) }),
+        }
+      })
+      if (replacedSessionId !== null) dropSession(tab.key, replacedSessionId)
+      if (full) throw new Error(`Close a file tab first: a panel holds at most ${FILE_TABS_MAX}.`)
+      return tab
+    },
+    activateSideApp: (sessionId, key) => {
+      ui.set((state) => {
+        const subject = subjectOf(roster.getSnapshot(), sessionId)
+        const found = (state.fileTabs?.[subject] ?? []).find(tab => tab.key === key)
+        if (!found) return state
+        return { ...state, details: sessionId, view: found.app, fileTab: key, renaming: false, tab: null, panelYield: yieldTo(state, found.app) }
+      })
+    },
+    closeSideAppTab: (sessionId, key) => {
+      ui.set((state) => {
+        const subject = subjectOf(roster.getSnapshot(), sessionId)
+        const own = state.fileTabs?.[subject] ?? []
+        const closing = own.find(tab => tab.key === key)
+        if (closing === undefined) return state
+        // Only this tab's own conversation loses its reading state.
+        dropSession(key, closing.sessionId)
+        const rest = closeFileTab(own, key)
+        const leaving = state.fileTab === key && isFileApp(state.view)
+        return { ...state, fileTabs: { ...state.fileTabs, [subject]: rest }, ...(leaving ? { view: 'details', fileTab: null } : {}) }
+      })
+    },
+    setSideAppMode: (sessionId, key, mode) => {
+      ui.set((state) => {
+        const subject = subjectOf(roster.getSnapshot(), sessionId)
+        const own = state.fileTabs?.[subject] ?? []
+        return own.some(tab => tab.key === key && tab.mode !== mode) ? { ...state, fileTabs: { ...state.fileTabs, [subject]: setTabMode(own, key, mode) } } : state
+      })
+    },
+    // Text for a chat's composer: the Reader's "Add to chat". Like a quote, the composer
+    // takes it once and clears it.
+    draftInsert: (sessionId, text) => ui.set(state => ({ ...state, draft: { sessionId: partFor(sessionId), text, token: Date.now() } })),
+    clearDraftInsert: token => ui.set(state => (state.draft?.token === token ? { ...state, draft: null } : state)),
     openTaskDeck: (targetId, taskId = null) => {
       if (!targetId) return
       ui.set(state => ({ ...state, taskDeck: { targetId, taskId, token: Date.now() }, approvalOpen: null, goalOpen: null, goalCompose: null, menu: null, palette: null }))
@@ -193,7 +263,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       ui.set(state => ({ ...state, details: sessionId, view: 'task', task: { botId, taskId }, renaming: false, tab: null, panelYield: yieldTo(state, 'details') }))
     },
     closeTask: () => {
-      ui.set(state => (state.details && state.view === 'task' ? { ...state, view: 'details', task: null, tab: 'tasks' } : { ...state, task: null }))
+      ui.set(state => (state.details && state.view === 'task' ? { ...state, view: 'details', task: null, tab: null } : { ...state, task: null }))
     },
     stopTask: (botId, taskId) => after(call('bot-stop-task', { botId, taskId })),
     sendTask: (botId, taskId, text) => after(call('bot-task-send', { botId, taskId, text })),
@@ -226,7 +296,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     },
     closePanel: () => {
       ui.set(state => (state.details || state.rightPanel
-        ? { ...state, details: null, ...(state.rightPanel !== undefined ? { rightPanel: null } : {}), view: 'details', renaming: false, tab: null, side: null, task: null }
+        ? { ...state, details: null, ...(state.rightPanel !== undefined ? { rightPanel: null } : {}), view: 'details', renaming: false, tab: null, side: null, task: null, fileTab: null }
         : state))
     },
     quote: (sessionId, text) => ui.set(state => ({ ...state, quote: { sessionId, text, token: Date.now() } })),
@@ -290,6 +360,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
           newChatSection: null,
           exchange: null,
           inbox: false,
+          groupActivity: null,
           details: keepPanel ? state.details : null,
           ...(keepPanel || state.rightPanel === undefined ? {} : { rightPanel: null }),
         }
@@ -327,12 +398,36 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     saveProvider: body => after(call('provider-save', body)),
     removeProvider: provider => after(call('provider-remove', { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
-    resume: botId => after(call('resume', { botId })),
-    // Escape hatch when continuous context overflow prevents auto-switching.
-    newPart: (botId, sessionId) => after(call('new-part', { botId, ...(sessionId ? { sessionId } : {}) })),
+    resume: (botId, target) => {
+      const sessionId = typeof target === 'string' ? target : target?.sessionId
+      return after(call('resume', { botId, ...(sessionId === undefined ? {} : { sessionId }), ...(target?.roomId === undefined ? {} : { roomId: target.roomId }) }))
+    },
+    // Escape hatch when continuous context overflow prevents auto-switching, or manual `/new-part`.
+    newPart: (botId, sessionId, options) => after(call('new-part', {
+      botId,
+      ...(sessionId ? { sessionId } : {}),
+      ...(options?.manual ? { manual: true } : {}),
+      ...(options?.clean ? { clean: true } : {}),
+    })),
+    // Manual `/new-part` in a group chat: clean-rotates idle target Bots (or all idle members).
+    groupNewPart: (roomId, options) => after(call('group-new-part', {
+      roomId,
+      ...(Array.isArray(options?.botIds) && options.botIds.length > 0 ? { botIds: options.botIds } : {}),
+    })),
     folders: () => call('folders'),
     folderPick: () => call('folder-pick'),
-    folderList: path => call('folder-list', { path: path ?? '' }),
+    folderList: (path, options) => call('folder-list', { path: path ?? '', ...(options?.includeHidden ? { includeHidden: true } : {}) }),
+    folderMkdir: (path, name) => call('folder-mkdir', { path: path ?? '', name: name ?? '' }),
+    openExternalUrl: (url) => {
+      const target = typeof url === 'string' ? url.trim() : ''
+      if (!/^https?:\/\//i.test(target)) return
+      if (typeof window !== 'undefined' && typeof window.dsBotApp?.openExternal === 'function') {
+        return window.dsBotApp.openExternal(target)
+      }
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(target, '_blank', 'noopener,noreferrer')
+      }
+    },
     setTeamWorkspace: path => after(call('team-workspace', { path })),
     deleteBot: id => after(call('delete-bot', { id })),
     releasePrivate: id => after(call('private-release', { id })),
@@ -346,13 +441,36 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     roomTodoCheck: (roomId, id, done) => after(call('room-todo', { roomId, id, done })),
     roomTodoRemove: (roomId, id) => after(call('room-todo', { roomId, id, action: 'remove' })),
     roomTodoClear: roomId => after(call('room-todo', { roomId, action: 'clear' })),
-    send: (sessionId, text, options = {}) => after(call('send', {
-      sessionId: partFor(sessionId),
-      text,
-      ...(options.mode === 'steer' || options.mode === 'queue' ? { mode: options.mode } : {}),
-      ...(options.images?.length ? { images: options.images } : {}),
-      ...(options.files?.length ? { files: options.files } : {}),
-    })),
+    send: (sessionId, text, options = {}) => {
+      const request = options.request ?? { requestId: options.requestId ?? newSendRequestId() }
+      const payload = {
+        sessionId: partFor(sessionId),
+        text,
+        requestId: request.requestId,
+        ...(options.mode === 'steer' || options.mode === 'queue' ? { mode: options.mode } : {}),
+        ...(options.images?.length ? { images: options.images } : {}),
+        ...(options.files?.length ? { files: options.files } : {}),
+      }
+      const dispatch = async body => {
+        const result = await call('send', body)
+        if (result !== true) throw new Error(t('Request failed'))
+        return result
+      }
+      const send = async () => {
+        try {
+          return await dispatch(payload)
+        } catch (error) {
+          if (!updateSendRequest(request, error) || options.requestId) throw error
+          try {
+            return await dispatch({ ...payload, requestId: request.requestId })
+          } catch (retryError) {
+            updateSendRequest(request, retryError)
+            throw retryError
+          }
+        }
+      }
+      return after(send())
+    },
     stageImage: (mediaType, data, name, signal) => call('stage-image', { mediaType, data, ...(name ? { name } : {}) }, signal),
     stageFile: (name, data, mediaType, signal) => call('stage-file', { name, data, ...(mediaType ? { mediaType } : {}) }, signal),
     stopChat: botId => after(call('stop-chat', { botId })),
@@ -404,19 +522,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       goalCompose: state.approvalOpen === roomId ? state.goalCompose : null,
       taskDeck: state.approvalOpen === roomId ? state.taskDeck : null,
     })),
-    openApproval: roomId => ui.set((state) => {
-      const snap = roster.getSnapshot()
-      const activeSet = new Set(['running', 'waiting_work', 'waiting_approval'])
-      const room = snap.roomsById?.[roomId]
-      const bot = snap.byId?.[roomId]
-      const hasTasks = room
-        ? (room.members ?? []).some(id => (snap.byId?.[id]?.tasks ?? []).some(item => item?.roomId === room.id && activeSet.has(item.status)))
-        : (bot?.tasks ?? []).some(item => !item?.roomId && activeSet.has(item.status))
-      if (hasTasks) {
-        return { ...state, taskDeck: { targetId: roomId, taskId: null, token: Date.now() }, approvalOpen: null, goalOpen: null, goalCompose: null }
-      }
-      return { ...state, approvalOpen: roomId, goalOpen: null, goalCompose: null, taskDeck: null }
-    }),
+    openApproval: roomId => ui.set(state => ({ ...state, approvalOpen: roomId, goalOpen: null, goalCompose: null, taskDeck: null })),
     closeApproval: () => ui.set(state => (state.approvalOpen ? { ...state, approvalOpen: null } : state)),
     // Values go out in these requests and never come back in a response.
     secretSet: payload => after(call('secret-set', payload)),
@@ -456,6 +562,12 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     phonePair: () => after(call('phone-pair')),
     phonePairCancel: () => after(call('phone-pair-cancel')),
     phoneRemove: id => after(call('phone-remove', { id })),
+    phoneProbe: () => after(call('phone-probe')),
+    phoneTest: server => call('phone-test', server === undefined ? {} : { server }),
+    cloudAuthStatus: (refresh = false) => call('cloud-auth-status', { refresh }),
+    cloudAuthStart: provider => after(call('cloud-auth-start', { provider })),
+    cloudAuthCancel: () => after(call('cloud-auth-cancel')),
+    cloudAuthSignOut: () => after(call('cloud-auth-signout')),
     apiSet: settings => after(call('api-set', settings)),
     apiTokenCreate: payload => after(call('api-token-create', payload)),
     apiTokenUpdate: (keyId, patch) => after(call('api-token-update', { keyId, ...patch })),
@@ -499,7 +611,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     roomProgress: roomId => call('room-progress', { roomId }).catch(() => []),
     groupRows: (roomId, from, to, anchor) => call('group-rows', { roomId, from, ...(to === undefined ? {} : { to }), ...(anchor === undefined ? {} : { anchor }) }).catch(() => null),
     groupRelayReplies: (sessionId, preview) => call('group-relay-replies', { sessionId, preview }).catch(() => null),
-    earlier: (sessionId, cursor) => call('earlier', { sessionId, cursor: cursor ?? null }),
+    earlier: (sessionId, cursor, deliverables = false) => call('earlier', { sessionId, cursor: cursor ?? null, ...(deliverables ? { deliverables: true } : {}) }),
     // Hours come back in this browser's time zone, so days start at local midnight.
     usage: () => call('usage', { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
     // The details panel's status line: turns, speed, cache hits and context for one Bot.
@@ -529,12 +641,16 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       ui.set(state => ({ ...state, toast: { text: error?.message ?? String(error), token: Date.now() } }))
     },
     // A message with no failure behind it (a review that expired, a window without the
-    // column): a toast, but not in the client-error log.
-    notice: text => ui.set(state => ({ ...state, toast: { text, token: Date.now() } })),
+    // column, or `/new-part` feedback): a toast, but not in the client-error log.
+    notice: (text, options) => ui.set(state => ({
+      ...state,
+      toast: { text, ...(options?.tone ? { tone: options.tone } : {}), token: Date.now() },
+    })),
     dismissToast: token => ui.set(state => (state.toast && (token === undefined || state.toast.token === token) ? { ...state, toast: null } : state)),
     noteTurnTime: (sessionId, turn, key, time) => {
       if (sessionId === undefined || !Number.isFinite(turn) || !Number.isFinite(time)) return
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set
+      update((state) => {
         const turns = state[sessionId] ?? {}
         const entry = turns[turn] ?? {}
         const next = key === 'first' && entry.first !== undefined ? Math.min(entry.first, time) : time
@@ -544,7 +660,8 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     },
     noteTurnPeer: (sessionId, turn, peerId) => {
       if (sessionId === undefined || !Number.isFinite(turn)) return
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set
+      update((state) => {
         const turns = state[sessionId] ?? {}
         const entry = turns[turn] ?? {}
         if (entry.peer === peerId) return state
@@ -782,6 +899,7 @@ export function createUpdateController({
     openOwnApp: async () => { await getOwnAppUpdates()?.open?.() },
     downloadOwnApp: async () => { await getOwnAppUpdates()?.download?.() },
     setOwnAppAutoUpdate: async (enabled) => { await getOwnAppUpdates()?.setAutoUpdate?.(enabled === true) },
+    setOwnAppUpdateChannel: async (channel) => { await getOwnAppUpdates()?.setChannel?.(channel) },
   }
 
   return { actions, start }
