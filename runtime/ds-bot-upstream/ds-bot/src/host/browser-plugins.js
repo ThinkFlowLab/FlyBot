@@ -125,31 +125,31 @@ async function authorizeBrowserAction(rt, exec, botId, action) {
 
 const BUILTIN_BROWSER_META = {
   refs: {
-    name: 'Playwright (Refs)',
+    name: 'Playwright Refs',
     description: 'Built-in Playwright browser with numbered snapshots, click/type by ref, screenshots, per-Bot profiles, and safety grants.',
     locales: {
       zh: {
-        name: 'Playwright（编号操作）',
+        name: 'Playwright 编号模式',
         description: '内置 Playwright 浏览器：快照编号点击与填写、截图、每 Bot 独立登录态与安全预授权。',
       },
     },
   },
   script: {
-    name: 'Playwright (Script)',
+    name: 'Playwright Script',
     description: 'Built-in Playwright browser that runs a single JavaScript snippet per turn with helper utilities, per-Bot profiles, and safety grants.',
     locales: {
       zh: {
-        name: 'Playwright（脚本执行）',
+        name: 'Playwright 脚本模式',
         description: '内置 Playwright 浏览器：单步提交 JS 脚本操作页面，支持每 Bot 独立登录态与安全预授权。',
       },
     },
   },
   task: {
-    name: 'Playwright (Task)',
+    name: 'Playwright Task',
     description: 'Built-in Playwright browser that delegates multi-step browsing goals to an internal browser runner using the Bot model.',
     locales: {
       zh: {
-        name: 'Playwright（子任务）',
+        name: 'Playwright 任务模式',
         description: '内置 Playwright 浏览器：接收目标由内部自动执行多步浏览并交回结果，支持每 Bot 独立登录态。',
       },
     },
@@ -321,13 +321,27 @@ export function install(rt) {
 
   // Synchronously pre-mount legacy `config.browserPlugin` / `config.browserPluginApi`
   // when specified at startup so callers expecting immediate tool registration work identically.
+  let premounted = false
   if (injected || hasConfigName) {
     const initialTarget = injected ? 'builtin:injected' : `builtin:${rawName}`
     if (rt.plugins?.desiredSlotTarget?.('browser') === initialTarget) {
-      rt.plugins.mountBuiltinSlotSync?.('browser', initialTarget)
+      premounted = rt.plugins.mountBuiltinSlotSync?.('browser', initialTarget) === true
     }
   } else if (rt.plugins?.desiredSlotTarget?.('browser') === 'builtin:readonly') {
-    rt.plugins.mountBuiltinSlotSync?.('browser', 'builtin:readonly')
+    premounted = rt.plugins.mountBuiltinSlotSync?.('browser', 'builtin:readonly') === true
+  }
+  // A built-in target has everything it needs right here, so a slot-only reconcile brings it back.
+  // A `dsh:`/`mcp:` target needs the bundle catalog a full pass refreshes: reconciling it alone
+  // would read the empty cold-start cache, call an installed bundle unavailable and fall back. That
+  // case belongs to the full store sync (#2730 / #2787), which this change leaves alone.
+  const savedTarget = rt.plugins?.desiredSlotTarget?.('browser')
+  if (!premounted && typeof savedTarget === 'string' && savedTarget.startsWith('builtin:')) {
+    // The store sync that would have done this fires while `plugins` is still installing (`memory`
+    // installs first and loads the store), so it is gone by now.
+    const reconciled = rt.plugins?.reconcileSlot?.('browser')
+    if (reconciled !== undefined) {
+      void reconciled.catch(error => rt.warn?.('ds-bot: the browser slot did not come back as saved: %s', error))
+    }
   }
 
   // A deleted Bot leaves no browser state behind: close its session and drop the profile dir.

@@ -16,7 +16,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity } from './src/client/activity-row.js'",
+      "export { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity, serverTurnStart } from './src/client/activity-row.js'",
       "export { clientErrors } from './src/client/diagnostics.js'",
     ].join('\n'),
     resolveDir: PLUGIN,
@@ -44,7 +44,7 @@ runInNewContext(outputFiles[0].text, {
   cancelAnimationFrame: id => clearTimeout(id),
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity, clientErrors } = module.exports
+const { findHost, releaseHost, rowVisible, pickActivity, freshInputAt, backgroundActivity, serverTurnStart, clientErrors } = module.exports
 
 // The shell renders its running status inside the flow, before the pending steering
 // rows, so hosting the row there puts it above an interjection's echo until the echo
@@ -196,6 +196,18 @@ test('pickActivity prefers a newer host activity over an older chat note and hid
   // Host status alone stays hidden while reply text is already streaming.
   assert.equal(pickActivity({ tools: [], localNote: newerHost, localAt: 200, streaming: true }), undefined)
 
+  // Waiting on an async local-CLI subagent stays hidden while text is actively streaming
+  // (e.g. during the final answer), and surfaces once streaming pauses during a silent wait.
+  const waitingSubagent = { label: 'Waiting on subagent · Probe Reader', state: 'waiting', waiting: true }
+  assert.equal(pickActivity({ tools: [], localNote: waitingSubagent, localAt: 250, streaming: true, streamPaused: false }), undefined)
+  const pickedWait = pickActivity({ tools: [], localNote: waitingSubagent, localAt: 250, streaming: true, streamPaused: true })
+  assert.equal(pickedWait?.source, 'local')
+  assert.equal(pickedWait?.label, 'Waiting on subagent · Probe Reader')
+  assert.equal(pickedWait?.state, 'waiting')
+  assert.equal(rowVisible({ running: true, streaming: true, tools: [pickedWait], relaying: false, bot: { id: 'b1' } }), true)
+  // Ordinary non-waiting host status stays hidden even if streamPaused is true.
+  assert.equal(pickActivity({ tools: [], localNote: newerHost, localAt: 200, streaming: true, streamPaused: true }), undefined)
+
   // Once the host clears the CLI's tool action, no stale host candidate remains:
   // the row's caller falls back to its ordinary thinking phrase.
   assert.equal(pickActivity({ tools: [], localNote: null, localAt: 200, streaming: false }), undefined)
@@ -263,240 +275,12 @@ test('activity-row background action stays hidden and borderless at rest, with v
   assert.equal(offTaskScaleRule.style.getPropertyValue('scale'), 'none')
 })
 
-test('ActivityIndicator renders wrapped background button, sets data-bg-busy on click, and supports touch tap-to-toggle', async () => {
-  const { outputFiles: compFiles } = await build({
-    stdin: { contents: "export { ActivityIndicator } from './src/client/activity-row.js'", resolveDir: PLUGIN },
-    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
-    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
-  })
-  const { React: baseReact, render: baseRender, unmount } = makeStatefulReact()
-  // Real React commits useLayoutEffect before useEffect; mirror that order so
-  // ActivityIndicator's collapse cleanup does not run after its phrase effect.
-  const deferredEffects = []
-  const React = {
-    ...baseReact,
-    useEffect: (fn, deps) => baseReact.useEffect(() => {
-      let cleanup
-      deferredEffects.push(() => { cleanup = fn() })
-      return () => { if (typeof cleanup === 'function') cleanup() }
-    }, deps),
-  }
-  const render = (el, attach) => {
-    const tree = baseRender(el, attach)
-    while (deferredEffects.length > 0) deferredEffects.shift()()
-    return tree
-  }
-  const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"><div data-bt-running></div></div></body>')
-  let isTouch = true
-  const listeners = new Map()
-  const win = {
-    matchMedia: query => ({ matches: query === '(hover: none)' ? isTouch : false }),
-    addEventListener: (type, fn) => { listeners.set(type, fn) },
-    removeEventListener: (type, fn) => { if (listeners.get(type) === fn) listeners.delete(type) },
-  }
-  const compMod = { exports: {} }
-  runInNewContext(compFiles[0].text, {
-    module: compMod, exports: compMod.exports,
-    document: compDom.window.document,
-    window: win,
-    Element: compDom.window.Element,
-    MutationObserver: compDom.window.MutationObserver,
-    requestAnimationFrame: fn => setTimeout(fn, 0),
-    cancelAnimationFrame: id => clearTimeout(id),
-    setTimeout, clearTimeout,
-    require: name => (name === 'react' ? React : name === 'react-dom' ? { createPortal: node => node } : {}),
-  })
-  const { ActivityIndicator } = compMod.exports
-  const calls = []
-  let rejectMove
-  const props = {
-    sessionId: 's1',
-    useRoster: sel => sel({ byId: { s1: { id: 'b1', name: 'Chief' } }, roomsById: {} }),
-    useSessionStatus: sel => sel(new Map([['s1', { running: true }]])),
-    useSession: sel => sel({ pendingSubmissions: [] }),
-    useLive: sel => sel({}),
-    useWork: sel => sel({ canBackground: { s1: { botId: 'b1', turn: 3 } }, turns: { s1: 1000 } }),
-    actions: {
-      clearLive() {},
-      reportError() {},
-      moveToBackground: (...args) => new Promise((_res, rej) => { calls.push(args); rejectMove = rej }),
-    },
-  }
-  const findNode = (node, pred) => {
-    if (!node || typeof node !== 'object') return null
-    if (pred(node)) return node
-    for (const child of node.children ?? []) {
-      const hit = findNode(child, pred)
-      if (hit) return hit
-    }
-    return null
-  }
-  const fakeRowEl = compDom.window.document.createElement('div')
-  const fakeOutsideEl = compDom.window.document.createElement('div')
-  const attachRef = (tree) => {
-    const row = findNode(tree, n => n.props?.className === 'bt-typing')
-    if (row?.props?.ref) row.props.ref.current = fakeRowEl
-  }
-  try {
-    // First render commits layout + passive effects (host, phase, shown); second draws the row.
-    let tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    const row = findNode(tree, n => n.props?.className === 'bt-typing')
-    const wrap = findNode(row, n => n.props?.className === 'bt-typing-bg-wrap')
-    const inner = findNode(wrap, n => n.props?.className === 'bt-typing-bg-in')
-    const btn = findNode(inner, n => n.type === 'button' && n.props?.className === 'bt-typing-bg')
-    assert.ok(row && wrap && inner && btn)
-    assert.equal(row.props['data-bg-open'], undefined)
-    assert.equal(row.props['data-bg-busy'], undefined)
-    assert.equal(btn.props.disabled, false)
-
-    // Pointer device: tapping status text does not set data-bg-open.
-    isTouch = false
-    row.props.onClick({ target: { closest: () => null } })
-    tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    assert.equal(findNode(tree, n => n.props?.className === 'bt-typing').props['data-bg-open'], undefined)
-
-    // Touch device: tapping mark does not toggle; tapping text toggles open and a second tap closes + removes listener.
-    isTouch = true
-    row.props.onClick({ target: { closest: sel => (sel.includes('.bt-typing-mark') ? {} : null) } })
-    tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    assert.equal(findNode(tree, n => n.props?.className === 'bt-typing').props['data-bg-open'], undefined)
-
-    row.props.onClick({ target: { closest: () => null } })
-    tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    assert.equal(findNode(tree, n => n.props?.className === 'bt-typing').props['data-bg-open'], '')
-    assert.equal(listeners.has('pointerdown'), true)
-
-    // Second tap on the row toggles closed and detaches pointerdown listener.
-    findNode(tree, n => n.props?.className === 'bt-typing').props.onClick({ target: { closest: () => null } })
-    tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    assert.equal(findNode(tree, n => n.props?.className === 'bt-typing').props['data-bg-open'], undefined)
-    assert.equal(listeners.has('pointerdown'), false)
-
-    // Reopen and verify outside pointerdown also dismisses and detaches listener.
-    findNode(tree, n => n.props?.className === 'bt-typing').props.onClick({ target: { closest: () => null } })
-    tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    assert.equal(listeners.has('pointerdown'), true)
-    listeners.get('pointerdown')({ target: fakeOutsideEl })
-    tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    assert.equal(findNode(tree, n => n.props?.className === 'bt-typing').props['data-bg-open'], undefined)
-    assert.equal(listeners.has('pointerdown'), false)
-
-    // Clicking the button moves to background, clears data-bg-open, sets data-bg-busy + disabled.
-    findNode(tree, n => n.props?.className === 'bt-typing').props.onClick({ target: { closest: () => null } })
-    tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    findNode(tree, n => n.props?.className === 'bt-typing-bg').props.onClick()
-    tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    assert.deepEqual(calls, [['b1', 's1', 3]])
-    const busyRow = findNode(tree, n => n.props?.className === 'bt-typing')
-    assert.equal(busyRow.props['data-bg-open'], undefined)
-    assert.equal(busyRow.props['data-bg-busy'], '')
-    assert.equal(findNode(busyRow, n => n.props?.className === 'bt-typing-bg').props.disabled, true)
-
-    // Rejected RPC clears busy/disabled state.
-    rejectMove(new Error('boom'))
-    await new Promise(resolve => setImmediate(resolve))
-    tree = render(React.createElement(ActivityIndicator, props), attachRef)
-    assert.equal(findNode(tree, n => n.props?.className === 'bt-typing').props['data-bg-busy'], undefined)
-    assert.equal(findNode(tree, n => n.props?.className === 'bt-typing-bg').props.disabled, false)
-  } finally {
-    unmount()
-  }
-})
-
-test('backgroundActivity summarizes DM background tasks and ignores group or settled tasks', () => {
+test('ActivityIndicator omits retired background button and backgroundActivity returns null (#2808)', async () => {
   assert.equal(backgroundActivity(undefined), null)
-  assert.equal(backgroundActivity({ id: 'b1', tasks: [] }), null)
   assert.equal(backgroundActivity({
     id: 'b1',
-    tasks: [
-      { id: 't-done', title: 'Done', status: 'completed', startedAt: 100 },
-      { id: 't-group', title: 'Group task', status: 'running', roomId: 'r1', startedAt: 200 },
-    ],
-  }), null)
-
-  const running = backgroundActivity({
-    id: 'b1',
     tasks: [{ id: 't1', title: 'Review open PRs', status: 'running', startedAt: 5000 }],
-  })
-  assert.equal(running.state, 'background')
-  assert.equal(running.label, 'In background · Review open PRs')
-  assert.equal(running.startedAt, 5000)
-  assert.equal(running.needsApproval, false)
-
-  const untitled = backgroundActivity({
-    id: 'b1',
-    tasks: [{ id: 't2', title: '   ', status: 'running', startedAt: 6000 }],
-  })
-  assert.equal(untitled.label, 'Working in background')
-
-  const waitingWork = backgroundActivity({
-    id: 'b1',
-    tasks: [{ id: 't3', title: 'Wait for Chief', status: 'waiting_work', startedAt: 7000 }],
-  })
-  assert.equal(waitingWork.state, 'waiting')
-  assert.equal(waitingWork.label, 'Waiting for teammate · Wait for Chief')
-
-  // Live answerable DM task approval flips the state to alert immediately, while
-  // group approvals and non-answerable approvals are ignored.
-  const liveApproval = backgroundActivity(
-    { id: 'b1', tasks: [{ id: 't1', title: 'Review open PRs', status: 'running', startedAt: 5000 }] },
-    [
-      { botId: 'b1', roomId: 'r1', taskId: 'tg', answerable: true },
-      { botId: 'b1', taskId: 't1', answerable: false },
-      { botId: 'b1', taskId: 't1', answerable: true },
-    ],
-  )
-  assert.equal(liveApproval.state, 'alert')
-  assert.equal(liveApproval.needsApproval, true)
-  assert.equal(liveApproval.label, 'Waiting for approval · Review open PRs')
-
-  const multi = backgroundActivity({
-    id: 'b1',
-    tasks: [
-      { id: 't1', title: 'Task A', status: 'running', startedAt: 9000 },
-      { id: 't2', title: 'Task B', status: 'waiting_approval', startedAt: 4000 },
-    ],
-  })
-  assert.equal(multi.state, 'alert')
-  assert.equal(multi.startedAt, 4000)
-  assert.equal(multi.count, 2)
-  assert.equal(multi.primaryId, 't2')
-  assert.equal(multi.label, '2 background tasks · 1 needs approval')
-
-  // Multiple live approvals on the same task and stale approvals for settled tasks
-  // never overcount, while distinct tasks across roster + live approvals union cleanly.
-  const unionApprovals = backgroundActivity(
-    {
-      id: 'b1',
-      tasks: [
-        { id: 't1', title: 'Task A', status: 'running', startedAt: 9000 },
-        { id: 't2', title: 'Task B', status: 'waiting_approval', startedAt: 4000 },
-      ],
-    },
-    [
-      { botId: 'b1', taskId: 't1', answerable: true },
-      { botId: 'b1', taskId: 't1', answerable: true },
-      { botId: 'b1', taskId: 't-stale', answerable: true },
-    ],
-  )
-  assert.equal(unionApprovals.label, '2 background tasks · 2 needs approval')
-
-  const livePrimary = backgroundActivity(
-    {
-      id: 'b1',
-      tasks: [
-        { id: 't1', title: 'Newer running', status: 'running', startedAt: 9000 },
-        { id: 't2', title: 'Older live approval', status: 'running', startedAt: 4000 },
-      ],
-    },
-    [{ botId: 'b1', taskId: 't2', answerable: true }],
-  )
-  assert.equal(livePrimary.primaryId, 't2')
-  assert.equal(livePrimary.label, '2 background tasks · 1 needs approval')
-})
-
-test('ActivityIndicator shows animated Bot row for idle DM with active background tasks and hands off cleanly', async () => {
+  }), null)
   const { outputFiles: compFiles } = await build({
     stdin: { contents: "export { ActivityIndicator } from './src/client/activity-row.js'", resolveDir: PLUGIN },
     bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -517,21 +301,17 @@ test('ActivityIndicator shows animated Bot row for idle DM with active backgroun
     while (deferredEffects.length > 0) deferredEffects.shift()()
     return tree
   }
-  const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"></div></body>')
+  const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"><div data-bt-running></div></div></body>')
   const compMod = { exports: {} }
-  const timers = new Map()
-  let nextTimer = 1
-  const fakeSetTimeout = (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms }); return id }
-  const fakeClearTimeout = (id) => { timers.delete(id) }
   runInNewContext(compFiles[0].text, {
     module: compMod, exports: compMod.exports,
     document: compDom.window.document,
     window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
     Element: compDom.window.Element,
     MutationObserver: compDom.window.MutationObserver,
-    requestAnimationFrame: fn => fakeSetTimeout(fn, 0),
-    cancelAnimationFrame: id => fakeClearTimeout(id),
-    setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
+    requestAnimationFrame: fn => setTimeout(fn, 0),
+    cancelAnimationFrame: id => clearTimeout(id),
+    setTimeout, clearTimeout,
     require: name => (name === 'react' ? React : name === 'react-dom' ? { createPortal: node => node } : {}),
   })
   const { ActivityIndicator } = compMod.exports
@@ -544,110 +324,247 @@ test('ActivityIndicator shows animated Bot row for idle DM with active backgroun
     }
     return null
   }
-  const textOf = (node) => {
-    if (node == null || typeof node === 'boolean') return ''
-    if (typeof node === 'string' || typeof node === 'number') return String(node)
-    if (Array.isArray(node)) return node.map(textOf).join('')
-    return (node.children ?? []).map(textOf).join('')
-  }
-  const toggled = []
-  let fgRunning = false
-  let away = false
-  let tasks = [{ id: 't1', title: 'Review open PRs', status: 'running', startedAt: 1000 }]
-  let approvals = []
-  const makeProps = () => ({
+  const props = {
     sessionId: 's1',
-    away,
-    useRoster: sel => sel({ byId: { s1: { id: 'b1', name: 'Reviewr', tasks } }, roomsById: {} }),
-    useSessionStatus: sel => sel(new Map([['s1', { running: fgRunning }]])),
+    useRoster: sel => sel({ byId: { s1: { id: 'b1', name: 'Chief', tasks: [{ id: 't1', status: 'running', title: 'Old' }] } }, roomsById: {} }),
+    useSessionStatus: sel => sel(new Map([['s1', { running: true }]])),
     useSession: sel => sel({ pendingSubmissions: [] }),
     useLive: sel => sel({}),
-    useWork: sel => sel({ canBackground: { s1: { botId: 'b1', turn: 2 } }, turns: { s1: 9999 }, approvals }),
-    actions: {
-      clearLive() {},
-      reportError() {},
-      moveToBackground() {},
-      toggleTaskDeck: id => toggled.push(id),
-    },
-  })
+    useWork: sel => sel({ canBackground: {}, turns: { s1: 1000 } }),
+    actions: { clearLive() {}, reportError() {} },
+  }
   try {
-    let tree = render(React.createElement(ActivityIndicator, makeProps()))
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
+    let tree = render(React.createElement(ActivityIndicator, props))
+    tree = render(React.createElement(ActivityIndicator, props))
     const row = findNode(tree, n => n.props?.className === 'bt-typing')
-    assert.ok(row, 'background activity row renders when foreground is idle')
-    assert.equal(row.props['data-bg-task'], '')
-    assert.equal(findNode(row, n => n.props?.className === 'bt-typing-bg'), null, 'Move to background button is hidden for background task rows')
-    const mark = findNode(row, n => n.props?.className === 'bt-mark')
-    assert.equal(mark?.props?.['data-state'], 'background')
-    const btn = findNode(row, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-typing-task'))
-    assert.ok(btn, 'background status text is a clickable button to open the task deck')
-    assert.equal(btn.props.disabled, false)
-    assert.equal(btn.props['aria-label'], 'In background · Review open PRs · View background tasks')
-    assert.match(textOf(findNode(btn, n => n.props?.className === 'bt-typing-label')), /^In background · Review open PRs…$/)
-    assert.equal(findNode(btn, n => n.props?.className === 'bt-typing-dot'), null)
-    btn.props.onClick()
-    assert.deepEqual(toggled, ['b1'])
-
-    // Immediate (<800ms) transition to waiting_approval updates text, aria-label, dot and avatar atomically.
-    tasks = [{ id: 't1', title: 'Review open PRs', status: 'waiting_approval', startedAt: 1000 }]
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    const apvRow = findNode(tree, n => n.props?.className === 'bt-typing')
-    const apvBtn = findNode(apvRow, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-typing-task'))
-    assert.equal(findNode(apvRow, n => n.props?.className === 'bt-mark')?.props?.['data-state'], 'alert')
-    assert.ok(findNode(apvBtn, n => n.props?.className === 'bt-typing-dot'))
-    assert.equal(apvBtn.props['aria-label'], 'Waiting for approval · Review open PRs · View background tasks')
-    assert.match(textOf(findNode(apvBtn, n => n.props?.className === 'bt-typing-label')), /^Waiting for approval · Review open PRs…$/)
-
-    // Immediate (<800ms) FG takeover replaces background label instead of holding stale BG text.
-    fgRunning = true
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    const fgRow = findNode(tree, n => n.props?.className === 'bt-typing')
-    assert.equal(fgRow.props['data-bg-task'], undefined)
-    assert.equal(findNode(fgRow, n => n.props?.className === 'bt-mark')?.props?.['data-state'], 'thinking')
-    assert.doesNotMatch(textOf(findNode(fgRow, n => n.props?.className === 'bt-typing-label')), /Waiting for approval/)
-    assert.ok(findNode(fgRow, n => n.props?.className === 'bt-typing-bg'))
-
-    // Returning to idle with active background task immediately restores BG text.
-    fgRunning = false
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    const backRow = findNode(tree, n => n.props?.className === 'bt-typing')
-    assert.equal(backRow.props['data-bg-task'], '')
-    assert.match(textOf(findNode(backRow, n => n.props?.className === 'bt-typing-label')), /^Waiting for approval · Review open PRs…$/)
-
-    // Settling the last background task keeps the row mounted during the 140ms exit
-    // animation with its snapshot button disabled and approval dot intact, then unmounts.
-    tasks = []
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    const exitingRow = findNode(tree, n => n.props?.className === 'bt-typing')
-    assert.ok(exitingRow, 'exiting background row stays mounted during 140ms fade-out')
-    assert.equal(exitingRow.props['data-exiting'], '')
-    assert.equal(exitingRow.props['data-bg-task'], '')
-    const exitingBtn = findNode(exitingRow, n => n.type === 'button' && String(n.props?.className ?? '').includes('bt-typing-task'))
-    assert.ok(exitingBtn && exitingBtn.props.disabled === true)
-    assert.ok(findNode(exitingBtn, n => n.props?.className === 'bt-typing-dot'))
-    exitingBtn.props.onClick()
-    assert.deepEqual(toggled, ['b1'], 'clicking while exiting does not reopen task deck')
-    const exitEntry = [...timers.entries()].find(([, entry]) => entry.ms === 140)
-    assert.ok(exitEntry, 'schedules 140ms exit timer')
-    timers.delete(exitEntry[0])
-    exitEntry[1].fn()
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    assert.equal(findNode(tree, n => n.props?.className === 'bt-typing'), null)
-
-    // Away from chat view clears the row immediately without waiting for exit.
-    tasks = [{ id: 't1', title: 'Review open PRs', status: 'running', startedAt: 1000 }]
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    assert.ok(findNode(tree, n => n.props?.className === 'bt-typing'))
-    away = true
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    tree = render(React.createElement(ActivityIndicator, makeProps()))
-    assert.equal(findNode(tree, n => n.props?.className === 'bt-typing'), null)
+    assert.ok(row)
+    assert.equal(findNode(row, n => n.props?.className === 'bt-typing-bg'), null, 'retired Move to background button must not render')
   } finally {
     unmount()
+  }
+})
+
+// Hovering the activity row's live 3D canvas mark must not apply a CSS filter
+// (which forces an offscreen Gaussian-blur RenderPass every frame), and animated
+// shimmer/live-canvas surfaces stay isolated on their own layers so ticks do not
+// repaint the full transcript scroll container.
+test('activity-row avoids hover filter on live marks and isolates shimmer/canvas layers', async () => {
+  const { outputFiles: styleFiles } = await build({
+    stdin: { contents: "export { SHELL_CSS, CONVERSATION_CSS } from './src/client/styles.js'", resolveDir: PLUGIN },
+    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+  })
+  const styleMod = { exports: {} }
+  runInNewContext(styleFiles[0].text, {
+    module: styleMod, exports: styleMod.exports,
+    require: () => react,
+  })
+  const styleDom = new JSDOM('<!doctype html><html><head></head><body></body></html>')
+  const shellEl = styleDom.window.document.createElement('style')
+  shellEl.textContent = styleMod.exports.SHELL_CSS
+  const convEl = styleDom.window.document.createElement('style')
+  convEl.textContent = styleMod.exports.CONVERSATION_CSS
+  styleDom.window.document.head.append(shellEl, convEl)
+
+  const flattenRules = (list) => {
+    const out = []
+    for (const rule of list) {
+      out.push(rule)
+      if (rule.cssRules?.length) out.push(...flattenRules(rule.cssRules))
+    }
+    return out
+  }
+  const shellRules = [...shellEl.sheet.cssRules]
+  const convRules = [...convEl.sheet.cssRules]
+  const allRules = [...flattenRules(shellRules), ...flattenRules(convRules)]
+
+  assert.equal(
+    allRules.some(r => r.selectorText?.includes('.bt-typing') && r.selectorText.includes('.bt-mark') && r.selectorText.includes(':hover') && r.style?.getPropertyValue('filter')),
+    false,
+    'hovering .bt-typing .bt-mark must not apply a CSS filter over the live canvas',
+  )
+  assert.equal(
+    allRules.some(r => r.selectorText?.includes('.bt-typing') && r.selectorText.includes('.bt-mark') && r.style?.getPropertyValue('transition')?.includes('filter')),
+    false,
+    '.bt-typing .bt-mark must not transition filter on hover',
+  )
+
+  const typingRule = convRules.find(r => r.selectorText === '.bt-typing')
+  assert.ok(typingRule?.style.getPropertyValue('contain').includes('layout'))
+  assert.ok(typingRule?.style.getPropertyValue('contain').includes('style'))
+  assert.equal(typingRule?.style.getPropertyValue('contain').includes('paint'), false, '.bt-typing must not clip overflowing live avatar canvas')
+
+  const shimmerRule = convRules.find(r => r.selectorText === '.bt-shimmer')
+  assert.equal(shimmerRule?.style.getPropertyValue('display'), 'inline-block')
+  assert.equal(shimmerRule?.style.getPropertyValue('contain'), 'paint')
+  assert.equal(shimmerRule?.style.getPropertyValue('will-change'), 'transform')
+
+  const reducedBlock = convRules.find(r => r.conditionText?.replace(/\s+/g, '') === '(prefers-reduced-motion:reduce)'
+    && [...r.cssRules].some(inner => inner.selectorText === '.bt-shimmer'))
+  const reducedInner = [...(reducedBlock?.cssRules ?? [])]
+  assert.equal(reducedInner.find(r => r.selectorText === '.bt-shimmer')?.style.getPropertyValue('will-change'), 'auto')
+  assert.equal(reducedInner.find(r => r.selectorText === '.bt-typing .bt-mark-live')?.style.getPropertyValue('will-change'), 'auto')
+
+  const effectsOffShimmer = shellRules.find(r => r.selectorText === 'body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-shimmer')
+  assert.equal(effectsOffShimmer?.style.getPropertyValue('will-change'), 'auto')
+  const effectsOffLiveCanvas = shellRules.find(r => r.selectorText === 'body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-typing .bt-mark-live')
+  assert.equal(effectsOffLiveCanvas?.style.getPropertyValue('will-change'), 'auto')
+
+  // Scope canvas layer promotion to the active typing row so idle sidebar marks do not hold GPU layers.
+  const globalLiveCanvas = shellRules.find(r => r.selectorText === '.bt-mark-live')
+  assert.equal(globalLiveCanvas?.style.getPropertyValue('will-change'), '')
+  const typingLiveCanvas = convRules.find(r => r.selectorText === '.bt-typing .bt-mark-live')
+  assert.equal(typingLiveCanvas?.style.getPropertyValue('will-change'), 'transform')
+
+  const composerRule = convRules.find(r => r.selectorText === '[data-bt-composer]')
+  assert.equal(composerRule?.style.getPropertyValue('backdrop-filter'), '')
+  assert.equal(composerRule?.style.getPropertyValue('-webkit-backdrop-filter'), '')
+})
+
+test('serverTurnStart resolves server timestamps for group chats, rolled-over parts, DMs, and classic agents (#2656)', () => {
+  const room = { id: 'r1', sessionId: 'r1-p2', name: 'Launch', members: ['b1', 'b2'], parts: ['r1', 'r1-p2'] }
+  // Direct work.turns hit wins.
+  assert.equal(serverTurnStart({
+    sessionId: 'r1-p2',
+    room,
+    work: { turns: { 'r1-p2': 10_000 }, rooms: { r1: [{ botId: 'b1', since: 12_000 }] } },
+  }), 10_000)
+
+  // Group chat with no room-session turn in work.turns anchors to earliest non-task active member.
+  assert.equal(serverTurnStart({
+    sessionId: 'r1',
+    room,
+    work: {
+      turns: {},
+      rooms: {
+        r1: [
+          { botId: 'b0', since: 5_000, tool: 'task' },
+          { botId: 'b1', since: 15_000 },
+          { botId: 'b2', since: 12_000 },
+          { botId: 'b3', since: 9_000, switching: true },
+        ],
+      },
+    },
+  }), 12_000)
+
+  // Rolled-over group where sessionId is room.id falls back to work.turns[currentPart(room)].
+  assert.equal(serverTurnStart({
+    sessionId: 'r1',
+    room,
+    work: { turns: { 'r1-p2': 11_000 }, rooms: {} },
+  }), 11_000)
+
+  // DM Bot with subagent-only work (no live turn in work.turns) anchors to work.bots[bot.id].since.
+  assert.equal(serverTurnStart({
+    sessionId: 'b1',
+    bot: { id: 'b1', name: 'Chief' },
+    work: { turns: {}, bots: { b1: { since: 18_000, tool: 'subagent' } } },
+  }), 18_000)
+
+  // Bot work belonging to a group does NOT leak into the Bot's 1:1 DM timer.
+  assert.equal(serverTurnStart({
+    sessionId: 'b1',
+    bot: { id: 'b1', name: 'Chief' },
+    work: { turns: {}, bots: { b1: { since: 18_000, roomId: 'r1' } } },
+  }), undefined)
+
+  // Classic agent falls back to work.agents[agentId].since.
+  assert.equal(serverTurnStart({
+    sessionId: 's-classic',
+    agentId: 'ag1',
+    work: { turns: {}, agents: { ag1: { since: 21_000 } } },
+  }), 21_000)
+})
+
+test('ActivityIndicator keeps server-anchored elapsed timer when leaving and re-entering a running group chat (#2656)', async () => {
+  const { outputFiles: compFiles } = await build({
+    stdin: { contents: "export { ActivityIndicator } from './src/client/activity-row.js'", resolveDir: PLUGIN },
+    bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
+    external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
+  })
+  const makeEnv = () => {
+    const { React: baseReact, render: baseRender, unmount } = makeStatefulReact()
+    const deferredEffects = []
+    const React = {
+      ...baseReact,
+      useEffect: (fn, deps) => baseReact.useEffect(() => {
+        let cleanup
+        deferredEffects.push(() => { cleanup = fn() })
+        return () => { if (typeof cleanup === 'function') cleanup() }
+      }, deps),
+    }
+    const render = (el) => {
+      const tree = baseRender(el)
+      while (deferredEffects.length > 0) deferredEffects.shift()()
+      return tree
+    }
+    const compDom = new JSDOM('<!doctype html><body><div data-bt-flow id="flow"></div></body>')
+    const compMod = { exports: {} }
+    runInNewContext(compFiles[0].text, {
+      module: compMod, exports: compMod.exports,
+      document: compDom.window.document,
+      window: { matchMedia: () => ({ matches: false }), addEventListener() {}, removeEventListener() {} },
+      Element: compDom.window.Element,
+      MutationObserver: compDom.window.MutationObserver,
+      requestAnimationFrame: fn => setTimeout(fn, 0),
+      cancelAnimationFrame: id => clearTimeout(id),
+      setTimeout: () => 1, clearTimeout: () => {},
+      require: name => (name === 'react' ? React : name === 'react-dom' ? { createPortal: node => node } : {}),
+    })
+    return { React, render, unmount, ActivityIndicator: compMod.exports.ActivityIndicator }
+  }
+
+  const findNode = (node, pred) => {
+    if (!node || typeof node !== 'object') return null
+    if (pred(node)) return node
+    for (const child of node.children ?? []) {
+      const hit = findNode(child, pred)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const serverStartedAt = Date.now() - 14_000
+  const makeProps = () => ({
+    sessionId: 'r1',
+    away: false,
+    useRoster: sel => sel({
+      byId: { b1: { id: 'b1', name: 'Alpha' } },
+      roomsById: { r1: { id: 'r1', name: 'Launch', members: ['b1'] } },
+    }),
+    useSessionStatus: sel => sel(new Map([['r1', { running: true }]])),
+    useSession: sel => sel({ pendingSubmissions: [] }),
+    useLive: sel => sel({}),
+    useWork: sel => sel({
+      turns: {},
+      rooms: { r1: [{ botId: 'b1', since: serverStartedAt }] },
+      bots: { b1: { since: serverStartedAt, roomId: 'r1' } },
+      approvals: [],
+    }),
+    actions: { clearLive() {}, reportError() {} },
+  })
+
+  // First visit to the group chat.
+  const firstVisit = makeEnv()
+  try {
+    let tree = firstVisit.render(firstVisit.React.createElement(firstVisit.ActivityIndicator, makeProps()))
+    tree = firstVisit.render(firstVisit.React.createElement(firstVisit.ActivityIndicator, makeProps()))
+    const elapsed = findNode(tree, n => n.props?.className === 'bt-typing-time')
+    assert.ok(elapsed, 'group chat activity row renders elapsed clock')
+    assert.match(elapsed.children.join(''), /^· (14|15)s$/, 'first visit displays real server elapsed seconds')
+  } finally {
+    firstVisit.unmount()
+  }
+
+  // Re-entering the group chat remounts ActivityIndicator: timer must continue from serverStartedAt, not reset to 1s.
+  const secondVisit = makeEnv()
+  try {
+    let tree = secondVisit.render(secondVisit.React.createElement(secondVisit.ActivityIndicator, makeProps()))
+    tree = secondVisit.render(secondVisit.React.createElement(secondVisit.ActivityIndicator, makeProps()))
+    const elapsed = findNode(tree, n => n.props?.className === 'bt-typing-time')
+    assert.ok(elapsed, 're-entered group chat activity row renders elapsed clock')
+    assert.match(elapsed.children.join(''), /^· (14|15)s$/, 're-entering group chat continues from server start timestamp instead of resetting to 1s')
+  } finally {
+    secondVisit.unmount()
   }
 })

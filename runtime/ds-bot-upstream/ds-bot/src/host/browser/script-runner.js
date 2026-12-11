@@ -5,7 +5,7 @@
 import { fork } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-export const SCRIPT_TIMEOUT = 20_000
+export const SCRIPT_TIMEOUT = 45_000
 const CHILD = fileURLToPath(new URL('./script-child.js', import.meta.url))
 
 // The child sees none of the host's environment (keys, tokens, DSH_HOME). Windows needs

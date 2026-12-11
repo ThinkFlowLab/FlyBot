@@ -3,7 +3,7 @@ import { t } from './i18n.js'
 // A system notification for each approval that starts waiting while this window is in
 // the background or shows another conversation. Only where the platform already allows
 // notifications: DS Bot never asks for the permission.
-export function noticeApprovals({ work, roster, shownSession, openSession, since = Date.now() }) {
+export function noticeApprovals({ work, roster, shownSession, chatCovered = () => false, openSession, since = Date.now() }) {
   if (typeof window !== 'undefined' && typeof window.dsBotApp?.notify === 'function') return () => {}
   const told = new Set()
   const notify = () => {
@@ -18,7 +18,7 @@ export function noticeApprovals({ work, roster, shownSession, openSession, since
       // Waiting before this window opened is no news: the sidebar shows it.
       if ((entry.at ?? 0) < since) continue
       const place = entry.roomId ?? entry.sessionId
-      if (document.visibilityState === 'visible' && shownSession() === place) continue
+      if (document.visibilityState === 'visible' && document.hasFocus() && shownSession() === place && !chatCovered()) continue
       const { byId, roomsById } = roster.getSnapshot()
       const room = entry.roomId ? roomsById[entry.roomId] : undefined
       const name = entry.botId ? (byId[entry.botId]?.name ?? t('A Bot')) : 'DSH Agent'

@@ -36,7 +36,8 @@ const bundle = await build({
   stdin: {
     contents: [
       "export { DraftKeeper } from './src/client/composer.js'",
-      "export { PendingQuestion, QuestionCard, QuestionDock, AskUserCell } from './src/client/questions.js'",
+      "export { PendingQuestion, QuestionCard, QuestionTail, AskUserCell } from './src/client/questions.js'",
+      "export { makeTailContext } from './src/client/request-registry.js'",
       "export { createQuestionDrafts, mergeRescuedDraft } from './src/client/question-draft.js'",
       "export { keepDraft, takeDraft, forgetKeptFiles } from './src/client/draft-keep.js'",
       "export { createSource, indexRoster } from './src/client/sources.js'",
@@ -49,7 +50,7 @@ const bundle = await build({
   platform: 'browser',
   write: false,
   logLevel: 'silent',
-  external: ['react', 'react-dom'],
+  external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
 
 function loadHarness(localStorage = memoryStorage()) {
@@ -94,9 +95,18 @@ function loadHarness(localStorage = memoryStorage()) {
     HTMLTextAreaElement: class {},
     HTMLSelectElement: class {},
     HTMLElement: class {},
-    require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
+    require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : { MarkdownText: ({ text }) => react.createElement('span', { className: 'md' }, text) }),
   })
   const mount = (Component, props) => {
+    const expandCarriers = (node) => {
+      if (Array.isArray(node)) return node.map(expandCarriers)
+      if (!node || typeof node !== 'object') return node
+      if (typeof node.type === 'function' && CARRIER_NAMES.has(node.type.name)) {
+        return expandCarriers(node.type(node.props))
+      }
+      if (!node.props || !('children' in node.props)) return node
+      return { ...node, props: { ...node.props, children: expandCarriers(node.props.children) } }
+    }
     const instance = {
       slots: [],
       effects: [],
@@ -105,7 +115,7 @@ function loadHarness(localStorage = memoryStorage()) {
         instance.props = next
         instance.index = 0
         current = instance
-        const out = Component(next)
+        const out = expandCarriers(Component(next))
         current = undefined
         for (const run of instance.effects.splice(0)) run()
         return out
@@ -119,6 +129,7 @@ function loadHarness(localStorage = memoryStorage()) {
   return { ...mod.exports, mount, warnings, localStorage }
 }
 
+const CARRIER_NAMES = new Set(['DeepView', 'PendingFrame', 'SettledFrame', 'DeepViewOptions', 'DeepViewActions'])
 const find = (node, check) => {
   if (Array.isArray(node)) return node.map(child => find(child, check)).find(Boolean)
   if (!node || typeof node !== 'object') return undefined
@@ -283,6 +294,45 @@ test('unready roster never falsely rescues active drafts', () => {
 
 // -------------------------------------------------------------------------
 // 3. Component integration: PendingQuestion (inline + dock) & DraftKeeper
+
+test('a withheld IM question shows one notice as it moves between dock and transcript', () => {
+  const h = loadHarness()
+  const sessionId = 'chief'
+  const callId = 'call-1'
+  const actions = {}
+  const countNotices = (node, notice) => {
+    if (typeof node === 'string') return Number(node === notice)
+    if (Array.isArray(node)) return node.reduce((sum, child) => sum + countNotices(child, notice), 0)
+    if (typeof node?.type === 'function') return countNotices(h.mount(node.type, node.props).render(), notice)
+    return node == null ? 0 : countNotices(node.props.children, notice)
+  }
+  for (const [imWithheld, platform] of [
+    [{ reason: 'unroutable', platform: 'feishu' }, 'Feishu / Lark'],
+    [{ reason: 'mixed-origin' }, 'IM'],
+    [{ reason: 'unroutable', platform: 'unknown' }, 'IM'],
+    [undefined, 'IM'],
+  ]) {
+    const question = { id: 'q-1', callId, question: 'Which option?', options: ['A', 'B'], imWithheld }
+    const roster = makeRoster({ questions: { [sessionId]: question } })
+    const notice = `This question wasn't sent to ${platform}; answer it here.`
+    const expected = imWithheld === undefined ? 0 : 1
+    for (const drawn of [false, true]) {
+      const dock = h.mount(h.QuestionTail, {
+        ctx: h.makeTailContext({
+          sessionId,
+          actions,
+          hooks: {
+            useRoster: pick => pick(roster),
+            useCards: pick => pick(drawn ? { [sessionId]: { [callId]: 1 } } : {}),
+          },
+        }),
+      }).render()
+      const inline = drawn ? h.mount(h.AskUserCell, { sessionId, callId, roster, actions }).render() : null
+      assert.equal(countNotices(dock, notice), drawn ? 0 : expected)
+      assert.equal(countNotices(inline, notice), drawn ? expected : 0)
+    }
+  }
+})
 
 test('inline + dock PendingQuestion share one draft, survive virtual scroll / chat switch, and rescue once on interruption', async () => {
   const h = loadHarness()
@@ -620,14 +670,14 @@ test('blocking QuestionCard rescues unsent custom answers across steps on extern
     dismiss: () => Promise.resolve(),
   }
   const card = h.mount(h.QuestionCard, { sessionId: 'chief', matched: pending, actions })
-  const v1Node = card.render()
+  const v1Node = childOf(card.render())
   const v1 = h.mount(v1Node.type, v1Node.props)
   // Type custom answer on Step 1 and advance to Step 2 (not submitted to host yet!).
   find(v1.render(), node => node.type === 'textarea').props.onChange({ target: { value: 'Step 1 custom' } })
   v1.render().props.onSubmit({ preventDefault() {} })
   v1.unmount()
 
-  const v2Node = card.render()
+  const v2Node = childOf(card.render())
   const v2 = h.mount(v2Node.type, v2Node.props)
   find(v2.render(), node => node.type === 'textarea').props.onChange({ target: { value: 'Step 2 half typed' } })
 
@@ -656,7 +706,7 @@ test('blocking QuestionCard rescues unsent custom answers across steps on extern
       dismiss: () => Promise.resolve(),
     }
     const c = h.mount(h.QuestionCard, { sessionId: 'chief', matched: req, actions })
-    const vn = c.render()
+    const vn = childOf(c.render())
     const v = h.mount(vn.type, vn.props)
     find(v.render(), node => node.type === 'textarea').props.onChange({ target: { value: `Text ${mode}` } })
     if (mode === 'answer') v.render().props.onSubmit({ preventDefault() {} })
@@ -740,7 +790,7 @@ test('blocking QuestionCard drops abandoned step custom text when preset option 
     dismiss: () => Promise.resolve(),
   }
   const card = h.mount(h.QuestionCard, { sessionId: 'chief', matched: pending, actions })
-  const v1Node = card.render()
+  const v1Node = childOf(card.render())
   const v1 = h.mount(v1Node.type, v1Node.props)
   const form1 = v1.render()
   // User types custom text on Step 1, then clicks Preset A instead of submitting custom text.
@@ -749,7 +799,7 @@ test('blocking QuestionCard drops abandoned step custom text when preset option 
   v1.unmount()
 
   // On Step 2, user types custom text and the turn is aborted externally.
-  const v2Node = card.render()
+  const v2Node = childOf(card.render())
   const v2 = h.mount(v2Node.type, v2Node.props)
   find(v2.render(), node => node.type === 'textarea').props.onChange({ target: { value: 'Step 2 kept text' } })
   v2.unmount()
@@ -773,7 +823,7 @@ test('blocking QuestionCard drops abandoned step custom text when preset option 
     dismiss: () => Promise.resolve(),
   }
   const c2 = h.mount(h.QuestionCard, { sessionId: 'chief', matched: single, actions })
-  const vn2 = c2.render()
+  const vn2 = childOf(c2.render())
   const vSingle = h.mount(vn2.type, vn2.props)
   find(vSingle.render(), node => node.type === 'textarea').props.onChange({ target: { value: 'Double click test' } })
   vSingle.render().props.onSubmit({ preventDefault() {} })

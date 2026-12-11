@@ -749,7 +749,7 @@ export function createRoomReports(rt, deps) {
         renderedText,
         ...(target ? { sessionId: target } : {}),
         ...(long?.files ? { files: long.files } : {}),
-        ...(long?.length !== undefined ? { length: long.length } : {}),
+        ...(long?.length !== undefined ? { length: long.length, ...(Number.isFinite(long?.displayLength) ? { displayLength: long.displayLength } : {}) } : {}),
         ...(safeOrigin !== undefined ? { imOrigin: safeOrigin } : {}),
         ...(work ? { work } : {}),
         source: {
@@ -820,7 +820,7 @@ export function createRoomReports(rt, deps) {
       role: 'report',
       roomId: room.id,
       text: body,
-      ...(long?.length === undefined ? {} : { files: long.files, length: long.length }),
+      ...(long?.length === undefined ? {} : { files: long.files, length: long.length, ...(Number.isFinite(long?.displayLength) ? { displayLength: long.displayLength } : {}) }),
       replyTo: reportKey,
       ...(work ? { work } : {}),
     }).catch(error => rt.warn('ds-bot: group report to %s failed: %s', report.name, error))
@@ -856,8 +856,8 @@ export function createRoomReports(rt, deps) {
     const roomSid = rt.sessionOfRoom?.(room)
     if (!roomSid) return { agent: undefined, inPreStep: false, queuedSources: [] }
     let agent = rt.ctx?.get?.('agents')?.get?.(roomSid)
-    if (agent === undefined && typeof rt.resolveAgent === 'function') {
-      agent = await rt.resolveAgent(roomSid).catch(() => undefined)
+    if (agent === undefined && typeof rt.resolveLiveAgent === 'function') {
+      agent = await rt.resolveLiveAgent(roomSid).catch(() => undefined)
     }
     if (!agent) return { agent: undefined, inPreStep: false, queuedSources: [] }
     const inPreStep = isInPreStepWindow(agent)

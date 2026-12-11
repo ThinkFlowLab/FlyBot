@@ -1,6 +1,6 @@
 import { SecureMessageCodec, type TransportStats } from './frames.ts'
 import { NoiseIkSession, createNoisePrologue } from './noise.ts'
-import { decodeHandshakeHello, encodeHandshakeHello, type HandshakeHello } from './pairing.ts'
+import { BINARY_RPC_FEATURE, decodeHandshakeHello, encodeHandshakeHello, type HandshakeHello } from './pairing.ts'
 import type { RemoteTransport, SecureHandshakeTransport } from './transport.ts'
 
 export interface DeviceIdentity {
@@ -61,7 +61,11 @@ export class SecureTransport implements RemoteTransport {
     })
     this.noise = noise
     try {
-      const reply = await waitForResponder(this.inner, noise, encodeHandshakeHello(this.options.hello ?? {}), this.options.handshakeTimeoutMs ?? 10_000)
+      const localHello: HandshakeHello = {
+        ...this.options.hello,
+        features: this.options.hello?.features ?? [BINARY_RPC_FEATURE],
+      }
+      const reply = await waitForResponder(this.inner, noise, encodeHandshakeHello(localHello), this.options.handshakeTimeoutMs ?? 10_000)
       this.remoteHello = decodeHandshakeHello(reply)
     } catch (error) {
       noise.destroy()
@@ -117,6 +121,11 @@ export class SecureTransport implements RemoteTransport {
   }
 
   getStats(): TransportStats { return this.inner.getStats() }
+
+  /** Whether both sides negotiated raw binary sidecar RPC payloads over Noise. */
+  supportsBinary(): boolean {
+    return this.remoteHello?.features?.includes(BINARY_RPC_FEATURE) === true
+  }
 
   /** What the computer said about itself in the handshake, such as its name. */
   hostHello(): HandshakeHello | undefined { return this.remoteHello }

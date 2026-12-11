@@ -137,9 +137,29 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
   // Track the highest checked seq per Session so subsequent steps skip already-verified nodes.
   // Surface replacements splice higher seqs in place (incrementing replaceGeneration), so the
   // O(1) fast path requires tail stability and unchanged replaceGeneration/contentGeneration.
+  const canReplaceInTurn = (session) => {
+    if (session === undefined) return false
+    const agents = ctx.get?.('agents')
+    if (typeof agents?.turnBoundaryOf === 'function') {
+      try {
+        const boundary = agents.turnBoundaryOf(session)
+        return boundary?.openTurnStartSeq !== null && boundary?.openTurnStartSeq !== undefined
+      } catch {
+        return false
+      }
+    }
+    if (typeof session.eventAt === 'function' && Number.isInteger(session.seq) && session.seq > 0) {
+      for (let seq = session.seq - 1; seq >= 0; seq -= 1) {
+        const ev = session.eventAt(seq)
+        if (ev?.type === 'turn/start') return true
+        if (ev?.type === 'turn/end') return false
+      }
+    }
+    return true
+  }
   const checkedState = new WeakMap()
-  const offPreStep = ctx.on?.('agent/pre-step', async ({ agent }, next) => {
-    if (disposed) return next()
+  const offPreStep = ctx.on?.('agent/pre-step', async ({ agent, signal }, next) => {
+    if (disposed || signal?.aborted) return next()
     const session = agent.session
     const nodes = session.surface?.nodes ?? []
     if (nodes.length === 0) return next()
@@ -160,18 +180,39 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
     let highest = through
     let initialMax = through
     let skippedUnowned = false
+    let abortedOrClosed = false
     const replacedSeqs = new Set()
     const snapshot = nodes.slice()
     for (const seq of snapshot) {
+      if (disposed || signal?.aborted) {
+        abortedOrClosed = true
+        break
+      }
       if (seq > initialMax) initialMax = seq
       if (seq <= through) continue
-      if (seq > highest) highest = seq
       const event = session.eventAt(seq)
-      if (event.type !== 'tool/result') continue
-      if (!event.sourceEventSeqs?.some(source => names.has(session.eventAt(source)?.data?.name))) continue
+      if (event.type !== 'tool/result') {
+        if (seq > highest) highest = seq
+        continue
+      }
+      if (!event.sourceEventSeqs?.some(source => names.has(session.eventAt(source)?.data?.name))) {
+        if (seq > highest) highest = seq
+        continue
+      }
       const message = session.deriveEventMessage(event)
-      if (!message.content.some(block => block.type === 'image' && !block.attachment && typeof block.data === 'string')) continue
+      if (!message.content.some(block => block.type === 'image' && !block.attachment && typeof block.data === 'string')) {
+        if (seq > highest) highest = seq
+        continue
+      }
+      if (!canReplaceInTurn(session)) {
+        abortedOrClosed = true
+        break
+      }
       if (!await keyOf({ agent })) { skippedUnowned = true; continue }
+      if (disposed || signal?.aborted || !canReplaceInTurn(session)) {
+        abortedOrClosed = true
+        break
+      }
       const content = []
       for (const block of message.content) {
         if (block.type !== 'image' || block.attachment || typeof block.data !== 'string') { content.push(block); continue }
@@ -180,16 +221,21 @@ export function mountBrowserPlugin(ctx, { toolDefs, defineTool, keyOf, profileRo
           ? { type: 'image', attachment: saved.attachment, ...(block.offloaded ? { offloaded: true } : {}) }
           : { type: 'text', text: saved.text.trim() })
       }
+      if (disposed || signal?.aborted || !canReplaceInTurn(session)) {
+        abortedOrClosed = true
+        break
+      }
       const replacement = session.append('tool/result', { ...event.data, message: { ...message, content } }, {
         surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq],
       })
+      if (seq > highest) highest = seq
       if (typeof replacement?.seq === 'number') {
         replacedSeqs.add(replacement.seq)
         if (replacement.seq > highest) highest = replacement.seq
       }
       changed = true
     }
-    if (!skippedUnowned) {
+    if (!skippedUnowned && !abortedOrClosed) {
       const updated = session.surface?.nodes ?? nodes
       const sawConcurrent = updated.some(seq => seq > initialMax && !replacedSeqs.has(seq))
       if (sawConcurrent) {

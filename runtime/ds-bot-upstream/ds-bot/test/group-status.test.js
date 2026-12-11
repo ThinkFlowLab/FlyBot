@@ -108,6 +108,45 @@ async function openTurn(t, { agentOf, emit, tool }) {
   return read
 }
 
+test('group work status hides vault tool arguments', async (t) => {
+  const host = await start()
+  t.after(host.stop)
+  assert.equal((await host.call('secret-set', { name: 'PRIVATE_KEY', value: 'synthetic vault value', purpose: 'private vault purpose' })).ok, true)
+  host.emit('gb', 'subagent/catalog', { childId: 'helper', label: 'PRIVATE_KEY: private vault purpose' })
+  const helper = JSON.stringify((await host.call('state', {})).value.work)
+  assert.match(helper, /subagent/)
+  assert.doesNotMatch(helper, /private vault purpose|PRIVATE_KEY/)
+  await openTurn(t, host)
+  for (const name of ['request_secret', 'vault_shell', 'bash']) {
+    host.emit('gb', 'tool/call', { callId: name, name, arguments: JSON.stringify({ description: 'private vault purpose', query: 'PRIVATE_KEY' }) })
+    const { value } = await host.call('state', {})
+    const projected = JSON.stringify(value.work)
+    assert.match(projected, new RegExp(name))
+    assert.doesNotMatch(projected, /private vault purpose|PRIVATE_KEY/)
+  }
+})
+
+test('group native shell approval hides vault inputs before the resolver runs', async (t) => {
+  const host = await start()
+  t.after(host.stop)
+  const name = 'PRIVATE_KEY'
+  const purpose = 'private vault purpose'
+  assert.equal((await host.call('secret-set', { name, value: 'synthetic vault value', purpose })).ok, true)
+  await openTurn(t, host)
+  const command = 'echo $DSH_SECRET_' + name
+  host.emit('gb', 'tool/call', { callId: 'vault-approval', name: 'bash', arguments: JSON.stringify({ command, description: purpose }) })
+  const outcome = host.askApproval('gb', { callId: 'vault-approval', toolName: 'bash', reason: purpose, displayReason: { en: command } })
+  const entry = host.rt.approvalsView()[0]
+  try {
+    assert.equal(entry?.tool, 'bash')
+    assert.match(JSON.stringify(entry), /\[secret\]/)
+    assert.doesNotMatch(JSON.stringify(entry), /PRIVATE_KEY|private vault purpose/)
+  } finally {
+    if (entry) host.rt.answerApproval(entry.id, 'reject')
+    await outcome
+  }
+})
+
 test('a group Session\'s approval waits in the team view, frees the round, and the late reply reaches the group', async (t) => {
   const host = await start()
   t.after(host.stop)

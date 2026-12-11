@@ -82,31 +82,36 @@ function isBlockedName(key) {
  *
  * @param {Record<string, string | undefined> | undefined} baseEnv - ambient-ish env to filter
  * @param {Record<string, string> | undefined} declaredEnv - the plugin's own declared env, applied verbatim last
+ * @param {{ platform?: string }} [options]
  * @returns {Record<string, string>} fresh env object for the child config layer
  */
-export function sanitizePluginEnv(baseEnv, declaredEnv) {
+export function sanitizePluginEnv(baseEnv, declaredEnv, { platform = process.platform } = {}) {
+  const caseInsensitive = platform === 'win32'
   const out = {}
   if (baseEnv && typeof baseEnv === 'object') {
     const claimed = new Set()
     for (const [key, value] of Object.entries(baseEnv)) {
       if (typeof value !== 'string') continue
       const upper = normalizeKey(key)
-      if (claimed.has(upper)) continue
+      const claimKey = caseInsensitive ? upper : key
+      if (claimed.has(claimKey)) continue
       if (!SAFE_EXACT.has(upper) && !upper.startsWith('LC_')) continue
       if (isBlockedName(key)) continue
-      // Duplicate names differing only by case (POSIX) keep the first spelling.
-      claimed.add(upper)
+      claimed.add(claimKey)
       out[key] = value
     }
   }
   if (declaredEnv && typeof declaredEnv === 'object') {
     for (const [key, value] of Object.entries(declaredEnv)) {
       if (typeof value !== 'string') continue
-      // A declared name colliding case-insensitively with a base entry overrides it:
-      // drop every spelling of that name first so the child sees exactly one value.
-      const upper = normalizeKey(key)
-      for (const existing of Object.keys(out)) {
-        if (normalizeKey(existing) === upper) delete out[existing]
+      // Windows env names are case-insensitive, so a declared spelling replaces
+      // every case-variant from the base layer. POSIX names are case-sensitive:
+      // a declared `path` or `Path` must coexist with canonical `PATH`.
+      if (caseInsensitive) {
+        const upper = normalizeKey(key)
+        for (const existing of Object.keys(out)) {
+          if (normalizeKey(existing) === upper) delete out[existing]
+        }
       }
       out[key] = value
     }

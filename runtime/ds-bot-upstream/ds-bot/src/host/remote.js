@@ -186,6 +186,9 @@ export function createRemoteService(rt) {
       if (name === 'approval-answer' && payload?.choice === 'always') {
         return { ok: false, error: { code: 'bot/refused', message: 'Always allow is available on the computer', details: {} } }
       }
+      if (name === 'computer-app-answer' && payload?.answer === 'full') {
+        return { ok: false, error: { code: 'bot/refused', message: 'Full access is available on the computer', details: {} } }
+      }
       const answer = plain(await rt.channelCall(name, payload ?? {}, signal, true))
       if (name === 'state' && answer?.ok === true && answer.value && typeof answer.value === 'object') {
         return { ...answer, value: stripRemoteLive(answer.value) }

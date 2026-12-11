@@ -17,6 +17,7 @@ const { outputFiles } = await build({
 })
 
 const react = {
+  Component: class {},
   createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
   useContext: ctx => ctx.value,
   useCallback: fn => fn,
@@ -36,8 +37,10 @@ const { TeamSidebar, HeaderPill, DetailsDrawer, waitsOf, waitLineOf } = module.e
 // What waits for the user, as the host's inbox lists it (src/host/inbox.js; its items'
 // shape is pinned by test/inbox.test.js against the state each module writes).
 const GROUPS = { learning: 'suggest', blocked: 'fix', model: 'fix', paused: 'fix', 'room-paused': 'fix' }
+// Items wait from now, so a row shows no duration unless a test asks for one.
+const START = Date.now()
 const waiting = (...entries) => {
-  const items = entries.map(([kind, ref, place], index) => ({ id: `${kind}:${ref}`, kind, group: GROUPS[kind] ?? 'decide', ref, at: index + 1, ...place }))
+  const items = entries.map(([kind, ref, place], index) => ({ id: `${kind}:${ref}`, kind, group: GROUPS[kind] ?? 'decide', ref, at: START + index + 1, ...place }))
   const counts = { decide: 0, fix: 0, suggest: 0 }
   for (const item of items) counts[item.group] += 1
   return { inbox: { count: items.length, counts, items } }
@@ -282,6 +285,28 @@ test('a chat\'s marks come from the inbox: what stops it, what does not, and its
   assert.deepEqual(lines(group, { roomId: 'r1' }), ['Waiting for your answer', 'Paused', true])
 })
 
+test('a group secret marks only the Inbox, while a second private request still marks the Bot chat', () => {
+  const bot = { id: 'reviewer', name: 'Reviewer', sectionId: 'sec-1', createdAt: 1 }
+  const room = { id: 'r1', name: 'Review Group', members: [bot.id], createdAt: 2 }
+  const group = { id: 'group-key', roomId: room.id, sessionId: 'room-reviewer', status: 'pending' }
+  const own = { id: 'own-key', sessionId: bot.id, status: 'pending' }
+  const groupItem = ['secret', group.id, { botId: bot.id }]
+  const ownItem = ['secret', own.id, { botId: bot.id, sessionId: bot.id }]
+  const rosterOnlyGroup = { ...waiting(groupItem), secretRequests: { [bot.id]: [group] } }
+  const tree = renderSidebar({ bots: [bot], rooms: [room], sections: [{ id: 'sec-1', name: 'Review' }], rosterExtra: rosterOnlyGroup })
+  const [botRow] = walk(tree, node => node.props?.['data-bot-id'] === bot.id)
+  assert.ok(botRow)
+  assert.doesNotMatch(botRow.props['aria-label'], /Waiting for your approval/)
+  assert.equal(walk(botRow, node => classes(node).includes('bt-badge-alert')).length, 0)
+  assert.equal(walk(tree, node => node.props?.['data-kind'] === 'alert').length, 0)
+  assert.equal(waitsOf(rosterOnlyGroup, { roomId: room.id }).any, false)
+  const [badge] = walk(tree, node => classes(node).includes('bt-ib-badge'))
+  assert.equal(textOf(badge), '1')
+
+  const mixed = { ...waiting(groupItem, ownItem), secretRequests: { [bot.id]: [group, own] } }
+  assert.equal(waitsOf(mixed, { botId: bot.id }).blocking?.ref, own.id)
+})
+
 test('a Bot with a pending skill learning proposal shows alert badge, approval status text, and wait dot', () => {
   const reviewer = { id: 'reviewer', name: 'Reviewer', createdAt: 1 }
   const learning = waiting(['learning', 'p1', { botId: 'reviewer' }])
@@ -467,6 +492,43 @@ test('a collapsed sidebar section surfaces alert status for pending learning and
   assert.equal(walk(hiddenOnly, node => classes(node).includes('bt-sec-status')).length, 0)
 })
 
+test('a collapsed section pile shows Bots that need the user first, then working Bots, and names their state', () => {
+  const bots = ['Ana', 'Ben', 'Cy', 'Dee'].map((name, index) => ({ id: name.toLowerCase(), name, sectionId: 'sec-1', createdAt: 4 - index }))
+  const tree = renderSidebar({
+    bots,
+    sections: [{ id: 'sec-1', name: 'Ops', collapsed: true }],
+    rosterExtra: waiting(['approval', 'a1', { botId: 'dee' }]),
+    statusMap: new Map([['cy', { running: true }]]),
+  })
+  const [pile] = walk(tree, node => classes(node).includes('bt-sec-pile'))
+  const faces = walk(pile, node => classes(node).includes('bt-sec-pile-item'))
+  assert.deepEqual(faces.map(face => face.props.key), ['dee', 'cy', 'ana'])
+  assert.match(faces[0].props.title, /Dee.*Waiting for your approval/)
+  assert.match(faces[1].props.title, /Cy.*Working/)
+  assert.equal(faces[2].props.title, 'Ana')
+  assert.equal(textOf(walk(pile, node => classes(node).includes('bt-sec-pile-more'))), '+1')
+  assert.equal(pile.props['aria-hidden'], true)
+})
+
+test('a collapsed section pile puts a Bot stopped on the user before Bots with only deferred cards', () => {
+  const bots = ['Ana', 'Ben', 'Cy', 'Dee'].map((name, index) => ({ id: name.toLowerCase(), name, sectionId: 'sec-1', createdAt: 4 - index }))
+  const tree = renderSidebar({
+    bots,
+    sections: [{ id: 'sec-1', name: 'Ops', collapsed: true }],
+    rosterExtra: waiting(
+      ['learning', 'p1', { botId: 'ana' }],
+      ['learning', 'p2', { botId: 'ben' }],
+      ['learning', 'p3', { botId: 'cy' }],
+      ['question', 'q1', { botId: 'dee', sessionId: 'dee' }],
+    ),
+  })
+  const [pile] = walk(tree, node => classes(node).includes('bt-sec-pile'))
+  const faces = walk(pile, node => classes(node).includes('bt-sec-pile-item'))
+  assert.deepEqual(faces.map(face => face.props.key), ['dee', 'ana', 'ben'])
+  assert.equal(faces[0].props.title, 'Dee · Waiting for your answer')
+  assert.equal(faces[1].props.title, 'Ana · Waiting for your approval')
+})
+
 test('a background task approval does not mask a foreground question, and still shows approval when idle', () => {
   const ops = {
     id: 'ops', name: 'Ops', createdAt: 1,
@@ -502,7 +564,7 @@ test('a Bot row shows between turns a failed turn, background tasks and an unrea
   const tree = renderSidebar({ bots: [failed, stale, tasks, done], statusMap: new Map([['d', { running: false, completionUnread: true }]]) })
   assert.equal(stateOf(tree, 'f'), 'failed')
   assert.equal(stateOf(tree, 's'), 'idle', 'a failure in an earlier part of the chat no longer shows')
-  assert.equal(stateOf(tree, 't'), 'background')
+  assert.equal(stateOf(tree, 't'), 'idle', 'retired legacy DM tasks no longer drive background mark')
   assert.equal(stateOf(tree, 'd'), 'replied')
   for (const id of ['f', 't', 'd']) assert.equal(badges(tree, id), 0, `${id}: the motion says it, no badge`)
   // Running wins; an open chat has no unread reply.
@@ -641,7 +703,7 @@ test('browser_handoff and computer_handoff holds surface alert state on BotRow a
   // Priority: earlier blocking question in the inbox takes precedence over a later handoff.
   const questionAndHandoff = renderSidebar({
     bots: [ops],
-    rosterExtra: waiting(['question', 'q1', { botId: 'ops', at: 1 }], ['handoff', 'bh-1', { botId: 'ops', surface: 'browser', at: 2 }]),
+    rosterExtra: waiting(['question', 'q1', { botId: 'ops', at: START + 1 }], ['handoff', 'bh-1', { botId: 'ops', surface: 'browser', at: START + 2 }]),
   })
   const [qhRow] = walk(questionAndHandoff, node => node.props?.['data-bot-id'] === 'ops')
   assert.equal(textOf(walk(qhRow, node => classes(node).includes('bt-row-preview-wait'))[0]), 'Waiting for your answer')
@@ -778,4 +840,61 @@ test('HeaderPill and DetailsDrawer surface alert mark state on browser and compu
     assert.ok(markStates(headerTree).includes(expectedRunning), `HeaderPill ${label}: ${JSON.stringify(markStates(headerTree))}`)
     assert.ok(markStates(drawerTree).includes(expectedRunning), `DetailsDrawer ${label}: ${JSON.stringify(markStates(drawerTree))}`)
   }
+})
+
+test('an idle Bot row says whom it waits for to hand back, whatever its avatar state, with how long', () => {
+  const lead = { id: 'lead', name: 'Lead', createdAt: 1 }
+  const coder = { id: 'coder', name: 'Coder', createdAt: 2 }
+  const room = { id: 'r1', name: 'Launch', members: ['lead'], createdAt: 3 }
+  const waitingFor = { lead: { bots: ['coder'], rooms: ['r1'], for: [], waits: [{ id: 'w1', to: 'coder', name: 'Coder', at: START - 5.5 * 60_000 }, { id: 'w2', room: 'r1', name: 'Launch' }] } }
+  const rowOf = (extra) => {
+    const tree = renderSidebar({ bots: [lead, coder], rooms: [room], ...extra })
+    return walk(tree, node => node.props?.['data-bot-id'] === 'lead' && classes(node).includes('bt-row'))[0]
+  }
+  const lineOf = row => walk(row, node => classes(node).includes('bt-row-preview'))[0]
+
+  // No 'waiting' activity: the avatar stays idle, the line still shows.
+  const idle = rowOf({ work: { waiting: waitingFor, rooms: {}, approvals: [] } })
+  const line = lineOf(idle)
+  assert.equal(textOf(walk(line, node => classes(node).includes('bt-row-text'))), 'Waiting for Coder and Launch to hand back')
+  const [time] = walk(line, node => classes(node).includes('bt-row-time'))
+  assert.match(textOf(time), /^5m$/)
+  assert.match(idle.props['aria-label'], /Waiting for Coder and Launch to hand back/)
+  assert.equal(idle.props['data-status'], 'Waiting for Coder and Launch to hand back · 5m')
+
+  // Waits without their own time show no duration.
+  const untimed = rowOf({ work: { waiting: { lead: { ...waitingFor.lead, waits: waitingFor.lead.waits.map(({ at, ...wait }) => wait) } }, rooms: {}, approvals: [] } })
+  assert.equal(walk(lineOf(untimed), node => classes(node).includes('bt-row-time')).length, 0)
+
+  // Running in its own chat, or at work in a group, the wait line steps aside.
+  const running = rowOf({ work: { waiting: waitingFor, rooms: {}, approvals: [] }, statusMap: new Map([['lead', { running: true }]]), activity: { lead: 'working' } })
+  assert.doesNotMatch(textOf(lineOf(running)), /hand back/)
+  const away = rowOf({ work: { waiting: waitingFor, rooms: { r1: [{ botId: 'lead', tool: 'bash', since: START - 2.5 * 60_000 }] }, approvals: [] } })
+  assert.match(textOf(walk(lineOf(away), node => classes(node).includes('bt-row-text'))), /^Launch · .+…$/)
+  assert.equal(textOf(walk(lineOf(away), node => classes(node).includes('bt-row-time'))), '2m')
+})
+
+test('an approval line keeps its duration apart from the cut text, and the rail title carries every status line', () => {
+  const lead = { id: 'lead', name: 'Lead', createdAt: 1 }
+  const coder = { id: 'coder', name: 'Coder', createdAt: 2 }
+  const rosterExtra = waiting(['question', 'q1', { botId: 'lead', at: START - 65.5 * 60_000 }])
+  const work = { waiting: { lead: { bots: ['coder'], rooms: [], for: [], waits: [{ id: 'w1', to: 'coder', name: 'Coder' }] } }, rooms: {}, approvals: [] }
+  const [row] = walk(renderSidebar({ bots: [lead, coder], rosterExtra, work }), node => node.props?.['data-bot-id'] === 'lead' && classes(node).includes('bt-row'))
+  const [line] = walk(row, node => classes(node).includes('bt-row-preview-wait'))
+  assert.equal(textOf(walk(line, node => classes(node).includes('bt-row-text'))), 'Waiting for your answer')
+  assert.equal(textOf(walk(line, node => classes(node).includes('bt-row-time'))), '1h 5m')
+
+  const [rail] = walk(renderSidebar({ bots: [lead, coder], rosterExtra, work, wide: false }), node => node.props?.['data-bot-id'] === 'lead' && classes(node).includes('bt-row'))
+  assert.equal(rail.props.title, 'Lead\nWaiting for your answer · 1h 5m\nWaiting for Coder to hand back')
+
+  // A cut name on the wide list shows the name and the same status lines.
+  const status = row.props['data-status']
+  const fake = {
+    title: '', removed: false,
+    getAttribute: name => (name === 'data-status' ? status : null),
+    querySelector: () => ({ textContent: 'Lead', scrollWidth: 200, clientWidth: 80 }),
+    removeAttribute() { this.removed = true },
+  }
+  row.props.onMouseEnter({ currentTarget: fake })
+  assert.equal(fake.title, 'Lead\nWaiting for your answer · 1h 5m\nWaiting for Coder to hand back')
 })

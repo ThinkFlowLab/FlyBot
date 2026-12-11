@@ -321,6 +321,9 @@ test('a given-up wait stays given up across a restart', async (t) => {
 test('a restart gives up a wait whose target no longer exists, and only those', async (t) => {
   const team = seed()
   delete team.bots.c
+  // Works whose target is gone never pass through the empty-shell path: they keep their
+  // visible abandonment, and a delegation chained under a non-foreground parent is never
+  // treated as bare bookkeeping.
   team.works = {
     p1: { from: 'a', to: 'b', open: ['gone-bot'], results: [], at: 1 },
     'gone-bot': { from: 'b', to: 'c', parent: 'p1', open: [], results: [], at: 2 },

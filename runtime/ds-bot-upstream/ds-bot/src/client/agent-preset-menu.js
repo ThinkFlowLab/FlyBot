@@ -9,7 +9,7 @@ import { createReader, presetRows, presetState } from './agent-preset.js'
 // the picker shows the same one the Bot's hint reads, and opening the picker asks
 // again because the profile's presets can change at any time.
 export function useAgentPresets(actions) {
-  const [state, setState] = useState({ presets: null, error: '' })
+  const [state, setState] = useState({ presets: null, dsBotDefault: null, error: '' })
   const ask = actions?.presets
   const live = useRef(true)
   const reader = useMemo(() => (typeof ask === 'function' ? createReader(ask) : undefined), [ask])
@@ -33,6 +33,7 @@ function presetRow(row, current, pick) {
     key: row.id ?? 'default', type: 'button', role: 'menuitemradio', 'aria-checked': row.id === current,
     className: 'bt-preset-item', disabled: row.disabled,
     'data-broken': row.broken !== undefined || undefined, 'data-missing': row.missing || undefined,
+    'data-error': row.error || undefined,
     title: row.description ?? undefined, onClick: () => pick(row.id),
   },
   h('span', { className: 'bt-preset-copy' },
@@ -44,10 +45,10 @@ function presetRow(row, current, pick) {
 // The Agent preset a Bot runs on: the default, or one preset from the profile's
 // directory. A broken preset cannot be picked and says why; a preset the profile
 // no longer serves stays visible as missing, and the default clears it.
-export function AgentPresetMenu({ value, presets = null, error = '', onRefresh, onPick, wide = false, disabled = false }) {
+export function AgentPresetMenu({ value, presets = null, dsBotDefault, error = '', onRefresh, onPick, allowReselect = false, wide = false, disabled = false, portalRef }) {
   const { isOpen, shownPlace, leaving, button, menu, open, close } = useAnchoredMenu()
-  const state = presetState(value, presets)
-  const rows = presetRows(value, presets)
+  const state = presetState(value, presets, dsBotDefault)
+  const rows = presetRows(value, presets, dsBotDefault)
   const current = state.id
   const toggle = () => {
     if (isOpen) { close(); return }
@@ -58,7 +59,7 @@ export function AgentPresetMenu({ value, presets = null, error = '', onRefresh, 
   const pick = (id) => {
     close()
     const next = typeof id === 'string' && id !== '' ? id : null
-    if (next !== current) onPick(next)
+    if (allowReselect || next !== current) onPick(next)
   }
   // The menu's own children: the failure first, then the presets, then the retry.
   const children = [
@@ -75,14 +76,13 @@ export function AgentPresetMenu({ value, presets = null, error = '', onRefresh, 
     h('button', {
       ref: button, type: 'button', className: 'bt-model-trigger bt-preset-trigger', 'data-wide': wide || undefined,
       'aria-haspopup': 'menu', 'aria-expanded': isOpen, 'aria-label': t('Agent preset: {preset}', { preset: state.name }),
-      'data-missing': state.missing || undefined, 'data-error': error || undefined, onClick: toggle, disabled,
+      'data-missing': state.missing || undefined, 'data-error': (error || state.error) || undefined, onClick: toggle, disabled,
     },
     h('span', { className: 'bt-model-copy' },
       h('span', { className: 'bt-model-name' }, state.name),
       state.id === null ? null : h('span', { className: 'bt-model-provider' }, state.description ?? state.id)),
     h(Caret)),
-    // The menu lives in the document, so it is not cut off by the panel it opens from.
-    shownPlace ? createPortal(node, document.body) : null)
+    shownPlace ? createPortal(node, portalRef?.current ?? document.body) : null)
 }
 
 export const AGENT_PRESET_CSS = `
@@ -94,6 +94,7 @@ export const AGENT_PRESET_CSS = `
 .bt-menu .bt-preset-item:disabled{cursor:default;opacity:.6}
 .bt-menu .bt-preset-item:disabled:hover{background:none}
 .bt-menu .bt-preset-item[data-broken] .bt-preset-name,.bt-menu .bt-preset-item[data-missing] .bt-preset-name{color:var(--bt-danger)}
-.bt-menu .bt-preset-item[data-broken] .bt-preset-desc{color:var(--bt-danger)}
+.bt-menu .bt-preset-item[data-broken] .bt-preset-desc,.bt-menu .bt-preset-item[data-error] .bt-preset-desc{color:var(--bt-danger)}
 .bt-preset-trigger[data-missing] .bt-model-name,.bt-preset-trigger[data-error] .bt-model-name{color:var(--bt-danger)}
+.bt-set-hint[data-error]{color:var(--bt-danger)}
 `

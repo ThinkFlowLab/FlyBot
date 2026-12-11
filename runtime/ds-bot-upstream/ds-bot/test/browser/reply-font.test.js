@@ -139,7 +139,7 @@ test('plugin CSS bridges body- and container-scoped --dsh-* tokens onto --bt-* w
           <div class="dsh_flowItem"><div class="bt-bubble" id="bubble">Hello</div></div>
         </div>
         <div class="dsh_composerStack">
-          <div class="bt-paste-dock" id="paste"></div>
+          <div class="bt-paste-list" id="paste"></div>
           <div class="bt-queue-dock" id="queue"></div>
         </div>
       </div>
@@ -163,8 +163,8 @@ test('plugin CSS bridges body- and container-scoped --dsh-* tokens onto --bt-* w
     assert.equal(actual.bubbleFontSize, '18px', 'body --dsh-content-font-size must reach .bt-bubble')
     assert.match(actual.bubbleMono, /JetBrains Mono/, 'body --dsh-font-family-code must not be shadowed by SHELL_CSS --bt-mono')
     assert.equal(actual.flowGap, '16px', 'container --dsh-chat-flow-gap must reach --bt-flow-gap')
-    assert.equal(actual.pasteMaxW, '992px', 'container --dsh-composer-card-max-width must reach .bt-paste-dock')
-    assert.equal(actual.pasteSide, '16px', 'container --dsh-composer-side-clearance must reach .bt-paste-dock')
+    assert.equal(actual.pasteMaxW, '992px', 'container --dsh-composer-card-max-width must reach .bt-paste-list')
+    assert.equal(actual.pasteSide, '16px', 'container --dsh-composer-side-clearance must reach .bt-paste-list')
     assert.equal(actual.pasteGap, '6px', '.composerStack --dsh-composer-stack-gap must reach --bt-composer-gap')
     assert.equal(actual.queueMaxW, '992px', 'container --dsh-composer-card-max-width must reach .bt-queue-dock')
     assert.equal(actual.queueInset, '8px', 'container --dsh-composer-dock-inset must reach .bt-queue-dock')

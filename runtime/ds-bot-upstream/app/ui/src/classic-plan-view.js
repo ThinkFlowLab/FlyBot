@@ -1,9 +1,10 @@
 // Transcript Plan Card for DSH's `exit_plan_mode` tool call, registered into
 // `tool.call.toolview` at BUILTIN priority (100) so user/plugin overrides still win.
-import { createElement as h, useEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
 import { MarkdownText, writeClipboard } from '../../../ds-bot/src/client/dsh-primitives.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { CheckIcon, ChevronDownIcon, ChevronUpIcon, CopyIcon } from '../../../ds-bot/src/client/icons.js'
+import { CheckIcon, CopyIcon, SidebarIcon } from '../../../ds-bot/src/client/icons.js'
+import { DeepViewRow } from '../../../ds-bot/src/client/ui/deep-view.js'
 import { PlanModeIcon } from './classic-controls.js'
 import { extractPlanHeading, stripPlanHeading } from './classic-questions.js'
 import { TOOL_VIEW_SLOT, slots as defaultSlots } from './slots.js'
@@ -68,7 +69,7 @@ export function planStatusOf(block) {
   return { tone: 'muted', label: t('Completed') }
 }
 
-export function ClassicPlanCard({ block }) {
+export function ClassicPlanCard({ block, callId, sessionId, actions }) {
   const planMarkdown = readPlanMarkdown(block)
   const title = extractPlanHeading(planMarkdown) || t('Plan')
   const bodyMarkdown = stripPlanHeading(planMarkdown, title)
@@ -103,39 +104,54 @@ export function ClassicPlanCard({ block }) {
     }
   }
 
-  return h('div', {
-    className: 'dsb-plan-card',
-    'data-plan-card': '',
-    'data-open': open ? '' : undefined,
-    'data-tone': status.tone,
+  const canOpenInPanel = Boolean(planMarkdown && typeof actions?.openMarkdownPreview === 'function')
+  const openInPanel = (event) => {
+    event.stopPropagation()
+    if (!canOpenInPanel) return
+    actions.openMarkdownPreview({
+      id: `plan:${callId || block?.callId || title}`,
+      title,
+      content: planMarkdown,
+      sessionId,
+    })
+  }
+
+  const hasBody = Boolean(bodyMarkdown || resultText)
+  const headerTools = (canOpenInPanel || planMarkdown)
+    ? h(Fragment, null,
+        canOpenInPanel ? h('button', {
+          type: 'button',
+          className: 'bt-mini dsb-tool-copy',
+          'data-plan-open-panel': '',
+          'aria-label': t('Open in panel'),
+          title: t('Open in panel'),
+          onClick: openInPanel,
+        }, h(SidebarIcon)) : null,
+        planMarkdown ? h('button', {
+          type: 'button',
+          className: 'bt-mini dsb-tool-copy',
+          'aria-label': copied ? t('Copied') : t('Copy plan'),
+          title: copied ? t('Copied') : t('Copy plan'),
+          onClick: copyPlan,
+        }, copied ? h(CheckIcon) : h(CopyIcon)) : null)
+    : null
+
+  return h(DeepViewRow, {
+    className: 'dsb-plan-row',
+    icon: PlanModeIcon,
+    label: title,
+    summary: !open && resultText ? resultText : null,
+    badges: h('span', { className: 'dsb-plan-badge', 'data-tone': status.tone }, status.label),
+    headerAction: headerTools,
+    phase: pending ? 'start' : 'result',
+    isError: status.tone === 'error',
+    tone: status.tone,
+    hasBody,
+    expanded: open,
+    onToggle: toggleOpen,
+    dataAttrs: { 'data-plan-card': '' },
   },
-  h('div', { className: 'dsb-plan-card-bar' },
-    h('button', {
-      type: 'button',
-      className: 'dsb-plan-card-head',
-      'aria-expanded': open,
-      onClick: toggleOpen,
-    },
-    h('span', { className: 'dsb-plan-card-ico', 'aria-hidden': true }, h(PlanModeIcon)),
-    h('span', { className: 'dsb-plan-card-title' }, title),
-    h('span', { className: 'dsb-plan-badge', 'data-tone': status.tone }, status.label)),
-    h('div', { className: 'dsb-plan-card-tools' },
-      planMarkdown ? h('button', {
-        type: 'button',
-        className: 'dsb-plan-card-tool',
-        'aria-label': copied ? t('Copied') : t('Copy plan'),
-        title: copied ? t('Copied') : t('Copy plan'),
-        onClick: copyPlan,
-      }, copied ? h(CheckIcon) : h(CopyIcon)) : null,
-      h('button', {
-        type: 'button',
-        className: 'dsb-plan-card-tool',
-        'aria-label': open ? t('Collapse plan') : t('Show full plan'),
-        title: open ? t('Collapse plan') : t('Show full plan'),
-        'aria-expanded': open,
-        onClick: toggleOpen,
-      }, open ? h(ChevronUpIcon) : h(ChevronDownIcon)))),
-  open && bodyMarkdown ? h('div', { className: 'dsb-plan-card-body' },
+  bodyMarkdown ? h('div', { className: 'dsb-plan-card-body' },
     h(MarkdownText, { text: bodyMarkdown })) : null,
   resultText ? h('div', { className: 'dsb-plan-card-note', 'data-tone': status.tone }, resultText) : null)
 }

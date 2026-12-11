@@ -11,6 +11,7 @@
 //           steps the client form explains before they paste it.
 //   key   — an API key in a header (`header`, optional `prefix`) or a query
 //           parameter (`query`); `keyUrl` is where the user gets one.
+//   cli   — backed by a local CLI (such as Grok CLI for X public search).
 // `headers` are extra static headers; `whoami` reads the account name after
 // sign-in for the row.
 
@@ -69,6 +70,11 @@ export const CATALOG = [
     id: 'amap', name: 'Amap', category: 'search', about: 'Maps, places, and routes in China',
     remote: { url: 'https://mcp.amap.com/mcp' },
     auth: { kind: 'key', query: 'key', keyUrl: 'https://lbs.amap.com/api/mcp-server/create' },
+  },
+  {
+    id: 'x', name: 'X', category: 'search',
+    about: 'Search, read, and post on X',
+    auth: { kind: 'cli', cli: 'grok' },
   },
   { id: 'mail', name: 'Mailbox', category: 'mail', about: 'Read and send email over IMAP and SMTP', auth: { kind: 'none' } },
 ]

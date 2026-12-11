@@ -110,10 +110,26 @@ function page({ motion = 'normal', effects = 'full', busy = false, stepClockMs =
       cancelIdleCallback: id => timers.delete(id),
     } : {}),
     matchMedia: () => {
-      const query = { matches: false, addEventListener: (type) => { live.set(`media:${type}`, (live.get(`media:${type}`) ?? 0) + 1); query.added = true }, removeEventListener: (type) => { if (query.added) live.set(`media:${type}`, (live.get(`media:${type}`) ?? 0) - 1); query.added = false } }
+      const listeners = new Set()
+      const query = {
+        matches: false,
+        addEventListener: (type, fn) => {
+          live.set(`media:${type}`, (live.get(`media:${type}`) ?? 0) + 1)
+          query.added = true
+          if (fn) listeners.add(fn)
+        },
+        removeEventListener: (type, fn) => {
+          if (query.added) live.set(`media:${type}`, (live.get(`media:${type}`) ?? 0) - 1)
+          query.added = false
+          if (fn) listeners.delete(fn)
+        },
+        dispatch() { for (const fn of listeners) fn({ matches: query.matches }) },
+      }
+      mediaQueries.push(query)
       return query
     },
   }
+  const mediaQueries = []
   const winListeners = new Map()
   win.addEventListener = (type, fn) => {
     if (!winListeners.has(type)) winListeners.set(type, new Set())
@@ -224,6 +240,7 @@ function page({ motion = 'normal', effects = 'full', busy = false, stepClockMs =
     sights,
     live,
     win,
+    mediaQueries,
     hide(on) { hidden = on; document.dispatchEvent(new dom.window.Event('visibilitychange')) },
   }
 }
@@ -467,4 +484,114 @@ test('the last mark going removes every listener, observer and timer, every time
     assert.equal(a.host.dataset.live3d, undefined)
     assert.equal(b.host.querySelector('canvas'), null)
   }
+})
+
+test('idle LiveMark pauses rAF between sparse blinks and wakes on hover, state change, resize, and reduced-motion toggle', async () => {
+  // Chip-sized lively mark only blinks when idle: pauses rAF between blinks, plays a brief burst on blink timer, then pauses again.
+  const p = page({ motion: 'lively' })
+  const chip = p.mount('gumdrop', { size: 22, live: true, state: 'idle' })
+  assert.ok(settle(p) < 5, 'idle chip stops rAF immediately before first blink')
+  assert.equal(p.asking, false, 'no continuous rAF while waiting for next blink')
+  assert.equal(p.timers, 2, 'only restTimer + sparse blink wake timer are active')
+
+  // Advance to the first wake so the rig builds, then settle and verify the sparse blink timer triggers a brief rAF burst and pauses again.
+  const firstWaitMs = Math.ceil(chip.engine.wakeIn() * 1000) + 50
+  p.skip(firstWaitMs)
+  assert.ok(p.asking, 'blink timer wakes rAF')
+  assert.ok(built(p, chip), 'rig builds for blink')
+  settle(p)
+  assert.equal(p.asking, false, 'rAF pauses after rig attaches while waiting for blink')
+  assert.equal(p.timers, 2, 'only restTimer + sparse blink wake timer remain')
+
+  const nextBlinkMs = Math.ceil(chip.engine.wakeIn() * 1000) + 50
+  const drawnBeforeBlink = p.drawn
+  p.skip(nextBlinkMs)
+  assert.equal(p.asking, true, 'sparse blink timer wakes rAF for blink')
+  const burstFrames = settle(p)
+  assert.ok(burstFrames > 0 && burstFrames < 120, `blink finishes in a brief rAF burst (${burstFrames} frames)`)
+  assert.ok(p.drawn > drawnBeforeBlink, 'blink burst drew frames on canvas')
+  assert.equal(p.asking, false, 'rAF pauses again after blink settles')
+
+  // No-op update with identical props does not wake rAF or redraw.
+  const drawnBeforeNoop = p.drawn
+  chip.update({ look: { shape: 'gumdrop', color: 'blue' }, def: p.api.SHAPES.gumdrop, size: 22, live: true, state: 'idle', follow: false })
+  assert.equal(p.asking, false, 'unchanged update does not wake rAF')
+  assert.equal(p.drawn, drawnBeforeNoop)
+
+  // Hover / pet wakes rAF immediately and pauses again after leaving.
+  chip.act(engine => engine.pet(true, 1))
+  assert.equal(p.asking, true, 'hovering immediately wakes rAF')
+  for (let i = 0; i < 10; i += 1) p.frame()
+  chip.act(engine => engine.pet(false))
+  assert.ok(settle(p) < 200, 'returns to neutral and pauses rAF after hover leave')
+  assert.equal(p.asking, false)
+
+  // State change immediately wakes rAF and settles back to paused on idle.
+  chip.update({ state: 'working' })
+  assert.equal(p.asking, true, 'state change wakes rAF')
+  for (let i = 0; i < 10; i += 1) p.frame()
+  chip.update({ state: 'idle' })
+  assert.ok(settle(p) < 200)
+  assert.equal(p.asking, false)
+
+  // Resize (DPR change on window resize) wakes rAF once to redraw at the new pixel ratio, then pauses.
+  const drawnBeforeResize = p.drawn
+  p.win.devicePixelRatio = 3
+  p.win.dispatch('resize')
+  assert.equal(p.asking, true, 'DPR resize wakes rAF to redraw canvas')
+  assert.ok(settle(p) < 5)
+  assert.ok(p.drawn > drawnBeforeResize, 'canvas redrew after resize')
+  assert.equal(p.asking, false)
+
+  // Reduced-motion media query toggle wakes rAF to apply the change and then clears blink timers.
+  const media = p.mediaQueries[0]
+  assert.ok(media)
+  p.document.body.dataset.btEffects = 'off'
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(p.asking, true, 'reduced-motion toggle wakes rAF to sync state')
+  assert.ok(settle(p) < 5)
+  assert.equal(p.asking, false)
+  assert.equal(p.timers, 1, 'reduced motion cancels sparse blink wake timer')
+  chip.destroy()
+})
+
+test('hidden page cancels pending rAF and blink timers immediately and ignores updates until visible', () => {
+  const p = page({ motion: 'lively' })
+  const mark = p.mount('gumdrop', { size: 22, live: true, state: 'idle' })
+  settle(p)
+  assert.equal(p.asking, false)
+  assert.equal(p.timers, 2, 'restTimer + blink timer scheduled while visible')
+
+  // Hiding cancels the pending blink timer immediately (0 fps, no wake timers firing in background).
+  p.hide(true)
+  assert.equal(p.asking, false)
+  assert.equal(p.timers, 1, 'blink wake timer cleared when document becomes hidden')
+
+  // State updates and pointer activity while hidden must not schedule rAF.
+  mark.update({ state: 'working' })
+  assert.equal(p.asking, false, 'updates while hidden burn 0 fps')
+  p.skip(10_000)
+  assert.equal(p.asking, false)
+
+  // Unhiding resumes immediately.
+  p.hide(false)
+  assert.equal(p.asking, true, 'unhiding immediately wakes rAF')
+  mark.destroy()
+})
+
+test('an idle chip mark does not force extra rAF frames when another mark briefly wakes the clock', () => {
+  const p = page({ motion: 'normal' })
+  const chip = p.mount('gumdrop', { size: 18, live: true, state: 'idle' })
+  const follower = p.mount('bear', { size: 36, live: true, state: 'idle', follow: true })
+  assert.ok(settle(p) < 5)
+  assert.equal(p.asking, false)
+  // One pointer move wakes the follower; once follower settles, the idle chip must not keep rAF alive.
+  p.win.dispatch('pointermove', { clientX: 50, clientY: 50 })
+  assert.ok(p.asking)
+  assert.ok(built(p, follower))
+  const frames = settle(p)
+  assert.ok(frames < 200, `clock settles cleanly with chip mark present (${frames} frames)`)
+  assert.equal(p.asking, false)
+  chip.destroy()
+  follower.destroy()
 })

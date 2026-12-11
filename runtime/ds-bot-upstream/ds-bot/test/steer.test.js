@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { Context } from '@deepseek-ai/cordis'
 import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import { bindScopeParent, createScope } from '@deepseek-ai/dsh-scope'
+import { ShellEnvRegistry } from '@deepseek-ai/dsh-shell-env'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import * as toolBash from '@deepseek-ai/dsh-tool-bash'
 import * as toolExecutorNative from '@deepseek-ai/dsh-tool-executor-native'
@@ -15,6 +16,7 @@ import ToolRuntime, { TOOL_ABORTED } from '@deepseek-ai/dsh-tools'
 import { createRuntime } from '../index.js'
 import { install as installSteer } from '../src/host/steer.js'
 import { turnOf } from '../src/host/resume.js'
+import { install as installSecrets } from '../src/host/secrets.js'
 import { fakeContext } from './fake-ctx.js'
 import { SOURCE_KIND, STEER_CUT } from '../src/host/constants.js'
 
@@ -702,7 +704,7 @@ test('setPrefs validates backgroundAfterSec bounds and integer requirement', asy
 // dsh-tool-bash so we exercise real waitOnJob, job/registered lifecycle,
 // job_output, tool-jobs completion delivery, approveEscalation, and AbortSignal
 // handling instead of mocking bash's internal behavior.
-async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 10, delayJobsPlugin = false, wireToolsChange = false, redactSecrets, shellPlugin = toolBash, toolName = 'bash', agentScoped = false, presetParent = false, beforeShadow } = {}) {
+async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 10, delayJobsPlugin = false, wireToolsChange = false, redactSecrets, shellPlugin = toolBash, toolName = 'bash', agentScoped = false, presetParent = false, beforeShadow, vaultHome, approve = () => 'allowed-once' } = {}) {
   const ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
@@ -764,7 +766,7 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
           return {
             exitCode: proc.exitCode,
             signal: proc.signal,
-            timedOut: false,
+            timedOut: proc.timedOut === true,
             aborted: proc.aborted,
             timeoutMs: spec.timeoutMs,
             stdout: { text: stdout.all(), truncated: false },
@@ -780,11 +782,13 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     },
   })
   ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'workspace-write' }) })
-  ctx.provide('shellEnv', { collect: () => ({}) })
+  if (vaultHome === undefined) ctx.provide('shellEnv', { collect: () => ({}) })
+  else await ctx.plugin(ShellEnvRegistry, { dshHome: vaultHome })
   ctx.provide('workingDirectory', { ensure: async () => '/team' })
   ctx.provide('approval', {
-    async request({ signal }) {
-      if (approveDelayMs <= 0) return 'allowed-once'
+    async request(request) {
+      const { signal } = request
+      if (approveDelayMs <= 0) return approve(request)
       return new Promise((resolveApproval) => {
         if (signal?.aborted) return resolveApproval('cancelled')
         const onAbort = () => { clearTimeout(timer); resolveApproval('cancelled') }
@@ -794,6 +798,7 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     },
   })
   const notices = []
+  const records = []
   const inboxNextStep = []
   const inboxNextTurn = []
   const agent = {
@@ -819,9 +824,12 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     cancel() {},
     session: {
       id: 'dm-a',
-      header: { cwd: '/team' },
+      header: { id: 'dm-a', cwd: '/team' },
       append(type, data) {
-        ctx.emit('session/event', agent.session, { type, data })
+        const event = { type, data, seq: records.length + 1 }
+        records.push(event)
+        ctx.emit('session/event', agent.session, event)
+        return event
       },
     },
   }
@@ -857,6 +865,22 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
     ...(redactSecrets === undefined ? {} : { redactSecrets }),
     warn: (...args) => warnings.push(args),
   }
+  if (vaultHome !== undefined) {
+    rt.chatOwners.delete(agent.id)
+    rt.groupOwners.set(agent.id, { botId: 'a', roomId: 'r1' })
+    Object.assign(rt, {
+      home: vaultHome,
+      teamTools: [],
+      readOnly: () => undefined,
+      save: async () => {},
+      selfOf: () => 'a',
+      botOf: () => ({ id: 'a' }),
+    })
+    installSecrets(rt)
+    await rt.loadSecrets()
+    const vaultShell = rt.teamTools.find(tool => tool.name === 'vault_shell')
+    if (vaultShell) ctx.tools.register(vaultShell)
+  }
   installSteer(rt)
   if (wireToolsChange) ctx.on('tools/change', () => rt.refreshShellShadows(agent))
   const rawShell = ctx.tools.get(toolName, agent)
@@ -875,12 +899,13 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
   }
   beforeShadow?.(ctx)
   const disposers = rt.shadowShells(agent)
-  assert.equal(disposers?.length, 1, `expected ${toolName} interceptor to attach; warnings: ${JSON.stringify(warnings)}`)
-  const execShellRaw = async (args, { callId = 'c1', signal = AbortSignal.timeout(5000), name = toolName, targetAgent = agent, rawArguments } = {}) => {
+  if (vaultHome === undefined) assert.equal(disposers?.length, 1, `expected ${toolName} interceptor to attach; warnings: ${JSON.stringify(warnings)}`)
+  const execShellRaw = async (args, { callId = 'c1', signal = AbortSignal.timeout(5000), name = toolName, targetAgent = agent, rawArguments, log } = {}) => {
     const batch = await ctx.tools.execute({
       calls: [{ type: 'tool-call', id: callId, name, arguments: rawArguments ?? JSON.stringify(args) }],
       agent: targetAgent,
       signal,
+      ...(log === undefined ? {} : { log }),
     })
     return batch.results[0]?.result
   }
@@ -902,7 +927,7 @@ async function startRealBash({ approveDelayMs = 0, maxConcurrentJobsPerOwner = 1
   assert.ok(ctx.tools.get(toolName, agent) !== undefined, `${toolName} tool should be visible on agent scope`)
   const stop = async () => { parentLink?.dispose?.(); await presetScope?.dispose(); await agentScope.dispose(); await ctx.fiber.dispose() }
   const unloadShell = () => shellFiber.dispose()
-  return { ctx, rt, agent, bash, execShell, execShellRaw, jobOutput, spawned, resolvedSpecs, notices, warnings, disposers, mountJobs, unloadShell, setBehavior: (fn) => { nextBehavior = fn }, stop }
+  return { ctx, rt, agent, bash, execShell, execShellRaw, jobOutput, spawned, resolvedSpecs, notices, records, warnings, disposers, mountJobs, unloadShell, setBehavior: (fn) => { nextBehavior = fn }, stop }
 }
 
 test('real dsh-tool-bash + dsh-tool-jobs contract: native promotion survives STEER_CUT, keeps job_output valid, and delivers one bounded notice', async (t) => {
@@ -997,6 +1022,113 @@ test('real dsh-tool-bash + dsh-tool-jobs contract: backgroundAfterSec = 0 uses n
   await new Promise(r => setTimeout(r, 50))
   assert.equal(env.notices.length, 1)
   assert.match(env.notices[0].msg.content[0].text, /bg done/)
+})
+
+test('group vault commands stay out of native job completion notices without disabling ordinary promotion', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-vault-shell-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const value = 'synthetic-value-for-job-test'
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+    version: 1, secrets: [{ name: 'JOB_TOKEN', value, scope: 'all', purpose: '', createdAt: 1, updatedAt: 1 }],
+  }), { mode: 0o600 })
+  const approvals = []
+  let outcome = 'rejected'
+  const windows = process.platform === 'win32'
+  const env = await startRealBash({
+    vaultHome: home,
+    shellPlugin: windows ? toolPwsh : toolBash,
+    toolName: windows ? 'pwsh' : 'bash',
+    approve: request => { approvals.push(request); return outcome },
+  })
+  assert.ok(env)
+  t.after(env.stop)
+  const command = windows ? 'echo $env:DSH_SECRET_JOB_TOKEN' : 'echo $DSH_SECRET_JOB_TOKEN'
+  const args = { description: 'Test vault shell', command, timeoutMs: 10 }
+  env.setBehavior((proc, spec) => {
+    if (spec.onExpiry === 'kill') {
+      proc.observed.stdout.push(Object.entries(spec.dshEnv).map(([key, value]) => `${key}=${value}\n`).join(''))
+      proc.timedOut = true
+      proc.kill()
+    } else {
+      setTimeout(() => proc.finish(0, spec.dshEnv?.DSH_SECRET_JOB_TOKEN ?? 'ordinary output'), 50)
+    }
+  })
+  for (const background of [{}, { run_in_background: true }]) {
+    const result = await env.execShellRaw({ ...args, ...background })
+    assert.equal(result.isError, true)
+    assert.match(result.content[0].text, /vault_shell.*foreground/)
+  }
+  assert.equal(env.spawned.length, 0)
+  const premature = await env.execShellRaw({ ...args, run_in_background: true }, { name: 'vault_shell' })
+  assert.equal(premature.isError, true)
+  const escalated = { ...args, sandbox_permissions: 'danger-full-access', justification: 'Test shell approval' }
+  const denied = await env.execShellRaw(escalated, { name: 'vault_shell' })
+  assert.equal(denied.isError, true)
+  assert.match(denied.content[0].text, /user rejected escalating/)
+  assert.equal(env.spawned.length, 0)
+  assert.equal(approvals[0].toolName, 'vault_shell')
+  outcome = 'allowed-once'
+  const vault = await env.execShellRaw(escalated, { name: 'vault_shell' })
+  assert.equal(vault.isError, false, vault.content[0].text)
+  assert.match(vault.value, /\[secret\]/)
+  assert.match(vault.value, /\[secret\]=\[secret\]/)
+  assert.doesNotMatch(vault.value, /JOB_TOKEN/)
+  assert.match(vault.value, /\[timed out\]/)
+  assert.equal(vault.value.includes(value), false)
+  assert.equal(env.resolvedSpecs[0].onExpiry, 'kill')
+  assert.equal(env.resolvedSpecs[0].sandboxPolicy.mode, 'danger-full-access')
+  assert.equal(env.spawned[0].killed, true)
+  assert.deepEqual(env.ctx.jobs.list(env.agent.id), [])
+  const ordinary = await env.execShell({ ...args, command: 'echo ordinary' })
+  assert.equal(ordinary.kind, 'promoted')
+  for (let i = 0; i < 50 && env.notices.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(env.notices.length, 1)
+  assert.equal(env.notices[0].msg.source.kind, 'tool-jobs')
+  assert.match(env.notices[0].msg.content[0].text, /ordinary output/)
+  assert.equal(env.notices[0].msg.content[0].text.includes(value), false)
+})
+
+test('locked group vault prevents native shell completion notices before job launch', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-locked-jobs-'))
+  const passphrase = 'synthetic job test passphrase'
+  const purpose = 'old private purpose from group memory'
+  const path = join(home, 'MEMORY.md')
+  writeFileSync(path, purpose)
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+    version: 1, secrets: [{ name: 'JOB_TOKEN', value: 'synthetic-job-token', purpose, scope: 'all' }],
+  }), { mode: 0o600 })
+  const windows = process.platform === 'win32'
+  const options = { vaultHome: home, shellPlugin: windows ? toolPwsh : toolBash, toolName: windows ? 'pwsh' : 'bash' }
+  const first = await startRealBash(options)
+  let stop = first.stop
+  t.after(async () => {
+    await stop()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5 })
+  })
+  await first.rt.secretEndpoint('secret-encrypt', { passphrase })
+  await stop()
+  const env = await startRealBash(options)
+  stop = env.stop
+  assert.equal(env.rt.groupVaultUnavailable(), true)
+  env.setBehavior((proc, spec) => setTimeout(() => proc.finish(0, spec.command === 'cat MEMORY.md' ? readFileSync(path, 'utf8') : 'ordinary output'), 50))
+  const args = { command: 'cat MEMORY.md', description: 'Read memory', timeoutMs: 10 }
+  for (const run_in_background of [true, false]) {
+    const result = await env.execShellRaw({ ...args, run_in_background }, { callId: `locked-${run_in_background}`, log: { turn: 1, step: 1 } })
+    assert.equal(result.isError, true)
+    assert.deepEqual(env.ctx.jobs.list(env.agent.id), [], 'no native job may publish a completion notice')
+    assert.match(result.content[0].text, /vault_shell.*foreground/)
+  }
+  assert.equal(env.spawned.length, 0)
+  assert.equal(env.records.filter(record => record.type === 'tool/result').length, 2)
+  assert.doesNotMatch(JSON.stringify([...env.records, ...env.notices]), /old private purpose/)
+  assert.deepEqual(env.notices, [])
+
+  await env.rt.secretEndpoint('secret-unlock', { passphrase })
+  assert.equal((await env.execShell({ ...args, command: 'echo ordinary', run_in_background: true })).kind, 'background')
+  assert.equal((await env.execShell({ ...args, command: 'echo ordinary' })).kind, 'promoted')
+  for (let i = 0; i < 100 && env.notices.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(env.notices.length, 2)
+  assert.ok(env.notices.every(({ msg }) => msg.source.kind === 'tool-jobs' && msg.content[0].text.includes('ordinary output')))
 })
 
 test('real dsh-tool-bash contract: full job capacity does not tighten timeoutMs into an expiry kill', async (t) => {
@@ -1556,13 +1688,19 @@ test('real dsh-tool-bash contract: malformed non-object arguments pass through u
 
 test('createRuntime with pre-existing live agent: steerShellExecute defers until after secrets.js so shell results are still redacted on reload', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-steer-reload-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  let ctx
+  let agentScope
+  t.after(async () => {
+    await agentScope?.dispose()
+    await ctx?.fiber.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(home, 'state.json'), JSON.stringify({
     ...TEAM,
     prefs: { backgroundAfterSec: 0.05 },
   }))
 
-  const ctx = new Context()
+  ctx = new Context()
   await ctx.plugin(SystemPrompt)
   await ctx.plugin(ToolRuntime)
   await ctx.plugin(toolExecutorNative)
@@ -1620,12 +1758,11 @@ test('createRuntime with pre-existing live agent: steerShellExecute defers until
       snapshotEvents: () => [],
     },
   }
-  const agentScope = createScope(ctx, agent)
+  agentScope = createScope(ctx, agent)
   await agentScope.ctx.plugin({ inject: ['tools'], apply(scoped) { agent.ctx = scoped } })
   await agentScope.ctx.plugin(toolJobs)
   await agentScope.ctx.plugin(toolBash)
   agentsMap.set('dm-a', agent)
-  t.after(async () => { await agentScope.dispose(); await ctx.fiber.dispose() })
 
   let listCalls = 0
   ctx.provide('agents', {
@@ -1655,4 +1792,69 @@ test('createRuntime with pre-existing live agent: steerShellExecute defers until
   assert.ok(!result.content[0].text.includes('RELOAD_LIVE_SECRET_VALUE'), 'secrets.js must redact promoted shell output even when live agent pre-existed createRuntime')
   assert.match(result.content[0].text, /\[secret:RELOAD_TOKEN\]/)
   for (const proc of spawned) proc.finish()
+})
+
+test('shell shadow: detachAfter marks promoted progress notices non-terminal and keeps terminal notices unmarked (#2033)', async () => {
+  // 1. Promoted progress update (still running) carries source.progress === true.
+  const promotedRun = await start({ services: { jobs: jobsService(() => ({
+    job: { id: 'j-prog', status: 'running', output: {} },
+    chunks: [{ text: 'initial\n', channel: 'stdout' }],
+  })) } })
+  await promotedRun.emit('dm-a', 'turn/start', { turn: 1 })
+  promotedRun.rt.shadowShells(promotedRun.agent)
+  const promotedShadow = promotedRun.shadowOf()
+  const p1 = promotedShadow.execute({ command: 'npm run build' }, execOf(promotedRun.agent))
+  await promotedRun.emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [userMessage('steer')] })
+  await promotedRun.emit('dm-a', 'job/registered', { jobId: 'j-prog', toolCall: { callId: 'c1' } })
+  await p1
+  promotedRun.agent.status = 'idle'
+  promotedShadow.calls[0].res({ kind: 'promoted', jobId: 'j-prog', cwd: '/team', timeoutMs: 5000, output: 'compiling step 2' })
+  await new Promise(r => setTimeout(r, 0))
+  const progressNotice = promotedRun.calls.find(c => c[0] === 'followup')?.[1]
+  assert.ok(progressNotice !== undefined)
+  assert.equal(progressNotice.source.kind, 'tool-jobs')
+  assert.equal(progressNotice.source.progress, true)
+  assert.match(progressNotice.content[0].text, /^background job j-prog .* is still running\./)
+  await promotedRun.stop()
+
+  // 2. Terminal finished / failed notices omit source.progress so IM consumes the launch record.
+  const terminalRun = await start({ services: { jobs: jobsService(() => ({
+    job: { id: 'j-term', status: 'running', output: {} },
+    chunks: [],
+  })) } })
+  await terminalRun.emit('dm-a', 'turn/start', { turn: 1 })
+  terminalRun.rt.shadowShells(terminalRun.agent)
+  const terminalShadow = terminalRun.shadowOf()
+  const p2 = terminalShadow.execute({ command: 'npm test' }, execOf(terminalRun.agent))
+  await terminalRun.emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [userMessage('steer')] })
+  await terminalRun.emit('dm-a', 'job/registered', { jobId: 'j-term', toolCall: { callId: 'c1' } })
+  await p2
+  terminalRun.agent.status = 'idle'
+  terminalShadow.calls[0].res({ kind: 'foreground', exitCode: 0, stdout: { text: 'ok' } })
+  await new Promise(r => setTimeout(r, 0))
+  const finishedNotice = terminalRun.calls.find(c => c[0] === 'followup')?.[1]
+  assert.ok(finishedNotice !== undefined)
+  assert.equal(finishedNotice.source.kind, 'tool-jobs')
+  assert.equal(finishedNotice.source.progress, undefined)
+  await terminalRun.stop()
+
+  const failedRun = await start({ services: { jobs: jobsService(() => ({
+    job: { id: 'j-fail', status: 'running', output: {} },
+    chunks: [],
+  })) } })
+  await failedRun.emit('dm-a', 'turn/start', { turn: 1 })
+  failedRun.rt.shadowShells(failedRun.agent)
+  const failedShadow = failedRun.shadowOf()
+  const p3 = failedShadow.execute({ command: 'npm test' }, execOf(failedRun.agent))
+  await failedRun.emit('dm-a', 'agent/inbox/spliced', { target: 'next-step', inserted: [userMessage('steer')] })
+  await failedRun.emit('dm-a', 'job/registered', { jobId: 'j-fail', toolCall: { callId: 'c1' } })
+  await p3
+  failedRun.agent.status = 'idle'
+  failedShadow.calls[0].rej(new Error('boom'))
+  await new Promise(r => setTimeout(r, 0))
+  const failedNotice = failedRun.calls.find(c => c[0] === 'followup')?.[1]
+  assert.ok(failedNotice !== undefined)
+  assert.equal(failedNotice.source.kind, 'tool-jobs')
+  assert.equal(failedNotice.source.progress, undefined)
+  await failedRun.stop()
 })

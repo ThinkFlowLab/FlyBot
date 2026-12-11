@@ -1,7 +1,8 @@
 // Plugin-only paste-card wiring for DSH's contenteditable composer and attachment rail.
 // Shared PasteCard / PASTE_LIMIT / foldPastedText / pastedName / PASTE_CSS live in `paste-card.js`.
 // Never imported by the desktop app (`app/ui/src/main.js`).
-import { createElement as h, useEffect, useRef } from 'react'
+import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { PASTE_LIMIT, PasteCard, blockLives, foldPastedText, pasteLinks, pastedName, putBackText } from './paste-card.js'
 
 export { PASTE_LIMIT, PasteCard, blockLives, foldPastedText, pasteLinks, pastedName, putBackText }
@@ -50,27 +51,17 @@ const isEditableOnly = records => records.length > 0 && records.every((record) =
   return typeof el?.closest === 'function' && el.closest('[contenteditable=true]') !== null
 })
 
-// The cards of the pastes still in this chat, above the composer.
-export function PasteDock({ sessionId, inputActions, useUi, useInput, actions }) {
-  const blocks = useUi(state => state.paste?.[sessionId]) ?? NO_BLOCKS
-  const draftRef = useRef('')
-  useInput?.((state) => { draftRef.current = state.draft ?? ''; return null })
-  if (blocks.length === 0) return null
-  const drop = (block) => {
-    if (block.attachmentId && typeof inputActions?.removeAttachment === 'function') inputActions.removeAttachment(block.attachmentId)
-    actions.removePaste(sessionId, [block.id])
-  }
-  return h('div', { className: 'bt-paste-dock' }, blocks.map(block => h(PasteCard, {
-    key: block.id, text: block.text,
-    onPutBack: () => { if (putBackText({ block, inputActions, draft: draftRef.current })) actions.removePaste(sessionId, [block.id]) },
-    onRemove: () => drop(block),
-  })))
-}
-
-// The composer's paste listener and the bookkeeping that ties a card to the shell's own
-// attachment for it. It draws nothing: it sits beside the "+" to find that card.
+// The composer's paste listener, bookkeeping, and internal `.bt-paste-list` portal
+// inside `[data-composer-card]` (never a separate dock above the composer).
 export function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }) {
   const anchor = useRef(null)
+  const hostRef = useRef(null)
+  if (hostRef.current === null && typeof document !== 'undefined') {
+    const node = document.createElement('div')
+    node.className = 'bt-paste-host'
+    node.style.display = 'contents'
+    hostRef.current = node
+  }
   const blocks = useUi(state => state.paste?.[sessionId]) ?? NO_BLOCKS
   const idsRef = useRef(NO_IDS)
   const idsKey = useInput?.((state) => {
@@ -83,6 +74,18 @@ export function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }
   useInput?.((state) => { draftRef.current = state.draft ?? ''; return null })
   const latest = useRef({ blocks, ids })
   latest.current = { blocks, ids }
+  useLayoutEffect(() => {
+    const host = hostRef.current
+    if (!host) return undefined
+    const card = anchor.current?.closest?.('[data-composer-card]')
+    if (!card) return undefined
+    const before = card.querySelector('[data-input-scroll]') ?? card.firstChild
+    if (host.parentNode !== card) {
+      if (before && before.parentNode === card) card.insertBefore(host, before)
+      else card.prepend(host)
+    }
+    return () => { host.remove?.() }
+  }, [sessionId])
   // Bind a waiting card only when its own file shows up in the rail. A file the user
   // attaches while the card waits keeps its id, so dismissing the card cannot delete it.
   // The rail draws after the id lands, and again while the file uploads.
@@ -156,7 +159,24 @@ export function PasteGuard({ sessionId, inputActions, useInput, useUi, actions }
     card.addEventListener('paste', onPaste, true)
     return () => card.removeEventListener('paste', onPaste, true)
   }, [sessionId])
-  return h('span', { ref: anchor, className: 'bt-paste-guard', 'aria-hidden': true })
+  const drop = (block) => {
+    if (block.attachmentId && typeof inputActions?.removeAttachment === 'function') inputActions.removeAttachment(block.attachmentId)
+    actions.removePaste(sessionId, [block.id])
+  }
+  const list = blocks.length > 0 && hostRef.current
+    ? createPortal(
+        h('div', { className: 'bt-paste-list' }, blocks.map(block => h(PasteCard, {
+          key: block.id,
+          text: block.text,
+          onPutBack: () => { if (putBackText({ block, inputActions, draft: draftRef.current })) actions.removePaste(sessionId, [block.id]) },
+          onRemove: () => drop(block),
+        }))),
+        hostRef.current,
+      )
+    : null
+  return h(Fragment, null,
+    h('span', { ref: anchor, className: 'bt-paste-guard', 'aria-hidden': true }),
+    list)
 }
 
 export const DSH_PASTE_CSS = `[data-composer-card] [data-bt-paste]{display:none!important}`

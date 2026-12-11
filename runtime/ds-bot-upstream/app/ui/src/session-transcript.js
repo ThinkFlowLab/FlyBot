@@ -7,11 +7,13 @@ import { PartialArguments } from '@deepseek-ai/dsh-util-values'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import { transcriptOf, writingBlocks } from '../../../ds-bot/src/client/session-log.js'
 import { contentText, isHiddenTurn, reminderPrompts, stripToolCallTags } from '../../../ds-bot/src/client/text.js'
+import { turnActivity, turnReasoning } from '../../../ds-bot/src/client/turn-reasoning.js'
 import { contentParts, viaOf } from '../../../ds-bot/src/client/user-message.js'
 
 const ACTIVITY_PREFIX = '▸ '
 const HIDDEN_BOT_ROLES = new Set(['kickoff', 'room', 'goal', 'task-handoff', 'handback', 'secret'])
 const INTERRUPTED_ERROR = Object.freeze({ name: 'Interrupted', code: 'interrupted' })
+const EMPTY_ARRAY = Object.freeze([])
 
 // Strips a leading `<signature>...</signature>` reasoning prefix meant for the model,
 // matching ds-bot/src/client/turn-reasoning.js.
@@ -113,7 +115,78 @@ function parseQuestionReply(rawText) {
   return null
 }
 
-function classifyUserMessage(event, { turn, roster, sessionId }) {
+function collectSourceStrings(source, listKey, fieldKey) {
+  const list = source?.[listKey]
+  if (!Array.isArray(list)) return []
+  const seen = []
+  for (const item of list) {
+    const val = item && typeof item === 'object' && typeof item[fieldKey] === 'string' && item[fieldKey].trim() !== ''
+      ? item[fieldKey].trim()
+      : null
+    if (val !== null && !seen.includes(val)) seen.push(val)
+  }
+  return seen
+}
+
+export function extractReferenceLabels(source) {
+  if (!source || typeof source !== 'object' || source.kind !== 'session-reference') return []
+  return collectSourceStrings(source, 'references', 'label')
+}
+
+export function extractSkillInvocationName(source) {
+  if (!source || typeof source !== 'object' || source.kind !== 'skill-invocation') return null
+  return typeof source.name === 'string' && source.name.trim() !== '' ? source.name.trim() : null
+}
+
+function contextProducerOf(source) {
+  const kind = typeof source?.kind === 'string' && source.kind !== '' ? source.kind : null
+  if (kind === null) return { role: 'inject', label: null }
+  switch (kind) {
+    case 'session-reference': {
+      const labels = extractReferenceLabels(source)
+      return { role: 'recall', label: labels.length > 0 ? labels.join(', ') : kind }
+    }
+    case 'agent-instructions': {
+      const paths = collectSourceStrings(source, 'changes', 'path')
+      return { role: 'inject', label: paths.length > 0 ? paths.join(', ') : kind }
+    }
+    case 'skill-invocation':
+      return { role: 'inject', label: extractSkillInvocationName(source) ?? kind }
+    default:
+      return { role: 'inject', label: kind }
+  }
+}
+
+function triggerMetaForSource(source, content) {
+  const kind = typeof source?.kind === 'string' ? source.kind : ''
+  switch (kind) {
+    case 'retry':
+      return content.length === 0 ? { triggerKind: 'continue', compact: true } : null
+    case 'goal':
+      return { triggerKind: 'goal' }
+    case 'subagent-settled':
+      return {
+        triggerKind: 'subagent',
+        ...(typeof source.stopReason === 'string' && source.stopReason !== '' ? { stopReason: source.stopReason } : {}),
+      }
+    case 'webhook':
+      return source.provider === 'github'
+        ? { triggerKind: 'github', provider: 'github' }
+        : { triggerKind: 'webhook', ...(typeof source.provider === 'string' ? { provider: source.provider } : {}) }
+    case 'tool-jobs':
+      return { triggerKind: 'job' }
+    case 'cordis-host-runner':
+      return { triggerKind: 'plugin' }
+    case 'team-message':
+      return { triggerKind: 'team' }
+    case 'agent-message':
+      return { triggerKind: 'agent' }
+    default:
+      return null
+  }
+}
+
+function classifyUserMessage(event, { turn, roster, sessionId, classic = false }) {
   const data = event.data ?? {}
   const source = data.source !== null && typeof data.source === 'object' ? data.source : {}
   const content = Array.isArray(data.content) ? data.content : []
@@ -122,16 +195,27 @@ function classifyUserMessage(event, { turn, roster, sessionId }) {
     const apiName = roster?.apiVia?.[sessionId]?.[event.seq]
     const via = (apiName ? `api:${apiName}` : undefined) ?? viaOf(source, roster) ?? roster?.imVia?.[sessionId]?.[event.seq]
     if (text === '' && attachments.length === 0 && rest.length === 0) return null
+    const referenceLabels = Array.isArray(data.referenceLabels)
+      ? data.referenceLabels.filter(label => typeof label === 'string' && label.trim() !== '')
+      : []
+    const skillNames = Array.isArray(data.skillNames)
+      ? data.skillNames.filter(name => typeof name === 'string' && name.trim() !== '')
+      : []
+    const domIdent = inboxMessageIdentity(data)
     return {
       kind: 'user',
       key: `user:${event.seq}`,
+      ...(domIdent !== null ? { domKey: `u:${domIdent}` } : {}),
       seq: event.seq,
       time: event.time,
       turn,
       text,
+      mentionRefs: event.botMentions?.lines,
       attachments,
       rest,
       content,
+      ...(referenceLabels.length > 0 ? { referenceLabels } : {}),
+      ...(skillNames.length > 0 ? { skillNames } : {}),
       ...(via ? { via } : {}),
       source,
     }
@@ -149,10 +233,11 @@ function classifyUserMessage(event, { turn, roster, sessionId }) {
       data: replyData,
     }
   }
+  if (source.kind === 'compact-checkpoint') return null
   if (source.kind === 'bot') {
     if (source.handoff === true) return { kind: 'part-start', key: `part:${event.seq}`, seq: event.seq, time: event.time, turn }
-    if (HIDDEN_BOT_ROLES.has(source.role) || source.deferred === true || source.silent === true || source.role === 'note' || source.role === 'cancelled') return null
     if (source.role === 'update') return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'update' }
+    if (HIDDEN_BOT_ROLES.has(source.role) || source.deferred === true || source.silent === true || source.role === 'note' || source.role === 'cancelled') return null
     if (source.role === 'resume' || source.resumed === true) return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'resume' }
     if (source.role === 'retry' || source.retried === true) return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'retry' }
     if (source.role === 'continue') return { kind: 'event', key: `ev:${event.seq}`, seq: event.seq, time: event.time, turn, eventKind: 'continue' }
@@ -178,7 +263,8 @@ function classifyUserMessage(event, { turn, roster, sessionId }) {
     return null
   }
   if (source.kind === 'schedule') {
-    const prompts = reminderPrompts(contentText(content))
+    const fullText = contentText(content)
+    const prompts = reminderPrompts(fullText)
     return {
       kind: 'event',
       key: `ev:${event.seq}`,
@@ -187,10 +273,41 @@ function classifyUserMessage(event, { turn, roster, sessionId }) {
       turn,
       eventKind: 'schedule',
       text: prompts.join(' · ').slice(0, 80),
+      fullText,
+      content,
+      source,
     }
   }
-  // System injections (agent-instructions, runtime-context, skill-catalog, time-context,
-  // goal) never render as user bubbles.
+  if (classic) {
+    const trigger = triggerMetaForSource(source, content)
+    if (trigger !== null) {
+      return {
+        kind: 'turn-trigger',
+        key: `trigger:${event.seq}`,
+        seq: event.seq,
+        time: event.time,
+        turn,
+        ...trigger,
+        text: contentText(content),
+        content,
+        source,
+      }
+    }
+    if (typeof source.kind === 'string' && source.kind !== '') {
+      return {
+        kind: 'context',
+        key: `ctx:${event.seq}`,
+        seq: event.seq,
+        time: event.time,
+        turn,
+        source,
+        producer: contextProducerOf(source),
+        form: typeof source.form === 'string' ? source.form : null,
+        text: contentText(content),
+        content,
+      }
+    }
+  }
   return null
 }
 
@@ -243,7 +360,9 @@ export function extractTurnFacts(events, { roster, sessionId } = {}) {
   const lastAssistantText = new Map()
   const closingReplies = new Map()
   const userMessages = []
+  const bareHandoffTurns = cachedBareHandoffState(events).bare
   const hidden = turn => (roster?.exchangeTurns && sessionId ? isHiddenTurn(roster, sessionId, turn) : false)
+    || (Number.isInteger(turn) && bareHandoffTurns.has(turn))
   let openTurn
   let currentTurn
   for (const event of Array.isArray(events) ? events : []) {
@@ -300,6 +419,89 @@ export function extractTurnFacts(events, { roster, sessionId } = {}) {
 
 const hiddenTurn = (roster, sessionId, turn) => (roster?.exchangeTurns && sessionId ? isHiddenTurn(roster, sessionId, turn) : false)
 
+const isBareHandoffSource = source => source?.kind === 'bot' && source.handoff === true && source.resume !== true
+
+const isRealTurnOverrideSource = (source) => {
+  if (!source || typeof source !== 'object') return false
+  if (source.kind === 'user' || source.kind === 'user-question-reply' || source.kind === 'schedule') return true
+  if (source.kind === 'bot') {
+    return !isBareHandoffSource(source)
+      && source.silent !== true
+      && source.role !== 'task-handoff'
+      && source.role !== 'note'
+      && source.role !== 'cancelled'
+      && source.role !== 'stopped'
+  }
+  return false
+}
+
+// Identifies idle bare-handoff turns directly from the session's own events so the UI
+// never flashes `HANDOFF_ACK` text or a Stop button while waiting for `roster.exchangeTurns`.
+function bareHandoffStateOf(events) {
+  const bare = new Set()
+  const overridden = new Set()
+  let currentTurn
+  let pendingBare = false
+  let pendingOverride = false
+  for (const event of Array.isArray(events) ? events : []) {
+    if (event?.type === 'turn/start') {
+      currentTurn = Number.isInteger(event.data?.turn) ? event.data.turn : undefined
+      if (Number.isInteger(currentTurn)) {
+        if (pendingOverride) {
+          overridden.add(currentTurn)
+          bare.delete(currentTurn)
+        } else if (pendingBare && !overridden.has(currentTurn)) {
+          bare.add(currentTurn)
+        }
+      }
+      pendingBare = false
+      pendingOverride = false
+    } else if (event?.type === 'turn/end') {
+      currentTurn = undefined
+      pendingBare = false
+      pendingOverride = false
+    } else if (event?.type === 'user/message') {
+      const turn = Number.isInteger(event.data?.turn) ? event.data.turn : currentTurn
+      const source = event.data?.source
+      if (!Number.isInteger(turn)) {
+        if (isBareHandoffSource(source)) {
+          if (!pendingOverride) pendingBare = true
+        } else if (isRealTurnOverrideSource(source)) {
+          pendingOverride = true
+          pendingBare = false
+        }
+        continue
+      }
+      if (isBareHandoffSource(source)) {
+        if (!overridden.has(turn)) bare.add(turn)
+      } else if (isRealTurnOverrideSource(source)) {
+        overridden.add(turn)
+        bare.delete(turn)
+      }
+    }
+  }
+  return { bare, openTurn: currentTurn }
+}
+
+const bareHandoffCache = new WeakMap()
+const EMPTY_BARE_STATE = { bare: new Set(), openTurn: undefined }
+
+function cachedBareHandoffState(events) {
+  if (!Array.isArray(events) || events.length === 0) return EMPTY_BARE_STATE
+  let state = bareHandoffCache.get(events)
+  if (state === undefined) {
+    state = bareHandoffStateOf(events)
+    bareHandoffCache.set(events, state)
+  }
+  return state
+}
+
+export function isBareHandoffTurn(log, turn) {
+  const state = cachedBareHandoffState(log?.events)
+  const target = Number.isInteger(turn) ? turn : state.openTurn
+  return Number.isInteger(target) && state.bare.has(target)
+}
+
 // Committed rows of one events array never change afterwards: a stream chunk only grows
 // the reply being written, it never touches the events the window already holds. They
 // are cached on the events array alone (`WeakMap<events, Map<rosterVersion, entry>>`),
@@ -342,43 +544,72 @@ function apiTokensKey(tokens) {
   return key
 }
 
-function committedRosterVersion(roster, sessionId) {
+function committedRosterVersion(roster, sessionId, classic = false) {
   const sid = sessionId ?? ''
-  return `${sid}\u0001${stableValueKey(sid ? roster?.exchangeTurns?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.closedCards?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.apiVia?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.imVia?.[sid] : undefined)}\u0001${apiTokensKey(roster?.api?.tokens)}`
+  return `${sid}\u0001${classic ? '1' : '0'}\u0001${stableValueKey(sid ? roster?.exchangeTurns?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.closedCards?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.apiVia?.[sid] : undefined)}\u0001${stableValueKey(sid ? roster?.imVia?.[sid] : undefined)}\u0001${apiTokensKey(roster?.api?.tokens)}`
 }
 
-function committedRowsOf(events, roster, sessionId) {
+function committedRowsOf(events, roster, sessionId, classic = false) {
   let byVersion = committedRowsCache.get(events)
   if (byVersion === undefined) {
     byVersion = new Map()
     committedRowsCache.set(events, byVersion)
   }
-  const version = committedRosterVersion(roster, sessionId)
+  const version = committedRosterVersion(roster, sessionId, classic)
   const cached = byVersion.get(version)
   if (cached !== undefined) return cached
-  const entry = buildCommittedRows(events, roster, sessionId)
+  const entry = buildCommittedRows(events, roster, sessionId, classic)
   byVersion.set(version, entry)
-  if (byVersion.size > 8) {
+  if (byVersion.size > 6) {
     const oldest = byVersion.keys().next().value
     if (oldest !== undefined) byVersion.delete(oldest)
   }
   return entry
 }
 
-function buildCommittedRows(events, roster, sessionId) {
+function reasoningStepBlocks(content) {
+  return (Array.isArray(content) ? content : [])
+    .filter(block => block?.type === 'reasoning' && typeof block.text === 'string')
+    .map(block => ({ kind: 'reasoning', text: block.text }))
+}
+
+function buildCommittedRows(events, roster, sessionId, classic = false) {
   // transcriptOf reads the events alone; the rest of the log plays no part here.
   const items = transcriptOf({ events })
   const rows = []
   // Maps every callId / subCallId to its handle so upgrades (preparing -> start -> result)
   // and PTC nested dispatches update the exact ToolCallBlock in place without wrapper drift.
   const callsById = new Map()
+  const retriesById = new Map()
   const turnStarts = new Map()
   const turnReasoningTotals = new Map()
+  const turnAssistantSteps = new Map()
+  const userRowsBySeq = new Map()
+  const seenUserDomKeys = new Set()
+  let lastUserRow = null
   const startsAtZero = events[0]?.seq === 0
   let minSeenTurn
   let currentTurn
   let currentStep
-  const hidden = turn => hiddenTurn(roster, sessionId, turn)
+  let bareHandoffState = bareHandoffCache.get(events)
+  if (bareHandoffState === undefined) {
+    bareHandoffState = bareHandoffStateOf(events)
+    bareHandoffCache.set(events, bareHandoffState)
+  }
+  const bareHandoffTurns = bareHandoffState.bare
+  const hidden = turn => hiddenTurn(roster, sessionId, turn) || (Number.isInteger(turn) && bareHandoffTurns.has(turn))
+
+  const settleOpenRetries = ({ turn, step, nextState }) => {
+    for (const row of retriesById.values()) {
+      if (turn !== undefined && row.turn !== turn) continue
+      if (step !== undefined && row.step !== step) continue
+      const last = row.attempts[row.attempts.length - 1]
+      if (last && last.retryState === 'scheduled') {
+        last.retryState = nextState
+        row.current = last
+      }
+    }
+  }
 
   const addTopTool = (block, { seq, time, turn, step }) => {
     const row = {
@@ -506,13 +737,16 @@ function buildCommittedRows(events, roster, sessionId) {
       const turn = item.data?.turn ?? currentTurn
       const step = item.data?.step ?? currentStep
       settleOpenCalls({ turn, step, time: item.time, dropPreparing: true })
+      settleOpenRetries({ turn, step, nextState: 'cancelled' })
       continue
     }
 
     if (item.type === 'turn/end') {
       const turn = item.data?.turn ?? currentTurn
       settleOpenCalls({ turn, step: undefined, time: item.time, dropPreparing: true })
-      const failure = turnEndFailure(item.data?.reason)
+      settleOpenRetries({ turn, step: undefined, nextState: 'cancelled' })
+      const reason = item.data?.reason
+      const failure = turnEndFailure(reason)
       if (!hidden(turn) && failure !== undefined) {
         rows.push({
           kind: 'turn-error',
@@ -522,20 +756,132 @@ function buildCommittedRows(events, roster, sessionId) {
           turn,
           error: failure,
         })
+      } else if (!hidden(turn) && reason?.kind === 'max-tokens') {
+        rows.push({
+          kind: 'turn-status',
+          statusKind: 'max-tokens',
+          key: `turn-status:${item.seq}`,
+          seq: item.seq,
+          time: item.time,
+          turn,
+        })
+      } else if (!hidden(turn) && reason?.kind === 'aborted') {
+        rows.push({
+          kind: 'turn-status',
+          statusKind: 'aborted',
+          key: `turn-status:${item.seq}`,
+          seq: item.seq,
+          time: item.time,
+          turn,
+          reason: reason.reason,
+        })
       }
       if (!hidden(turn) && Number.isInteger(turn)) {
         const endMark = Number.isFinite(item.time) ? { seq: item.seq, time: item.time } : { seq: item.seq }
+        const reasonKind = item.data?.reason?.kind
+        const aborted = reasonKind === 'aborted' || reasonKind === 'interrupted'
         rows.push({
           kind: 'turn-tail',
           key: `turn-tail:${turn}`,
           seq: item.seq,
           time: null,
           turn,
-          turnInfo: { turn, status: 'closed', start: turnStarts.get(turn) ?? endMark, end: endMark },
+          turnInfo: {
+            turn,
+            status: 'closed',
+            start: turnStarts.get(turn) ?? endMark,
+            end: endMark,
+            ...(failure !== undefined ? { failed: true } : {}),
+            ...(aborted ? { aborted: true } : {}),
+          },
         })
       }
       currentTurn = undefined
       currentStep = undefined
+      continue
+    }
+
+    if (item.type === 'llm/retry') {
+      const data = item.data ?? {}
+      const turn = data.turn ?? currentTurn
+      const step = data.step ?? currentStep
+      if (hidden(turn)) continue
+      const retryId = typeof data.retryId === 'string' && data.retryId !== '' ? data.retryId : `retry-${item.seq}`
+      const delayMs = Number.isFinite(data.delayMs) ? Math.max(0, data.delayMs) : 0
+      const attempt = {
+        seq: item.seq,
+        time: item.time,
+        retryId,
+        turn,
+        step,
+        provider: typeof data.provider === 'string' ? data.provider : undefined,
+        mode: data.mode ?? (Number.isFinite(data.maxRetries) ? 'normal' : 'always'),
+        retry: Number.isInteger(data.retry) ? data.retry : (Number.isInteger(data.attempt) ? data.attempt : 1),
+        ...(Number.isInteger(data.maxRetries) ? { maxRetries: data.maxRetries }
+          : Number.isInteger(data.maxAttempts) ? { maxRetries: data.maxAttempts } : {}),
+        delayMs,
+        ...(Number.isFinite(data.nextAt) ? { nextAt: data.nextAt }
+          : Number.isFinite(item.time) ? { nextAt: item.time + delayMs } : {}),
+        failure: data.failure ?? data.error ?? {},
+        retryState: 'scheduled',
+      }
+      const existing = retriesById.get(retryId)
+      if (existing) {
+        existing.attempts.push(attempt)
+        existing.current = attempt
+        existing.time = item.time
+      } else {
+        const row = {
+          kind: 'model-retry',
+          key: `retry:${retryId}`,
+          seq: item.seq,
+          time: item.time,
+          turn,
+          step,
+          retryId,
+          attempts: [attempt],
+          current: attempt,
+        }
+        retriesById.set(retryId, row)
+        rows.push(row)
+      }
+      continue
+    }
+
+    if (item.type === 'llm/retry-started') {
+      const data = item.data ?? {}
+      const retryId = typeof data.retryId === 'string' && data.retryId !== '' ? data.retryId : ''
+      const existing = retryId ? retriesById.get(retryId) : undefined
+      if (existing) {
+        const targetRetry = data.retry ?? data.attempt
+        for (const attempt of existing.attempts) {
+          if (targetRetry === undefined || attempt.retry === targetRetry) {
+            attempt.retryState = 'started'
+          }
+        }
+        existing.current = existing.attempts[existing.attempts.length - 1]
+      }
+      continue
+    }
+
+    if (item.type === 'developer/message') {
+      const turn = item.data?.turn ?? currentTurn
+      if (hidden(turn)) continue
+      const msg = item.data?.message ?? item.data ?? {}
+      const source = msg.source !== null && typeof msg.source === 'object' ? msg.source : { kind: 'developer' }
+      const content = Array.isArray(msg.content) ? msg.content : []
+      rows.push({
+        kind: 'context',
+        key: `ctx:${item.seq}`,
+        seq: item.seq,
+        time: item.time,
+        turn,
+        source,
+        producer: contextProducerOf(source),
+        form: typeof source.form === 'string' ? source.form : null,
+        text: contentText(content),
+        content,
+      })
       continue
     }
 
@@ -574,8 +920,44 @@ function buildCommittedRows(events, roster, sessionId) {
     }
 
     if (item.type === 'user/message') {
-      const row = classifyUserMessage(item, { turn: item.data?.turn ?? currentTurn, roster, sessionId })
-      if (row !== null) rows.push(row)
+      const turn = item.data?.turn ?? currentTurn
+      const source = item.data?.source
+      // Attach session-reference labels and skill-invocation names to the immediately preceding
+      // human user message (matching DSH's `ReferenceLabelProjector` and `SkillNameProjector`).
+      const recallLabels = extractReferenceLabels(source)
+      if (recallLabels.length > 0) {
+        const target = userRowsBySeq.get(item.seq - 1)
+          ?? (lastUserRow && (lastUserRow.turn === turn || turn === undefined) ? lastUserRow : null)
+        if (target) {
+          const merged = [...(target.referenceLabels ?? [])]
+          for (const label of recallLabels) {
+            if (!merged.includes(label)) merged.push(label)
+          }
+          target.referenceLabels = merged
+        }
+      }
+      const invokedSkill = extractSkillInvocationName(source)
+      if (invokedSkill !== null) {
+        const target = userRowsBySeq.get(item.seq - 1)
+          ?? (lastUserRow && (lastUserRow.turn === turn || turn === undefined) ? lastUserRow : null)
+        if (target) {
+          const merged = [...(target.skillNames ?? [])]
+          if (!merged.includes(invokedSkill)) merged.push(invokedSkill)
+          target.skillNames = merged
+        }
+      }
+      const row = classifyUserMessage(item, { turn, roster, sessionId, classic })
+      if (row !== null) {
+        if (row.kind === 'user') {
+          if (row.domKey !== undefined) {
+            if (seenUserDomKeys.has(row.domKey)) delete row.domKey
+            else seenUserDomKeys.add(row.domKey)
+          }
+          userRowsBySeq.set(item.seq, row)
+          lastUserRow = row
+        }
+        rows.push(row)
+      }
       continue
     }
 
@@ -584,6 +966,7 @@ function buildCommittedRows(events, roster, sessionId) {
       const step = item.data?.step ?? currentStep
       if (Number.isInteger(turn) && (minSeenTurn === undefined || turn < minSeenTurn)) minSeenTurn = turn
       if (hidden(turn)) continue
+      settleOpenRetries({ turn, step, nextState: 'started' })
       const content = Array.isArray(item.data?.message?.content) ? item.data.message.content : []
       const { reasoning, activity } = splitReasoning(content)
       const stepReasoningMs = streamReasoningMs(item.data?.stream)
@@ -599,6 +982,7 @@ function buildCommittedRows(events, roster, sessionId) {
         .map(block => stripToolCallTags(block.text))
         .filter(text => text.trim() !== '')
       if (reasoning !== '' || activity.length > 0 || texts.length > 0 || images.length > 0) {
+        const stepId = step ?? item.seq
         const row = {
           kind: 'assistant',
           key: `assistant:${item.seq}`,
@@ -608,11 +992,14 @@ function buildCommittedRows(events, roster, sessionId) {
           turn,
           step,
           reasoning,
+          stepReasoning: reasoning,
           reasoningMs: stepReasoningMs,
           turnReasoningMs: undefined,
           turnHasStart: !Number.isInteger(turn) || startsAtZero || turnStarts.has(turn) || (minSeenTurn !== undefined && minSeenTurn < turn),
           activity,
+          stepActivity: activity,
           texts,
+          mentionRefsByText: item.botMentions?.assistant,
           images,
           streaming: false,
           thinkingLive: false,
@@ -621,6 +1008,14 @@ function buildCommittedRows(events, roster, sessionId) {
           let bucket = turnReasoningTotals.get(turn)
           if (!bucket) { bucket = { ms: 0, timed: false, rows: [] }; turnReasoningTotals.set(turn, bucket) }
           bucket.rows.push(row)
+        }
+        if (Number.isInteger(turn)) {
+          let stepsList = turnAssistantSteps.get(turn)
+          if (!stepsList) { stepsList = []; turnAssistantSteps.set(turn, stepsList) }
+          stepsList.push({
+            row,
+            stepObj: { step: stepId, blocks: reasoningStepBlocks(content) },
+          })
         }
         rows.push(row)
       }
@@ -815,7 +1210,7 @@ function buildCommittedRows(events, roster, sessionId) {
     const hasStart = startsAtZero || turnStarts.has(turn) || (minSeenTurn !== undefined && minSeenTurn < turn)
     let primaryIdx = -1
     for (let idx = bucket.rows.length - 1; idx >= 0; idx -= 1) {
-      if (bucket.rows[idx].reasoning !== '') {
+      if (bucket.rows[idx].stepReasoning !== '') {
         primaryIdx = idx
         break
       }
@@ -828,22 +1223,41 @@ function buildCommittedRows(events, roster, sessionId) {
     }
   }
 
-  return { rows, callsById, turnReasoningTotals }
+  // Bot DM mode aggregates multi-step reasoning and local-CLI activity across one turn
+  // onto the turn's final reasoning / activity step using `turnReasoning` & `turnActivity`,
+  // matching `ds-bot/src/client/cells.js` instead of emitting fragmented accordions per step.
+  if (!classic) {
+    for (const entries of turnAssistantSteps.values()) {
+      if (entries.length <= 1) continue
+      const steps = entries.map(entry => entry.stepObj)
+      for (const entry of entries) {
+        entry.row.reasoning = turnReasoning(steps, entry.stepObj)
+        entry.row.activity = turnActivity(steps, entry.stepObj)
+      }
+    }
+  }
+
+  return { rows, callsById, turnReasoningTotals, turnAssistantSteps, bareHandoffTurns, openTurn: bareHandoffState.openTurn, seenUserDomKeys }
 }
 
 // Live in-progress reply rows from DSH's BlockAssembler, rebuilt per stream chunk. They
 // are the only rows a stream-only frame can change; everything before them comes from
 // the memoized committed build. `writingBlocks` returns [] once the committed
 // assistant/message for that (turn, step) has landed, so nothing duplicates.
-function writingRows(log, committed, roster, sessionId) {
+function writingRows(log, committed, roster, sessionId, classic = false) {
   const rows = []
   const writing = writingBlocks(log)
   const writingTurn = log.writing?.turn
   const writingStep = log.writing?.step
-  if (writing.length === 0 || hiddenTurn(roster, sessionId, writingTurn)) return rows
+  const effectiveWritingTurn = Number.isInteger(writingTurn) ? writingTurn : committed.openTurn
+  if (
+    writing.length === 0
+    || hiddenTurn(roster, sessionId, writingTurn)
+    || (Number.isInteger(effectiveWritingTurn) && committed.bareHandoffTurns?.has(effectiveWritingTurn))
+  ) return { rows, suppressedCommittedKeys: null }
   const taken = new Set()
   const attemptId = log.writing?.attemptId ?? 'live'
-  const { reasoning, activity } = splitReasoning(writing)
+  const { reasoning: liveReasoning, activity: liveActivity } = splitReasoning(writing)
   const images = extractImageBlocks(writing)
   const priorBucket = Number.isInteger(writingTurn) ? committed.turnReasoningTotals?.get(writingTurn) : undefined
   const priorReasoningMs = priorBucket?.timed ? priorBucket.ms : 0
@@ -851,6 +1265,30 @@ function writingRows(log, committed, roster, sessionId) {
     .filter(block => block?.type === 'text' && typeof block.text === 'string')
     .map(block => stripToolCallTags(block.text))
     .filter(text => text.trim() !== '')
+  let reasoning = liveReasoning
+  let activity = liveActivity
+  let suppressedCommittedKeys = null
+  if (!classic && Number.isInteger(writingTurn) && (liveReasoning !== '' || liveActivity.length > 0)) {
+    const priorEntries = committed.turnAssistantSteps?.get(writingTurn)
+    if (Array.isArray(priorEntries) && priorEntries.length > 0) {
+      const liveStepObj = { step: writingStep ?? `live:${attemptId}`, blocks: reasoningStepBlocks(writing) }
+      const combinedSteps = [...priorEntries.map(entry => entry.stepObj), liveStepObj]
+      if (liveReasoning !== '') {
+        reasoning = turnReasoning(combinedSteps, liveStepObj)
+        suppressedCommittedKeys = suppressedCommittedKeys ?? { reasoning: new Set(), activity: new Set() }
+        for (const entry of priorEntries) {
+          if (entry.row.reasoning !== '') suppressedCommittedKeys.reasoning.add(entry.row.key)
+        }
+      }
+      if (liveActivity.length > 0) {
+        activity = turnActivity(combinedSteps, liveStepObj)
+        suppressedCommittedKeys = suppressedCommittedKeys ?? { reasoning: new Set(), activity: new Set() }
+        for (const entry of priorEntries) {
+          if (entry.row.activity.length > 0) suppressedCommittedKeys.activity.add(entry.row.key)
+        }
+      }
+    }
+  }
   if (reasoning !== '' || activity.length > 0 || texts.length > 0 || images.length > 0) {
     rows.push({
       kind: 'assistant',
@@ -861,11 +1299,13 @@ function writingRows(log, committed, roster, sessionId) {
       step: writingStep,
       attemptId,
       reasoning,
+      stepReasoning: liveReasoning,
       reasoningMs: undefined,
       turnReasoningMs: undefined,
       priorReasoningMs,
       turnHasStart: true,
       activity,
+      stepActivity: liveActivity,
       texts,
       images,
       streaming: true,
@@ -903,23 +1343,470 @@ function writingRows(log, committed, roster, sessionId) {
       },
     })
   }
+  return { rows, suppressedCommittedKeys }
+}
+
+const strOf = value => (typeof value === 'string' && value !== '' ? value : null)
+
+function inboxMessageIdentity(message) {
+  if (!message || typeof message !== 'object') return null
+  const id = strOf(message.id)
+  if (id !== null) return `id:${id}`
+  const rpc = strOf(message.source?.rpcId)
+  return rpc !== null ? `rpc:${rpc}` : null
+}
+
+const attKey = blk => strOf(blk?.attachment?.attachmentId) ?? `${blk?.type ?? ''}:${blk?.attachment?.name ?? ''}`
+
+function matchesPendingMessage(entryMessage, target) {
+  if (!entryMessage || !target) return false
+  const aId = strOf(entryMessage.id)
+  const bId = strOf(target.id)
+  if (aId !== null && bId !== null) return aId === bId
+  const aRpc = strOf(entryMessage.source?.rpcId)
+  const bRpc = strOf(target.source?.rpcId)
+  if (aRpc !== null && bRpc !== null) return aRpc === bRpc
+  if (entryMessage.source?.kind !== target.source?.kind) return false
+  const a = contentParts(entryMessage.content)
+  const b = contentParts(target.content)
+  if (a.text !== b.text || a.attachments.length !== b.attachments.length) return false
+  return a.text !== '' || (a.attachments.length > 0 && a.attachments.every((blk, i) => attKey(blk) === attKey(b.attachments[i])))
+}
+
+function inboxBaselineSeq(log, events) {
+  if (Number.isSafeInteger(log?.projections?.asOfSeq)) return log.projections.asOfSeq
+  if (Number.isSafeInteger(log?.projectionsCursor)) return log.projectionsCursor
+  if (Number.isSafeInteger(log?.cursor) && log.cursor >= 0) return log.cursor
+  const last = events[events.length - 1]
+  return Number.isSafeInteger(last?.seq) ? last.seq : -1
+}
+
+/**
+ * Reconstructs human user messages currently waiting in `inbox['next-step']`
+ * (steered mid-turn, unread by the Bot) or claimed by the active step before their
+ * durable `user/message` lands, while keeping `inbox['next-turn']` in `DesktopQueueDock`.
+ */
+export function resolvePendingInboxUsers(log) {
+  const events = Array.isArray(log?.events) ? log.events : EMPTY_ARRAY
+  const proj = log?.projections?.values?.inbox
+  const hasProj = proj !== null && typeof proj === 'object'
+  if (!hasProj && events.length === 0) return EMPTY_ARRAY
+
+  const baselineSeq = inboxBaselineSeq(log, events)
+  const queues = { 'next-turn': [], 'next-step': [] }
+  const timeById = new Map()
+  const claimed = []
+  const committedIds = new Set()
+  const steerCut = new Map()
+  let justCanceledStep = null
+  let foldingCutAnchor = false
+  let synced = !hasProj
+
+  const dropClaimed = (msg) => {
+    const idx = claimed.findIndex(item => matchesPendingMessage(item.message, msg))
+    if (idx >= 0) claimed.splice(idx, 1)
+  }
+
+  const syncBaseline = () => {
+    if (synced) return
+    synced = true
+    queues['next-turn'] = Array.isArray(proj['next-turn']) ? proj['next-turn'].slice() : []
+    queues['next-step'] = Array.isArray(proj['next-step']) ? proj['next-step'].slice() : []
+    if (claimed.length > 0) {
+      for (const msg of queues['next-turn']) dropClaimed(msg)
+      for (const msg of queues['next-step']) dropClaimed(msg)
+    }
+  }
+
+  const reset = () => {
+    queues['next-turn'].length = 0
+    queues['next-step'].length = 0
+    claimed.length = 0
+    steerCut.clear()
+    justCanceledStep = null
+    foldingCutAnchor = false
+  }
+  const timeOf = (key, evTime) => (key !== null ? timeById.get(key) : undefined) ?? (Number.isFinite(evTime) ? evTime : null)
+
+  let prevSeq = null
+  for (const event of events) {
+    if (!event || typeof event !== 'object') continue
+    if (Number.isSafeInteger(event.seq)) {
+      // A non-contiguous forward seq gap (e.g. during bot/stale resync before fillGap lands)
+      // invalidates prior replay state; clear pre-gap queues/claims so stale items never leak.
+      if (prevSeq !== null && event.seq > prevSeq + 1) reset()
+      prevSeq = event.seq
+      if (!synced && event.seq > baselineSeq) syncBaseline()
+    }
+    const { type, data } = event
+    if (type === 'agent/inbox/spliced' && data && (data.target === 'next-turn' || data.target === 'next-step')) {
+      const target = data.target
+      const queue = queues[target]
+      const inserted = Array.isArray(data.inserted) ? data.inserted : EMPTY_ARRAY
+      const rawStart = Number.isInteger(data.start) && data.start >= 0 ? Math.min(data.start, 1024) : 0
+      while (queue.length < rawStart) queue.push(null)
+      const start = Math.min(rawStart, queue.length)
+      const del = Math.min(Number.isInteger(data.removedCount) && data.removedCount > 0 ? data.removedCount : 0, queue.length - start)
+      const removed = queue.splice(start, del, ...inserted)
+      const isCanceled = data.outcome === 'canceled' || data.outcome === 'cancelled'
+      const nextCanceled = isCanceled && removed.length > 0 && inserted.length === 0 ? new Map() : null
+      for (const msg of removed) {
+        const key = inboxMessageIdentity(msg)
+        if (key === null) continue
+        if (target === 'next-turn' && steerCut.has(key)) {
+          if (nextCanceled) nextCanceled.set(key, steerCut.get(key))
+          steerCut.delete(key)
+        } else if (target === 'next-step' && nextCanceled) {
+          nextCanceled.set(key, { time: timeOf(key, event.time), phase: 0 })
+        }
+      }
+      let foldedAnchor = false
+      for (const msg of inserted) {
+        const key = inboxMessageIdentity(msg)
+        if (key !== null) {
+          if (Number.isFinite(event.time) && !timeById.has(key)) timeById.set(key, event.time)
+          if (target === 'next-step' && justCanceledStep?.has(key)) {
+            // `foldIntoCutBatch` / `steerQueued` demoted the prior STEER_CUT anchor to `next-step`
+            // right before prepending the newest steered message at `next-turn[0]`.
+            foldedAnchor = true
+            justCanceledStep.delete(key)
+          } else if (target === 'next-turn' && justCanceledStep?.has(key)) {
+            steerCut.set(key, justCanceledStep.get(key))
+            justCanceledStep.delete(key)
+          } else if (target === 'next-turn' && foldingCutAnchor && start === 0) {
+            steerCut.set(key, { time: timeOf(key, event.time), phase: 0 })
+          }
+        }
+        if (claimed.length > 0) dropClaimed(msg)
+      }
+      justCanceledStep = nextCanceled?.size > 0 ? nextCanceled : null
+      foldingCutAnchor = foldedAnchor
+      if (removed.length > 0 && inserted.length === 0 && !isCanceled) {
+        for (const msg of removed) {
+          if (!msg || typeof msg !== 'object' || claimed.some(item => matchesPendingMessage(item.message, msg))) continue
+          claimed.push({ message: msg, origin: target, time: timeOf(inboxMessageIdentity(msg), event.time) })
+        }
+      }
+      continue
+    }
+    justCanceledStep = null
+    foldingCutAnchor = false
+    if (type === 'user/message') {
+      if ((event.surfaceOp === undefined || event.surfaceOp === 'append') && data && typeof data === 'object') {
+        const key = inboxMessageIdentity(data)
+        if (key !== null) {
+          committedIds.add(key)
+          steerCut.delete(key)
+          for (let i = queues['next-step'].length - 1; i >= 0; i -= 1) {
+            if (inboxMessageIdentity(queues['next-step'][i]) === key) queues['next-step'].splice(i, 1)
+          }
+        }
+        if (claimed.length > 0) dropClaimed(data)
+      }
+    } else if (type === 'turn/end') {
+      claimed.length = 0
+      const aborted = data?.reason?.kind === 'aborted' || data?.reason?.kind === 'interrupted'
+      for (const [k, info] of steerCut) {
+        if (aborted && info.phase === 0) info.phase = 1
+        else steerCut.delete(k)
+      }
+    } else if (type === 'turn/start') {
+      claimed.length = 0
+      for (const [k, info] of steerCut) {
+        if (info.phase <= 1) info.phase = 2
+        else steerCut.delete(k)
+      }
+    } else if (type === 'step/end' || type === 'assistant/message' || type === 'assistant/attempt') {
+      claimed.length = 0
+      for (const [k, info] of steerCut) {
+        if (info.phase >= 2) steerCut.delete(k)
+      }
+    }
+  }
+  syncBaseline()
+
+  const skip = new Set(committedIds)
+  const cutPending = []
+  for (const msg of queues['next-turn']) {
+    const key = inboxMessageIdentity(msg)
+    if (key !== null && steerCut.has(key)) cutPending.push({ message: msg, time: steerCut.get(key).time })
+    else if (key !== null) skip.add(key)
+  }
+  if (claimed.length === 0 && cutPending.length === 0 && queues['next-step'].length === 0) return EMPTY_ARRAY
+  const out = []
+  const push = (message, status, origin, time) => {
+    if (message?.source?.kind !== 'user') return
+    const key = inboxMessageIdentity(message)
+    if (key !== null) {
+      if (skip.has(key)) return
+      skip.add(key)
+    }
+    const ts = Number.isFinite(time) ? time : (key !== null ? timeById.get(key) : null)
+    out.push({ message, status, origin, time: Number.isFinite(ts) ? ts : null })
+  }
+  for (const entry of claimed) push(entry.message, 'claimed', entry.origin, entry.time)
+  // Drain `next-step` before `cutPending` (`next-turn[0]`) to match DSH's `inbox.claim()` FIFO order.
+  for (const msg of queues['next-step']) push(msg, 'steering', 'next-step', null)
+  for (const entry of cutPending) push(entry.message, 'claimed', 'next-step', entry.time)
+  return out.length === 0 ? EMPTY_ARRAY : out
+}
+
+const pendingInboxRowsCache = new WeakMap()
+
+function pendingInboxRowsOf(log, roster) {
+  const events = Array.isArray(log?.events) ? log.events : EMPTY_ARRAY
+  const proj = log?.projections?.values?.inbox ?? null
+  const baselineSeq = inboxBaselineSeq(log, events)
+  const tokenKey = apiTokensKey(roster?.api?.tokens)
+  let bucket = pendingInboxRowsCache.get(events)
+  if (bucket !== undefined) {
+    for (const hit of bucket) {
+      if (hit.proj === proj && hit.baselineSeq === baselineSeq && hit.tokenKey === tokenKey) return hit.rows
+    }
+  } else {
+    bucket = []
+    pendingInboxRowsCache.set(events, bucket)
+  }
+  const entries = resolvePendingInboxUsers(log)
+  const built = []
+  for (let i = 0; i < entries.length; i += 1) {
+    const { message, status, origin, time } = entries[i]
+    const source = message.source && typeof message.source === 'object' ? message.source : {}
+    const content = Array.isArray(message.content) ? message.content : EMPTY_ARRAY
+    const { text, attachments, rest } = contentParts(content)
+    if (text === '' && attachments.length === 0 && rest.length === 0) continue
+    const via = viaOf(source, roster)
+    const inboxId = strOf(message.id)
+    const requestId = strOf(source.rpcId)
+    const domIdent = inboxMessageIdentity(message)
+    const pendingSteering = status === 'steering'
+    const pendingClaimed = status === 'claimed'
+    const row = {
+      kind: 'user',
+      key: `inbox-user:${inboxId ?? requestId ?? `${origin}:${i}`}`,
+      ...(domIdent !== null ? { domKey: `u:${domIdent}` } : {}),
+      seq: null,
+      time: pendingSteering ? null : (Number.isFinite(time) ? time : null),
+      turn: undefined,
+      text,
+      attachments,
+      rest,
+      content,
+      source,
+      pendingSteering,
+      pendingClaimed,
+      ...(Number.isFinite(time) ? { queuedAt: time } : {}),
+      ...(via ? { via } : {}),
+      ...(pendingClaimed ? { claimedFrom: origin } : {}),
+      ...(inboxId !== null ? { inboxId } : {}),
+      ...(requestId !== null ? { requestId } : {}),
+    }
+    built.push(row)
+  }
+  const rows = built.length > 0 ? built : EMPTY_ARRAY
+  bucket.push({ proj, baselineSeq, tokenKey, rows })
+  if (bucket.length > 4) bucket.shift()
   return rows
 }
 
 /**
  * Converts a SessionLog into ordered display rows for a DM chat.
  * @param {import('../../../ds-bot/src/client/session-log.js').SessionLog} log
- * @param {{ roster?: object, sessionId?: string }} [options]
- * @returns {object[]}
+ * @param {{ roster?: object, sessionId?: string, classic?: boolean }} [options]
+ * @returns {{ committed: object[], live: object[], pendingInbox: object[] }}
  */
-export function buildSessionRowParts(log, { roster, sessionId } = {}) {
+export function buildSessionRowParts(log, { roster, sessionId, classic = false } = {}) {
   const events = Array.isArray(log?.events) ? log.events : []
-  const committed = committedRowsOf(events, roster, sessionId)
-  const live = writingRows(log, committed, roster, sessionId)
-  return { committed: committed.rows, live }
+  const committed = committedRowsOf(events, roster, sessionId, classic)
+  const { rows: live, suppressedCommittedKeys } = writingRows(log, committed, roster, sessionId, classic)
+  const rawPending = pendingInboxRowsOf(log, roster)
+  const pendingInbox = rawPending.length > 0 && committed.seenUserDomKeys?.size > 0
+    && rawPending.some(row => row.domKey !== undefined && committed.seenUserDomKeys.has(row.domKey))
+    ? rawPending.map(row => (row.domKey !== undefined && committed.seenUserDomKeys.has(row.domKey)
+      ? { ...row, domKey: undefined }
+      : row))
+    : rawPending
+  if (suppressedCommittedKeys === null) {
+    return { committed: committed.rows, live, pendingInbox }
+  }
+  let sig = 'R:'
+  for (const k of suppressedCommittedKeys.reasoning) sig += `${k}\0`
+  sig += '|A:'
+  for (const k of suppressedCommittedKeys.activity) sig += `${k}\0`
+  if (committed._suppressedSig === sig && committed._suppressedRows !== undefined) {
+    return { committed: committed._suppressedRows, live, pendingInbox }
+  }
+  const adjusted = committed.rows.map((row) => {
+    const clearReasoning = suppressedCommittedKeys.reasoning.has(row.key)
+    const clearActivity = suppressedCommittedKeys.activity.has(row.key)
+    if (!clearReasoning && !clearActivity) return row
+    return {
+      ...row,
+      ...(clearReasoning ? { reasoning: '' } : {}),
+      ...(clearActivity ? { activity: [] } : {}),
+    }
+  })
+  committed._suppressedSig = sig
+  committed._suppressedRows = adjusted
+  return { committed: adjusted, live, pendingInbox }
 }
 
-export function buildSessionRows(log, { roster, sessionId } = {}) {
-  const { committed, live } = buildSessionRowParts(log, { roster, sessionId })
-  return live.length === 0 ? committed : [...committed, ...live]
+export function buildSessionRows(log, { roster, sessionId, classic = false } = {}) {
+  const { committed, live, pendingInbox } = buildSessionRowParts(log, { roster, sessionId, classic })
+  if (live.length === 0 && pendingInbox.length === 0) return committed
+  if (pendingInbox.length === 0) return [...committed, ...live]
+  if (live.length === 0) return [...committed, ...pendingInbox]
+  return [...committed, ...live, ...pendingInbox]
+}
+
+const PROCESS_STEP_KINDS = new Set(['tool', 'assistant', 'context'])
+
+function isClosingAnswerRow(row) {
+  return row?.kind === 'assistant' && ((row.texts?.length ?? 0) > 0 || (row.images?.length ?? 0) > 0)
+}
+
+/**
+ * Groups settled/live Classic-mode rows per turn so intermediate steps (tool calls,
+ * pre-answer assistant/reasoning rows, and turn-scoped context injections) fold behind
+ * a collapsible `TurnProcessBar` while keeping user messages, the closing final answer,
+ * deliverables, changes, and errors outside — matching official DSH's Turn folding.
+ */
+export function groupClassicTurnRows(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return []
+
+  // Collect per-turn metadata (closed tail, errors, input boundaries, last tool / closing answer positions).
+  const turnMeta = new Map()
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]
+    if (!Number.isInteger(row?.turn)) continue
+    let info = turnMeta.get(row.turn)
+    if (!info) {
+      info = {
+        turn: row.turn,
+        tail: null,
+        hasError: false,
+        failed: false,
+        stopped: false,
+        firstProcessEvidenceIdx: -1,
+        openingInputIdx: -1,
+        hasInterleavedInput: false,
+        lastToolIdx: -1,
+        closingAnswerIdx: -1,
+        minTime: Infinity,
+        maxTime: -Infinity,
+      }
+      turnMeta.set(row.turn, info)
+    }
+    const startTs = Number.isFinite(row.block?.callTime) ? row.block.callTime : row.time
+    if (Number.isFinite(startTs) && startTs < info.minTime) info.minTime = startTs
+    if (Number.isFinite(row.time) && row.time > info.maxTime) info.maxTime = row.time
+    if (row.kind === 'turn-tail') {
+      info.tail = row
+      if (row.turnInfo?.failed === true) { info.hasError = true; info.failed = true }
+      if (row.turnInfo?.aborted === true) { info.hasError = true; info.stopped = true }
+      if (Number.isFinite(row.turnInfo?.start?.time) && row.turnInfo.start.time < info.minTime) {
+        info.minTime = row.turnInfo.start.time
+      }
+      if (Number.isFinite(row.turnInfo?.end?.time) && row.turnInfo.end.time > info.maxTime) {
+        info.maxTime = row.turnInfo.end.time
+      }
+    } else if (row.kind === 'turn-error') {
+      info.hasError = true
+      info.failed = true
+    } else if (row.kind === 'user' || row.kind === 'turn-trigger') {
+      if (info.firstProcessEvidenceIdx === -1) info.openingInputIdx = i
+      else info.hasInterleavedInput = true
+    } else if (row.kind === 'tool') {
+      if (info.firstProcessEvidenceIdx === -1) info.firstProcessEvidenceIdx = i
+      info.lastToolIdx = i
+      if (row.block?.error?.code === 'interrupted') { info.hasError = true; info.stopped = true }
+    } else if (row.kind === 'assistant') {
+      if (info.firstProcessEvidenceIdx === -1) info.firstProcessEvidenceIdx = i
+      if (isClosingAnswerRow(row)) info.closingAnswerIdx = i
+    }
+  }
+
+  // Decide which rows belong to each turn's collapsible process group.
+  const processIndicesByTurn = new Map()
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]
+    if (!Number.isInteger(row?.turn) || !PROCESS_STEP_KINDS.has(row.kind)) continue
+    const info = turnMeta.get(row.turn)
+    if (!info || info.hasInterleavedInput) continue
+    // Keep the closing final answer outside the process bar when it follows all tool calls.
+    const hasClosingAnswer = info.closingAnswerIdx > info.lastToolIdx
+    if (hasClosingAnswer && i === info.closingAnswerIdx) continue
+    // Context injections arriving after the closing answer stay outside the folded process.
+    if (row.kind === 'context' && hasClosingAnswer && i > info.closingAnswerIdx) continue
+    let list = processIndicesByTurn.get(row.turn)
+    if (!list) {
+      list = []
+      processIndicesByTurn.set(row.turn, list)
+    }
+    list.push(i)
+  }
+
+  const emittedTurnGroups = new Set()
+  const groupedIndices = new Set()
+  const groupAtFirstIndex = new Map()
+  const groupAfterIndex = new Map()
+  for (const [turn, indices] of processIndicesByTurn) {
+    if (indices.length === 0) continue
+    const info = turnMeta.get(turn)
+    const groupRows = indices.map(idx => rows[idx])
+    const toolCount = groupRows.filter(r => r.kind === 'tool').length
+    const nonContextCount = groupRows.filter(r => r.kind !== 'context').length
+    const contextCount = groupRows.length - nonContextCount
+    const hasClosingAnswer = info.closingAnswerIdx > info.lastToolIdx
+    // Skip wrapping a turn with zero tool calls and no closing answer (e.g. a lone streaming/thinking reply or standalone context).
+    if (toolCount === 0 && !hasClosingAnswer) continue
+    const running = info.tail === null
+    const errored = info.hasError
+    const tailStart = info.tail?.turnInfo?.start?.time
+    const tailEnd = info.tail?.turnInfo?.end?.time
+    const durationMs = Number.isFinite(tailStart) && Number.isFinite(tailEnd)
+      ? Math.max(0, tailEnd - tailStart)
+      : (Number.isFinite(info.minTime) && Number.isFinite(info.maxTime) && info.maxTime >= info.minTime
+        ? info.maxTime - info.minTime
+        : undefined)
+    for (const idx of indices) groupedIndices.add(idx)
+    const group = {
+      kind: 'turn-process',
+      key: `turn-process:${turn}`,
+      turn,
+      rows: groupRows,
+      running,
+      errored,
+      failed: info.failed,
+      stopped: info.stopped,
+      toolCount,
+      stepCount: nonContextCount,
+      contextCount,
+      durationMs,
+    }
+    // Always keep opening user/trigger inputs above the Turn process control (official DSH order).
+    if (info.openingInputIdx !== -1 && indices[0] < info.openingInputIdx) {
+      groupAfterIndex.set(info.openingInputIdx, group)
+    } else {
+      groupAtFirstIndex.set(indices[0], group)
+    }
+  }
+
+  const out = []
+  for (let i = 0; i < rows.length; i += 1) {
+    const group = groupAtFirstIndex.get(i)
+    if (group && !emittedTurnGroups.has(group.turn)) {
+      emittedTurnGroups.add(group.turn)
+      out.push(group)
+      continue
+    }
+    if (groupedIndices.has(i)) continue
+    out.push({ kind: 'row', row: rows[i] })
+    const trailingGroup = groupAfterIndex.get(i)
+    if (trailingGroup && !emittedTurnGroups.has(trailingGroup.turn)) {
+      emittedTurnGroups.add(trailingGroup.turn)
+      out.push(trailingGroup)
+    }
+  }
+  return out
 }

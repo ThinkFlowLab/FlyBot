@@ -24,9 +24,25 @@ import { createReadStream } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 export const CONTENT_HASH_LIMITS = Object.freeze({
-  maxFiles: 2000,
-  maxBytes: 50 * 1024 * 1024,
+  maxFiles: 5000,
+  maxBytes: 256 * 1024 * 1024,
 })
+
+export function formatByteLimit(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return `${bytes} byte`
+  const units = [
+    { size: 1024 * 1024 * 1024, label: 'GB' },
+    { size: 1024 * 1024, label: 'MB' },
+    { size: 1024, label: 'KB' },
+  ]
+  for (const { size, label } of units) {
+    if (bytes >= size) {
+      const value = bytes / size
+      return `${Number.isInteger(value) ? value : Number(value.toFixed(1))} ${label}`
+    }
+  }
+  return `${bytes} byte`
+}
 
 export class ContentHashError extends Error {
   constructor(code, message) {
@@ -34,6 +50,10 @@ export class ContentHashError extends Error {
     this.name = 'ContentHashError'
     this.code = code
   }
+}
+
+export function isOversizedHashError(error) {
+  return error?.code === 'too-large' || error?.code === 'too-many-files'
 }
 
 function updateField(hash, value) {
@@ -54,7 +74,7 @@ async function hashFileDigest(filePath, remaining) {
       remaining.bytes -= chunk.byteLength
       if (remaining.bytes < 0) {
         stream.destroy()
-        reject(new ContentHashError('too-large', `Plugin directory exceeds the ${CONTENT_HASH_LIMITS.maxBytes} byte content hash limit.`))
+        reject(new ContentHashError('too-large', `Plugin directory exceeds the ${formatByteLimit(remaining.limit)} content hash limit.`))
         return
       }
       bytes += chunk.byteLength
@@ -94,8 +114,9 @@ export async function hashPluginTree(dir, { maxFiles = CONTENT_HASH_LIMITS.maxFi
   }
 
   const hash = createHash('sha256')
-  const remaining = { bytes: maxBytes }
+  const remaining = { bytes: maxBytes, limit: maxBytes }
   let files = 0
+  let totalBytes = 0
 
   // Directory names whose contents are excluded from the hash (see module header).
   const SKIP_DIR_CONTENTS = new Set(['node_modules', '.git'])
@@ -156,6 +177,7 @@ export async function hashPluginTree(dir, { maxFiles = CONTENT_HASH_LIMITS.maxFi
           throw new ContentHashError('too-many-files', `Plugin directory exceeds the ${maxFiles} file content hash limit.`)
         }
         const { digest, bytes } = await hashFileDigest(full, remaining)
+        totalBytes += bytes
         updateField(hash, 'file')
         updateField(hash, rel)
         updateField(hash, String(bytes))
@@ -173,7 +195,7 @@ export async function hashPluginTree(dir, { maxFiles = CONTENT_HASH_LIMITS.maxFi
   }
 
   await walk(rootReal)
-  return { hash: hash.digest('hex'), files, bytes: maxBytes - remaining.bytes }
+  return { hash: hash.digest('hex'), files, bytes: totalBytes }
 }
 
 /**

@@ -36,10 +36,13 @@ function makeReact() {
   const React = {
     Fragment: Symbol('Fragment'),
     createElement(type, props, ...children) {
+      const flat = children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false && c !== true)
+      const mergedProps = props ? { ...props } : {}
+      if (flat.length > 0 && mergedProps.children === undefined) mergedProps.children = flat.length === 1 ? flat[0] : flat
       return {
         type,
-        props: props ?? {},
-        children: children.flat(Infinity).filter(c => c !== null && c !== undefined && c !== false && c !== true),
+        props: mergedProps,
+        children: flat,
       }
     },
     useState(init) {
@@ -366,4 +369,120 @@ test('BotSchedules and ScheduleSummary handle restartRequired, pending, readOnly
     if (expectNoButton) assert.equal(enableBtns.length, 0, `${label}: must not render enable button`)
     else assert.equal(enableBtns[0]?.props.disabled, expectButtonDisabled, `${label}: button disabled state`)
   }
+})
+
+test('SchedulesPage supports Check script mode, dry-run testing, telemetry badge, and Run check now', async (t) => {
+  const prevWindow = globalThis.window
+  const prevRaf = globalThis.requestAnimationFrame
+  const prevCancelRaf = globalThis.cancelAnimationFrame
+  globalThis.window = {
+    innerWidth: 1200,
+    innerHeight: 800,
+    addEventListener() {},
+    removeEventListener() {},
+    matchMedia: () => ({ matches: false }),
+  }
+  globalThis.requestAnimationFrame = () => 0
+  globalThis.cancelAnimationFrame = () => {}
+  const code = await loadSchedulesModule()
+  const harness = makeReact()
+  t.after(() => {
+    try { harness.unmount() } finally {
+      if (prevWindow === undefined) delete globalThis.window
+      else globalThis.window = prevWindow
+      if (prevRaf === undefined) delete globalThis.requestAnimationFrame
+      else globalThis.requestAnimationFrame = prevRaf
+      if (prevCancelRaf === undefined) delete globalThis.cancelAnimationFrame
+      else globalThis.cancelAnimationFrame = prevCancelRaf
+    }
+  })
+  const mod = { exports: {} }
+  new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (
+    id === 'react-dom' ? { createPortal: el => el } : harness.React
+  ))
+  const { SchedulesPage } = mod.exports
+
+  const createdPayloads = []
+  const testedPayloads = []
+  const runCalls = []
+  const scriptTask = {
+    id: 'sc_ci1',
+    mode: 'script',
+    kind: 'every',
+    everySeconds: 300,
+    title: 'CI Watch',
+    script: 'return null;',
+    prompt: '',
+    status: 'active',
+    state: 'scheduled',
+    scheduledAt: '2030-01-01T00:05:00.000Z',
+    botId: 'b1',
+    sessionId: 'b1',
+    checkCount: 12,
+    triggerCount: 1,
+    lastSummary: 'All checks green',
+  }
+  const actions = {
+    schedules: async () => ({ available: true, scriptAvailable: true, canPause: true, tasks: [scriptTask] }),
+    scheduleCreate: async (payload) => {
+      createdPayloads.push(payload)
+      return { available: true, scriptAvailable: true, canPause: true, tasks: [scriptTask] }
+    },
+    scheduleTest: async (draft) => {
+      testedPayloads.push(draft)
+      return { result: { outcome: 'noop', summary: 'CI green', durationMs: 37 } }
+    },
+    scheduleRun: async (id, dryRun) => {
+      runCalls.push({ id, dryRun })
+      return {
+        result: { outcome: 'noop', summary: 'Still green', durationMs: 41 },
+        view: { available: true, scriptAvailable: true, canPause: true, tasks: [{ ...scriptTask, checkCount: 13 }] },
+      }
+    },
+    schedulePause: async () => ({ available: true, scriptAvailable: true, canPause: true, tasks: [scriptTask] }),
+    scheduleDelete: async () => ({ available: true, scriptAvailable: true, canPause: true, tasks: [] }),
+    openSettings() {},
+  }
+  const el = () => harness.React.createElement(SchedulesPage, { roster: ROSTER, actions })
+  harness.render(el())
+  await tick()
+  await tick()
+
+  const list = harness.render(el())
+  const listText = textOf(list)
+  assert.match(listText, /CI Watch/)
+  assert.match(listText, /Check script/)
+  assert.match(listText, /Checked 12 · Woke 1/)
+
+  // Click Run check now -> shows inline 0-token outcome.
+  const runBtn = findAll(list, n => n.type === 'button' && n.props['aria-label'] === 'Run check now')[0]
+  assert.ok(runBtn, 'script task row must render Run check now button')
+  runBtn.props.onClick()
+  await tick()
+  await tick()
+  const afterRun = harness.render(el())
+  assert.deepEqual(runCalls, [{ id: 'sc_ci1', dryRun: false }])
+  assert.match(textOf(afterRun), /No action needed · 0 tokens · Still green · 41 ms/)
+
+  // Open New task form and switch Mode to Check script.
+  const newBtn = findAll(afterRun, n => n.type === 'button' && textOf(n).includes('New task'))[0]
+  assert.ok(newBtn)
+  newBtn.props.onClick()
+  const formView = harness.render(el())
+  const scriptModeBtn = findAll(formView, n => n.type === 'button' && textOf(n) === 'Check script')[0]
+  assert.ok(scriptModeBtn, 'TaskForm must show Check script mode toggle when scriptAvailable is true')
+  scriptModeBtn.props.onClick()
+  const scriptForm = harness.render(el())
+
+  const scriptArea = findAll(scriptForm, n => n.type === 'textarea')[0]
+  scriptArea.props.onChange({ target: { value: 'return null;' } })
+  const withCode = harness.render(el())
+  const testBtn = findAll(withCode, n => n.type === 'button' && textOf(n) === 'Test check')[0]
+  assert.ok(testBtn, 'script mode form must show Test check button')
+  testBtn.props.onClick()
+  await tick()
+  await tick()
+  const afterTest = harness.render(el())
+  assert.equal(testedPayloads.length, 1)
+  assert.match(textOf(afterTest), /No action needed · 0 tokens · CI green · 37 ms/)
 })

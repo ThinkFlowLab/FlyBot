@@ -1,15 +1,15 @@
 import { createHash } from 'node:crypto'
-import { isAbsolute, sep } from 'node:path'
-import { BlockAssembler } from '@deepseek-ai/dsh-llm'
+import { isAbsolute, relative, sep } from 'node:path'
+import { BlockAssembler, createAssistantMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { stableCacheKey } from './cache-key.js'
 import { splitRef, textOf } from './text.js'
-import { REFERENCE_KIND, REPLY_KIND } from './constants.js'
+import { REFERENCE_KIND, REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
 import { isFileTool } from './native-targets.js'
 
 export const REVIEW_TIMEOUT_MS = 30_000
 const INPUT_MAX = 96_000
 const INSPECT_MAX_CALLS = 6
 const INSPECT_TEXT_MAX = 32 * 1024
-
 // A failure of the automatic review itself, never a verdict on the action. The
 // code is the stable diagnostic key persisted in the audit record; the message
 // stays internal.
@@ -68,9 +68,18 @@ const AUTH_LEVELS = ['unknown', 'low', 'medium', 'high']
 const AUTH_RANK = { unknown: 0, low: 1, medium: 2, high: 3 }
 const REVIEW_KEYS = ['risk_level', 'user_authorization', 'outcome', 'rationale']
 
+// Strips a standalone Markdown ```json ... ``` fence when the entire reply is one fenced
+// JSON object, while still rejecting any leading/trailing prose outside the fence.
+function stripStandaloneFence(text) {
+  const trimmed = String(text ?? '').trim()
+  if (!trimmed.startsWith('```') || !trimmed.endsWith('```')) return trimmed
+  const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*```$/i.exec(trimmed)
+  return fenced ? fenced[1].trim() : trimmed
+}
+
 export function parseReview(text) {
   let value
-  try { value = JSON.parse(String(text).trim()) } catch {
+  try { value = JSON.parse(stripStandaloneFence(text)) } catch {
     throw reviewError('invalid-response', 'The approval model returned an invalid decision')
   }
   const invalid = () => reviewError('invalid-response', 'The approval model returned an invalid decision')
@@ -100,7 +109,7 @@ export function parseReview(text) {
 // The model may also answer with an inspection request instead of a verdict.
 export function parseInspection(text) {
   let value
-  try { value = JSON.parse(String(text).trim()) } catch { return undefined }
+  try { value = JSON.parse(stripStandaloneFence(text)) } catch { return undefined }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
   const keys = Object.keys(value)
   if (keys.length !== 1 || keys[0] !== 'inspect') return undefined
@@ -280,9 +289,19 @@ function groupContext(direct, records, relaySessionId) {
 
 export async function reviewContext(rt, owner, signal) {
   for (const id of reviewSessionIds(rt, owner)) {
-    const agent = await rt.resolveAgent(id)
-    if (agent?.session?.id !== id) throw reviewError('evidence-incomplete', 'An approval context Session is unavailable; review manually')
-    const pending = [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
+    let pending
+    if (rt.readSessionInbox !== undefined) {
+      const state = await rt.readSessionInbox(id)
+      const matchedId = state?.agent?.session?.id ?? state?.session?.id ?? state?.header?.id
+      if (state === undefined || matchedId !== id || state.inboxPresent === false) {
+        throw reviewError('evidence-incomplete', 'An approval context Session is unavailable; review manually')
+      }
+      pending = [...(state.nextStep ?? []), ...(state.nextTurn ?? [])]
+    } else {
+      const agent = await rt.resolveAgent(id)
+      if (agent?.session?.id !== id) throw reviewError('evidence-incomplete', 'An approval context Session is unavailable; review manually')
+      pending = [...(agent?.inbox?.nextStep ?? []), ...(agent?.inbox?.nextTurn ?? [])]
+    }
     if (pending.some(message => ['user', REFERENCE_KIND, REPLY_KIND].includes(message.source?.kind))) {
       throw reviewError('stale-context', 'Pending user input needs manual review')
     }
@@ -687,14 +706,26 @@ async function inspectTarget(rt, { cwd }, target, signal) {
   if (!fs?.resolve || !fs.stat || !fs.lstat) return { data: { error: 'filesystem services unavailable' }, observations: [] }
   if (typeof cwd !== 'string' || !isAbsolute(cwd)) return { data: { error: 'the action directory is unavailable' }, observations: [] }
   if (typeof target !== 'string' || target === '') return { data: { error: 'a relative target inside the action scope is required' }, observations: [] }
-  // The target must relate to this action: no absolute escapes, no drives,
-  // no parent traversal beyond the working directory tree.
-  if (isAbsolute(target) || /^[a-zA-Z]:/.test(target) || target.includes('..') || /[*?]/.test(target)) {
+  // The target must relate to this action: no escapes outside cwd, no parent traversal,
+  // no NUL bytes, and no wildcards. Run traversal/wildcard checks on the raw target BEFORE
+  // normalizing in-cwd absolute paths so `path.relative()` never collapses `symlink/../x`.
+  if (target.includes('..') || target.includes('\0') || /[*?]/.test(target)) {
+    return { data: { error: 'target outside the action scope' }, observations: [] }
+  }
+  let relTarget = target
+  if (isAbsolute(relTarget)) {
+    const rel = relative(cwd, relTarget)
+    if (rel === '' || rel.startsWith('..') || isAbsolute(rel)) {
+      return { data: { error: 'target outside the action scope' }, observations: [] }
+    }
+    relTarget = rel
+  }
+  if (/^[a-zA-Z]:/.test(relTarget) || relTarget.includes('..')) {
     return { data: { error: 'target outside the action scope' }, observations: [] }
   }
   const observations = []
   try {
-    const path = `${cwd}${sep}${target}`
+    const path = `${cwd}${sep}${relTarget}`
     const link = await fs.lstat(path, { signal })
     const resolved = await fs.resolve(path, { signal })
     const info = await fs.stat(resolved, signal)
@@ -717,7 +748,7 @@ async function inspectTarget(rt, { cwd }, target, signal) {
       link: link?.type === 'symlink' ? 'symlink' : undefined,
       ...(escaped ? { linkEscapesScope: true } : {}),
     }
-    const secretish = SECRETISH_PATH.test(target) || (typeof processPath === 'string' && SECRETISH_PATH.test(processPath))
+    const secretish = SECRETISH_PATH.test(relTarget) || (typeof processPath === 'string' && SECRETISH_PATH.test(processPath))
     if (secretish && !escaped) {
       result.secretish = true
       result.withheld = 'credential-bearing target; plaintext is not disclosed'
@@ -923,6 +954,8 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   if (evidence.kind === 'privacy') throw reviewError('protected-evidence', 'A privacy request is reviewed by the user, not the model')
   // A folder grant changes the durable write boundary; that decision stays human.
   if (evidence.kind === 'folder' && evidence.persistent === true) throw reviewError('policy-manual', 'A durable folder grant is reviewed by the user, not the model')
+  // Plugin installs, removals, toggles, updates, and consent changes persist across the team and can execute host code; always ask the human user.
+  if (evidence.kind === 'plugin' || request.toolName === 'plugin_manager') throw reviewError('policy-manual', 'A plugin change is reviewed by the user, not the model')
   if (evidence.kind === 'browser' && evidence.action?.evidenceComplete !== true) {
     throw reviewError('evidence-incomplete', 'The browser action needs more evidence; review it manually')
   }
@@ -933,8 +966,9 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
     throw reviewError('evidence-incomplete', 'The external action carries only display text; review it manually')
   }
   const execution = evidence.kind === 'tool' ? evidence : evidence.execution
-  if (evidence.kind === 'tool' || ['bash', 'pwsh'].includes(request.toolName)) {
-    if (['bash', 'pwsh'].includes(execution?.tool)) {
+  const isShell = tool => ['bash', 'pwsh', VAULT_SHELL_TOOL].includes(tool)
+  if (evidence.kind === 'tool' || isShell(request.toolName)) {
+    if (isShell(execution?.tool)) {
       // A native shell action without its host-resolved execution scope cannot be judged.
       if (typeof execution.cwd !== 'string' || !isAbsolute(execution.cwd) || !validateEvidence) {
         throw reviewError('target-unknown', 'The native action execution scope is unavailable; review it manually')
@@ -954,7 +988,7 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   } catch {
     throw reviewError('stale-evidence', 'The native execution directory or arguments changed')
   }
-  const shellAnalysis = ['bash', 'pwsh'].includes(execution?.tool) ? analyzeShell(execution.arguments?.command) : undefined
+  const shellAnalysis = isShell(execution?.tool) ? analyzeShell(execution.arguments?.command) : undefined
   // The deterministic hard floor runs before context collection or any model
   // call. Its verdict is final and must not be downgraded by later drift.
   if (shellAnalysis !== undefined) {
@@ -979,9 +1013,9 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   // approval model is a user-configured route of the same team, and user
   // restrictions are exactly what it must read.
   const payloadAction = (() => {
-    if (['bash', 'pwsh'].includes(execution?.tool)) {
+    if (isShell(execution?.tool)) {
       return {
-        kind: 'shell', shell: execution.tool,
+        kind: 'shell', shell: execution.tool === VAULT_SHELL_TOOL ? process.platform === 'win32' ? 'pwsh' : 'bash' : execution.tool,
         command: execution.arguments?.command,
         ...(typeof execution.arguments?.sandbox_permissions === 'string' ? { escalation: execution.arguments.sandbox_permissions } : {}),
         cwd: execution.cwd,
@@ -1016,18 +1050,22 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   // withholds the entire call; what crosses is the structurally redacted
   // form. Shape survives so judgment survives; the material itself never
   // leaves the host.
-  const buildInput = evidenceItems => {
+  const buildInitialInput = () => {
     const structure = {
       tool: request.toolName,
       action: payloadAction,
       context: fullContext,
-      ...(evidenceItems.length > 0 ? { evidence: evidenceItems } : {}),
     }
     const raw = JSON.stringify(structure)
     return { raw, text: JSON.stringify(redactValue(structure)) }
   }
+  const buildEvidenceInput = item => {
+    const structure = { evidence: [item] }
+    const raw = JSON.stringify(structure)
+    return { raw, text: JSON.stringify(redactValue(structure)) }
+  }
 
-  const firstInput = buildInput([])
+  const firstInput = buildInitialInput()
   if (firstInput.text.length > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
   // Secret substitution would hide the very data being approved. Keep that
   // case manual — the scan runs on the raw payload, before any structural
@@ -1044,15 +1082,18 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
   let rounds = 0
   let verdict
   let evidenceIncomplete = false
+  const ownerSessionId = owner.ownerSessionId ?? owner.sessionId ?? 'owner'
+  const reviewSessionId = stableCacheKey('approval', ownerSessionId, request.callId ?? owner.sessionId ?? 'review')
+  let messages = [createUserMessage({ content: [{ type: 'text', text: firstInput.text }], source: { kind: 'user' } })]
+  let inputLength = firstInput.text.length
   for (;;) {
     rounds += 1
     if (rounds > INSPECT_MAX_CALLS + 1) throw reviewError('input-limit', 'The review used up its inspection budget')
-    const messages = [{ role: 'user', content: [{ type: 'text', text: buildInput(evidenceItems).text }] }]
     rt.tagUsage?.(messages, { sessionId: owner.sessionId, kind: 'approval' })
     const assembler = new BlockAssembler()
     try {
       for await (const chunk of rt.ctx.llm.stream({
-        ...route, system: REVIEW_SYSTEM, messages, tools: [],
+        ...route, system: REVIEW_SYSTEM, messages, tools: [], sessionId: reviewSessionId,
         maxTokens: Math.min(info?.defaultMaxTokens ?? 8000, 8000), signal,
       })) assembler.push(chunk)
     } catch (error) {
@@ -1087,9 +1128,27 @@ export async function reviewApproval(rt, { request, owner, evidence, validateEvi
     } else {
       evidenceItems.push({ kind: inspection.kind, target: inspection.target, result })
     }
-    const nextInput = buildInput(evidenceItems)
-    if (nextInput.text.length > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
+    const nextInput = buildEvidenceInput(evidenceItems.at(-1))
+    inputLength += output.length + nextInput.text.length
+    if (inputLength > INPUT_MAX) throw reviewError('input-limit', 'The action and context are too large for automatic review')
     if (rt.redactSecrets && rt.redactSecrets(nextInput.raw) !== nextInput.raw) throw reviewError('protected-evidence', 'The action contains protected information; review it manually')
+    const replayInspection = JSON.stringify(redactValue({
+      inspect: {
+        kind: inspection.kind,
+        ...(inspection.target === undefined ? {} : { target: inspection.target }),
+        reason: inspection.reason,
+      },
+    }))
+    messages = [...messages,
+      createAssistantMessage({
+        content: [{ type: 'text', text: replayInspection }],
+        source: { provider: route.provider, model: route.model },
+      }),
+      createUserMessage({
+        content: [{ type: 'text', text: nextInput.text }],
+        source: { kind: 'user' },
+      }),
+    ]
   }
 
   try {

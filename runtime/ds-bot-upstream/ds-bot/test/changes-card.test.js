@@ -35,7 +35,7 @@ const { GroupMessage } = cells
 
 const all = (node, cls, out = []) => {
   if (node === null || node === undefined || typeof node !== 'object') return out
-  if (typeof node.type === 'function') return all(node.type(node.props), cls, out)
+  if (typeof node.type === 'function') return all(node.type({ ...node.props, children: node.children }), cls, out)
   if ((node.props?.className ?? '').split(' ').includes(cls)) out.push(node)
   for (const child of node.children ?? []) all(child, cls, out)
   return out
@@ -43,7 +43,7 @@ const all = (node, cls, out = []) => {
 const text = (node) => {
   if (node === null || node === undefined || typeof node === 'boolean') return ''
   if (typeof node !== 'object') return String(node)
-  if (typeof node.type === 'function') return text(node.type(node.props))
+  if (typeof node.type === 'function') return text(node.type({ ...node.props, children: node.children }))
   return (node.children ?? []).map(text).join('')
 }
 

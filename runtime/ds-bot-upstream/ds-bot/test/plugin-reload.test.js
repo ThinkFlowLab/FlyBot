@@ -264,10 +264,11 @@ test('a plugin loaded again adopts a running turn and its child, so the group vi
   // The group view shows the member at work there, not idle.
   const work = second.rt.roomWorkView().r1 ?? []
   assert.equal(work.some(item => item.botId === 'b'), true)
-  // Stop sees the turn and the child, stops both, and the child is gone.
+  // Stop sees the turn and the child, cancels the parent first (so it cannot spawn new
+  // children/jobs mid-stop) and then its subagent, and the child is gone.
   assert.equal(await second.rt.stopMemberWork('r1', 'b'), true)
   assert.deepEqual(dsh.interrupted.map(([id]) => id), ['child1'])
-  assert.deepEqual(dsh.cancelled.map(([id]) => id), ['child1', 'gb'])
+  assert.deepEqual(dsh.cancelled.map(([id]) => id), ['gb', 'child1'])
   assert.equal(second.rt.hasSubagents('gb'), false)
 })
 

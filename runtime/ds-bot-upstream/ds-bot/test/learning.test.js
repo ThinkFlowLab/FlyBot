@@ -523,6 +523,7 @@ test('skillProblem validates actions, learned-skill limits, and secret-looking c
   assert.equal(skillProblem({ action: 'none' }, { skills: {}, learned: [] }), undefined)
   assert.match(skillProblem({ ...proposal, name: 'Bad_Name' }, { skills: {}, learned: [] }), /capability name/)
   assert.match(skillProblem(proposal, { skills: { 'release-checks': { kind: 'skill' } }, learned: [] }), /already exists/)
+  assert.match(skillProblem({ ...proposal, name: 'test-first' }, { skills: {}, learned: [] }), /built-in/)
   assert.match(skillProblem(proposal, { skills: {}, learned: ['one', 'two'], limit: 2 }), /learned skills/)
   assert.match(skillProblem({ ...proposal, action: 'update' }, { skills: { 'release-checks': { kind: 'skill', content: 'Old', description: 'Old' } }, learned: [] }), /not a learned skill/)
   assert.match(skillProblem({ ...proposal, action: 'update' }, {
@@ -533,6 +534,24 @@ test('skillProblem validates actions, learned-skill limits, and secret-looking c
   assert.match(skillProblem({ ...proposal, why: 'The root password is hunter2' }, { skills: {}, learned: [] }), /secret/)
   assert.equal(skillProblem({ ...proposal, content: 'Compare `password == input` with a timing-safe check' }, { skills: {}, learned: [] }), undefined)
   assert.match(skillProblem({ ...proposal, description: 'x'.repeat(LEARNING.descriptionMax + 1) }, { skills: {}, learned: [] }), /description/)
+})
+
+test('skillProblem re-validates edit permission for updates when an editable check is given', () => {
+  const skills = { 'release-checks': { kind: 'skill', name: 'release-checks', description: 'Use when checking a release.', content: 'Run the original release checks.' } }
+  const update = {
+    action: 'update',
+    name: 'release-checks',
+    description: 'Use when checking a release.',
+    content: 'Run the new release checks.',
+    why: 'The work showed an additional step.',
+  }
+  const learned = ['release-checks']
+  assert.equal(skillProblem(update, { skills, learned }), undefined, 'without an editable check the permission rule does not apply')
+  assert.equal(skillProblem(update, { skills, learned, editable: () => true }), undefined)
+  assert.match(skillProblem(update, { skills, learned, editable: () => false }), /not allowed to change release-checks/)
+  // A create is not limited by edit permission: the Bot would own the new skill.
+  const create = { action: 'create', name: 'fresh-skill', description: update.description, content: update.content, why: update.why }
+  assert.equal(skillProblem(create, { skills, learned, editable: () => false }), undefined)
 })
 
 test('short turns do not mark a Bot chat; a longer turn marks it for review', async t => {
@@ -981,6 +1000,217 @@ test('a failed chat read keeps that Bot pending while other Bots are reviewed', 
   assert.equal(runtime.learningState().pending.b3, undefined)
   assert.equal(runtime.learningState().cursors.b3, 11)
   assert.equal(runtime.requests.length, 1)
+})
+
+// #3294: a skill another Bot uses cannot be written by a non-Main Bot (capabilitySave
+// refuses it), so an update proposal for it could never be approved and blocked every
+// later learning pass. The review must keep such skills out of the update candidates,
+// re-validate permission before emitting a card, and rely on the write-time check for
+// cards issued before the skill became shared.
+const updateReleaseChecksReply = JSON.stringify({
+  action: 'update',
+  name: 'release-checks',
+  description: 'Use when checking any release.',
+  content: 'Run the new release checks.',
+  why: 'The work showed an additional step.',
+})
+const skillItem = (name, { createdBy = 'b2', content = 'Run the original release checks.', at = 3 } = {}) => ({
+  name,
+  kind: 'skill',
+  description: `Use for ${name}.`,
+  content,
+  createdBy,
+  createdAt: at,
+  updatedAt: at,
+})
+const seedWithSkills = (bots, items) => {
+  const seed = JSON.parse(JSON.stringify(TEAM))
+  for (const [id, capabilities] of Object.entries(bots)) seed.bots[id].capabilities = capabilities
+  Object.assign(seed.capabilities.items, items)
+  return seed
+}
+
+test('a non-Main Bot can propose and approve an update to a skill only it uses', async t => {
+  const seed = seedWithSkills({ b2: ['release-checks'] }, { 'release-checks': skillItem('release-checks') })
+  const runtime = await startRuntime({ seed, replies: [updateReleaseChecksReply], learningSeed: { learned: { b2: ['release-checks'] } }, config: { learningTimes: { tickMs: 100_000 } } })
+  t.after(() => runtime.stop())
+  await finishTurn(runtime.ctx)
+  await runtime.rt.learningRun()
+  const request = runtime.requests[0].messages[0].content[0].text
+  assert.match(request, /<skill name="release-checks">/)
+  assert.doesNotMatch(request, /Other skills on the team:[\s\S]*release-checks/)
+  const proposal = Object.values(runtime.learningState().proposals ?? {})[0]
+  assert.equal(proposal?.action, 'update')
+  assert.equal(proposal?.name, 'release-checks')
+  const answer = await runtime.call('learning-answer', { id: proposal.id, approve: true })
+  assert.equal(answer.value?.applied, true)
+  assert.equal(runtime.teamState().capabilities.items['release-checks'].content, 'Run the new release checks.')
+  assert.deepEqual(runtime.learningState().learned.b2, ['release-checks'])
+})
+
+test('a skill another Bot uses is not an update candidate, and a defiant update is rejected without a card', async t => {
+  const seed = JSON.parse(JSON.stringify(TEAM))
+  seed.bots.b3 = { id: 'b3', sessionId: 'b3', name: 'Coder', role: 'Coding', model: 'deepseek/v4', instructions: '', capabilities: ['release-checks'], createdAt: 3 }
+  seed.bots.b2.capabilities = ['release-checks', 'quick-notes']
+  seed.capabilities.items['release-checks'] = skillItem('release-checks')
+  seed.capabilities.items['quick-notes'] = skillItem('quick-notes', { content: 'Keep short notes.' })
+  const createAfterReply = JSON.stringify({
+    action: 'create',
+    name: 'review-style',
+    description: 'Use when reviewing a change.',
+    content: 'Review the change first.',
+    why: 'The work showed reviews need a style.',
+  })
+  const history = { b2: [...ownChat] }
+  const runtime = await startRuntime({
+    seed,
+    history,
+    replies: [updateReleaseChecksReply, createAfterReply],
+    learningSeed: { learned: { b2: ['release-checks', 'quick-notes'] } },
+    config: { learningTimes: { tickMs: 100_000 } },
+  })
+  t.after(() => runtime.stop())
+  await finishTurn(runtime.ctx)
+  await runtime.rt.learningRun()
+
+  // The shared skill is out of the learned-skill update candidates but still listed
+  // among the team's other skills, and the prompt still reports the real learned count (2).
+  const request = runtime.requests[0].messages[0].content[0].text
+  assert.match(request, /<skill name="quick-notes">/)
+  assert.match(request, /learned skills \(2 of /)
+  assert.doesNotMatch(request, /<skill name="release-checks">/)
+  assert.match(request, /Other skills on the team:\n- release-checks:/)
+  // The model still proposed an update for it: no card is emitted, the pass completes,
+  // and the skill is unchanged.
+  assert.deepEqual(runtime.learningState().proposals ?? {}, {})
+  assert.equal(runtime.learningState().pending?.b2, undefined)
+  assert.equal(runtime.learningState().cursors.b2, 11)
+  assert.equal(runtime.teamState().capabilities.items['release-checks'].content, 'Run the original release checks.')
+
+  // Later learning passes are not blocked: a new turn proposes and approves normally.
+  addNextTurn(history)
+  await finishTurn(runtime.ctx)
+  await runtime.rt.learningRun()
+  assert.equal(runtime.requests.length, 2)
+  const created = Object.values(runtime.learningState().proposals ?? {})[0]
+  assert.equal(created?.name, 'review-style')
+  assert.equal((await runtime.call('learning-answer', { id: created.id, approve: true })).value?.applied, true)
+})
+
+test('a skill shared through a pack is not an update candidate for a non-Main Bot', async t => {
+  const seed = JSON.parse(JSON.stringify(TEAM))
+  seed.bots.b3 = { id: 'b3', sessionId: 'b3', name: 'Coder', role: 'Coding', model: 'deepseek/v4', instructions: '', capabilities: [], createdAt: 3 }
+  seed.bots.b2.capabilities = ['release-checks']
+  seed.bots.b3.packs = ['team-pack']
+  seed.capabilities.items['release-checks'] = skillItem('release-checks')
+  seed.capabilities.items['team-pack'] = { name: 'team-pack', kind: 'pack', description: 'Team pack', items: ['release-checks'], createdBy: 'm1', createdAt: 1, updatedAt: 1 }
+  const runtime = await startRuntime({
+    seed,
+    replies: [updateReleaseChecksReply],
+    learningSeed: { learned: { b2: ['release-checks'] } },
+    config: { learningTimes: { tickMs: 100_000 } },
+  })
+  t.after(() => runtime.stop())
+  await finishTurn(runtime.ctx)
+  await runtime.rt.learningRun()
+  const request = runtime.requests[0].messages[0].content[0].text
+  assert.doesNotMatch(request, /<skill name="release-checks">/)
+  assert.match(request, /Other skills on the team:\n- release-checks:/)
+  assert.deepEqual(runtime.learningState().proposals ?? {}, {})
+  assert.equal(runtime.learningState().pending?.b2, undefined)
+  assert.equal(runtime.teamState().capabilities.items['release-checks'].content, 'Run the original release checks.')
+})
+
+test('a Main Bot can propose and approve an update to a skill other Bots use', async t => {
+  const seed = seedWithSkills({ m1: ['release-checks'], b2: ['release-checks'] }, { 'release-checks': skillItem('release-checks') })
+  const runtime = await startRuntime({ seed, replies: [updateReleaseChecksReply], learningSeed: { learned: { m1: ['release-checks'] } }, config: { learningTimes: { tickMs: 100_000 } } })
+  t.after(() => runtime.stop())
+  await finishTurn(runtime.ctx, { id: 'm1' })
+  await runtime.rt.learningRun()
+  assert.match(runtime.requests[0].messages[0].content[0].text, /<skill name="release-checks">/)
+  const proposal = Object.values(runtime.learningState().proposals ?? {})[0]
+  assert.equal(proposal?.action, 'update')
+  assert.equal(proposal?.botId, 'm1')
+  const answer = await runtime.call('learning-answer', { id: proposal.id, approve: true })
+  assert.equal(answer.value?.applied, true)
+  assert.equal(runtime.teamState().capabilities.items['release-checks'].content, 'Run the new release checks.')
+  assert.deepEqual(runtime.learningState().learned.m1, ['release-checks'])
+})
+
+test('a skill shared after its update was proposed fails approval cleanly at write time', async t => {
+  const seed = JSON.parse(JSON.stringify(TEAM))
+  seed.bots.b3 = { id: 'b3', sessionId: 'b3', name: 'Coder', role: 'Coding', model: 'deepseek/v4', instructions: '', capabilities: [], createdAt: 3 }
+  seed.bots.b2.capabilities = ['release-checks']
+  seed.capabilities.items['release-checks'] = skillItem('release-checks')
+  const runtime = await startRuntime({ seed, replies: [updateReleaseChecksReply], learningSeed: { learned: { b2: ['release-checks'] } }, config: { learningTimes: { tickMs: 100_000 } } })
+  t.after(() => runtime.stop())
+  await finishTurn(runtime.ctx)
+  await runtime.rt.learningRun()
+  const proposal = Object.values(runtime.learningState().proposals ?? {})[0]
+  assert.equal(proposal?.action, 'update')
+
+  // Another Bot starts using the skill after the card was issued: the write-time check
+  // in capabilitySave blocks the approval, and the card stays open without a faked outcome.
+  await runtime.call('bot-capability', { botId: 'b3', name: 'release-checks', attached: true })
+  const blocked = await runtime.call('learning-answer', { id: proposal.id, approve: true })
+  assert.equal(blocked.ok, false)
+  assert.match(JSON.stringify(blocked), /Another Bot uses release-checks, so only a Main Bot can change it/)
+  assert.ok(runtime.learningState().proposals[proposal.id])
+  assert.equal(runtime.learningState().settled[proposal.id], undefined)
+  assert.equal(runtime.teamState().capabilities.items['release-checks'].content, 'Run the original release checks.')
+
+  // Once the skill is private to the Bot again the same card approves.
+  await runtime.call('bot-capability', { botId: 'b3', name: 'release-checks', attached: false })
+  assert.equal((await runtime.call('learning-answer', { id: proposal.id, approve: true })).value?.applied, true)
+  assert.equal(runtime.teamState().capabilities.items['release-checks'].content, 'Run the new release checks.')
+})
+
+test('an update proposal by a Main Bot fails cleanly when the Bot loses its Main role', async t => {
+  // The skill is not the Main Bot's own (createdBy null, saved from the settings), so
+  // only the Main role let it approve the update; without the role the write-time check refuses.
+  const seed = seedWithSkills({ m1: ['release-checks'] }, { 'release-checks': skillItem('release-checks', { createdBy: null }) })
+  const runtime = await startRuntime({ seed, replies: [updateReleaseChecksReply], learningSeed: { learned: { m1: ['release-checks'] } }, config: { learningTimes: { tickMs: 100_000 } } })
+  t.after(() => runtime.stop())
+  await finishTurn(runtime.ctx, { id: 'm1' })
+  await runtime.rt.learningRun()
+  const proposal = Object.values(runtime.learningState().proposals ?? {})[0]
+  assert.equal(proposal?.action, 'update')
+
+  runtime.rt.state.mainBotIds = ['b2']
+  assert.equal(runtime.rt.isMain('m1'), false)
+  const blocked = await runtime.call('learning-answer', { id: proposal.id, approve: true })
+  assert.equal(blocked.ok, false)
+  assert.match(JSON.stringify(blocked), /Only a Main Bot can change release-checks/)
+  assert.ok(runtime.learningState().proposals[proposal.id])
+  assert.equal(runtime.teamState().capabilities.items['release-checks'].content, 'Run the original release checks.')
+  assert.equal((await runtime.call('learning-answer', { id: proposal.id, approve: false })).ok, true)
+})
+
+test('a skill that becomes shared mid-review while botShot is in flight is suppressed without emitting a card', async t => {
+  const seed = JSON.parse(JSON.stringify(TEAM))
+  seed.bots.b3 = { id: 'b3', sessionId: 'b3', name: 'Coder', role: 'Coding', model: 'deepseek/v4', instructions: '', capabilities: [], createdAt: 3 }
+  seed.bots.b2.capabilities = ['release-checks']
+  seed.capabilities.items['release-checks'] = skillItem('release-checks')
+  const runtime = await startRuntime({
+    seed,
+    replies: [updateReleaseChecksReply],
+    learningSeed: { learned: { b2: ['release-checks'] } },
+    config: { learningTimes: { tickMs: 100_000 } },
+  })
+  t.after(() => runtime.stop())
+  const origBotShot = runtime.rt.botShot
+  runtime.rt.botShot = async (...args) => {
+    const out = await origBotShot(...args)
+    // Simulate another Bot attaching the skill while the model call was in flight.
+    runtime.rt.state.bots.b3.capabilities = ['release-checks']
+    return out
+  }
+  await finishTurn(runtime.ctx)
+  await runtime.rt.learningRun()
+  assert.match(runtime.requests[0].messages[0].content[0].text, /<skill name="release-checks">/, 'skill was editable when review began')
+  assert.deepEqual(runtime.learningState().proposals ?? {}, {}, 'live re-check suppresses card once skill became shared mid-review')
+  assert.equal(runtime.learningState().pending?.b2, undefined)
+  assert.equal(runtime.teamState().capabilities.items['release-checks'].content, 'Run the original release checks.')
 })
 
 test('a learning review retries TRANSPORT and TIMEOUT failures on the same route and discards partial text', async t => {

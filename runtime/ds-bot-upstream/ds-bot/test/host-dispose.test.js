@@ -15,13 +15,13 @@ import { fakeContext } from './fake-ctx.js'
 
 const tick = ms => new Promise(resolve => setTimeout(resolve, ms))
 
-function stateWithModel() {
+function stateWithModel(model = 'deepseek/deepseek-v4-flash') {
   return {
     version: 1,
     mainBotIds: ['b1'],
     revision: 1,
     bots: {
-      b1: { id: 'b1', sessionId: 'b1', name: 'Writer', role: 'Writer', instructions: '', createdAt: 1, model: 'deepseek/deepseek-v4-flash' },
+      b1: { id: 'b1', sessionId: 'b1', name: 'Writer', role: 'Writer', instructions: '', createdAt: 1, model },
     },
     rooms: {},
     exchanges: [],
@@ -30,18 +30,20 @@ function stateWithModel() {
   }
 }
 
-async function startHost(t, { listDelayMs }) {
+async function startHost(t, { listDelayMs, model, llm } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-host-dispose-'))
-  writeFileSync(join(home, 'state.json'), JSON.stringify(stateWithModel()))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5 }))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(stateWithModel(model)))
   const root = new Context()
-  t.after(() => root.fiber.dispose())
+  t.after(async () => {
+    await root.fiber.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   const fake = fakeContext()
   root.provide('events', fake.events)
   root.provide('tools', fake.tools)
   root.provide('systemPrompt', fake.systemPrompt)
   root.provide('connection', fake.connection)
-  root.provide('llm', {
+  root.provide('llm', llm ?? {
     listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
     listModels: async () => { await tick(listDelayMs); return [{ id: 'deepseek-v4-flash' }] },
     resolveModelInfo: async () => ({}),
@@ -113,4 +115,103 @@ test('unloading only DS Bot stops its model work while the parent LLM stays avai
   assert.ok(root.get('llm'), 'the parent service is still live')
   assert.equal(rt.hostClosing(), true)
   await assert.doesNotReject(() => rt.catalog({ fresh: true }))
+})
+
+const LOCAL_PROVIDER = 'local-acp-synthetic'
+const LOCAL_REF = `${LOCAL_PROVIDER}/named`
+const listedReasoning = id => ({ efforts: [{ id, name: id }] })
+
+async function startCatalogHost(t) {
+  const reads = []
+  const starts = [Promise.withResolvers(), Promise.withResolvers()]
+  const llm = {
+    listProviders: () => [{ id: LOCAL_PROVIDER }],
+    listModels: async () => [{ id: 'named' }],
+    resolveModelInfo: async () => {
+      const read = Promise.withResolvers()
+      reads.push(read)
+      starts[reads.length - 1]?.resolve()
+      return read.promise
+    },
+  }
+  const host = await startHost(t, { llm, model: LOCAL_REF })
+  host.rt.isLocalAgentRef = ref => ref.startsWith(`${LOCAL_PROVIDER}/`)
+  host.rt.isLocalAgentAvailable = () => true
+  t.after(() => { for (const read of reads) read.resolve({}) })
+  return { ...host, reads, started: index => givenTime(starts[index].promise) }
+}
+
+async function givenTime(promise) {
+  const timeout = Promise.withResolvers()
+  const timer = setTimeout(() => timeout.reject(new Error('state waited for the local model probe')), 750)
+  try {
+    return await Promise.race([promise, timeout.promise])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+test('cold state serves listed models while one local probe warms the reasoning cache', async t => {
+  const { rt, reads, started } = await startCatalogHost(t)
+  const cold = () => rt.channelCall('state', {})
+  const [first, second] = await givenTime(Promise.all([cold(), cold()]))
+  for (const reply of [first, second]) {
+    assert.equal(reply.ok, true, JSON.stringify(reply))
+    assert.equal(reply.value.models.find(entry => entry.ref === LOCAL_REF)?.ref, LOCAL_REF)
+    assert.equal(reply.value.models.find(entry => entry.ref === LOCAL_REF).reasoning, undefined)
+  }
+  assert.equal(rt.isUsable(LOCAL_REF), true)
+  await started(0)
+  assert.equal(reads.length, 1)
+  const during = await givenTime(cold())
+  assert.equal(during.value.modelsKey, first.value.modelsKey)
+  const known = { since: during.value.revision, models: during.value.modelsKey }
+  assert.equal(reads.length, 1)
+
+  const reasoning = listedReasoning('high')
+  reads[0].resolve({ reasoning })
+  await rt.catalog()
+  const warm = await rt.channelCall('state', known)
+  assert.equal(warm.value.revision, known.since)
+  assert.notEqual(warm.value.modelsKey, known.models)
+  assert.deepEqual(warm.value.models.find(entry => entry.ref === LOCAL_REF).reasoning, reasoning)
+  assert.deepEqual((await rt.channelCall('efforts', { ref: LOCAL_REF })).value, reasoning)
+
+  const toolsList = await rt.catalog({ fresh: true, localReasoning: false })
+  assert.equal(toolsList.find(entry => entry.ref === LOCAL_REF).reasoning, undefined)
+  assert.deepEqual(rt.cachedCatalog().find(entry => entry.ref === LOCAL_REF).reasoning, reasoning)
+  assert.equal((await rt.channelCall('models', {})).value.modelsKey, warm.value.modelsKey)
+  assert.equal(reads.length, 1)
+})
+
+test('dropping a catalog allows a new state warmup without keeping the old reasoning', async t => {
+  const { rt, reads, started } = await startCatalogHost(t)
+  assert.equal((await givenTime(rt.channelCall('state', {}))).ok, true)
+  await started(0)
+  assert.equal(reads.length, 1)
+  const oldCatalog = rt.catalog()
+  rt.dropCatalog()
+  assert.equal((await givenTime(rt.channelCall('state', {}))).ok, true)
+  await started(1)
+  assert.equal(reads.length, 2)
+
+  reads[0].resolve({ reasoning: listedReasoning('obsolete') })
+  await oldCatalog
+  assert.equal(rt.cachedCatalog().find(entry => entry.ref === LOCAL_REF).reasoning, undefined)
+  const reasoning = listedReasoning('current')
+  reads[1].resolve({ reasoning })
+  await rt.catalog()
+  assert.deepEqual(rt.cachedCatalog().find(entry => entry.ref === LOCAL_REF).reasoning, reasoning)
+})
+
+test('a pending cold state warmup cannot publish after the host is disposed', async t => {
+  const { root, rt, reads, started } = await startCatalogHost(t)
+  assert.equal((await givenTime(rt.channelCall('state', {}))).ok, true)
+  await started(0)
+  assert.equal(reads.length, 1)
+  const pendingCatalog = rt.catalog()
+  await root.fiber.dispose()
+  reads[0].resolve({ reasoning: listedReasoning('obsolete') })
+  await pendingCatalog
+  assert.equal(rt.cachedCatalog().find(entry => entry.ref === LOCAL_REF)?.reasoning, undefined)
 })

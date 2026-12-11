@@ -267,7 +267,10 @@ export async function createChatGPTRelay({ signIn, fetch: fetcher = globalThis.f
     })().catch(error => {
       if (res.headersSent) { res.destroy(); return }
       if (error.status === 400) { localError(res, 400, 'relay_invalid_request', 'Invalid ChatGPT request.'); return }
-      const state = STATES.has(error.state) ? (error.state === 'signed-out' ? 'needs-sign-in' : error.state) : 'temporarily-unavailable'
+      // 'connected' is a success state, never an error outcome: a credential failure that
+      // still carries it (e.g. raised mid sign-out) means the token cannot be used, which
+      // fails closed as needs-sign-in — never as a 503 chatgpt_connected.
+      const state = STATES.has(error.state) ? (['signed-out', 'connected'].includes(error.state) ? 'needs-sign-in' : error.state) : 'temporarily-unavailable'
       localError(res, ['needs-sign-in', 'plan-usage-off', 'signing-in'].includes(state) ? 401 : 503, `chatgpt_${state}`)
     }).finally(() => active.delete(controller))
   })

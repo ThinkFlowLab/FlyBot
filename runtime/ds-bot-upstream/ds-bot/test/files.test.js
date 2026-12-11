@@ -6,13 +6,44 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { clearTimeout as realClearTimeout, setTimeout as realTimeout } from 'node:timers'
-import { replaceFile } from '../src/host/files.js'
+import { replaceFile, replaceFileSync } from '../src/host/files.js'
+import { busyRename } from './busy-rename.js'
 
 const folder = (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'ds-bot-files-'))
   t.after(() => { rmSync(dir, { recursive: true, force: true }) })
   return dir
 }
+
+test('a synchronous replacement retries a busy Windows file', (t) => {
+  const dir = folder(t)
+  const path = join(dir, 'state.json')
+  writeFileSync(path, 'old')
+  writeFileSync(`${path}.tmp`, 'new')
+  const attempts = busyRename(t, dir)
+  replaceFileSync(`${path}.tmp`, path)
+  assert.equal(attempts(), 2)
+  assert.equal(readFileSync(path, 'utf8'), 'new')
+})
+
+test('a synchronous replacement reports a missing file without waiting', (t) => {
+  const dir = folder(t)
+  const attempts = busyRename(t, dir, 0)
+  const wait = t.mock.method(Atomics, 'wait', () => 'timed-out')
+  assert.throws(() => replaceFileSync(join(dir, 'missing.tmp'), join(dir, 'state.json')), { code: 'ENOENT' })
+  assert.equal(attempts(), 1)
+  assert.equal(wait.mock.callCount(), 0)
+})
+
+test('a synchronous replacement gives up with the busy error after five attempts', (t) => {
+  const dir = folder(t)
+  const error = Object.assign(new Error('still open'), { code: 'EBUSY' })
+  const attempts = busyRename(t, dir, Infinity, error)
+  const wait = t.mock.method(Atomics, 'wait', () => 'timed-out')
+  assert.throws(() => replaceFileSync(join(dir, 'state.tmp'), join(dir, 'state.json')), thrown => thrown === error)
+  assert.equal(attempts(), 5)
+  assert.deepEqual(wait.mock.calls.map(call => call.arguments[3]), [20, 40, 60, 80])
+})
 
 test('replaces a file that another program holds open for a moment', { skip: process.platform !== 'win32' && 'only Windows refuses it' }, async (t) => {
   const dir = folder(t)

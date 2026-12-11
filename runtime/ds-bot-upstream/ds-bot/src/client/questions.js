@@ -1,35 +1,47 @@
 import { createElement as h, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
-import { keyLetter, useOptionKeys } from 'deep-view/react'
-import { ChevronDownIcon, CloseIcon, CheckIcon } from './icons.js'
+import { imPlatform } from '../shared/im-platforms.js'
+import { CheckIcon } from './icons.js'
 import { CellEmpty } from './cell-empty.js'
 import { sendsOnEnter } from './enter-key.js'
 import { t } from './i18n.js'
 import { useDockHold } from './card-hold.js'
 import { blockingQuestionId } from './question-draft.js'
-import { SPRING_SHAPE, reducedEffects, reducedMotion, useMorph } from './motion.js'
+import { SPRING_SLIDE, findScrollParent, noteScrollTop, reducedEffects, reducedMotion, restoreClampedScrollTop, useMorph } from './motion.js'
 import { heldCardKey } from './sources.js'
+import { DeepView } from './ui/deep-view.js'
+import { DeepViewActions, DeepViewOptions, keyLetter, useCardAction, useOptionKeys } from './ui/deep-view-blocks.js'
 
 // -------------------------------------------------------------------------
-// Question cards. `ask_user` cards sit in the transcript and never block the Bot;
-// typing in the composer instead answers them. The blocking ask_user_question tool
-// keeps the shell's composer takeover and gains an own-answer field.
-// Option letter shortcuts share deep-view's single card registry so a Question card
-// and a show_view options card never both claim the same bare letter key.
+// Question cards. `ask_user` cards sit inline at their tool call or in the
+// conversation tail (`QuestionTail`), never blocking the Bot. Blocking
+// `ask_user_question` interactions (`QuestionCard`) also render in the tail
+// through `RequestTail` with an own-answer row.
 
 export { keyLetter, useOptionKeys }
 const optionsOf = question => (question?.options ?? []).map(option => (typeof option === 'string' ? { label: option } : option))
 
-// A question shows two ways: as a bubble in the transcript, and raised when it
-// sits in the dock above the composer.
-function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, initialOwn = '', busy = false, ownAnswer = false, raised = false, enterToSend = true }) {
+function QuestionView({
+  question,
+  onAnswer,
+  onDismiss,
+  onInteract,
+  onOwnChange,
+  initialOwn = '',
+  busy = false,
+  ownAnswer = false,
+  inlineOwn = false,
+  enterToSend = true,
+}) {
   const [own, setOwn] = useState(initialOwn)
   const [picked, setPicked] = useState([])
-  const ownRef = useRef(null)
   const titleId = useId()
   const options = optionsOf(question)
+  const withheld = question.imWithheld
+  const platform = withheld && imPlatform(withheld.platform)?.name
   const multi = question.multiSelect === true
   const custom = own.trim()
   const canSubmit = multi ? picked.length > 0 || custom !== '' : custom !== ''
+
   const choose = (label) => {
     if (busy) return
     onInteract?.()
@@ -39,76 +51,67 @@ function QuestionView({ question, onAnswer, onDismiss, onInteract, onOwnChange, 
     }
     onAnswer({ selected: [label] })
   }
+
   const submit = () => {
     if (!canSubmit || busy) return
     onInteract?.()
     onAnswer({ selected: multi ? picked : [], ...(custom ? { custom } : {}) })
   }
-  const hints = useOptionKeys(busy ? 0 : options.length, index => choose(options[index].label), ownRef)
-  const ownLetter = options.length > 0 ? keyLetter(options.length) : undefined
-  const field = ownAnswer ? h('textarea', {
-    ref: ownRef, rows: 1, value: own, readOnly: busy, autoComplete: 'off', spellCheck: false, className: 'bt-q-input',
-    'aria-label': t('Your own answer'), placeholder: t('Type your own answer'),
-    'aria-keyshortcuts': hints ? ownLetter?.toLowerCase() : undefined,
-    onChange: (event) => {
-      if (!busy) {
-        onInteract?.()
-        const value = event.target.value
-        setOwn(value)
-        onOwnChange?.(value)
-      }
-    },
-    onKeyDown: (event) => {
-      if (event.key !== 'Enter' || !enterToSend || event.shiftKey || event.nativeEvent?.isComposing || event.keyCode === 229) return
-      event.preventDefault()
-      submit()
-    },
-  }) : null
-  const rows = options.map((option, optionIndex) => {
-    const selected = multi && picked.includes(option.label)
-    return h('button', {
-      key: option.label, type: 'button', className: 'bt-q-opt', disabled: busy,
-      'aria-pressed': multi ? selected : undefined,
-      'aria-keyshortcuts': hints ? keyLetter(optionIndex).toLowerCase() : undefined,
-      onClick: () => choose(option.label),
-    },
-    hints ? h('span', { className: 'bt-key', 'aria-hidden': true }, keyLetter(optionIndex)) : null,
-    h('span', { className: 'bt-q-body' },
-      h('span', { className: 'bt-q-label' }, option.label),
-      option.description ? h('span', { className: 'bt-q-desc' }, option.description) : null),
-    selected && (!raised || !hints) ? h('span', { className: 'bt-q-check', title: t('Selected') }, h(CheckIcon)) : null)
-  })
-  // Raised cards keep the custom answer as one more keyed row; bubbles put it below the list.
-  if (raised && field) {
-    rows.push(h('label', { key: 'own', className: 'bt-q-opt bt-q-ownrow', 'data-filled': custom !== '' ? '' : undefined },
-      hints && ownLetter ? h('span', { className: 'bt-key', 'aria-hidden': true }, ownLetter) : null,
-      h('span', { className: 'bt-q-body' }, field)))
+
+  let footActions = null
+  if (!inlineOwn && multi) {
+    footActions = [
+      { key: 'skip', label: t('Skip'), variant: 'secondary', disabled: busy, onClick: onDismiss },
+      { key: 'submit', label: t('Submit'), variant: 'primary', type: 'submit', disabled: !canSubmit || busy },
+    ]
+  } else if ((!inlineOwn || multi) && canSubmit) {
+    footActions = [
+      { key: 'submit', label: t('Submit'), variant: 'primary', type: 'submit', disabled: busy },
+    ]
   }
-  let foot = null
-  if (raised && multi) {
-    foot = h('div', { className: 'bt-q-foot' },
-      h('button', { type: 'button', className: 'bt-q-btn', onClick: onDismiss, disabled: busy }, t('Skip')),
-      h('button', { type: 'submit', className: 'bt-q-submit', disabled: !canSubmit || busy }, t('Submit')))
-  } else if ((raised || multi) && canSubmit) {
-    foot = h('div', { className: 'bt-q-foot' }, h('button', { type: 'submit', className: 'bt-q-submit', disabled: busy }, t('Submit')))
-  }
-  return h('form', {
-    className: raised ? 'bt-q bt-q-raised' : 'bt-q', 'aria-labelledby': titleId,
-    'aria-busy': busy || undefined,
-    onFocusCapture: onInteract, onPointerDownCapture: onInteract,
+
+  const headMeta = [
+    withheld ? h('div', { key: 'im', className: 'bt-q-detail' }, t("This question wasn't sent to {platform}; answer it here.", { platform: platform ? t(platform) : 'IM' })) : null,
+    !inlineOwn && multi ? h('div', { key: 'multi', className: 'bt-q-detail' }, t('Choose all that apply')) : null,
+  ].filter(Boolean)
+
+  return h(DeepView, {
+    as: 'form',
+    titleId,
+    busy,
+    title: [question.header ? `${question.header} · ` : '', question.question],
+    detail: question.detail || null,
+    headMeta: headMeta.length > 0 ? headMeta : null,
+    onDismiss,
+    dismissLabel: t('Dismiss question'),
+    dismissTitle: t('Dismiss'),
+    dismissDisabled: busy,
+    footer: footActions ? h(DeepViewActions, { actions: footActions }) : null,
+    onFocusCapture: onInteract,
+    onPointerDownCapture: onInteract,
     onSubmit: (event) => { event.preventDefault(); submit() },
   },
-    h('div', { className: 'bt-q-head' },
-      h('div', { className: 'bt-q-text' },
-        h('p', { className: 'bt-q-title', id: titleId }, question.header ? `${question.header} · ` : '', question.question),
-        question.detail ? h('div', { className: 'bt-q-detail' }, question.detail) : null,
-        raised && multi ? h('div', { className: 'bt-q-detail' }, t('Choose all that apply')) : null),
-      h('button', { type: 'button', className: 'bt-q-x', 'aria-label': t('Dismiss question'), title: t('Dismiss'), onClick: onDismiss, disabled: busy }, h(CloseIcon))),
-    rows.length > 0 ? h('div', { className: 'bt-q-list', role: 'group' }, rows) : null,
-    field && !raised ? h('div', { className: 'bt-q-custom' },
-      h('label', { className: 'bt-q-field' }, field),
-      !multi && canSubmit ? h('button', { type: 'submit', className: 'bt-q-submit', disabled: busy }, t('Submit')) : null) : null,
-    foot)
+  h(DeepViewOptions, {
+    options,
+    multi,
+    picked,
+    onPick: choose,
+    busy,
+    ownAnswer: ownAnswer
+      ? {
+          value: own,
+          row: inlineOwn ? 'inline' : 'row',
+          enterToSend,
+          canSubmit,
+          onChange: (value) => {
+            onInteract?.()
+            setOwn(value)
+            onOwnChange?.(value)
+          },
+          onSubmit: submit,
+        }
+      : null,
+  }))
 }
 
 // How a card closed without an answer on it reads on its badge.
@@ -121,41 +124,87 @@ const JUST_ANSWERED_TTL = 2000
 const justAnswered = new Map()
 const answerKey = (kind, id) => `${kind}:${id}`
 
-export function noteJustAnswered(kind, id, height) {
+function pruneJustAnswered(now) {
+  for (const [key, entry] of justAnswered) {
+    if (now - entry.at >= JUST_ANSWERED_TTL) {
+      if (entry.timer && typeof clearTimeout === 'function') clearTimeout(entry.timer)
+      justAnswered.delete(key)
+    }
+  }
+}
+
+export function noteJustAnswered(kind, id, height, onClaimed = null) {
   if (!id || typeof height !== 'number' || height <= 0) return
   const now = Date.now()
-  for (const [key, entry] of justAnswered) {
-    if (now - entry.at >= JUST_ANSWERED_TTL) justAnswered.delete(key)
+  pruneJustAnswered(now)
+  const key = answerKey(kind, id)
+  const existing = justAnswered.get(key)
+  if (existing?.timer && typeof clearTimeout === 'function') clearTimeout(existing.timer)
+  const entry = { height, at: now, onClaimed: typeof onClaimed === 'function' ? onClaimed : null, timer: null }
+  if (typeof setTimeout === 'function') {
+    entry.timer = setTimeout(() => {
+      if (justAnswered.get(key) === entry && Date.now() - entry.at >= JUST_ANSWERED_TTL) {
+        justAnswered.delete(key)
+      }
+    }, JUST_ANSWERED_TTL)
+    entry.timer?.unref?.()
   }
-  justAnswered.set(answerKey(kind, id), { height, at: now })
+  justAnswered.set(key, entry)
 }
 
 export function clearJustAnswered(kind, id) {
-  if (id) justAnswered.delete(answerKey(kind, id))
-}
-
-export function takeJustAnswered(kind, id) {
-  if (!id) return undefined
+  if (!id) return
   const key = answerKey(kind, id)
   const entry = justAnswered.get(key)
+  if (entry?.timer) clearTimeout(entry.timer)
   justAnswered.delete(key)
-  if (!entry || Date.now() - entry.at >= JUST_ANSWERED_TTL) return undefined
+}
+
+export function sameCardContainer(pendingNode, settledNode) {
+  if (!pendingNode || !settledNode) return false
+  const pendingFlow = pendingNode.closest?.('[data-bt-flow]') ?? null
+  const settledFlow = settledNode.closest?.('[data-bt-flow]') ?? null
+  if (pendingFlow || settledFlow) return pendingFlow !== null && pendingFlow === settledFlow
+  const pendingScroll = findScrollParent(pendingNode)
+  const settledScroll = findScrollParent(settledNode)
+  return pendingScroll !== null && pendingScroll === settledScroll
+}
+
+export function takeJustAnswered(kind, id, settledNode = null) {
+  if (!id) return undefined
+  const now = Date.now()
+  pruneJustAnswered(now)
+  const key = answerKey(kind, id)
+  const entry = justAnswered.get(key)
+  if (!entry) return undefined
+  if (entry.onClaimed && entry.onClaimed(settledNode) === false) return undefined
+  if (entry.timer) clearTimeout(entry.timer)
+  justAnswered.delete(key)
   return entry.height
 }
 
-// Plays one SPRING_SHAPE height transition on first mount if a pending card with the
-// same id was just answered inline in this turn.
+// Plays one critically damped SPRING_SLIDE height transition on first mount if a pending card
+// with the same id was just answered inline in this turn, hiding the pending copy in the same
+// frame when the reply stream arrives before the answer RPC resolves.
 export function useAnswerMorph(cardRef, kind, id) {
   useLayoutEffect(() => {
-    const from = takeJustAnswered(kind, id)
+    if (!id || !justAnswered.has(answerKey(kind, id))) return undefined
     const node = cardRef.current
+    const scroller = node ? findScrollParent(node) : null
+    // Read scrollTop before `onClaimed` hides the pending copy so the scroller isn't clamped yet.
+    const savedTop = scroller ? (scroller.scrollTop ?? 0) : null
+    const from = takeJustAnswered(kind, id, node)
     if (from === undefined || !node || reducedEffects() || typeof node.animate !== 'function') return undefined
     const to = node.offsetHeight
+    const shrunkMax = to < from && scroller
+      ? Math.max(0, (scroller.scrollHeight ?? 0) - (scroller.clientHeight ?? 0))
+      : null
     if (Math.abs(from - to) < 1) return undefined
     node.dataset.morph = ''
     const animation = node.animate([{ height: `${from}px` }, { height: `${to}px` }], {
-      duration: SPRING_SHAPE.duration, easing: SPRING_SHAPE.easing, id: 'bt-morph',
+      duration: SPRING_SLIDE.duration, easing: SPRING_SLIDE.easing, id: 'bt-morph',
     })
+    if (to < from && savedTop !== null) restoreClampedScrollTop(scroller, savedTop, shrunkMax)
     const clear = () => {
       if (!node.getAnimations?.()?.some(other => other.id === 'bt-morph' && other !== animation)) delete node.dataset.morph
     }
@@ -166,24 +215,25 @@ export function useAnswerMorph(cardRef, kind, id) {
 }
 
 // Expand/collapse controller shared by settled question and view cards: smoothly morphs
-// height on SPRING_SHAPE and lingers the leaving body out-of-flow during collapse so the
+// height on SPRING_SLIDE and lingers the leaving body out-of-flow during collapse so the
 // card neither snaps to zero nor shifts when it unmounts.
 export function useFoldCard(cardRef, bodyRef, hasDetail) {
   const [open, setOpen] = useState(false)
   const [leaving, setLeaving] = useState(false)
   const foldTopRef = useRef(44)
-  useMorph(cardRef, open)
+  useMorph(cardRef, open, { curve: SPRING_SLIDE })
   useLayoutEffect(() => {
     if (open && bodyRef.current) foldTopRef.current = bodyRef.current.offsetTop
   }, [open, hasDetail])
   useEffect(() => {
     if (open || !leaving) return undefined
     if (reducedMotion() || typeof setTimeout !== 'function') { setLeaving(false); return undefined }
-    const timer = setTimeout(() => setLeaving(false), 150)
+    const timer = setTimeout(() => setLeaving(false), 220)
     return () => clearTimeout(timer)
   }, [open, leaving])
   const toggle = () => {
     if (!hasDetail) return
+    noteScrollTop(cardRef.current)
     if (open && bodyRef.current) foldTopRef.current = bodyRef.current.offsetTop
     if (open && !reducedMotion() && typeof setTimeout === 'function') setLeaving(true)
     else setLeaving(false)
@@ -193,6 +243,7 @@ export function useFoldCard(cardRef, bodyRef, hasDetail) {
     if (open || !hasDetail) return
     if (typeof window !== 'undefined' && window.getSelection?.()?.toString()) return
     if (event?.target?.closest?.('button, a, input, textarea, select, label')) return
+    noteScrollTop(cardRef.current)
     setLeaving(false)
     setOpen(true)
   }
@@ -206,11 +257,7 @@ export function useFoldCard(cardRef, bodyRef, hasDetail) {
   }
 }
 
-// The settled card left in the transcript, read-only and compact: the question,
-// muted, and only what the user chose, each under the letter it had on the card;
-// an own answer takes the letter after the options. A card closed without an
-// answer (`closed`, or no answer) keeps only the question and a badge. Cards with
-// hidden detail or unchosen options expand smoothly on demand.
+// The settled card left in the transcript, read-only and compact.
 export function SettledQuestion({ question, answer, closed }) {
   const options = optionsOf(question)
   const prompt = question?.question || question?.header || ''
@@ -227,39 +274,29 @@ export function SettledQuestion({ question, answer, closed }) {
     : options.length > 0)
   const cardRef = useRef(null)
   const bodyRef = useRef(null)
-  useAnswerMorph(cardRef, 'question', question?.id)
   const fold = useFoldCard(cardRef, bodyRef, hasDetail)
+  useAnswerMorph(cardRef, 'question', question?.id)
   const badge = answered ? null : h('span', { className: 'bt-q-badge' }, closedLabel(closed))
-  const head = hasDetail
-    ? h('button', {
-      type: 'button', className: 'bt-q-head bt-q-fold',
-      'aria-expanded': fold.open, title: fold.open ? t('Show less') : t('Show more'), onClick: fold.toggle,
-    },
-    h('span', { className: 'bt-q-text' }, prompt ? h('span', { className: 'bt-q-title' }, prompt) : null),
+  return h(DeepView, {
+    settled: true,
+    cardRef,
+    bodyRef,
+    title: prompt || null,
+    ariaLabel: prompt,
     badge,
-    h('span', { className: 'bt-q-chevron', 'aria-hidden': true }, h(ChevronDownIcon)))
-    : h('div', { className: 'bt-q-head' },
-      h('div', { className: 'bt-q-text' }, prompt ? h('p', { className: 'bt-q-title' }, prompt) : null),
-      badge)
-  return h('div', {
-    ref: cardRef,
-    className: answered ? 'bt-q bt-q-settled bt-q-answered' : 'bt-q bt-q-settled bt-q-dismissed',
-    'data-open': fold.open ? '' : undefined,
-    'data-expandable': hasDetail ? '' : undefined,
-    role: 'group',
-    'aria-label': prompt,
-    onClick: hasDetail && !fold.open ? fold.onCardClick : undefined,
-  },
-  head,
-  !fold.open && chosen.length > 0 ? h('div', { className: 'bt-q-list bt-q-summary', role: 'group', 'aria-label': t('Your answer') }, chosen.map(({ label, at }, index) =>
-    h('div', { key: `${label}-${index}`, className: 'bt-q-opt', title: t('Selected') },
-      at >= 0 ? h('span', { className: 'bt-key', 'aria-hidden': true }, keyLetter(at)) : null,
-      h('span', { className: 'bt-q-body' }, h('span', { className: 'bt-q-label' }, label))))) : null,
-  fold.showBody ? h('div', {
-    ref: bodyRef,
-    className: 'bt-q-expand',
-    'data-leaving': fold.leaving ? '' : undefined,
-    style: fold.leaving ? { '--bt-fold-top': `${fold.foldTop}px` } : undefined,
+    answered,
+    dismissed: !answered,
+    expandable: hasDetail,
+    open: fold.open,
+    onToggle: fold.toggle,
+    onCardClick: fold.onCardClick,
+    showBody: fold.showBody,
+    leaving: fold.leaving,
+    foldTop: fold.foldTop,
+    summary: chosen.length > 0 ? h('div', { className: 'bt-q-list bt-q-summary', role: 'group', 'aria-label': t('Your answer') }, chosen.map(({ label, at }, index) =>
+      h('div', { key: `${label}-${index}`, className: 'bt-q-opt', title: t('Selected') },
+        at >= 0 ? h('span', { className: 'bt-key', 'aria-hidden': true }, keyLetter(at)) : null,
+        h('span', { className: 'bt-q-body' }, h('span', { className: 'bt-q-label' }, label))))) : null,
   },
   detail !== '' ? h('div', { className: 'bt-q-detail' }, detail) : null,
   options.length > 0 || (answered && custom !== '')
@@ -287,7 +324,7 @@ export function SettledQuestion({ question, answer, closed }) {
       h('span', { className: 'bt-key', 'aria-hidden': true }, keyLetter(options.length)),
       h('span', { className: 'bt-q-body' }, h('span', { className: 'bt-q-label' }, custom)),
       h('span', { className: 'bt-q-check', title: t('Selected') }, h(CheckIcon))) : null)
-    : null) : null)
+    : null)
 }
 
 export function QuestionCard({ sessionId, matched, actions }) {
@@ -297,8 +334,16 @@ export function QuestionCard({ sessionId, matched, actions }) {
   const questions = pending.questions ?? []
   const [index, setIndex] = useState(0)
   const [answers, setAnswers] = useState([])
-  const [busy, setBusy] = useState(false)
-  const busyRef = useRef(false)
+  const { busy, run: runAction } = useCardAction(async ({ outcome, task }) => {
+    actions?.beginQuestionSettle?.('blocking', requestId, outcome)
+    try {
+      await task()
+      actions?.finishQuestionSettle?.('blocking', requestId, true)
+    } catch (failure) {
+      actions?.finishQuestionSettle?.('blocking', requestId, false)
+      throw failure
+    }
+  })
   const isStillOpen = typeof pending.getSnapshot === 'function' ? () => pending.getSnapshot()?.closed === false : undefined
   const question = questions[index]
   if (question === undefined) return null
@@ -307,25 +352,10 @@ export function QuestionCard({ sessionId, matched, actions }) {
   const onOwnChange = (text) => {
     if (effectiveSessionId) actions?.noteQuestionDraft?.({ kind: 'blocking', id: requestId, subId, sessionId: effectiveSessionId, text, isStillOpen })
   }
-  const runSettle = (outcome, run) => {
-    if (busyRef.current) return
-    busyRef.current = true
-    setBusy(true)
-    actions?.beginQuestionSettle?.('blocking', requestId, outcome)
-    void Promise.resolve().then(run).then(
-      () => actions?.finishQuestionSettle?.('blocking', requestId, true),
-      () => actions?.finishQuestionSettle?.('blocking', requestId, false),
-    ).finally(() => {
-      busyRef.current = false
-      setBusy(false)
-    })
-  }
   const onAnswer = (answer) => {
-    if (busyRef.current) return
+    if (busy) return
     const next = [...answers, { id: question.id, ...answer }]
     if (index + 1 < questions.length) {
-      // If the user switched to a preset option on this step, drop any abandoned
-      // custom text so a later interruption does not rescue discarded input.
       if (effectiveSessionId) {
         const keptCustom = typeof answer?.custom === 'string' ? answer.custom.trim() : ''
         actions?.noteQuestionDraft?.({ kind: 'blocking', id: requestId, subId, sessionId: effectiveSessionId, text: keptCustom, isStillOpen })
@@ -334,61 +364,92 @@ export function QuestionCard({ sessionId, matched, actions }) {
       setIndex(index + 1)
       return
     }
-    runSettle('answered', () => pending.answer({ answers: next }))
+    void runAction({ outcome: 'answered', task: () => pending.answer({ answers: next }) })
   }
-  const onDismiss = () => runSettle('dismissed', () => pending.dismiss())
-  return h(QuestionView, { key: `${requestId}:${index}`, question, initialOwn, onOwnChange, onAnswer, onDismiss, busy, ownAnswer: true, raised: true })
+  const onDismiss = () => { void runAction({ outcome: 'dismissed', task: () => pending.dismiss() }) }
+  return h('div', { className: 'bt-q-inline' },
+    h(QuestionView, { key: `${requestId}:${index}`, question, initialOwn, onOwnChange, onAnswer, onDismiss, busy, ownAnswer: true, inlineOwn: false }))
 }
 
 export function PendingQuestion({ sessionId, question, actions, inline, enterToSend = true, bare = false }) {
   const [answered, setAnswered] = useState(null)
-  const [busy, setBusy] = useState(false)
-  const busyRef = useRef(false)
+  const claimedIdRef = useRef(null)
   const boxRef = useRef(null)
   const hold = useDockHold(sessionId, 'question', question.id, actions, inline)
   const initialOwn = actions?.readQuestionDraft?.('ask_user', question.id) ?? ''
-  if (answered === question.id) return h(CellEmpty)
-  const run = (make, { settle = false, outcome, onFail } = {}) => {
-    if (busyRef.current) return
+  const { busy, run: runAction } = useCardAction(async ({ make, settle = false, outcome, onFail }) => {
     hold()
-    busyRef.current = true
-    setBusy(true)
     if (outcome) actions?.beginQuestionSettle?.('ask_user', question.id, outcome)
-    // Keep QuestionView mounted until success: a failed request must not erase
-    // the selected options, custom answer, or focused field. On dismiss, wait for
-    // roster to swap to the folded settled card in place rather than collapsing to 0.
-    void Promise.resolve().then(make).then(() => {
+    try {
+      await make()
       if (outcome) actions?.finishQuestionSettle?.('ask_user', question.id, true)
       if (settle) setAnswered(question.id)
-    }, () => {
+    } catch (failure) {
+      // A card the settled reply already claimed stays hidden even if its answer RPC
+      // failed afterwards: un-hiding it now would re-expand the transcript frame.
+      if (claimedIdRef.current === question.id) {
+        if (outcome) actions?.finishQuestionSettle?.('ask_user', question.id, true)
+        return
+      }
       if (outcome) actions?.finishQuestionSettle?.('ask_user', question.id, false)
       onFail?.()
       setAnswered(null)
-    }).finally(() => {
-      busyRef.current = false
-      setBusy(false)
-    })
-  }
+      actions?.reportError?.(failure, 'question')
+      throw failure
+    }
+  })
+  if (answered === question.id) return h(CellEmpty)
   const onOwnChange = (text) => {
     actions?.noteQuestionDraft?.({ kind: 'ask_user', id: question.id, sessionId, text })
   }
   const onAnswer = (answer) => {
-    if (busyRef.current) return
+    if (busy) return
     const height = boxRef.current?.firstElementChild?.offsetHeight || boxRef.current?.offsetHeight
-    if (inline) noteJustAnswered('question', question.id, height)
-    run(() => actions.answerQuestion(sessionId, question.id, { selected: answer.selected ?? [], custom: answer.custom ?? '' }), {
+    if (inline) {
+      noteJustAnswered('question', question.id, height, (settledNode) => {
+        const current = boxRef.current
+        if (!current) return true
+        if (settledNode && !sameCardContainer(current, settledNode)) return false
+        claimedIdRef.current = question.id
+        if (current.dataset) current.dataset.claimed = ''
+        setAnswered(question.id)
+        return true
+      })
+    }
+    void runAction({
+      make: () => actions.answerQuestion(sessionId, question.id, { selected: answer.selected ?? [], custom: answer.custom ?? '' }),
       settle: true,
       outcome: 'answered',
-      onFail: () => clearJustAnswered('question', question.id),
+      onFail: () => {
+        if (boxRef.current?.dataset) delete boxRef.current.dataset.claimed
+        clearJustAnswered('question', question.id)
+      },
     })
   }
-  const onDismiss = () => run(() => actions.dismissQuestion(sessionId), { outcome: 'dismissed' })
-  return h('div', { ref: boxRef, className: bare ? 'bt-q-hold' : (inline ? 'bt-q-inline' : 'bt-q-dock') },
-    h(QuestionView, { key: question.id, question, initialOwn, onOwnChange, onAnswer, onDismiss, onInteract: hold, busy, ownAnswer: question.allowCustom === true, raised: !inline, enterToSend }))
+  const onDismiss = () => {
+    void runAction({
+      make: () => actions.dismissQuestion(sessionId),
+      outcome: 'dismissed',
+    })
+  }
+  return h('div', { ref: boxRef, className: bare ? 'bt-q-hold' : 'bt-q-inline' },
+    h(QuestionView, {
+      key: question.id,
+      question,
+      initialOwn,
+      onOwnChange,
+      onAnswer,
+      onDismiss,
+      onInteract: hold,
+      busy,
+      ownAnswer: question.allowCustom === true,
+      inlineOwn: Boolean(inline),
+      enterToSend,
+    }))
 }
 
 // Inline ask_user call in the transcript: keeps a single wrapper across pending and
-// message/dismissed states so settling folds smoothly on SPRING_SHAPE.
+// message/dismissed states so settling folds smoothly on SPRING_SLIDE.
 export function AskUserCell({ sessionId, callId, arg, argValue, roster, actions, heldCards }) {
   const question = roster.questions?.[sessionId]
   const isPending = Boolean(question) && (question.callSessionId ?? sessionId) === sessionId && question.callId === callId
@@ -407,14 +468,13 @@ export function AskUserCell({ sessionId, callId, arg, argValue, roster, actions,
   return h('div', { ref: cellRef, className: 'bt-q-inline' }, h(SettledQuestion, { question: asked, closed }))
 }
 
-// Questions asked by a tool call render inline at that call (see ToolCell); the dock
-// carries the ones whose call the transcript does not draw, including while history
-// loads. A card the user starts editing stays in the dock until it closes.
-export function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, actions }) {
-  const question = useRoster(value => value.questions?.[sessionId])
-  const enterToSend = useRoster(value => sendsOnEnter(value.prefs))
-  const drawn = useCards?.(state => state[sessionId]?.[question?.callId] > 0) === true
-  const held = useHeldCards?.(state => state[sessionId]?.[heldCardKey('question', question?.id)] > 0) === true
+// Tail renderer for questions whose tool call is not drawn inline in the transcript.
+export function QuestionTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  const question = use.roster(value => value.questions?.[sessionId])
+  const enterToSend = use.roster(value => sendsOnEnter(value.prefs))
+  const drawn = ctx.useDrawn(question?.callId)
+  const held = ctx.useHeld('question', question?.id)
   const inPart = (question?.callSessionId ?? sessionId) === sessionId
   const handedOff = inPart && Boolean(question?.callId) && drawn && !held
   const visible = question !== undefined && !handedOff
@@ -437,20 +497,19 @@ export function QuestionDock({ sessionId, useRoster, useCards, useHeldCards, act
   }, [sessionId, question?.id, visible])
   if (!visible) {
     if (question === undefined && exiting) {
-      return h('div', { className: 'bt-q-dock', 'data-leaving': '' },
-        h(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, raised: true, enterToSend }))
+      return h('div', { className: 'bt-q-inline', 'data-leaving': '' },
+        h(QuestionView, { key: exiting.id, question: exiting, busy: true, ownAnswer: exiting.allowCustom === true, inlineOwn: false, enterToSend }))
     }
     return null
   }
-  return h(PendingQuestion, { key: JSON.stringify([sessionId, question.id]), sessionId, question, actions, inline: false, enterToSend })
+  const key = JSON.stringify([sessionId, question.id])
+  return h(PendingQuestion, { key, sessionId, question, actions, inline: false, enterToSend })
 }
 
 // An answered card in the transcript: the question stays where it was asked, with the
 // answer marked.
 export function AnsweredCell({ node }) {
   const data = node.data ?? {}
-  // The reply text is ds-bot's own payload and keeps each question's options; the
-  // pairs DSH reads out of it may drop them.
   let sent = null
   try { sent = typeof data.text === 'string' ? JSON.parse(data.text) : null } catch { sent = null }
   const asked = Array.isArray(sent?.questions) ? sent.questions.filter(item => typeof item?.id === 'string' && typeof item.question === 'string') : []

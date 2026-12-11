@@ -2,42 +2,32 @@
   "repo": "Fei2411/DS-Bot",
   "url": "https://github.com/Fei2411/DS-Bot",
   "license": "Apache-2.0",
-  "tag": "v0.4.3",
-  "commit": "5a9dc8d3dc9e2dc22679a97e7028476ace62640c",
-  "committed": "2026-11-29T22:37:49+00:00",
-  "version": "0.4.3",
+  "tag": "v0.4.10",
+  "commit": "2853625ed3422ea7741f77aa5498e7ff1849694b",
+  "committed": "2026-12-11T02:45:02-08:00",
+  "version": "0.4.10",
   "dsh": "0.2.2-rc.5",
   "note": "runtime/ds-bot-upstream/<path> is byte-identical to upstream <commit>:<path> (git object ids below). Never edit it; FlyBot changes live outside it (see runtime/ds-bot-upstream/UPSTREAM.md). Update with: node scripts/ds-bot-upstream.mjs sync <tag>",
   "paths": {
     "ds-bot": {
       "type": "tree",
-      "id": "434a917889081cb83bdde0c18cd54702587fd91e",
+      "id": "24121e8512c2d2e05cac33866876262bb70eaee8",
       "mode": "040000"
     },
     "link": {
       "type": "tree",
-      "id": "313b7904c0364483ed516fc34041a2f344ca2889",
+      "id": "d47306f8bc566a268ec7a94dcab4dc9f16063813",
       "mode": "040000"
     },
     "app/package.json": {
       "type": "blob",
-      "id": "ef99e26354316c6e2e9939e8e9adcc3828f795d9",
+      "id": "bb21e9790e648f350d29f311acab1a34af1b70b0",
       "mode": "100644"
     },
     "app/ui/src": {
       "type": "tree",
-      "id": "3926d002e4f23c8fb6766688fe27d2368b8ea8e6",
+      "id": "8d986ac90d2d7b1c3aaeda6d4e5a5310e2f45ef3",
       "mode": "040000"
-    },
-    "app/src/chatgpt-relay.mjs": {
-      "type": "blob",
-      "id": "b3607618637c234fd6e2f6d34d804b5f432e8b27",
-      "mode": "100644"
-    },
-    "app/src/locale-match.mjs": {
-      "type": "blob",
-      "id": "98bfd5a6dd3f6b495f19bfc077d2708fb3bc40d1",
-      "mode": "100644"
     },
     "mobile/src/team/gated.ts": {
       "type": "blob",
@@ -46,7 +36,17 @@
     },
     "start.ps1": {
       "type": "blob",
-      "id": "8b9fa46128bf866b8b8f7b4812a0ab696e84a8ec",
+      "id": "23580fa2fa4ee66ef9319e46e84fe03c894c9eb2",
+      "mode": "100644"
+    },
+    "app/src/chatgpt-relay.mjs": {
+      "type": "blob",
+      "id": "cdae30be2b01cc153d72061c20a8513f94d16ef4",
+      "mode": "100644"
+    },
+    "app/src/locale-match.mjs": {
+      "type": "blob",
+      "id": "98bfd5a6dd3f6b495f19bfc077d2708fb3bc40d1",
       "mode": "100644"
     },
     "scripts/check-pure-base-sync.mjs": {
@@ -56,22 +56,22 @@
     },
     "scripts/check-release-milestone.mjs": {
       "type": "blob",
-      "id": "cdfa4a3b70b2e2a80f2424aa2cc01f2fc351bf53",
+      "id": "cc3f54ca637335b47db551364354c7fa078b5b46",
       "mode": "100644"
     },
     "scripts/scan.mjs": {
       "type": "blob",
-      "id": "907b3d55a493a00003fa40543e1aea015c182295",
+      "id": "e0288121130f7532c934130972192408616b39d7",
       "mode": "100644"
     },
     "telemetry/src/validate.js": {
       "type": "blob",
-      "id": "fcd163c762c7f84656d0e8ec4c9ab593cf22962a",
+      "id": "126c60e90154fbc036229c6e3d1eaca4ec12634c",
       "mode": "100644"
     },
     "docker/Dockerfile": {
       "type": "blob",
-      "id": "dda4a5407e49082ca38f8ecb6a2aa4f1108a010b",
+      "id": "72e4eb63ce1d485b834c9e70b660f393555d20cb",
       "mode": "100644"
     },
     "docker/entrypoint.sh": {
@@ -96,7 +96,7 @@
     },
     "NOTICE": {
       "type": "blob",
-      "id": "1ac054d2a0324b760cddac6d5d91ea6da954d499",
+      "id": "7516c2c746e6bac7390eda5e5651d6ec544a75fb",
       "mode": "100644"
     }
   }

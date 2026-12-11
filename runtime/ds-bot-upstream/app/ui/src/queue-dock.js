@@ -4,10 +4,22 @@
 import { createElement as h, useCallback, useMemo } from 'react'
 import { call } from '../../../ds-bot/src/client/api.js'
 import { OWN_QUEUE_KINDS, QueueDockPresenter, queueRowText } from '../../../ds-bot/src/client/queue-dock.js'
+import { UserMessageText } from './user-text.js'
 
 export { queueRowText }
 
+const isRowHidden = (row, ids) => Boolean(
+  ids && row && ((typeof row.id === 'string' && ids.has(row.id)) || (row.source?.rpcId && ids.has(row.source.rpcId))),
+)
+
 const EMPTY_ROWS = Object.freeze([])
+
+function normalizeQueuePreviewText(raw, facts) {
+  let text = typeof raw === 'string' ? raw : ''
+  if (facts?.collapseWhitespace) text = text.replace(/\s+/g, ' ')
+  if (facts?.trimWhitespace) text = text.trim()
+  return text
+}
 
 export function DesktopQueueDock({
   sessionId,
@@ -15,14 +27,15 @@ export function DesktopQueueDock({
   readOnly = false,
   useSessionQueues,
   pendingQueue = EMPTY_ROWS,
+  hiddenQueueIds = null,
   actions,
   onWithdraw,
   classic = false,
 }) {
   const rawQueue = useSessionQueues?.(map => map?.[sessionId] ?? EMPTY_ROWS) ?? EMPTY_ROWS
   const queue = useMemo(
-    () => rawQueue.filter(row => row && typeof row.id === 'string' && OWN_QUEUE_KINDS.has(row.source?.kind)),
-    [rawQueue],
+    () => rawQueue.filter(row => row && typeof row.id === 'string' && OWN_QUEUE_KINDS.has(row.source?.kind) && !isRowHidden(row, hiddenQueueIds)),
+    [rawQueue, hiddenQueueIds],
   )
 
   const updateQueue = useCallback(async (itemId, action) => {
@@ -43,6 +56,17 @@ export function DesktopQueueDock({
     return res?.mime && res?.data ? `data:${res.mime};base64,${res.data}` : null
   }, [sessionId])
 
+  const renderFactorySlot = useCallback((slotName, props) => {
+    if (slotName !== 'conversation.user.text') return null
+    const normalized = normalizeQueuePreviewText(props?.text, props?.facts)
+    if (normalized === '') return null
+    return h(UserMessageText, {
+      text: normalized,
+      interactive: false,
+      parseQuotes: !props?.facts?.collapseWhitespace && !props?.ellipsis,
+    })
+  }, [])
+
   return h(QueueDockPresenter, {
     queue,
     pendingQueue,
@@ -50,6 +74,7 @@ export function DesktopQueueDock({
     queueMutable: !readOnly,
     updateQueue,
     loadImage,
+    renderFactorySlot,
     actions,
     onWithdraw,
     className: classic ? 'bt-queue-dock dsb-queue-dock dsb-queue-classic' : 'bt-queue-dock dsb-queue-dock',

@@ -227,6 +227,15 @@ const DSH_BUILTIN_COMMANDS = [
       'web:windows': { code: 'KeyR', modifiers: ['primary', 'alt'] },
     },
   },
+  // Official DSH Desktop reserves Mod+Shift+B for its built-in browser panel shortcut (#2876).
+  {
+    id: 'botharness.panel.browser',
+    defaults: {
+      'desktop:macos': { code: 'KeyB', modifiers: ['primary', 'shift'] },
+      'desktop:windows': { code: 'KeyB', modifiers: ['primary', 'shift'] },
+      'desktop:linux': { code: 'KeyB', modifiers: ['primary', 'shift'] },
+    },
+  },
 ]
 
 function mountRealShortcutsService(runtime, platform) {
@@ -466,9 +475,9 @@ test('real DSH ShortcutRegistry dispatches ds-bot commands without modals and bl
       assert.equal(blockedModal.status, 'blocked')
       assert.equal(blockedModal.reason, 'modal')
 
-      // Open browser: desktop Mod+Shift+B, web Mod+Alt+Shift+B.
+      // Open browser: Mod+Alt+Shift+B across both desktop and web plugin profiles (#2876).
       const hitBrowser = service.registry.dispatch(
-        gesture('KeyB', runtime === 'web' ? { alt: true, shift: true } : { shift: true }),
+        gesture('KeyB', { alt: true, shift: true }),
         { region: 'page', modal: null, target: null },
         () => {},
       )

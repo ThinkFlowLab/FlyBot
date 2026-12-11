@@ -4,6 +4,7 @@
 // Modeled on ChatGPT's memory summary.
 import { createElement as h, Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 import { ArrowUpIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, DotsIcon, MemoryIcon, MoveIcon, PinIcon, TrashIcon } from './icons.js'
 import { dateLocale, hostText, t } from './i18n.js'
 import { summaryBlocks } from './text.js'
@@ -349,7 +350,6 @@ export function MemoryDialog({ owner, actions, leaving = false }) {
   const inputRef = useRef(null)
   const now = useNow(30_000)
   const close = useCallback(() => actions.closeMemory(), [])
-  useEscape(close, !leaving)
   useMenuDismiss(menu, menuRef, dotsRef, () => setMenu(false))
   useMenuDismiss(moveOpen, moveRef, moveAnchor, () => setMoveOpen(false))
   useEffect(() => {
@@ -449,9 +449,16 @@ export function MemoryDialog({ owner, actions, leaving = false }) {
         : view.summary && view.fresh ? (when ? t('Updated {time}', { time: when }) : t('Updated just now'))
           : ''
   const busy = answer?.pending === true
-  return h('div', { className: 'bt-mem-layer', 'data-leaving': leaving || undefined },
-    h('div', { className: 'bt-scrim bt-mem-scrim', onMouseDown: close }),
-    h('div', { className: 'bt-mem', role: 'dialog', 'aria-modal': true, 'aria-label': t("{name}'s memory", { name: owner.name }) },
+  return h(Fragment, null,
+    h(Dialog, {
+      variant: 'console',
+      layer: 'CONSOLE_CHILD',
+      size: 'lg',
+      leaving,
+      label: t("{name}'s memory", { name: owner.name }),
+      onClose: close,
+      className: 'bt-mem',
+    },
       h('div', { className: 'bt-mem-head' },
         page === 'summary' ? null : h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Back to the summary'), onClick: backToSummary }, h(ChevronLeftIcon)),
         h('h2', null, page === 'entries' ? t('All entries') : page === 'history' ? t('Change history') : t('Memory summary')),

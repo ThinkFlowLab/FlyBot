@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { STORAGE, legacyKeys, migrateStorage } from '../src/client/storage.js'
+import { SESSION_STORAGE, STORAGE, legacyKeys, migrateStorage } from '../src/client/storage.js'
 
 const memoryStorage = (entries = {}) => {
   const map = new Map(Object.entries(entries))
@@ -51,8 +51,17 @@ test('a value already under the current key is never overwritten', () => {
   assert.equal(storage.getItem(STORAGE.seen), 'current')
 })
 
-test('every current key has its legacy keys, and unusable storage is no error', () => {
-  for (const key of Object.values(STORAGE)) assert.ok(legacyKeys(key).length > 0, key)
+test('every ds-bot: key has legacy keys, dot keys have none, and unusable storage is no error', () => {
+  const allValues = [...Object.values(STORAGE), ...Object.values(SESSION_STORAGE)]
+  assert.equal(new Set(allValues).size, allValues.length)
+  for (const key of allValues) assert.ok(typeof key === 'string' && key.length > 0, String(key))
+  for (const key of Object.values(STORAGE)) {
+    if (key === STORAGE.browsers || key.startsWith('ds-bot:')) {
+      assert.ok(legacyKeys(key).length > 0, key)
+    } else {
+      assert.deepEqual(legacyKeys(key), [], key)
+    }
+  }
   const broken = { getItem: () => { throw new Error('denied') }, setItem() {}, removeItem() {} }
   assert.doesNotThrow(() => migrateStorage(broken))
 })

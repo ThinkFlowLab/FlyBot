@@ -1,7 +1,8 @@
-// Extracts local Markdown image links from a Bot/group reply, resolves them
-// through DS Bot's existing `markdown-image` workspace boundary, and separates
-// uploadable raster images from the reply text.
-import { basename } from 'node:path'
+// Extracts local Markdown image and deliverable-file links from a Bot/group
+// reply, resolves them through workspace boundaries, and separates uploadable
+// media from the reply text.
+import { basename, extname } from 'node:path'
+import { decodePercentEncoding, isRemoteLocalTarget, stripTargetSuffix } from '../local-targets.js'
 
 const RASTER_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 const MIME_EXT = {
@@ -11,14 +12,8 @@ const MIME_EXT = {
   'image/webp': 'webp',
 }
 
-const isRemoteTarget = (target) => {
-  const value = String(target ?? '').trim()
-  if (value === '') return true
-  // Windows drive path (C:\ or C:/) and file:// URLs are local; all other schemes are remote.
-  if (/^[a-z]:[\\/]/i.test(value) || /^file:\/\//i.test(value)) return false
-  if (/^\/\//.test(value)) return true
-  return /^[a-z][a-z0-9+.-]*:/i.test(value)
-}
+// Windows drive paths and local-host file:// URLs are local; network paths and all other schemes are remote.
+const isRemoteTarget = isRemoteLocalTarget
 
 // Decodes CommonMark backslash escapes before ASCII punctuation (e.g. `./plot\(1\).png`
 // → `./plot(1).png`) while leaving Windows drive paths verbatim.
@@ -110,7 +105,7 @@ const mapBlockOffset = (segments, bufStarts, pos) => {
 
 // Scans a single inline-bearing block (one paragraph or one ATX heading) so
 // unclosed inline backticks never swallow images across blank lines or block boundaries.
-const scanInlineBlock = (text, segments, links) => {
+const scanInlineBlock = (text, segments, links, includeLinks = false) => {
   if (segments.length === 0) return
   let buf
   let bufStarts = null
@@ -143,8 +138,10 @@ const scanInlineBlock = (text, segments, links) => {
       i = close
       continue
     }
-    if (ch === '!' && buf[i + 1] === '[') {
-      let j = i + 2
+    const imageLink = ch === '!' && buf[i + 1] === '['
+    const plainLink = includeLinks && ch === '['
+    if (imageLink || plainLink) {
+      let j = i + (imageLink ? 2 : 1)
       let brackets = 1
       while (j < buf.length && brackets > 0 && buf[j] !== '\n' && buf[j] !== '\r') {
         if (buf[j] === '\\' && j + 1 < buf.length) { j += 2; continue }
@@ -153,13 +150,13 @@ const scanInlineBlock = (text, segments, links) => {
         j += 1
       }
       if (brackets === 0 && buf[j] === '(') {
-        const alt = buf.slice(i + 2, j - 1)
+        const alt = buf.slice(i + (imageLink ? 2 : 1), j - 1)
         const parsed = parseDestination(buf, j)
         if (parsed !== undefined) {
           if (!isRemoteTarget(parsed.path)) {
             const start = toOrig(i)
             const end = toOrig(parsed.end - 1) + 1
-            links.push({ start, end, raw: text.slice(start, end), alt: alt.trim(), path: parsed.path })
+            links.push({ start, end, raw: text.slice(start, end), alt: alt.trim(), path: parsed.path, image: imageLink })
           }
           i = parsed.end
           continue
@@ -237,7 +234,7 @@ const ATX_HEADING = /^#{1,6}(?:[ \t]+|$)/
 // blocks, indented code blocks, nested blockquotes and list items, Setext/ATX
 // headings) and runs Phase 2 inline scanning per leaf block so unclosed code
 // spans cannot cross paragraph or block boundaries.
-export function extractLocalMarkdownImages(markdown) {
+const extractMarkdownLinks = (markdown, includeLinks = false) => {
   const text = String(markdown ?? '')
   const links = []
   const containers = []
@@ -247,7 +244,7 @@ export function extractLocalMarkdownImages(markdown) {
 
   const flushBlock = () => {
     if (currentBlock.length === 0) return
-    scanInlineBlock(text, currentBlock, links)
+    scanInlineBlock(text, currentBlock, links, includeLinks)
     currentBlock = []
   }
 
@@ -376,7 +373,7 @@ export function extractLocalMarkdownImages(markdown) {
         flushBlock()
         closeUnmatched()
         leaf = 'none'
-        scanInlineBlock(text, [{ start: lineStart + ind.idx + heading[0].length, end: lineEnd }], links)
+        scanInlineBlock(text, [{ start: lineStart + ind.idx + heading[0].length, end: lineEnd }], links, includeLinks)
         consumedLine = true
         break
       }
@@ -457,10 +454,30 @@ export function extractLocalMarkdownImages(markdown) {
   return links
 }
 
+export function extractLocalMarkdownImages(markdown) {
+  return extractMarkdownLinks(markdown).filter(link => link.image === true)
+}
+
+export const FILE_EXTENSIONS = new Set([
+  '.pdf', '.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt', '.csv', '.zip', '.rar', '.7z', '.tar', '.gz', '.tgz',
+  '.epub', '.tex', '.rtf', '.odt', '.ods', '.odp', '.txt', '.md', '.html', '.htm',
+  '.mp3', '.wav', '.ogg', '.flac', '.mp4', '.mov', '.webm',
+])
+
+export function extractLocalMarkdownFiles(markdown) {
+  return extractMarkdownLinks(markdown, true).filter((link) => {
+    if (link.image === true || /#l\d+(?:-\d+)?(?:\b|$)/i.test(link.path)) return false
+    const decoded = decodePercentEncoding(stripTargetSuffix(link.path))
+    return FILE_EXTENSIONS.has(extname(decoded.replace(/\\/g, '/')).toLowerCase())
+  })
+}
+
+export const MAX_OUTBOUND_FILES = 10
+export const MAX_OUTBOUND_FILE_BYTES = 20 * 1024 * 1024
+
 const safeFilename = (rawPath, mediaType, index) => {
-  let cleaned = String(rawPath ?? '').split('#')[0].split('?')[0]
-  try { cleaned = decodeURIComponent(cleaned) } catch { /* keep raw */ }
-  const base = basename(cleaned.replace(/\\/g, '/')).replace(/[\r\n\0/\\]/g, '')
+  const cleaned = decodePercentEncoding(stripTargetSuffix(rawPath))
+  const base = basename(cleaned.replace(/\\/g, '/')).replaceAll('\r', '').replaceAll('\n', '').replaceAll('\0', '').replaceAll('/', '').replaceAll('\\', '')
   const ext = MIME_EXT[mediaType] ?? 'png'
   if (!base || base === '.' || base === '..') return `image-${index + 1}.${ext}`
   return /\.[a-z0-9]+$/i.test(base) ? base : `${base}.${ext}`
@@ -472,47 +489,89 @@ const cleanRewrittenText = (text) => text
   .replace(/\n{3,}/g, '\n\n')
   .trim()
 
-// Resolves local image references via `resolveImage(path)` (backed by DS Bot's
-// `markdown-image` workspace boundary), strips successfully resolved tags from
+// Resolves local image references via `resolveImage(path)` and local deliverable
+// document links via `resolveFile(path)`, strips successfully resolved tags from
 // the reply text, and replaces unresolved ones with a visible failure note.
-export async function prepareOutboundReply(body, { resolveImage, maxBytes }) {
+export async function prepareOutboundReply(body, { resolveImage, maxBytes, resolveFile, maxFileBytes }) {
   const source = String(body ?? '')
-  const links = extractLocalMarkdownImages(source)
-  if (links.length === 0) return { text: source, images: [], failed: [] }
+  const images = typeof resolveImage === 'function' ? extractLocalMarkdownImages(source) : []
+  const files = typeof resolveFile === 'function' ? extractLocalMarkdownFiles(source) : []
+  if (images.length === 0 && files.length === 0) return { text: source, images: [], files: [], failed: [] }
 
   const cache = new Map()
-  const images = []
+  const outImages = []
+  const outFiles = []
   const failed = []
   const outcomes = []
+  let outboundFileBytes = 0
 
+  const links = [
+    ...images.map(link => ({ ...link, kind: 'image' })),
+    ...files.map(link => ({ ...link, kind: 'file' })),
+  ].sort((a, b) => a.start - b.start || b.end - a.end)
+  const disjointLinks = []
+  let takenEnd = -1
   for (const link of links) {
-    let outcome = cache.get(link.path)
+    if (link.start < takenEnd) continue
+    disjointLinks.push(link)
+    takenEnd = link.end
+  }
+
+  for (const link of disjointLinks) {
+    const cacheKey = `${link.kind}:${link.path}`
+    let outcome = cache.get(cacheKey)
     if (outcome === undefined) {
       try {
-        const got = await resolveImage(link.path)
-        const mediaType = String(got?.mime ?? '').toLowerCase()
-        const data = typeof got?.bytes === 'string' ? Buffer.from(got.bytes, 'base64') : undefined
-        if (!RASTER_MIMES.has(mediaType)) {
-          outcome = { ok: false, reason: `Unsupported IM image format (${mediaType || 'unknown'})` }
-        } else if (data === undefined || data.byteLength === 0) {
-          outcome = { ok: false, reason: 'Empty image' }
-        } else if (maxBytes !== undefined && data.byteLength > maxBytes) {
-          outcome = { ok: false, reason: `Image over the IM platform's ${maxBytes}-byte limit` }
-        } else {
-          const image = {
-            data,
-            mediaType,
-            name: safeFilename(link.path, mediaType, images.length),
-            alt: link.alt,
+        if (link.kind === 'image') {
+          const got = await resolveImage(link.path)
+          const mediaType = String(got?.mime ?? '').toLowerCase()
+          const data = typeof got?.bytes === 'string' ? Buffer.from(got.bytes, 'base64') : undefined
+          if (!RASTER_MIMES.has(mediaType)) {
+            outcome = { ok: false, kind: link.kind, reason: `Unsupported IM image format (${mediaType || 'unknown'})` }
+          } else if (data === undefined || data.byteLength === 0) {
+            outcome = { ok: false, kind: link.kind, reason: 'Empty image' }
+          } else if (maxBytes !== undefined && data.byteLength > maxBytes) {
+            outcome = { ok: false, kind: link.kind, reason: `Image over the IM platform's ${maxBytes}-byte limit` }
+          } else {
+            const image = {
+              data,
+              mediaType,
+              name: safeFilename(link.path, mediaType, outImages.length),
+              alt: link.alt,
+            }
+            outImages.push(image)
+            outcome = { ok: true, kind: link.kind, image }
           }
-          images.push(image)
-          outcome = { ok: true, image }
+        } else {
+          if (outFiles.length >= MAX_OUTBOUND_FILES) {
+            outcome = { ok: false, kind: link.kind, reason: `Too many files in one reply (limit ${MAX_OUTBOUND_FILES})` }
+          } else {
+            const got = await resolveFile(link.path)
+            const data = typeof got?.bytes === 'string' ? Buffer.from(got.bytes, 'base64') : Buffer.isBuffer(got?.bytes) ? got.bytes : undefined
+            if (data === undefined || data.byteLength === 0) {
+              outcome = { ok: false, kind: link.kind, reason: 'Empty file' }
+            } else if (maxFileBytes !== undefined && data.byteLength > maxFileBytes) {
+              outcome = { ok: false, kind: link.kind, reason: `File over the IM platform's ${maxFileBytes}-byte limit` }
+            } else if (outboundFileBytes + data.byteLength > MAX_OUTBOUND_FILE_BYTES) {
+              outcome = { ok: false, kind: link.kind, reason: `Files over the reply's ${MAX_OUTBOUND_FILE_BYTES}-byte total limit` }
+            } else {
+              const file = {
+                data,
+                mediaType: typeof got?.mime === 'string' ? got.mime : undefined,
+                name: typeof got?.name === 'string' && got.name !== '' ? got.name : safeFilename(link.path, undefined, outFiles.length),
+                alt: link.alt,
+              }
+              outFiles.push(file)
+              outboundFileBytes += data.byteLength
+              outcome = { ok: true, kind: link.kind, file }
+            }
+          }
         }
       } catch (error) {
-        outcome = { ok: false, reason: String(error?.message ?? error) }
+        outcome = { ok: false, kind: link.kind, reason: String(error?.message ?? error) }
       }
-      if (!outcome.ok) failed.push({ path: link.path, alt: link.alt, reason: outcome.reason })
-      cache.set(link.path, outcome)
+      if (!outcome.ok) failed.push({ path: link.path, alt: link.alt, kind: link.kind, reason: outcome.reason })
+      cache.set(cacheKey, outcome)
     }
     outcomes.push({ link, outcome })
   }
@@ -520,12 +579,13 @@ export async function prepareOutboundReply(body, { resolveImage, maxBytes }) {
   let rewritten = source
   for (let idx = outcomes.length - 1; idx >= 0; idx -= 1) {
     const { link, outcome } = outcomes[idx]
-    let fallbackBase = link.path.split('#')[0].split('?')[0]
-    try { fallbackBase = decodeURIComponent(fallbackBase) } catch { /* keep raw */ }
-    const label = link.alt || basename(fallbackBase.replace(/\\/g, '/')) || 'image'
-    const replacement = outcome.ok ? '' : `[Image unavailable: ${label}]`
+    const fallbackBase = decodePercentEncoding(stripTargetSuffix(link.path))
+    const label = link.alt || basename(fallbackBase.replace(/\\/g, '/')) || (link.kind === 'image' ? 'image' : 'file')
+    let replacement
+    if (outcome.ok) replacement = link.kind === 'file' ? label : ''
+    else replacement = `[${link.kind === 'image' ? 'Image' : 'File'} unavailable: ${label}]`
     rewritten = rewritten.slice(0, link.start) + replacement + rewritten.slice(link.end)
   }
 
-  return { text: cleanRewrittenText(rewritten), images, failed }
+  return { text: cleanRewrittenText(rewritten), images: outImages, files: outFiles, failed }
 }

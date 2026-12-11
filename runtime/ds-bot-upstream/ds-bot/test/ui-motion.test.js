@@ -18,8 +18,9 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { QUICK_EDGES, effectsTier, fitSegmented, reducedEffects, reducedMotion, useGlide, useViewport } from './src/client/motion.js'",
-      "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'",
+      "export { QUICK_EDGES, SPRING_SHAPE, SPRING_SLIDE, effectsTier, fitSegmented, noteScrollTop, reducedEffects, reducedMotion, useAutoHideScrollbar, useGlide, useMorph, useViewport } from './src/client/motion.js'",
+      "export { CONVERSATION_CSS, SHELL_CSS, botOwnCss } from './src/client/styles.js'",
+      "export { DSH_SHELL_CSS } from './src/client/styles-dsh.js'",
       "export { SettingsDialog } from './src/client/settings.js'",
       "export { BotMark } from './src/client/mark.js'",
     ].join('\n'),
@@ -205,11 +206,12 @@ test('useViewport listens to the visual viewport only while enabled', () => {
 })
 
 test('botOwnCss preserves effects tokens, backdrop relief and off-tier rules while stripping shell selectors', () => {
-  const { SHELL_CSS, botOwnCss } = loadClient().exports
+  const { SHELL_CSS, DSH_SHELL_CSS, botOwnCss } = loadClient().exports
   assert.match(SHELL_CSS, /@keyframes bt-veil-in\{from\{opacity:0;filter:var\(--bt-fx-blur-6,blur\(6px\)\)\}\}/)
   const own = botOwnCss(SHELL_CSS)
   assert.match(own, /body\[data-bt-effects=reduced\],body\[data-bt-effects=off\],body\[data-bt-os=windows\]\{--dsw-menu-backdrop-filter:none;--dsw-mask-blur:none;/)
-  assert.match(SHELL_CSS, /body\[data-bt-os=windows\] :is\(\[data-bt-composer\],[^)]*\)\{-webkit-backdrop-filter:none!important;backdrop-filter:none!important\}/)
+  assert.match(SHELL_CSS, /body :is\(\[data-bt-composer\],\.bt-to-bottom\)\{-webkit-backdrop-filter:none!important;backdrop-filter:none!important\}/)
+  assert.match(DSH_SHELL_CSS, /body :is\(\[data-composer-card\],\[class\*="_toBottomSlot"\]>button\)\{-webkit-backdrop-filter:none!important;backdrop-filter:none!important\}/)
   assert.match(own, /body\[data-bt-effects=reduced\] :is\(\.bt-badge-alert,/)
   // The system setting beats the lively ride: same selector, later rule.
   const ride = SHELL_CSS.indexOf('body[data-bt-motion=lively] .bt-badge-alert{right:auto')
@@ -217,7 +219,7 @@ test('botOwnCss preserves effects tokens, backdrop relief and off-tier rules whi
   assert.ok(ride >= 0 && still > ride)
   assert.match(own, /--bt-fx-blur-6:none/)
   assert.match(own, /\.bt-pill[^}]*backdrop-filter:none!important/)
-  assert.match(own, /\.bt-settings-layer[^}]*animation:none!important;transition:none!important/)
+  assert.match(own, /\.bt-ui-dialog-mask[^}]*animation:none!important;transition:none!important/)
   assert.match(own, /\.bt-spin[^}]*animation-timing-function:steps\(8\)!important/)
   assert.doesNotMatch(own, /\[data-bt-effects=off\] \[class\*="_centerCol"\]/)
   assert.doesNotMatch(own, /\[class\^="bt-"\]/)
@@ -617,4 +619,193 @@ test('useGlide QUICK_EDGES keeps equal-height list thumbs steady without oversho
   for (const fn of firstFns) fn(998.4)
   const yAfterFirst = Number.parseFloat(/translateY\(([^)]+)px\)/.exec(thumb.style.transform)?.[1] ?? '152')
   assert.ok(yAfterFirst < 145, `first frame should make real progress instead of stalling (got ${yAfterFirst})`)
+})
+
+test('useMorph restores clamped scrollTop on collapse, uses critically damped SPRING_SLIDE for vertical morphs, and keeps SPRING_SHAPE for 2D capsules', () => {
+  const dom = new JSDOM('<!doctype html><html><body></body></html>')
+  const { window } = dom
+  window.matchMedia = () => ({ matches: false })
+  window.getComputedStyle = el => ({ overflowY: el.dataset?.scroll ? 'auto' : 'visible' })
+  let layoutFn = null
+  let cleanupFn = null
+  const refs = []
+  let refIdx = 0
+  const { exports: client } = loadClient(
+    { window, document: window.document, getComputedStyle: window.getComputedStyle, ResizeObserver: class { observe() {} disconnect() {} } },
+    {
+      useRef: (init) => { const i = refIdx++; if (!(i in refs)) refs[i] = { current: init }; return refs[i] },
+      useLayoutEffect: (fn) => { layoutFn = fn },
+      useEffect: (fn) => { cleanupFn = fn() },
+    },
+  )
+
+  const scroller = window.document.createElement('div')
+  scroller.dataset.scroll = '1'
+  const card = window.document.createElement('div')
+  scroller.appendChild(card)
+  window.document.body.appendChild(scroller)
+
+  let cardHeight = 140
+  let scrollTop = 500
+  const baseHeight = 1000
+  const clientHeight = 640
+  const animations = []
+  let animateCalls = []
+  const maxScroll = () => Math.max(0, baseHeight + cardHeight - clientHeight)
+  Object.defineProperty(scroller, 'clientHeight', { get: () => clientHeight, configurable: true })
+  Object.defineProperty(scroller, 'scrollHeight', { get: () => baseHeight + cardHeight, configurable: true })
+  Object.defineProperty(scroller, 'scrollTop', {
+    get: () => scrollTop,
+    set: (next) => { scrollTop = Math.max(0, Math.min(next, maxScroll())) },
+    configurable: true,
+  })
+  // Simulate Chromium clamping scrollTop synchronously when reading offsetHeight on a shrunk card.
+  Object.defineProperty(card, 'offsetHeight', {
+    get: () => {
+      if (scrollTop > maxScroll()) scrollTop = maxScroll()
+      return cardHeight
+    },
+    configurable: true,
+  })
+  Object.defineProperty(card, 'offsetWidth', { get: () => 400, configurable: true })
+  card.getAnimations = () => animations
+  card.animate = (frames, opts) => {
+    animateCalls.push({ frames, opts })
+    // Frame 0 of WAAPI immediately restores painted height to fromH.
+    const startH = Number.parseFloat(frames[0]?.height)
+    if (Number.isFinite(startH)) cardHeight = startH
+    const anim = { id: opts.id, cancel() { animations.length = 0 } }
+    animations.push(anim)
+    return anim
+  }
+
+  const run = (key, opts) => {
+    refIdx = 0
+    client.useMorph({ current: card }, key, opts)
+    layoutFn()
+  }
+
+  // Mount expanded at bottom (scrollTop = 500, maxScroll = 500).
+  run(true)
+  assert.equal(scrollTop, 500)
+  // Collapse card from 140px -> 82px: offsetHeight clamps scrollTop to 442, then WAAPI restores 140px and useMorph restores scrollTop to 500.
+  client.noteScrollTop(card)
+  cardHeight = 82
+  run(false)
+  assert.equal(animateCalls.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(animateCalls[0].frames)), [{ height: '140px' }, { height: '82px' }])
+  assert.equal(animateCalls[0].opts.duration, client.SPRING_SLIDE.duration, 'vertical useMorph uses critically damped SPRING_SLIDE')
+  assert.equal(scrollTop, 500, 'scrollTop is restored to pre-collapse offset so frame 1 does not jump')
+
+  // Same-frame programmatic scroll-up (before async scroll updates tracker) must NOT jump back down when a card shrinks without clamping.
+  animations.length = 0
+  cardHeight = 140
+  run(true)
+  scrollTop = 100 // intentionally bypass scroll event so cached top remains 500
+  cardHeight = 82
+  run('shrunk-mid')
+  assert.equal(scrollTop, 100, 'stale cached scrollTop must not undo a same-frame upward scroll when not clamped')
+
+  // StrictMode double-effect cleanup resets ref state so subsequent re-mount re-attaches observer and scroll tracker.
+  cleanupFn?.()
+  animations.length = 0
+  cardHeight = 140
+  scrollTop = 500
+  run('remount-open')
+  cardHeight = 82
+  run('remount-closed')
+  assert.equal(scrollTop, 500, 'scroll tracking recovers cleanly after StrictMode effect cleanup')
+
+  // 2D capsule morph (`width: true`) preserves SPRING_SHAPE.
+  animateCalls = []
+  animations.length = 0
+  cardHeight = 120
+  run('wide', { width: true })
+  assert.equal(animateCalls.length, 1)
+  assert.equal(animateCalls[0].opts.duration, client.SPRING_SHAPE.duration)
+  cleanupFn?.()
+})
+
+test('scroll containers scope overflow-anchor:none away from content-visibility scrollers and exclude .bt-earlier from tail override', () => {
+  const { SHELL_CSS, CONVERSATION_CSS } = loadClient().exports
+  for (const selector of ['.bt-list', '.bt-drawer-body', '.bt-settings-scroll', '.bt-mem-body', '.bt-rn-body']) {
+    assert.match(SHELL_CSS, new RegExp(`${selector.replace(/\./g, '\\.')}\\{[^}]*overflow-anchor:none`), `${selector} sets overflow-anchor:none`)
+  }
+  assert.match(SHELL_CSS, /\[data-morph\]\{[^}]*overflow-anchor:none/)
+  // Scrollers hosting content-visibility:auto bubbles keep native scroll anchoring for upward scrollback stability.
+  assert.doesNotMatch(SHELL_CSS, /\.bt-dialog-log\{[^}]*overflow-anchor:none/)
+  assert.doesNotMatch(CONVERSATION_CSS, /\[data-bt-scroll\]\{[^}]*overflow-anchor:none/)
+  assert.match(CONVERSATION_CSS, /\[data-bt-flow\]>:nth-last-child\(-n\+12\):not\(\.bt-earlier\) :is\(\.bt-bubble,\.bt-ububble\)\{content-visibility:visible\}/)
+})
+
+test('useAutoHideScrollbar reveals on real overflow scroll, extends on activity, hides after delay, and cleans up', () => {
+  const timers = new Map()
+  let nextId = 1
+  let cleanup = null
+  const fakeSetTimeout = (fn, ms) => {
+    const id = nextId++
+    timers.set(id, { fn, ms })
+    return id
+  }
+  const fakeClearTimeout = (id) => { timers.delete(id) }
+  const { exports: client } = loadClient(
+    { setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout },
+    { useEffect: (fn) => { cleanup = fn() } },
+  )
+
+  const onScroll = client.useAutoHideScrollbar(900)
+  const makeEl = (scrollHeight, clientHeight, scrollTop = 0) => ({
+    scrollHeight, clientHeight, scrollWidth: 200, clientWidth: 200,
+    scrollTop, scrollLeft: 0, dataset: {},
+  })
+
+  // Non-overflowing container never activates scrolling state.
+  const shortEl = makeEl(400, 600, 0)
+  onScroll({ currentTarget: shortEl })
+  assert.equal('scrolling' in shortEl.dataset, false)
+  assert.equal(timers.size, 0)
+
+  // Initial scroll event at position 0 on a newly attached list does not flash the thumb.
+  const listA = makeEl(1200, 600, 0)
+  onScroll({ currentTarget: listA })
+  assert.equal('scrolling' in listA.dataset, false)
+
+  // Real scroll movement sets data-scrolling and schedules hide after delayMs.
+  listA.scrollTop = 48
+  onScroll({ currentTarget: listA })
+  assert.equal(listA.dataset.scrolling, '')
+  assert.equal(timers.size, 1)
+  const firstId = [...timers.keys()][0]
+  assert.equal(timers.get(firstId).ms, 900)
+
+  // Duplicate event with unchanged scrollTop does not reset or churn timers.
+  onScroll({ currentTarget: listA })
+  assert.deepEqual([...timers.keys()], [firstId])
+
+  // Continued scroll replaces the pending hide timer.
+  listA.scrollTop = 120
+  onScroll({ currentTarget: listA })
+  assert.equal(timers.has(firstId), false)
+  assert.equal(timers.size, 1)
+
+  // Timer firing auto-hides the scrollbar.
+  const activeTimer = [...timers.values()][0]
+  timers.clear()
+  activeTimer.fn()
+  assert.equal('scrolling' in listA.dataset, false)
+
+  // Switching nodes clears the previous node's attribute and timer immediately.
+  listA.scrollTop = 180
+  onScroll({ currentTarget: listA })
+  assert.equal(listA.dataset.scrolling, '')
+  const listB = makeEl(1200, 600, 60)
+  onScroll({ currentTarget: listB })
+  assert.equal('scrolling' in listA.dataset, false)
+  assert.equal(listB.dataset.scrolling, '')
+
+  // Unmount cleanup clears pending timer and removes data-scrolling.
+  assert.equal(typeof cleanup, 'function')
+  cleanup()
+  assert.equal(timers.size, 0)
+  assert.equal('scrolling' in listB.dataset, false)
 })

@@ -1,10 +1,10 @@
 import { createElement as h, Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { ChatsIcon, ClockIcon, GoalIcon, MicIcon, MoveIcon, PaperclipIcon, PeopleIcon, PlusIcon, WaveIcon } from './icons.js'
-import { canSetGoal } from './goal.js'
+import { ChatsIcon, CheckIcon, ClockIcon, CloseIcon, GoalIcon, MicIcon, PaperclipIcon, PeopleIcon, PlusIcon, WaveIcon } from './icons.js'
+import { canSetGoal } from './goal-model.js'
 import { BotMark } from './mark.js'
 import { stepMenuFocus, useLinger, useViewport, viewBottom } from './motion.js'
-import { hostText, t } from './i18n.js'
+import { t } from './i18n.js'
 import { insertComposerNewline, sendsOnEnter } from './enter-key.js'
 import { syncHostAncestors } from './chat-room.js'
 import { emptyAccelQueueKey, enterSteers, steerable } from './enter-steer.js'
@@ -23,6 +23,19 @@ import { openCapture, speechCatalog, transcribeWave } from './speech.js'
 // empty (the send button is disabled then).
 
 export const speechApi = () => window.SpeechRecognition ?? window.webkitSpeechRecognition
+// A window that hosts DS Bot's own frontend: the desktop app's renderer sets
+// `dsBotApp`, DSH Desktop sets `dshDesktop`. Neither ships a browser speech service
+// (Electron has no Google speech key), so the browser's own recognizer cannot
+// transcribe anything there.
+const desktopShell = () => {
+  const scope = typeof window === 'undefined' ? globalThis : window
+  return Boolean(scope?.dsBotApp ?? scope?.dshDesktop ?? globalThis.dsBotApp ?? globalThis.dshDesktop)
+}
+// Whether the microphone may fall back to the browser's own recognizer. It is the
+// only engine in a plain browser without the host's speech Remote, and never the
+// right one in the desktop app: there it records nothing and answers "Couldn't hear
+// that" whatever was said (#2425).
+const browserDictationUsable = () => speechApi() !== undefined && !desktopShell()
 const keepComposerFocus = event => event.preventDefault()
 const WORD_EDGE = /[\p{L}\p{N}]/u
 const NON_SPACED = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u
@@ -47,6 +60,8 @@ function dictationLimitMs(catalog) {
 export function useDictation(onText) {
   const [listening, setListening] = useState(false)
   const [note, setNote] = useState('')
+  const [noteSeq, setNoteSeq] = useState(0)
+  const showNote = (text) => { setNote(text); setNoteSeq(n => n + 1) }
   const recognition = useRef(null)
   const latest = useRef(onText)
   useEffect(() => { latest.current = onText }, [onText])
@@ -55,10 +70,10 @@ export function useDictation(onText) {
     if (!note) return undefined
     const timer = setTimeout(() => setNote(''), 2600)
     return () => clearTimeout(timer)
-  }, [note])
+  }, [note, noteSeq])
   const start = ({ continuous = true, onEnd, onError } = {}) => {
     const Api = speechApi()
-    if (!Api) { setNote(t('Dictation is not available in this browser')); return false }
+    if (!Api) { showNote(t('Dictation is not available in this browser')); return false }
     const engine = new Api()
     engine.lang = navigator.language || 'zh-CN'
     engine.interimResults = true
@@ -74,15 +89,36 @@ export function useDictation(onText) {
     }
     engine.onerror = (event) => {
       if (event.error === 'aborted' || event.error === 'no-speech') return
-      setNote(event.error === 'not-allowed' || event.error === 'service-not-allowed' ? t('Microphone access is blocked') : t("Couldn't hear that"))
+      // A browser with no reachable speech service (the desktop app's engine is one)
+      // fails as 'network'; that is not "nothing was heard" (#2425).
+      const unreachable = event.error === 'network' || event.error === 'language-not-supported'
+      showNote(event.error === 'not-allowed' || event.error === 'service-not-allowed'
+        ? t('Microphone access is blocked')
+        : unreachable ? t('Dictation is not available in this browser') : t("Couldn't hear that"))
       onError?.(event.error)
     }
     engine.onend = () => { setListening(false); recognition.current = null; onEnd?.() }
     recognition.current = engine
-    try { engine.start(); setListening(true); return true } catch { setNote(t("Couldn't start dictation")); return false }
+    try { engine.start(); setListening(true); return true } catch { showNote(t("Couldn't start dictation")); return false }
   }
   const stop = () => recognition.current?.stop()
-  return { listening, note, start, stop }
+  const cancel = () => {
+    const engine = recognition.current
+    recognition.current = null
+    setListening(false)
+    try { engine?.abort?.() } catch { /* ignore */ }
+  }
+  return { listening, note, noteSeq, start, stop, cancel }
+}
+
+const WAVE_BARS = 5
+const DEFAULT_LEVELS = [0.22, 0.36, 0.28, 0.4, 0.24]
+
+function formatDictationTime(seconds) {
+  const safe = Math.max(0, Math.floor(seconds))
+  const m = Math.floor(safe / 60)
+  const s = safe % 60
+  return `${m}:${String(s).padStart(2, '0')}`
 }
 
 export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRoster, voiceChat = true, disabled = false }) {
@@ -92,7 +128,10 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
     syncHostAncestors(composerRoot.current)
     const root = composerRoot.current?.closest('[data-bt-composer]')
     if (enterToSend || !inputActions || !root) return undefined
-    const onKey = event => insertComposerNewline(event, inputActions)
+    const onKey = (event) => {
+      if (typeof event?.target?.tagName === 'string' && event.target.tagName.toUpperCase() === 'TEXTAREA') return
+      insertComposerNewline(event, inputActions)
+    }
     root.addEventListener('keydown', onKey, true)
     return () => root.removeEventListener('keydown', onKey, true)
   }, [enterToSend, inputActions])
@@ -101,7 +140,8 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
   })
   const [hostListening, setHostListening] = useState(false)
   const [hostBusy, setHostBusy] = useState(false)
-  const [hostNote, setHostNote] = useState('')
+  const [elapsedSec, setElapsedSec] = useState(0)
+  const [levels, setLevels] = useState(DEFAULT_LEVELS)
   const hostCapture = useRef(undefined)
   const hostCatalog = useRef(undefined)
   const hostAbort = useRef(undefined)
@@ -138,10 +178,55 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
     }
   }, [])
   useEffect(() => {
-    if (!hostNote) return undefined
-    const timer = setTimeout(() => setHostNote(''), 2600)
-    return () => clearTimeout(timer)
-  }, [hostNote])
+    if (dictation.note) actions.notice?.(dictation.note, { tone: 'warn' })
+  }, [dictation.note, dictation.noteSeq])
+  const listening = dictation.listening || hostListening
+  const cancelDictationRef = useRef(null)
+  cancelDictationRef.current = () => {
+    if (dictation.listening) dictation.cancel()
+    if (hostListening || hostCapture.current) cancelHostDictation()
+  }
+  useEffect(() => {
+    if (!listening) {
+      setElapsedSec(0)
+      setLevels(DEFAULT_LEVELS)
+      return undefined
+    }
+    const startedAt = Date.now()
+    setElapsedSec(0)
+    const tickSec = setInterval(() => {
+      if (mounted.current) setElapsedSec(Math.floor((Date.now() - startedAt) / 1000))
+    }, 500)
+    let rafId = 0
+    let lastSampleAt = 0
+    const sampleWave = (now) => {
+      if (now - lastSampleAt >= 90) {
+        lastSampleAt = now
+        const raw = typeof hostCapture.current?.level === 'function'
+          ? hostCapture.current.level()
+          : (0.28 + Math.abs(Math.sin(now / 260)) * 0.42)
+        const clamped = Math.max(0.15, Math.min(1, raw))
+        setLevels(prev => [...prev.slice(1 - WAVE_BARS), clamped])
+      }
+      if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(sampleWave)
+    }
+    if (typeof requestAnimationFrame === 'function') rafId = requestAnimationFrame(sampleWave)
+    const onKeyDown = (event) => {
+      if (event?.key !== 'Escape') return
+      event.preventDefault?.()
+      event.stopPropagation?.()
+      cancelDictationRef.current?.()
+    }
+    const onBlur = () => { cancelDictationRef.current?.() }
+    window.addEventListener?.('keydown', onKeyDown, true)
+    window.addEventListener?.('blur', onBlur)
+    return () => {
+      clearInterval(tickSec)
+      if (rafId && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId)
+      window.removeEventListener?.('keydown', onKeyDown, true)
+      window.removeEventListener?.('blur', onBlur)
+    }
+  }, [listening])
   const finishHostDictation = (limitReached = false) => {
     clearHostTimer()
     const cap = hostCapture.current
@@ -172,18 +257,34 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
           const beforeChar = at && at.start > 0 ? value[at.start - 1] ?? '' : ''
           const afterChar = at && at.end < value.length ? value[at.end] ?? '' : ''
           inputActions.insertText(spacedDictation(text, beforeChar, afterChar), at)
+        } else if (!text && !limitReached && mounted.current && !ctl.signal.aborted) {
+          // The service answered with an empty transcript for what it received: that
+          // is the recording, not the microphone or the service, so say so instead of
+          // finishing silently (#2425).
+          actions.notice?.(t("Couldn't hear that"), { tone: 'warn' })
         }
-        if (limitReached && mounted.current) setHostNote(t('That was too long to recognize'))
+        if (limitReached && mounted.current) actions.notice?.(t('That was too long to recognize'), { tone: 'warn' })
       })
       .catch((error) => {
         if (ctl.signal.aborted || !mounted.current) return
         const kind = error?.kind
-        setHostNote(kind === 'too-long' ? t('That was too long to recognize') : t("Couldn't reach the speech service"))
+        actions.notice?.(kind === 'too-long' ? t('That was too long to recognize') : t("Couldn't reach the speech service"), { tone: 'warn' })
       })
       .finally(() => {
         if (hostAbort.current === ctl) hostAbort.current = undefined
         if (mounted.current) setHostBusy(false)
       })
+  }
+  const openVoiceSettings = () => {
+    actions.openSettings?.('deepseek-services')
+  }
+  const notifyMissingSpeechModel = () => {
+    actions.notice?.(t('Voice input needs its speech model'), {
+      tone: 'warn',
+      ...(typeof actions?.openSettings === 'function'
+        ? { action: { label: t('Voice settings'), run: openVoiceSettings } }
+        : {}),
+    })
   }
   const toggleMic = () => {
     if (hostBusy) return
@@ -191,7 +292,14 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
     if (hostListening && hostCapture.current) { finishHostDictation(false); return }
     const speech = actions.speech?.()
     if (!speech) {
-      dictation.start()
+      // No host recognizer: in a plain browser the browser's own engine is all there
+      // is, but the desktop app has none that works — say what is missing instead of
+      // starting one that can only answer "Couldn't hear that" (#2425).
+      if (browserDictationUsable()) {
+        dictation.start()
+        return
+      }
+      notifyMissingSpeechModel()
       return
     }
     const gen = ++hostGen.current
@@ -200,11 +308,14 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
       .then(async ({ catalog, usable }) => {
         if (!mounted.current || hostGen.current !== gen) return
         if (!usable) {
-          if (speechApi()) {
+          // The selected provider is not prepared: the browser's engine cannot stand
+          // in for it in the desktop app, so point at the settings page that prepares
+          // the provider or moves the selection (#2425).
+          if (browserDictationUsable()) {
             dictation.start()
             return
           }
-          setHostNote(t('Voice input needs its speech model'))
+          notifyMissingSpeechModel()
           return
         }
         const cap = await openCapture()
@@ -218,23 +329,24 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
       .catch((error) => {
         if (!mounted.current || hostGen.current !== gen) return
         const kind = error?.kind
-        setHostNote(kind === 'blocked' ? t('Microphone access is blocked') : t("Couldn't start dictation"))
+        actions.notice?.(kind === 'blocked' ? t('Microphone access is blocked') : t("Couldn't start dictation"), { tone: 'warn' })
       })
       .finally(() => { if (mounted.current && hostGen.current === gen) setHostBusy(false) })
+  }
+  const finishDictation = () => {
+    if (dictation.listening) { dictation.stop(); return }
+    if (hostListening && hostCapture.current) finishHostDictation(false)
+  }
+  const cancelDictation = () => {
+    cancelDictationRef.current?.()
   }
   const openVoiceChat = () => {
     if (dictation.listening) dictation.stop()
     if (hostListening || hostBusy || hostCapture.current || hostAbort.current) cancelHostDictation()
     actions.openVoice(sessionId)
   }
-  // Reply from a message's hover toolbar quotes it into this composer.
-  const quote = useUi(state => (state.quote?.sessionId === sessionId ? state.quote : null))
-  useEffect(() => {
-    if (!quote || !inputActions) return
-    actions.clearQuote(quote.token)
-    const excerpt = quote.text.replace(/\s+/g, ' ').trim()
-    const line = `> ${excerpt.length > 200 ? `${excerpt.slice(0, 200)}…` : excerpt}\n\n`
-    inputActions.insertText(line, inputActions.captureInsertion())
+  const insertIntoComposer = (text) => {
+    inputActions.insertText(text, inputActions.captureInsertion())
     syncHostAncestors(composerRoot.current)
     const box = composerRoot.current?.closest?.('[data-bt-composer]')?.querySelector?.('[data-bt-composer-input]')
       ?? document.querySelector('[data-bt-composer] [data-bt-composer-input]')
@@ -249,28 +361,78 @@ export function ComposerVoice({ sessionId, inputActions, actions, useUi, useRost
         selection?.collapseToEnd()
       }
     }
+  }
+  // Reply from a message's hover toolbar quotes it into this composer.
+  const quote = useUi(state => (state.quote?.sessionId === sessionId ? state.quote : null))
+  useEffect(() => {
+    if (!quote || !inputActions) return
+    actions.clearQuote(quote.token)
+    const text = quote.text
+    if (typeof text !== 'string' || text.trim() === '') return
+    if (typeof inputActions.insertQuote === 'function') {
+      inputActions.insertQuote(text)
+      return
+    }
+    const excerpt = text.replace(/\s+/g, ' ').trim()
+    insertIntoComposer(`> ${excerpt.length > 200 ? `${excerpt.slice(0, 200)}…` : excerpt}\n\n`)
   }, [quote?.token])
+  // The Reader's "Add to chat": text for this composer, put in once and kept beside what
+  // the user already typed.
+  const draft = useUi(state => (state.draft?.sessionId === sessionId ? state.draft : null))
+  useEffect(() => {
+    if (!draft || !inputActions) return
+    actions.clearDraftInsert(draft.token)
+    insertIntoComposer(`${draft.text}\n\n`)
+  }, [draft?.token])
   if (sessionId === undefined) return null
   // With DSH Web's Voice Input UI plugin on, its own microphone sits in this composer.
   // DS Bot's own desktop window provides no separate DSH UI mic, so it keeps this button
   // and routes dictation straight through the host speech controller.
   const pluginMic = typeof actions.hasPluginMic === 'function' ? actions.hasPluginMic() : actions.speech() !== undefined
-  const listening = dictation.listening || hostListening
-  const note = hostNote || dictation.note
   return h(Fragment, null,
-    pluginMic ? (voiceChat ? null : h('span', { ref: composerRoot, hidden: true })) : h('button', {
-      ref: voiceChat ? undefined : composerRoot,
-      type: 'button', className: 'bt-mic', 'aria-label': listening ? t('Stop dictation') : t('Dictate'),
-      'aria-pressed': listening, title: listening ? t('Stop dictation') : t('Dictate'),
-      disabled: disabled || hostBusy,
-      onMouseDown: keepComposerFocus, onClick: toggleMic,
-    }, h(MicIcon)),
+    pluginMic ? (voiceChat ? null : h('span', { ref: composerRoot, hidden: true })) : (
+      listening
+        ? h('div', {
+          ref: voiceChat ? undefined : composerRoot,
+          className: 'bt-rec-bar',
+          role: 'status',
+          'aria-live': 'polite',
+          'aria-label': t('Recording dictation'),
+        },
+        h('span', { className: 'bt-rec-dot', 'aria-hidden': true }),
+        h('span', { className: 'bt-rec-wave', 'aria-hidden': true },
+          levels.map((lvl, index) => h('i', { key: index, style: { '--rec-lvl': lvl } }))),
+        h('span', { className: 'bt-rec-time' }, formatDictationTime(elapsedSec)),
+        h('button', {
+          type: 'button',
+          className: 'bt-rec-cancel',
+          'aria-label': t('Cancel dictation'),
+          title: t('Cancel dictation'),
+          onMouseDown: keepComposerFocus,
+          onClick: cancelDictation,
+        }, h(CloseIcon)),
+        h('button', {
+          type: 'button',
+          className: 'bt-rec-done',
+          'aria-label': t('Stop dictation'),
+          title: t('Stop dictation'),
+          onMouseDown: keepComposerFocus,
+          onClick: finishDictation,
+        }, h(CheckIcon)))
+        : h('button', {
+          ref: voiceChat ? undefined : composerRoot,
+          type: 'button', className: 'bt-mic', 'aria-label': hostBusy ? t('Transcribing…') : t('Dictate'),
+          'aria-pressed': false, title: hostBusy ? t('Transcribing…') : t('Dictate'),
+          'aria-busy': hostBusy || undefined,
+          disabled: disabled || hostBusy,
+          onMouseDown: keepComposerFocus, onClick: toggleMic,
+        }, h(MicIcon))
+    ),
     voiceChat ? h('button', {
       ref: composerRoot, type: 'button', className: 'bt-voice', 'aria-label': t('Start voice chat'), title: t('Voice chat'),
-      disabled,
+      disabled: disabled || listening,
       onMouseDown: keepComposerFocus, onClick: openVoiceChat,
-    }, h(WaveIcon, { size: 18 })) : null,
-    note ? h('span', { className: 'bt-mic-note', role: 'status' }, note) : null)
+    }, h(WaveIcon, { size: 18 })) : null)
 }
 
 // Character marks for the "@" menu rows. Each Bot keeps one component, so the menu
@@ -300,10 +462,9 @@ export function menuIcons(roster) {
 // menu, whose plan, permission, model and compact rows reach past what DS Bot keeps
 // for its Bots; "/" still opens that menu. Files go through the shell's own file
 // input beside it.
-export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, useWork, actions }) {
+export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, actions }) {
   const roster = useRoster(value => value)
   const enterToSend = sendsOnEnter(roster.prefs)
-  const bgInfo = useWork?.(work => work.canBackground?.[sessionId])
   const [open, setOpen] = useState(null)
   const [shown, leaving] = useLinger(open, 120)
   const button = useRef(null)
@@ -397,12 +558,6 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
     setOpen(null)
     actions.composeGoal(room.id)
   }
-  const moveToBackground = () => {
-    setOpen(null)
-    if (!bgInfo || typeof actions.moveToBackground !== 'function') return
-    void Promise.resolve(actions.moveToBackground(bgInfo.botId, sessionId, bgInfo.turn))
-      .catch(error => actions.reportError?.(new Error(hostText(error?.message ?? String(error))), 'move-to-background'))
-  }
   return h(Fragment, null,
     h('button', {
       ref: button, type: 'button', className: 'bt-plus', 'aria-label': t('Add'), title: t('Add'),
@@ -415,7 +570,6 @@ export function ComposerPlus({ sessionId, inputActions, useInput, useRoster, use
     shown.files ? h('button', { type: 'button', role: 'menuitem', onClick: attach }, h(PaperclipIcon), h('span', { className: 'bt-menu-label' }, t('Add files'))) : null,
     canReference ? h('button', { type: 'button', role: 'menuitem', onMouseDown: keepComposerFocus, onClick: reference }, h(ChatsIcon), h('span', { className: 'bt-menu-label' }, t('Reference a chat'))) : null,
     canSetGoal(room, roster) ? h('button', { type: 'button', role: 'menuitem', onClick: goal }, h(GoalIcon), h('span', { className: 'bt-menu-label' }, t('Set a goal'))) : null,
-    bgInfo && typeof actions.moveToBackground === 'function' ? h('button', { type: 'button', role: 'menuitem', onMouseDown: keepComposerFocus, onClick: moveToBackground }, h(MoveIcon), h('span', { className: 'bt-menu-label' }, t('Move current work to background'))) : null,
     h('button', { type: 'button', role: 'menuitem', onClick: schedule }, h(ClockIcon), h('span', { className: 'bt-menu-label' }, t('Scheduled task')))), document.body) : null)
 }
 

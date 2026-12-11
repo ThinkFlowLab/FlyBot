@@ -90,3 +90,57 @@ test('the marker combines missing linked files with work that is not running, un
   assert.equal(claimsFor({ text: '@Writer 请先出初稿，我稍后汇报。', base: root, calledPeer: true }), undefined)
   assert.equal(claimsFor({ text: '正在整理报告，稍后汇报。', base: root, runningJobs: null }), undefined)
 })
+
+test('multi-backtick examples stay unchanged and do not produce group claims', () => {
+  for (const source of [
+    'Example ``（`fix(local-agents)`` and `[example](demo.md)`.',
+    'Example ``x` 正在处理 [example](demo.md)``.',
+    "Example ```a`b i'm working on this [example](demo.md)```.",
+    'Example ````a ``` 正在处理 [example](demo.md)````.',
+    '````md\n```\n正在处理 [example](demo.md)\n````',
+    "Example ``first line\ni'm working on this [example](demo.md)``.",
+  ]) {
+    const folder = '/workspace/demo-repo'
+    const posted = absoluteLinks(source, folder)
+    assert.equal(posted, source)
+    assert.deepEqual(missingFileRefs(posted, folder), [])
+    assert.equal(announcesWork(posted), false)
+    assert.equal(claimsFor({ text: posted, base: folder }), undefined)
+  }
+})
+
+test('real file and work claims outside code survive escaped, unmatched and paragraph boundaries', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'ds-bot-backtick-claims-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  for (const text of [
+    'Open `` and `example` then 正在处理 [real](missing.md).',
+    'Open `\n\n正在处理 [real](missing.md) and a stray `.',
+    "Escaped \\`i'm working on [real](missing.md)`.",
+  ]) {
+    assert.deepEqual(missingFileRefs(text, root), ['missing.md'], text)
+    assert.equal(announcesWork(text), true, text)
+  }
+})
+
+test('indented code examples make no file or work claims', () => {
+  for (const text of [
+    '    正在处理 [example](demo.md)',
+    'Intro\n\n\ti\'m working on [example](demo.md)',
+    '```txt\nfenced\n```\n   \t正在处理 [example](demo.md)',
+    '    Intro to an example\n\n    正在处理 [example](demo.md)\n\t\n',
+  ]) {
+    assert.deepEqual(missingFileRefs(text, '/workspace/demo-repo'), [], text)
+    assert.equal(announcesWork(text), false, text)
+  }
+})
+
+test('indented code ends before later prose and cannot start in a paragraph continuation', () => {
+  for (const text of [
+    '    已完成 [example](demo.md)\n \t\n正在处理 [real](real.md).',
+    '    [example](demo.md)\n正在处理 [real](real.md).',
+    'Intro\n    正在处理 [real](real.md).',
+  ]) {
+    assert.deepEqual(missingFileRefs(text, '/workspace/demo-repo'), ['real.md'], text)
+    assert.equal(announcesWork(text), true, text)
+  }
+})

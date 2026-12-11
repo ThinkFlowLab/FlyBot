@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   RAIL_WIDTH, RAIL_SNAP, SIDEBAR_MIN, SIDEBAR_MAX, MIN_CHAT, FALLBACK_SIDEBAR_WIDTH, PANEL_MIN,
-  frameLayout, dragColumn, toggledPref, trackRoom, nextCollapsedWidth, userSidebarToggle, readSidebar, writeSidebar,
+  frameLayout, dragColumn, toggledPref, trackRoom, nextCollapsedWidth, measuredLeftInset, userSidebarToggle, readSidebar, writeSidebar,
 } from '../src/client/frame-layout.js'
 import { createSource } from '../src/client/sources.js'
 import { teamActions } from '../src/client/team-actions.js'
@@ -13,6 +13,23 @@ const at = (viewport, sidebarWidth, { pref = 'open', drawer = false, panel = nul
   frameLayout({ viewport, sidebarWidth, pref, drawer, panel })
 const details = (yielded = false) => ({ view: 'details', yielded })
 const browser = (yielded = false) => ({ view: 'browser', yielded })
+
+test('the settled inset adds only the overlap still visible', () => {
+  assert.equal(measuredLeftInset(280, 0, 0), 280)
+  assert.equal(measuredLeftInset(280, 224, 224), 280)
+  assert.equal(measuredLeftInset(280, 280, 280), 280)
+  assert.equal(measuredLeftInset(280, 400, 240), 240)
+})
+
+test('a folded host track leaves no chat under an open column', () => {
+  // Agent -> Bot with a stale 56px collapsed-width snapshot: the plugin's shell CSS
+  // folds the host track to 0, so the old subtraction leaves 56px of chat under the
+  // panel (the #936 regression); measuring the overlap leaves none.
+  const pushed = 280
+  const stale = 56
+  assert.equal(measuredLeftInset(pushed, 0, 0), 280)
+  assert.equal(pushed - stale, 224)
+})
 
 test('a wide window keeps the open column and a shown panel', () => {
   const layout = at(1400, 280, { panel: details() })
@@ -309,6 +326,10 @@ test('teamActions supports workspace view, preserves workspace across followPane
   assert.equal(ui.getSnapshot().details, null)
   assert.equal(ui.getSnapshot().rightPanel, null)
 
+  ui.set(state => ({ ...state, groupActivity: { roomId: 'room', botId: 'chief' }, details: 'chief', view: 'details' }))
+  actions.closeOverlay()
+  assert.equal(ui.getSnapshot().groupActivity, null)
+
   // Toggling Details closed while already on details also clears rightPanel.
   ui.set(state => ({ ...state, details: 'chief', view: 'details', rightPanel: { tabs: ['files'], tab: 'files' } }))
   actions.toggleDetails('chief')
@@ -363,4 +384,14 @@ test('toggleDetails closes the details panel when toggled with another part of t
   actions.showDetails('chief')
   actions.toggleDetails('chief-p2', true)
   assert.equal(ui.getSnapshot().details, 'chief-p2')
+})
+
+test('Canvas and Reader use the unified panel layout rules and minimums from the Side App registry', () => {
+  assert.equal(PANEL_MIN.canvas, 400)
+  assert.equal(PANEL_MIN.reader, 360)
+  assert.equal(PANEL_MIN.workspace, 360)
+  // 280 + 400 + 420 = 1100: fits at 1100, folds at 1099 unless yielded.
+  assert.equal(at(1100, 280, { panel: { view: 'canvas', yielded: false } }).panel, 'shown')
+  assert.equal(at(1099, 280, { panel: { view: 'canvas', yielded: false } }).panel, 'folded')
+  assert.equal(at(1099, 280, { panel: { view: 'canvas', yielded: true } }).panel, 'shown')
 })

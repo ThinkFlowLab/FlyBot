@@ -125,10 +125,12 @@ export function promptEntry(entry) {
   return `- ${entry.text} [${[entryId(entry), day].filter(Boolean).join(' · ')}]`
 }
 
-// The entries a window has room for, newest kept, shown in their own order.
+const effectiveDay = entry => String(entry.meta?.updated ?? entry.meta?.added ?? '')
+
+// The entries a window has room for, newest (by latest update or creation) kept, shown in their own order.
 export function fitWindow(entries, tokens, measure) {
   if (tokens === undefined) return { shown: entries, left: 0 }
-  const order = entries.map((entry, at) => ({ entry, at })).sort((a, b) => Number(isPinned(b.entry)) - Number(isPinned(a.entry)) || String(b.entry.meta?.added ?? '').localeCompare(String(a.entry.meta?.added ?? '')) || b.at - a.at)
+  const order = entries.map((entry, at) => ({ entry, at })).sort((a, b) => Number(isPinned(b.entry)) - Number(isPinned(a.entry)) || effectiveDay(b.entry).localeCompare(effectiveDay(a.entry)) || b.at - a.at)
   const kept = new Set()
   let used = 0
   for (const { entry } of order) {
@@ -145,7 +147,7 @@ export function formatEntry(text, meta = {}) {
   return `- ${text}${pairs.length > 0 ? ` [${pairs.join('; ')}]` : ''}`
 }
 
-const KNOWN_META_KEYS = new Set(['id', 'source', 'by', 'added', 'until', 'pinned', 'merged'])
+const KNOWN_META_KEYS = new Set(['id', 'source', 'by', 'added', 'updated', 'until', 'pinned', 'merged'])
 
 // One line, without a bullet or DS Bot metadata of its own: the tool adds those.
 // Arbitrary bracketed suffixes (e.g. "[timeout: 30]") stay untouched.
@@ -289,17 +291,15 @@ export function looksSecret(text) {
 // The answer of the memory panel's model: {"reply": …, "changes": […]}, perhaps in a
 // code fence; anything else is a reply with no changes.
 export function parseAsk(text) {
-  const start = text.indexOf('{')
-  const end = text.lastIndexOf('}')
-  if (start !== -1 && end > start) {
+  for (const candidate of extractJsonCandidates(text)) {
     try {
-      const value = JSON.parse(text.slice(start, end + 1))
-      if (value !== null && typeof value === 'object') {
+      const value = JSON.parse(candidate)
+      if (value !== null && typeof value === 'object' && ('reply' in value || Array.isArray(value.changes))) {
         return { reply: String(value.reply ?? '').trim(), changes: Array.isArray(value.changes) ? value.changes : [] }
       }
-    } catch { /* not JSON: the text is the reply */ }
+    } catch { /* try next candidate */ }
   }
-  return { reply: text.trim(), changes: [] }
+  return { reply: String(text ?? '').trim(), changes: [] }
 }
 
 // Closed-class English glue words omitted so common grammar does not drown out signal
@@ -321,6 +321,26 @@ const STOP_WORDS = new Set([
   'too', 'very', 'just', 'also',
 ])
 const STOP_HAN_SINGLE = new Set('的了在是我有和就不人都一个上也很到说要去你会着没看好这那他她它吗呢吧啊哦嗯把被让给用从对为与及或但而之以于中下大小多少日月年')
+// High-frequency Chinese function/discourse bigrams and structural particles that
+// create false-positive collisions across unrelated memory entries.
+const STOP_HAN_PARTICLE = new Set('的了着过吗呢吧啊哦嗯之')
+const STOP_HAN_BIGRAMS = new Set([
+  '用户', '喜欢', '需要', '可以', '使用', '这个', '那个', '一个', '以后', '时候',
+  '什么', '怎么', '如何', '如果', '因为', '所以', '但是', '不过', '还是', '或者',
+  '而且', '并且', '以及', '应该', '必须', '不要', '没有', '不是', '就是', '都是',
+  '还有', '已经', '正在', '进行', '相关', '方面', '方式', '内容', '问题', '注意',
+  '知道', '希望', '觉得', '认为', '建议', '要求', '一般', '通常', '比较', '非常',
+  '很多', '一些', '所有', '每个', '任何', '一下', '自己', '我们', '你们', '他们',
+  '请问', '帮我', '帮忙', '能否', '是否', '关于', '对于', '通过', '目前',
+  '现在', '然后', '接着', '之后', '之前', '这里', '那里', '这样', '那样', '原则',
+  '通用', '方案', '表达', '改写', '功能',
+])
+// Place multi-character stop words ahead of single-character particles so words like
+// "之后" / "之前" match whole rather than splitting on "之" and leaving a dangling char.
+const STOP_HAN_SPLIT_RE = new RegExp(
+  `${[...STOP_HAN_BIGRAMS].join('|')}|[${[...STOP_HAN_PARTICLE].join('')}]`,
+  'gu',
+)
 
 // Light English suffix folding so inflections ("flights"/"flight", "deploying"/"deploy")
 // share one token without needing a dictionary.
@@ -334,25 +354,62 @@ function stemWord(word) {
   return word
 }
 
+function addLatinToken(words, rawTok) {
+  const tok = rawTok.toLowerCase()
+  if (tok.length >= 3) {
+    if (!STOP_WORDS.has(tok)) words.add(stemWord(tok))
+  } else if (tok.length === 2 && /\p{L}/u.test(tok) && !STOP_SHORT.has(tok)) {
+    words.add(tok)
+  }
+}
+
 // Words to compare by: Unicode words of 2+ letters/digits (keeping short tech terms such
-// as AI/PR/CI/Go/UI/TS/DB/M4 while dropping closed-class glue), Han/Kana bigrams (and
-// meaningful isolated Han chars or ASCII+Han compounds such as A股/B站).
+// as AI/PR/CI/Go/UI/TS/DB/M4 while dropping closed-class glue), Han/Kana bigrams, and
+// meaningful isolated Han chars or ASCII+Han compounds (A股/B站). Operates strictly on
+// `squash(text)` so `wordsOf(squash(x)) === wordsOf(x)` holds for `readdMatch` guards.
 export const wordsOf = (text) => {
   const lower = squash(text)
   const words = new Set()
   const nonCjk = lower.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu, ' ')
-  for (const tok of nonCjk.match(/[\p{L}\p{N}]+/gu) ?? []) {
-    if (tok.length >= 3) {
-      if (!STOP_WORDS.has(tok)) words.add(stemWord(tok))
-    } else if (tok.length === 2 && /\p{L}/u.test(tok) && !STOP_SHORT.has(tok)) {
-      words.add(tok)
-    }
-  }
+  for (const tok of nonCjk.match(/[\p{L}\p{N}]+/gu) ?? []) addLatinToken(words, tok)
   for (const run of lower.match(/\p{Script=Han}+/gu) ?? []) {
     if (run.length >= 2) {
       for (let at = 0; at + 1 < run.length; at += 1) words.add(run.slice(at, at + 2))
     } else if (!STOP_HAN_SINGLE.has(run)) {
       words.add(run)
+    }
+  }
+  for (const compound of lower.match(/(?<![a-z0-9])[a-z0-9]\p{Script=Han}|\p{Script=Han}[a-z0-9](?![a-z0-9])/gu) ?? []) {
+    words.add(compound)
+  }
+  for (const run of lower.match(/[\p{Script=Hiragana}\p{Script=Katakana}]{2,}/gu) ?? []) {
+    for (let at = 0; at + 1 < run.length; at += 1) words.add(run.slice(at, at + 2))
+  }
+  return words
+}
+
+// Retrieval-oriented token set: splits Han runs on high-frequency Chinese discourse/function
+// words and structural particles BEFORE generating bigrams, preventing phantom cross-boundary
+// bigrams (such as "欢使" inside "喜欢使用") from causing false-positive BM25 collisions.
+export const searchWordsOf = (text) => {
+  const raw = String(text ?? '')
+  const lower = squash(raw)
+  const words = new Set()
+  const rawNonCjk = raw.replace(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu, ' ')
+  for (const tok of rawNonCjk.match(/[\p{L}\p{N}]+/gu) ?? []) {
+    addLatinToken(words, tok)
+    if (/[a-z][A-Z]|[A-Z]{2,}[a-z]/.test(tok)) {
+      const split = tok.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').split(' ')
+      for (const part of split) addLatinToken(words, part)
+    }
+  }
+  for (const run of lower.match(/\p{Script=Han}+/gu) ?? []) {
+    for (const seg of run.split(STOP_HAN_SPLIT_RE)) {
+      if (seg.length >= 2) {
+        for (let at = 0; at + 1 < seg.length; at += 1) words.add(seg.slice(at, at + 2))
+      } else if (seg.length === 1 && !STOP_HAN_SINGLE.has(seg) && run.length === 1) {
+        words.add(seg)
+      }
     }
   }
   for (const compound of lower.match(/(?<![a-z0-9])[a-z0-9]\p{Script=Han}|\p{Script=Han}[a-z0-9](?![a-z0-9])/gu) ?? []) {
@@ -377,7 +434,7 @@ export function reviewEntries(home, team, budget = REVIEW_MEMORY_MAX, about = ''
   const asked = wordsOf(about)
   const shared = entry => [...wordsOf(`${entry.text} ${entry.file.topic ?? ''}`)].filter(word => asked.has(word)).length
   const newest = topics.map((entry, at) => ({ entry, at, score: shared(entry) }))
-    .sort((a, b) => b.score - a.score || String(b.entry.meta?.added ?? '').localeCompare(String(a.entry.meta?.added ?? '')) || a.at - b.at)
+    .sort((a, b) => b.score - a.score || effectiveDay(b.entry).localeCompare(effectiveDay(a.entry)) || a.at - b.at)
   const shown = new Set()
   // One entry too long for what is left does not keep out shorter ones after it.
   for (const { entry } of newest) {
@@ -424,31 +481,45 @@ function extractJsonObjectAt(raw, start) {
   return undefined
 }
 
+// Lazily yields candidate JSON object strings from `raw`: fenced code blocks (last first),
+// full outer `{...}`, then balanced `{...}` spans (last first) so stray braces or quotes in
+// surrounding prose never break extraction without scanning every `{` on the happy path.
+export function* extractJsonCandidates(text) {
+  const raw = String(text ?? '')
+  const seen = new Set()
+  const unique = (candidate) => {
+    if (typeof candidate !== 'string' || candidate === '' || seen.has(candidate)) return undefined
+    seen.add(candidate)
+    return candidate
+  }
+  for (const match of [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].reverse()) {
+    const c = unique(match[1].trim())
+    if (c !== undefined) yield c
+  }
+  const start = raw.indexOf('{')
+  const end = raw.lastIndexOf('}')
+  if (start !== -1 && end > start) {
+    const c = unique(raw.slice(start, end + 1))
+    if (c !== undefined) yield c
+  }
+  const starts = []
+  for (let i = 0; i < raw.length; i += 1) {
+    if (raw[i] === '{') starts.push(i)
+  }
+  for (let i = starts.length - 1; i >= 0; i -= 1) {
+    const c = unique(extractJsonObjectAt(raw, starts[i]))
+    if (c !== undefined) yield c
+  }
+}
+
 // The memory review's answer: {"changes": […]}, perhaps in a code fence or surrounded
 // by prose that may contain braces or quotes. `changes` are the well-formed ones;
 // `leftOut` the rest, so a malformed change does not take the whole answer down — it
 // is set aside and said, and the well-formed ones are saved. Anything else is no
 // answer: the review says so and moves on — the same lines are not read again.
 export function parseReview(text) {
-  const raw = String(text ?? '')
-  for (const match of [...raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)].reverse()) {
-    const parsed = parseReviewJson(match[1].trim())
-    if (parsed !== undefined) return parsed
-  }
-  const start = raw.indexOf('{')
-  const end = raw.lastIndexOf('}')
-  if (start === -1 || end <= start) return undefined
-  const direct = parseReviewJson(raw.slice(start, end + 1))
-  if (direct !== undefined) return direct
-  // Fallback: test candidate `{...}` objects independently from last to first so
-  // unmatched quotes or stray `{` in preceding prose never corrupt JSON extraction.
-  const starts = []
-  for (let i = 0; i < raw.length; i += 1) {
-    if (raw[i] === '{') starts.push(i)
-  }
-  for (let i = starts.length - 1; i >= 0; i -= 1) {
-    const candidate = extractJsonObjectAt(raw, starts[i])
-    if (candidate === undefined || !candidate.includes('"changes"')) continue
+  for (const candidate of extractJsonCandidates(text)) {
+    if (!candidate.includes('"changes"')) continue
     const parsed = parseReviewJson(candidate)
     if (parsed !== undefined) return parsed
   }
@@ -458,7 +529,8 @@ const wellFormed = (change) => {
   if (change === null || typeof change !== 'object') return false
   const texted = typeof change.text === 'string' && change.text.trim() !== ''
   const numbered = Number.isInteger(Number(change.entry)) && Number(change.entry) >= 1
-  if (change.op === 'add') return texted && (change.topic === undefined || typeof change.topic === 'string') && (change.team === undefined || typeof change.team === 'boolean') && (change.for === undefined || typeof change.for === 'string') && (change.group === undefined || typeof change.group === 'string') && (change.until === undefined || typeof change.until === 'string')
-  if (change.op === 'edit') return texted && numbered
+  const validUntil = change.until === undefined || change.until === null || typeof change.until === 'string'
+  if (change.op === 'add') return texted && (change.topic === undefined || typeof change.topic === 'string') && (change.team === undefined || typeof change.team === 'boolean') && (change.for === undefined || typeof change.for === 'string') && (change.group === undefined || typeof change.group === 'string') && validUntil
+  if (change.op === 'edit') return texted && numbered && validUntil
   return change.op === 'remove' && numbered
 }

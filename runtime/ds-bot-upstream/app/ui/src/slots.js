@@ -1,17 +1,22 @@
-import { Component, Fragment, createElement as h, useCallback, useSyncExternalStore } from 'react'
+import { Component, Fragment, createElement as h, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
 import { noteClientError } from '../../../ds-bot/src/client/diagnostics.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
+import { getAppLocale } from './locale.js'
 import { reloadWindowSafely } from './retryable-lazy.js'
 
 export const TOOL_VIEW_SLOT = 'tool.call.toolview'
 export const CHAT_NODE_SLOT = 'conversation.chat.node'
+export const MARKDOWN_FENCE_SLOT = 'conversation.chat.markdown.fence'
+export const CONVERSATION_INPUT_RIGHT_SLOT = 'conversation.input.right'
 export const RIGHT_PANE_TAB_SLOT = 'sidebar.right.pane.tab'
 export const SETTINGS_SECTION_SLOT = 'settings.section'
+export const SETTINGS_SECTION_ICON_SLOT = 'settings.section.icon'
 export const SETTINGS_GENERAL_ITEM_SLOT = 'settings.general.item'
 export const SHELL_OVERLAY_SLOT = 'shell.overlay'
 export const SIDEBAR_PANEL_LIST_SLOT = 'sidebar.panellist'
 export const SIDEBAR_ENTRY_SLOT = 'sidebar.entry'
 export const SIDEBAR_FOOTER_ACTION_SLOT = 'sidebar.footer.action'
+export const SIDEBAR_SETTINGS_SLOT = 'sidebar.settings'
 export const MAIN_PANEL_SLOT = 'main'
 
 const EMPTY_LIST = Object.freeze([])
@@ -20,15 +25,18 @@ const SESSION_KEYED = Object.freeze({ kind: 'keyed', scope: 'session' })
 const HOST_SPECS = [
   [TOOL_VIEW_SLOT, SESSION_KEYED],
   [CHAT_NODE_SLOT, SESSION_KEYED],
+  [MARKDOWN_FENCE_SLOT, Object.freeze({ kind: 'hoc', scope: 'session' })],
+  [CONVERSATION_INPUT_RIGHT_SLOT, Object.freeze({ kind: 'list', scope: 'session' })],
   [RIGHT_PANE_TAB_SLOT, SESSION_KEYED],
   [SETTINGS_SECTION_SLOT, ROOT_LIST],
-  ['settings.section.icon', Object.freeze({ ...ROOT_LIST, inline: true })],
+  [SETTINGS_SECTION_ICON_SLOT, Object.freeze({ ...ROOT_LIST, inline: true })],
   [SETTINGS_GENERAL_ITEM_SLOT, ROOT_LIST],
   ['settings.action', ROOT_LIST],
   [SHELL_OVERLAY_SLOT, ROOT_LIST],
   [SIDEBAR_PANEL_LIST_SLOT, ROOT_LIST],
   [SIDEBAR_ENTRY_SLOT, ROOT_LIST],
   [SIDEBAR_FOOTER_ACTION_SLOT, ROOT_LIST],
+  [SIDEBAR_SETTINGS_SLOT, Object.freeze({ kind: 'single', scope: 'root' })],
   [MAIN_PANEL_SLOT, Object.freeze({ kind: 'keyed', scope: 'root' })],
 ]
 
@@ -57,15 +65,90 @@ function installInjection(callback) {
   return dispose
 }
 
+const identity = value => value
+const sourceHookCache = new WeakMap()
+
+function isObservableSource(value) {
+  return typeof value === 'object'
+    && value !== null
+    && typeof value.getSnapshot === 'function'
+    && typeof value.subscribe === 'function'
+}
+
+function makeSourceHook(source) {
+  let cached = sourceHookCache.get(source)
+  if (cached) return cached
+  cached = function useBoundSource(selector = identity, equal) {
+    const selectorRef = useRef(selector)
+    selectorRef.current = selector
+    const equalRef = useRef(equal)
+    equalRef.current = equal
+    const lastRef = useRef({ has: false, snap: undefined, value: undefined })
+    const getSelected = useCallback(() => {
+      const snap = source.getSnapshot()
+      if (lastRef.current.has && Object.is(lastRef.current.snap, snap)) return lastRef.current.value
+      const sel = selectorRef.current
+      const next = typeof sel === 'function' ? sel(snap) : snap
+      const eq = equalRef.current
+      if (lastRef.current.has && (typeof eq === 'function' ? eq(lastRef.current.value, next) : Object.is(lastRef.current.value, next))) {
+        lastRef.current.snap = snap
+        return lastRef.current.value
+      }
+      lastRef.current = { has: true, snap, value: next }
+      return next
+    }, [])
+    return useSyncExternalStore(source.subscribe, getSelected, getSelected)
+  }
+  sourceHookCache.set(source, cached)
+  return cached
+}
+
+function hookPropName(name) {
+  if (typeof name !== 'string' || name === '') return ''
+  return `use${name[0].toUpperCase()}${name.slice(1)}`
+}
+
+export function bindInjectedObject(injected) {
+  if (!injected || typeof injected !== 'object') return {}
+  const { hooks, ...rest } = injected
+  if (!hooks || typeof hooks !== 'object') return rest
+  const out = { ...rest }
+  for (const [key, source] of Object.entries(hooks)) {
+    const propName = hookPropName(key)
+    if (!propName) continue
+    if (isObservableSource(source)) out[propName] = makeSourceHook(source)
+    else if (typeof source === 'function') out[propName] = source
+  }
+  return out
+}
+
+const NOOP_SUBSCRIBE = () => () => {}
+const ZERO_SNAPSHOT = () => 0
+
+function useEntryLocale(namespace) {
+  const service = getAppLocale()
+  const subscribe = useCallback(listener => (namespace && service?.subscribe ? service.subscribe(listener) : NOOP_SUBSCRIBE()), [namespace, service])
+  const getSnapshot = useCallback(() => (namespace && service?.getSnapshot ? service.getSnapshot().revision : ZERO_SNAPSHOT()), [namespace, service])
+  const rev = useSyncExternalStore(subscribe, getSnapshot, getSnapshot)
+  return useMemo(() => {
+    void rev
+    if (!namespace) return undefined
+    if (service?.bind) return service.bind(namespace)
+    return key => key
+  }, [namespace, service, rev])
+}
+
 export function createSlotRegistry() {
   const specs = new Map(HOST_SPECS)
   const injections = new Map()
   const bySlot = new Map()
   const snapshots = new Map()
   const listeners = new Map()
+  const versions = new Map()
   let seq = 0
 
   const notify = (name) => {
+    versions.set(name, (versions.get(name) ?? 0) + 1)
     const entries = bySlot.get(name)
     snapshots.set(name, entries && entries.length > 0 ? Object.freeze(entries.slice()) : EMPTY_LIST)
     const group = listeners.get(name)
@@ -82,9 +165,12 @@ export function createSlotRegistry() {
     return entries
   }
 
-  return {
+  const registry = {
     spec(name) {
       return specs.get(name)
+    },
+    getVersion(name) {
+      return versions.get(name) ?? 0
     },
     declare(name, spec) {
       if (specs.has(name)) throw new Error(`Slot "${name}" is already declared`)
@@ -136,12 +222,56 @@ export function createSlotRegistry() {
       sync()
       return stop
     },
-    register({ name, key, id, priority, order, label, inject, meta, pluginId, runtime, onRetry }, component) {
+    register(specOrName, maybeComponent) {
+      const spec = typeof specOrName === 'string'
+        ? { name: specOrName }
+        : (specOrName && typeof specOrName === 'object' ? specOrName : {})
+      const {
+        name, key, id, priority, order, label, locale, children, store, select, inject, meta,
+        options: rawOptions, component: specComponent, pluginId, runtime, onRetry,
+      } = spec
+      const component = maybeComponent ?? specComponent
       if (typeof name !== 'string' || name === '' || !isReactComponent(component)) {
         throw new TypeError('Slot registration requires a slot name and component')
       }
-      const options = Object.fromEntries(Object.entries({ key, id, priority, order, label }).filter(([, value]) => value !== undefined))
-      const entry = { key, id: id ?? key, priority: priority ?? 0, order: ++seq, options, inject, meta, pluginId, runtime, onRetry, component }
+      const options = {
+        ...(rawOptions && typeof rawOptions === 'object' ? rawOptions : {}),
+        ...Object.fromEntries(
+          Object.entries({ key, id, priority, order, label, locale }).filter(([, value]) => value !== undefined),
+        ),
+      }
+      let storeHandle
+      if (store && typeof store === 'object') {
+        if (typeof store.create === 'function') storeHandle = store.create()
+        else if (isObservableSource(store) || store.actions) storeHandle = store
+      }
+      const childDisposers = []
+      if (children && typeof children === 'object' && !Array.isArray(children)) {
+        for (const [childName, childSpec] of Object.entries(children)) {
+          if (!specs.has(childName) && childSpec && typeof childSpec === 'object') {
+            try {
+              childDisposers.push(registry.declare(childName, childSpec))
+            } catch { /* ignore concurrent declaration */ }
+          }
+        }
+      }
+      const entry = {
+        key,
+        id: id ?? key,
+        priority: priority ?? 0,
+        order: ++seq,
+        options,
+        locale: typeof locale === 'string' && locale !== '' ? locale : undefined,
+        children: children && typeof children === 'object' ? children : undefined,
+        store: storeHandle,
+        select: typeof select === 'function' ? select : undefined,
+        inject,
+        meta,
+        pluginId,
+        runtime,
+        onRetry,
+        component,
+      }
       const entries = listOf(name)
       entries.push(entry)
       entries.sort((a, b) => (a.priority - b.priority)
@@ -152,6 +282,10 @@ export function createSlotRegistry() {
       return () => {
         if (disposed) return
         disposed = true
+        while (childDisposers.length > 0) {
+          try { childDisposers.pop()() } catch { /* ignore child undeclare failure */ }
+        }
+        try { storeHandle?.dispose?.() } catch { /* ignore store dispose failure */ }
         const current = bySlot.get(name)
         if (!current) return
         const at = current.indexOf(entry)
@@ -163,6 +297,9 @@ export function createSlotRegistry() {
       return snapshots.get(name) ?? EMPTY_LIST
     },
     entries(name) {
+      return snapshots.get(name) ?? EMPTY_LIST
+    },
+    entriesOfSlot(name) {
       return snapshots.get(name) ?? EMPTY_LIST
     },
     resolveEntry(name, key) {
@@ -190,6 +327,7 @@ export function createSlotRegistry() {
       return () => { group.delete(listener) }
     },
   }
+  return registry
 }
 
 // Default window-wide registry; the UI plugin runtime registers into this.
@@ -259,6 +397,33 @@ export class SlotErrorBoundary extends Component {
   }
 }
 
+// Per-fence ErrorBoundary for `conversation.chat.markdown.fence` HOC layers: a crashing layer
+// falls back cleanly to its inner `children` (typically the plain code block) for the rest of
+// that fence's mount without affecting sibling fences or the surrounding transcript.
+export class FenceLayerBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { failed: false }
+  }
+
+  static getDerivedStateFromError() {
+    return { failed: true }
+  }
+
+  componentDidCatch(error) {
+    console.error('ds-bot: markdown fence layer failed', this.props.lang, this.props.entryId, error)
+    noteClientError?.(`slot:${MARKDOWN_FENCE_SLOT}:${this.props.lang ?? 'unknown'}`, error)
+  }
+
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children
+  }
+}
+
+function SlotFallback({ render }) {
+  return render()
+}
+
 export function SlotOutlet({ registry = slots, name, slotKey, resetKey, props, fallback }) {
   const subscribe = useCallback(listener => registry.subscribe(name, listener), [registry, name])
   const getSnapshot = useCallback(() => (
@@ -279,17 +444,70 @@ export function SlotOutlet({ registry = slots, name, slotKey, resetKey, props, f
         Registered?.reset?.()
         onRetry?.()
       },
-    }, h(Registered, props))
+    }, typeof resolved === 'object' && resolved !== null && (resolved.inject || resolved.locale || resolved.store)
+      ? h(SlotComponent, { entry: resolved, owner: props, registry })
+      : h(Registered, props))
   }
-  return typeof fallback === 'function' ? fallback() : (fallback ?? null)
+  if (fallback === undefined || fallback === null) return null
+  return h(SlotErrorBoundary, {
+    slotName: `${name}:${slotKey ?? 'default'}`,
+    resetKey: resetKey ?? slotKey,
+  }, typeof fallback === 'function' ? h(SlotFallback, { render: fallback }) : fallback)
 }
 
-function SlotComponent({ entry, owner }) {
-  return h(entry.component, { ...entry.inject?.(), ...owner })
+function makeChildRenderSlot(registry) {
+  return function renderChildSlot(childName, childOwner = {}, opts = {}) {
+    const spec = registry.spec?.(childName)
+    if (opts.only !== undefined || opts.entryKey !== undefined) {
+      const targetId = opts.only ?? opts.entryKey
+      const list = registry.list(childName)
+      const match = list.find(item => (opts.only !== undefined ? item.id === targetId : item.key === targetId))
+      if (!match) return opts.fallback ?? null
+      return h(SlotEntryView, { name: childName, entry: match, owner: childOwner, registry })
+    }
+    if (spec?.kind === 'single') {
+      const match = registry.list(childName)[0]
+      if (!match) return opts.fallback ?? null
+      return h(SlotEntryView, { name: childName, entry: match, owner: childOwner, registry })
+    }
+    const list = registry.list(childName)
+    if (list.length === 0) return opts.fallback ?? null
+    return list.map((item, idx) => h(SlotEntryView, {
+      key: item.id ?? item.key ?? idx,
+      name: childName,
+      entry: item,
+      owner: childOwner,
+      registry,
+    }))
+  }
 }
 
-export function SlotEntryView({ name, entry, owner, frame: Frame, frameProps }) {
-  const view = h(SlotComponent, { entry, owner })
+export function SlotComponent({ entry, owner, registry = slots, children }) {
+  const boundT = useEntryLocale(entry.locale)
+  const rawInjected = typeof entry.inject === 'function'
+    ? entry.inject(owner?.sessionId)
+    : (entry.inject && typeof entry.inject === 'object' ? entry.inject : undefined)
+  const injectedProps = bindInjectedObject(rawInjected)
+  const storeProps = entry.store
+    ? {
+      ...(isObservableSource(entry.store) ? { useStore: makeSourceHook(entry.store) } : {}),
+      ...(entry.store.actions ? { actions: entry.store.actions } : {}),
+    }
+    : undefined
+  const childProps = entry.children ? { renderSlot: makeChildRenderSlot(registry) } : undefined
+  const merged = {
+    ...storeProps,
+    ...injectedProps,
+    ...childProps,
+    ...(boundT ? { t: boundT } : {}),
+    ...owner,
+    ...(children !== undefined ? { children } : {}),
+  }
+  return h(entry.component, merged)
+}
+
+export function SlotEntryView({ name, entry, owner, frame: Frame, frameProps, registry = slots }) {
+  const view = h(SlotComponent, { entry, owner, registry })
   return h(SlotErrorBoundary, {
     slotName: `${name}:${entry.id ?? ''}`,
     resetKey: entry.order,
@@ -300,6 +518,33 @@ export function SlotEntryView({ name, entry, owner, frame: Frame, frameProps }) 
       entry.onRetry?.()
     },
   }, Frame ? h(Frame, { ...frameProps, entry }, view) : view)
+}
+
+export function MarkdownFenceOutlet({ registry = slots, lang, code, streaming = false, meta, sessionId, fallback }) {
+  const entries = useSlotEntries(registry, MARKDOWN_FENCE_SLOT)
+  const normalizedLang = typeof lang === 'string' ? lang.trim().toLowerCase() : ''
+  if (!normalizedLang || entries.length === 0) return fallback
+  const matching = entries.filter(entry => entry.key === normalizedLang || entry.key === undefined)
+  if (matching.length === 0) return fallback
+  const fenceOwner = {
+    lang: normalizedLang,
+    code,
+    streaming: Boolean(streaming),
+    ...(meta !== undefined && meta !== '' ? { meta } : {}),
+    ...(sessionId ? { sessionId } : {}),
+  }
+  let node = fallback
+  for (let i = matching.length - 1; i >= 0; i -= 1) {
+    const entry = matching[i]
+    const inner = node
+    node = h(FenceLayerBoundary, {
+      key: `${entry.id ?? entry.order}:${i}`,
+      lang: normalizedLang,
+      entryId: entry.id ?? String(entry.order),
+      fallback: inner,
+    }, h(SlotComponent, { entry, owner: fenceOwner, registry }, inner))
+  }
+  return h('div', { className: 'dsb-fence-seat dsb-dsh-plugin-surface', 'data-fence-lang': normalizedLang }, node)
 }
 
 export function ShellOverlayHost({ registry = slots, views }) {
@@ -317,5 +562,5 @@ export function ShellOverlayHost({ registry = slots, views }) {
         entry.onRetry?.()
       }
       : undefined,
-  }, h(entry.component, views))))
+  }, h(SlotComponent, { entry, owner: views, registry }))))
 }

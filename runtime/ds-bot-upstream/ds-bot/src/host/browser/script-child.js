@@ -11,11 +11,17 @@
 import vm from 'node:vm'
 
 const PRELUDE = `'use strict';
-(function (call, finish, namesJson, body) {
+(function (call, finish, scheduleTimer, cancelTimer, namesJson, body) {
   const { parse, stringify } = JSON
   const toText = String
   const PromiseOf = Promise
   const ErrorOf = Error
+  const SetOf = Set
+  const ArrayPush = Array.prototype.push
+  const ArrayJoin = Array.prototype.join
+  const StringSlice = String.prototype.slice
+  const SetAdd = SetOf.prototype.add
+  const SetDelete = SetOf.prototype.delete
   const names = parse(namesJson)
   // No stack hook: V8 would hand it call sites of whatever is on the stack.
   Object.defineProperty(ErrorOf, 'prepareStackTrace', { value: undefined, writable: false, configurable: false })
@@ -41,22 +47,50 @@ const PRELUDE = `'use strict';
   for (let index = 0; index < names.length; index += 1) helpers[index] = ask(names[index])
   let answer
   const done = value => { answer = value }
-  const timers = new Set()
+  const timers = new SetOf()
   let lastTimer = 0
   const setTimeout = (fn, ms, ...rest) => {
     const id = ++lastTimer
-    timers.add(id)
-    call('wait', stringify([+ms || 0, id]), () => { if (timers.delete(id) && typeof fn === 'function') fn(...rest) }, () => {})
+    SetAdd.call(timers, id)
+    scheduleTimer(stringify([+ms || 0, id]), () => { if (SetDelete.call(timers, id) && typeof fn === 'function') fn(...rest) })
     return id
   }
   const clearTimeout = id => {
-    if (timers.delete(id)) call('clearWait', stringify([id]), noop, noop)
+    if (SetDelete.call(timers, id)) cancelTimer(stringify([id]))
   }
   const noop = () => {}
-  const console = { log: noop, info: noop, warn: noop, error: noop, debug: noop }
+  const logs = []
+  let logChars = 0
+  const LOG_LIMIT = 16_000
+  const serialize = value => {
+    if (typeof value === 'string') return value
+    if (value !== null && typeof value === 'object') {
+      try {
+        const encoded = stringify(value)
+        if (typeof encoded === 'string') return encoded
+      } catch {}
+    }
+    return toText(value)
+  }
+  const recordLog = (...args) => {
+    if (logChars >= LOG_LIMIT) return
+    const parts = []
+    for (let i = 0; i < args.length; i += 1) {
+      try { ArrayPush.call(parts, serialize(args[i])) } catch { ArrayPush.call(parts, '[unprintable]') }
+    }
+    const line = StringSlice.call(ArrayJoin.call(parts, ' '), 0, LOG_LIMIT - logChars)
+    if (line.length > 0) {
+      ArrayPush.call(logs, line)
+      logChars += line.length + 1
+    }
+  }
+  const console = { log: recordLog, info: recordLog, warn: recordLog, error: recordLog, debug: noop }
   const settle = value => {
     let text = null
-    try { text = value === undefined ? null : toText(value) } catch (error) { finish(null, describe(error)); return }
+    try {
+      const resolved = value === undefined ? (logs.length > 0 ? ArrayJoin.call(logs, '\\n') : undefined) : value
+      text = resolved === undefined ? null : serialize(resolved)
+    } catch (error) { finish(null, describe(error)); return }
     finish(text, null)
   }
   let run
@@ -85,43 +119,48 @@ const send = message => {
   try { process.send(message) } catch {}
 }
 
-const call = (name, args, resolve, reject) => {
+const scheduleTimer = (args, resolve) => {
   try {
-    if (typeof name !== 'string' || typeof args !== 'string') {
-      invoke(reject, 'Helper arguments must be plain JSON values.')
-      return
-    }
-    if (name === 'wait') {
-      let ms = 0
-      let timerId
+    let ms = 0
+    let timerId
+    if (typeof args === 'string') {
       try {
         const parsed = JSON.parse(args)
         ms = Number(parsed?.[0])
         if (Number.isInteger(parsed?.[1])) timerId = parsed[1]
       } catch {}
-      const delay = Number.isFinite(ms) ? Math.min(Math.max(ms, 0), waitLimit) : 0
-      const handle = setTimeout(() => {
-        if (timerId !== undefined) activeTimers.delete(timerId)
-        invoke(resolve, null)
-      }, delay)
-      if (timerId !== undefined) {
-        const prev = activeTimers.get(timerId)
-        if (prev !== undefined) clearTimeout(prev)
-        activeTimers.set(timerId, handle)
-      }
-      return
     }
-    if (name === 'clearWait') {
-      try {
-        const timerId = JSON.parse(args)?.[0]
-        if (Number.isInteger(timerId)) {
-          const handle = activeTimers.get(timerId)
-          if (handle !== undefined) {
-            clearTimeout(handle)
-            activeTimers.delete(timerId)
-          }
-        }
-      } catch {}
+    const delay = Number.isFinite(ms) ? Math.min(Math.max(ms, 0), waitLimit) : 0
+    const handle = setTimeout(() => {
+      if (timerId !== undefined) activeTimers.delete(timerId)
+      invoke(resolve, null)
+    }, delay)
+    if (timerId !== undefined) {
+      const prev = activeTimers.get(timerId)
+      if (prev !== undefined) clearTimeout(prev)
+      activeTimers.set(timerId, handle)
+    }
+  } catch {}
+}
+
+const cancelTimer = (args) => {
+  try {
+    if (typeof args !== 'string') return
+    const timerId = JSON.parse(args)?.[0]
+    if (Number.isInteger(timerId)) {
+      const handle = activeTimers.get(timerId)
+      if (handle !== undefined) {
+        clearTimeout(handle)
+        activeTimers.delete(timerId)
+      }
+    }
+  } catch {}
+}
+
+const call = (name, args, resolve, reject) => {
+  try {
+    if (typeof name !== 'string' || typeof args !== 'string') {
+      invoke(reject, 'Helper arguments must be plain JSON values.')
       return
     }
     const id = ++lastCall
@@ -143,7 +182,7 @@ const start = ({ body, names, wait }) => {
   waitLimit = wait
   const context = vm.createContext(Object.create(null), { codeGeneration: { strings: true, wasm: false } })
   const install = new vm.Script(PRELUDE, { filename: 'browser_exec' }).runInContext(context)
-  install(call, finish, JSON.stringify(names), body)
+  install(call, finish, scheduleTimer, cancelTimer, JSON.stringify(names), body)
 }
 
 let started = false

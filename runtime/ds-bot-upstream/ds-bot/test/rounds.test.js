@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { afterRound } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { lineText } from '../src/host/groups.js'
+import { bookFile } from '../src/host/ledger.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
 // A fake team of two Bots in one group; member answers are played back through the
@@ -38,6 +39,8 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
     return inboxes.get(sessionId)
   }
   let sessions = 0
+  const liveSessions = new Map()
+  const sessionEvents = new Map()
   Object.assign(ctx, {
     llm: {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
@@ -60,13 +63,27 @@ function start({ home = mkdtempSync(join(tmpdir(), 'ds-bot-rounds-')) } = {}) {
       selectModel: async () => {},
       prompt: async (request) => {
         const inbox = inboxOf(request.sessionId)
-        inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn'].push({ id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content })
+        const target = request.mode === 'steer' ? 'next-step' : 'next-turn'
+        const list = inbox[request.mode === 'steer' ? 'nextStep' : 'nextTurn']
+        const start = list.length
+        const msg = { id: randomUUID(), role: 'user', source: { kind: 'user', rpcId: request.requestId }, content: request.content }
+        list.push(msg)
+        const events = sessionEvents.get(request.sessionId) ?? []
+        events.push({
+          type: 'agent/inbox/spliced',
+          seq: events.length + 1,
+          data: { target, start, removedCount: 0, inserted: [msg] },
+        })
+        sessionEvents.set(request.sessionId, events)
+        if (!liveSessions.has(request.sessionId)) {
+          liveSessions.set(request.sessionId, { id: request.sessionId, snapshotEvents: () => [...(sessionEvents.get(request.sessionId) ?? [])] })
+        }
         return { accepted: true }
       },
       page: async () => ({ events: [] }),
     },
     sessionTitle: { rename: async () => {} },
-    sessions: { flush: async () => {} },
+    sessions: { get: id => liveSessions.get(id), flush: async () => true },
   })
   let route
   const register = ctx.connection.fetch.register
@@ -898,16 +915,50 @@ test('in admin mode a sole admin that passes leaves the group a notice', async (
   assert.equal(notices.length, 1, 'the group is told once')
   assert.deepEqual({ reason: notices[0].reason, names: notices[0].names },
     { reason: 'admin-passed', names: ['Chief'] })
-  assert.match(lineText(notices[0]), /did not answer or call anyone/)
-  assert.match(lineText(notices[0]), /@Name/)
+  const notice = /Chief did not answer or delegate to anyone\. The user can address a member with @Name\./
+  assert.match(lineText(notices[0]), notice)
 
   // The notice is in the group: the next member to speak reads it.
   await emit(room.id, userMessage('Anyone there?'))
   const next = relay(room.id, 'relay-2')
   const turn = await turnFor(sent, first)
-  assert.match(turn.message.content[0].text, /did not answer or call anyone/)
+  assert.match(turn.message.content[0].text, notice)
   await answer(turn.sessionId, turn.message.source.exchangeId, 'Here.', 2)
   await next
+})
+
+test('in admin mode a private secret handoff does not leave a no-answer notice', async (t) => {
+  const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  const chief = (await call('state', {})).value.mainBotId
+  await call('update-room', { id: room.id, mode: 'admin' })
+
+  await emit(room.id, userMessage('Check the service.'))
+  const running = relay(room.id, 'secret-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+  await answer(first.sessionId, first.message.source.exchangeId, '', 1, { during: async () => {
+    let concluded = false
+    const request = rt.teamTools.find(tool => tool.name === 'request_secret')
+    assert.match(await request.execute({ name: 'SERVICE_KEY', purpose: 'Check the service' }, {
+      agent: { id: first.sessionId }, concludeTurn() { concluded = true },
+    }), /waiting/i)
+    assert.equal(concluded, true)
+  } })
+  const result = JSON.parse(await running)
+  assert.equal(rt.state.secretRequests[chief][0].status, 'pending')
+  const log = rt.roomOf(room.id).log
+  assert.ok(log.some(line => line.text === 'Waiting for the user to answer a private request.'))
+  assert.equal(result.replies.some(reply => reply.kind === 'admin-passed'), false)
+  assert.equal(log.some(line => line.reason === 'admin-passed'), false)
+
+  await emit(room.id, userMessage('Anything else?'))
+  const next = relay(room.id, 'silent-round')
+  const second = await turnFor(sent, first)
+  assert.ok(second)
+  await answer(second.sessionId, second.message.source.exchangeId, '[PASS]', 2)
+  assert.ok(JSON.parse(await next).replies.some(reply => reply.kind === 'admin-passed'))
 })
 
 test('in admin mode an admin that answers leaves the group no notice', async (t) => {
@@ -1616,6 +1667,151 @@ test('a stopped notice during a round closing drain still logs into the draining
   assert.equal(sent.filter(entry => entry.sessionId === room.id && entry.message.source.role === 'post').length, 0)
 })
 
+for (const pausedMethod of ['createSession', 'resolveAgent']) test(`a local input refusal preserves new group lines while recovery waits for ${pausedMethod}`, async (t) => {
+  const { call, emit, userMessage, relay, answer, stop, sent, ctx, rt } = start()
+  t.after(stop)
+  ctx.sessionController.page = async () => ({ records: [], hasMore: false, events: [] })
+  const room = await team(call, sent)
+  const live = rt.roomOf(room.id)
+  const writer = Object.values(rt.state.bots).find(bot => bot.name === 'Writer')
+  const oldText = 'earlier group input marker'
+  await emit(room.id, userMessage(`@Writer ${oldText}`))
+  const initial = relay(room.id, 'refused-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+  assert.match(first.message.content[0].text, new RegExp(oldText))
+  const failure = { code: 'LOCAL_AGENT_ERROR', message: 'Your prompt was blocked by the safety system.' }
+  const end = { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: failure } } }
+  await emit(first.sessionId, { type: 'turn/start', data: { turn: 1 } })
+  await emit(first.sessionId, { type: 'user/message', data: first.message })
+  await emit(first.sessionId, end)
+  await initial
+  assert.equal(writer.blocked, undefined)
+  assert.equal(writer.failures[first.sessionId]?.code, 'INPUT_CONTENT_BLOCKED')
+  assert.equal(writer.failures[first.sessionId]?.consecutive, 1)
+  assert.ok(live.memoryReviewBlockedThrough >= live.log.find(line => line.text?.includes(oldText)).seq)
+
+  const resolveAgent = ctx.sessionController.resolveAgent
+  ctx.sessionController.resolveAgent = async id => {
+    const result = await resolveAgent(id)
+    if (id === first.sessionId) {
+      Object.assign(result.agent, { id, status: 'idle', whenIdle: async () => {}, runMaintenance: fn => fn(new AbortController().signal), inbox: { nextStep: [], nextTurn: [] } })
+      Object.assign(result.agent.session, { header: {}, seq: 2, eventAt: seq => (seq === 1 ? end : undefined), deriveMessages: () => [], snapshotEvents: () => [end] })
+    }
+    return result
+  }
+  live.seen[writer.id] = 0
+  const save = rt.save
+  let stagedSeen
+  rt.save = async opts => {
+    if (!opts?.stage) return save(opts)
+    return save({ ...opts, stage() {
+      const undo = opts.stage()
+      stagedSeen = live.seen[writer.id]
+      undo?.()
+      throw new Error('Injected group move save failure')
+    } })
+  }
+  await assert.rejects(rt.recoverNewPart(writer.id, first.sessionId), /Could not start a new part/)
+  rt.save = save
+  assert.equal(stagedSeen, live.seq)
+  assert.equal(live.seen[writer.id], 0)
+  assert.equal(live.sessions[writer.id], first.sessionId)
+
+  delete live.seen[writer.id]
+  const beforeRecovery = live.seq
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const paused = rt[pausedMethod]
+  rt[pausedMethod] = async (...args) => {
+    if (pausedMethod === 'createSession' || args[0] === first.sessionId) {
+      rt[pausedMethod] = paused
+      entered.resolve()
+      await release.promise
+    }
+    return paused(...args)
+  }
+  const recovery = rt.recoverNewPart(writer.id, first.sessionId)
+  const peer = Object.values(rt.state.bots).find(bot => bot.id !== writer.id)
+  try {
+    await Promise.race([entered.promise, recovery.then(() => assert.fail(`recovery did not wait for ${pausedMethod}`))])
+    await rt.postToRoom(live, peer, 'clean message during recovery', { quiet: true })
+    assert.ok(live.seq > beforeRecovery)
+  } finally {
+    release.resolve()
+    rt[pausedMethod] = paused
+  }
+  const recovered = await recovery
+  assert.notEqual(recovered.sessionId, first.sessionId)
+  assert.equal(live.seen[writer.id], beforeRecovery)
+  await emit(room.id, userMessage('@Writer new group input marker'))
+  const nextRound = relay(room.id, 'clean-round')
+  const next = await turnFor(sent, first)
+  assert.ok(next)
+  assert.equal(next.sessionId, recovered.sessionId)
+  assert.match(next.message.content[0].text, /new group input marker/)
+  assert.match(next.message.content[0].text, /clean message during recovery/)
+  assert.doesNotMatch(next.message.content[0].text, /earlier group input marker/)
+  await answer(next.sessionId, next.message.source.exchangeId, 'Done.', 1)
+  await nextRound
+})
+
+test('a delivery that flushes after a clean group switch cannot rewind the cursor', async (t) => {
+  const { call, emit, userMessage, relay, stop, sent, ctx, rt } = start()
+  t.after(stop)
+  ctx.sessionController.page = async () => ({ records: [], hasMore: false, events: [] })
+  const room = await team(call, sent)
+  const live = rt.roomOf(room.id)
+  const writer = Object.values(rt.state.bots).find(bot => bot.name === 'Writer')
+  const peer = Object.values(rt.state.bots).find(bot => bot.id !== writer.id)
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const deliver = rt.deliver
+  rt.deliver = async args => {
+    const result = await deliver(args)
+    if (args.role === 'room' && args.toId === writer.id) {
+      entered.resolve()
+      await release.promise
+    }
+    return result
+  }
+
+  await emit(room.id, userMessage('@Writer earlier group request'))
+  const round = relay(room.id, 'late-delivery-round')
+  try {
+    await Promise.race([entered.promise, round.then(() => assert.fail('group delivery did not wait to flush'))])
+    const first = await turnFor(sent)
+    assert.ok(first)
+    const deliverySeq = live.seq
+    const failure = { code: 'INPUT_CONTENT_BLOCKED', message: 'Request declined' }
+    const end = { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: failure } } }
+    await emit(first.sessionId, { type: 'turn/start', data: { turn: 1 } })
+    await emit(first.sessionId, { type: 'user/message', data: first.message })
+    await emit(first.sessionId, end)
+    await rt.postToRoom(live, peer, 'group message before the recovery boundary', { quiet: true })
+    const boundary = live.seq
+    assert.ok(boundary > deliverySeq)
+
+    const resolveAgent = ctx.sessionController.resolveAgent
+    ctx.sessionController.resolveAgent = async id => {
+      const result = await resolveAgent(id)
+      if (id === first.sessionId) {
+        Object.assign(result.agent, { id, status: 'idle', whenIdle: async () => {}, runMaintenance: fn => fn(new AbortController().signal), inbox: { nextStep: [], nextTurn: [] } })
+        Object.assign(result.agent.session, { header: {}, seq: 2, eventAt: seq => (seq === 1 ? end : undefined), deriveMessages: () => [], snapshotEvents: () => [end] })
+      }
+      return result
+    }
+    const recovered = await rt.recoverNewPart(writer.id, first.sessionId)
+    assert.notEqual(recovered.sessionId, first.sessionId)
+    assert.equal(live.seen[writer.id], boundary)
+    release.resolve()
+    await round
+    assert.equal(live.seen[writer.id], boundary)
+  } finally {
+    release.resolve()
+  }
+})
+
 test('roomPrompt explicitly tells a member how many earlier unread group messages were omitted', async (t) => {
   const { call, emit, userMessage, relay, answer, stop, sent, rt } = start()
   t.after(stop)
@@ -1692,6 +1888,31 @@ test('waitingLines preserves strict FIFO across nextStep, nextTurn, images, and 
   const result = JSON.parse(await running)
   assert.equal(result.replies.some(reply => reply.text?.includes('plain text in nextTurn')), false, 'user message behind a non-user post must wait in FIFO order')
   assert.equal(inboxOf(room.id).nextTurn.length, 2)
+})
+
+test('a queued API message waits for its own group turn', async (t) => {
+  const { call, ctx, emit, userMessage, relay, inboxOf, answer, stop, sent } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+
+  await emit(room.id, userMessage('Start'))
+  const running = relay(room.id, 'current-round')
+  const first = await turnFor(sent)
+  assert.ok(first)
+
+  await ctx.sessionController.prompt({
+    requestId: 'api:fixture:run_later',
+    sessionId: room.id,
+    mode: 'queue',
+    content: [{ type: 'text', text: 'Separate API request' }],
+  })
+  await answer(first.sessionId, first.message.source.exchangeId, 'chief done', 1)
+  const second = await turnFor(sent, first)
+  assert.ok(second)
+  assert.doesNotMatch(second.message.content[0].text, /Separate API request/)
+  await answer(second.sessionId, second.message.source.exchangeId, 'writer done', 2)
+  await running
+  assert.deepEqual(inboxOf(room.id).nextTurn.map(message => message.source.rpcId), ['api:fixture:run_later'])
 })
 
 test('removing or deleting a speaking member immediately resolves its round waiter, cleans cards, and lets the round continue', async (t) => {
@@ -1943,4 +2164,82 @@ test('in-round pass-with-files reports admin goal tasks and late [PASS] with @me
   assert.equal(posts[0].message.source.route?.kind, 'result', 'late pass-with-files routes back to askedBy, not as a request')
   assert.deepEqual(posts[0].message.source.route?.to, [adminId])
   assert.deepEqual(posts[0].message.source.presented, [{ path: '/work/final.pdf', sessionId: second.sessionId, seq: 51, index: 0 }])
+})
+
+test('a visible line the book cannot keep is not drawn in the rows', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const { call, sent, rt, stop } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  const chief = rt.state.mainBotIds[0]
+  const book = `group-${room.id}`
+  rt.ledger.append(book, { event: 'anchor', id: 'a1', from: 1, time: Date.now() })
+  const ledgerDir = join(rt.home, 'ledger')
+  mkdirSync(ledgerDir, { recursive: true })
+  chmodSync(ledgerDir, 0o555)
+  try {
+    await rt.postToRoom(rt.roomOf(room.id), rt.botOf(chief), 'a line the book cannot keep', { route: { kind: 'visible' } })
+  } finally {
+    try { chmodSync(ledgerDir, 0o755) } catch {}
+  }
+  await new Promise(resolve => setTimeout(resolve, 60))
+  // dev8 keeps the line in room.log even after the book refused it; a client only
+  // cannot see it yet because there is no tail merge. Assert the log itself.
+  const live = rt.roomOf(room.id)
+  const refused = live.log.filter(line => line.kind === undefined && line.text === 'a line the book cannot keep')
+  assert.equal(refused.length, 0, 'a line the book refused must not stay in the room log')
+  const notices = live.log.filter(line => line.kind === 'notice' && line.reason === 'unsaved')
+  assert.equal(notices.length, 1, 'the room is told once that the line was not saved')
+  // After the tail merge lands, the refused line must stay invisible to clients too.
+  const rows = rt.groupRows(room.id, 0)
+  assert.equal(rows.filter(row => row.text === 'a line the book cannot keep').length, 0, 'a refused line must not be drawn')
+})
+
+// #2066 review (Devin at 63f83141): the active-round Bot post is drawn as a normal
+// message before its own write lands, and rowsView's tail merge then shows a post the
+// book refused in the rows clients fetch. A refused post is drawn nowhere, the warning
+// keeps its own line, and a retry that lands draws the post exactly once.
+test('a Bot post the book refused in a running round is not drawn in the rows', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async (t) => {
+  const { call, emit, userMessage, relay, stop, sent, rt, home } = start()
+  t.after(stop)
+  const room = await team(call, sent)
+  await emit(room.id, userMessage('Kick off'))
+  const running = relay(room.id, 'relay-refused-post-rows').catch(() => undefined)
+  const first = await turnFor(sent)
+  assert.ok(first)
+  const live = await waitFor(() => {
+    const round = [...rt.roomProgress.values()].find(entry => entry.roomId === room.id && entry.nudge !== undefined)
+    return round === undefined ? undefined : rt.roomOf(room.id)
+  })
+  assert.ok(live)
+  const sender = rt.botOf(room.members[0])
+  const wrote = 'a Bot post the book refuses'
+  const ledgerDir = join(home, 'ledger')
+  const book = join(ledgerDir, bookFile(`group-${room.id}`))
+  mkdirSync(ledgerDir, { recursive: true })
+  if (!existsSync(book)) writeFileSync(book, '')
+  // The rows from here on: the refused post and its warning are the first lines after
+  // this seq, so the assertions do not depend on where the relay anchor sits.
+  const from = rt.roomOf(room.id).seq + 1
+  let refusal
+  chmodSync(book, 0o444)
+  try {
+    // The caller holds the promise: the round harness swallows a rejection from a post
+    // it drove, so only a directly awaited call can assert it.
+    await rt.postToRoom(live, sender, wrote, { progress: true }).catch((error) => { refusal = error })
+    assert.ok(refusal instanceof Error, 'the caller of a refused post hears the refusal')
+    const refused = rt.groupRows(room.id, from)
+    assert.equal(refused.filter(row => row.text === wrote).length, 0,
+      'a post the book refused is not drawn as a normal message')
+    assert.equal(refused.filter(row => row.text?.includes('may not have been saved')).length, 1,
+      'the warning still shows on its own line')
+  } finally {
+    chmodSync(book, 0o644)
+  }
+  // A retry that lands must not add a second copy of a post that was never drawn.
+  await rt.postToRoom(live, sender, wrote, { progress: true })
+  const retried = rt.groupRows(room.id, from).filter(row => row.text === wrote)
+  assert.equal(retried.length, 1, 'the retry that lands is drawn exactly once')
+  rt.stopRoomRound?.(room.id)
+  await new Promise(resolve => setTimeout(resolve, 40))
+  await running
 })

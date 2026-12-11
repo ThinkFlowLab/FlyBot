@@ -5,12 +5,16 @@ import { chatRoom, registerHostCollapsed } from './chat-room.js'
 
 export { chatRoom }
 
+const DESKTOP_SIDEBAR_SURFACE = '.dshDesktopSidebarSurface'
+
 export const sidebarTrackWidth = (column = typeof document === 'undefined' ? null : document.querySelector('[class*="_sidebarCol"]')) => {
   if (!column) return null
-  const position = typeof getComputedStyle === 'function' ? getComputedStyle(column).position : ''
+  // Desktop's inner icon rail can stay 56px wide while the grid track changes.
+  const track = column.closest?.(DESKTOP_SIDEBAR_SURFACE) ?? column
+  const position = typeof getComputedStyle === 'function' ? getComputedStyle(track).position : ''
   // A drawer overlays the grid; its visible strip does not reserve a track.
   if (position === 'absolute' || position === 'fixed') return 0
-  return trackRoom(column.getBoundingClientRect())
+  return trackRoom(track.getBoundingClientRect())
 }
 
 // The shell frame marks itself [data-sidebar-collapsed]; null when no frame is found.
@@ -28,7 +32,7 @@ export const collapsedTrackWidth = () =>
 // shell sidebar's collapsed track width, and its collapsed flag. A resize or a
 // sidebar slide does not always come with a window event, so the track width
 // comes off a ResizeObserver and the flag off a MutationObserver.
-const COLUMNS = '[class*="_sidebarCol"],[class*="_centerCol"]'
+const COLUMNS = `[class*="_sidebarCol"],[class*="_centerCol"],${DESKTOP_SIDEBAR_SURFACE}`
 
 export function installFrameWatch(frame) {
   const offCollapsed = registerHostCollapsed(() => dshCollapsed())

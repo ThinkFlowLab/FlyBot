@@ -2,23 +2,61 @@
 // Each live Session has its own process and resumable thread. Turns stream
 // item notifications back.
 import { JsonRpcPeer, wireProcess, EventQueue } from './jsonrpc.js'
-import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutable, probeEnv, spawnAgent, terminateChild } from './discover.js'
+import { PROBE_FORCE_KILL_AFTER_MS, cleanEnv, findEngineExecutableForLaunch, probeEnv, spawnAgent, terminateChild } from './discover.js'
 import { bareToolName, isMetaToolCall, sortEfforts } from './engines.js'
+import { stdioBridgePath } from './mcp-bridge.js'
 
 // The name the loopback MCP server is registered under in each thread's config.
 const MCP_SERVER = 'dsbot'
+const DEFAULT_FORCE_KILL_AFTER_MS = 5_000
+const POST_KILL_CLOSE_MS = 250
+
+function teamMcpConfig(mcp) {
+  if (mcp === undefined) return {}
+  // Codex loads ~/.codex/.env after spawning, overriding inherited proxy settings.
+  // Only the bridge to DS Bot bypasses those settings; Codex's other traffic is untouched.
+  const loopback = new URL(mcp.url).hostname
+  return { config: { mcp_servers: { [MCP_SERVER]: {
+    command: process.execPath,
+    args: [stdioBridgePath(), '--no-notification-stream'],
+    env: {
+      ELECTRON_RUN_AS_NODE: '1',
+      DSBOT_MCP_URL: mcp.url,
+      DSBOT_MCP_TOKEN: mcp.token,
+      NO_PROXY: loopback,
+      no_proxy: loopback,
+    },
+  } } } }
+}
 
 export class CodexEngine {
-  constructor(route, engine, { findExecutable }) {
+  constructor(route, engine, { findExecutable, onQuotaUpdate }) {
     this.route = route
     this.engine = engine
     this.findExecutable = findExecutable
+    this.onQuotaUpdate = onQuotaUpdate
     this.child = undefined
     this.peer = undefined
     this.starting = undefined
     this.forkSupported = undefined
     this.threads = new Map()
     this.probeEngines = new Set()
+  }
+
+  // Reuses the already-running app-server peer for instant zero-spawn quota reads.
+  readRateLimits({ signal, timeout = 8_000 } = {}) {
+    if (this.peer === undefined || this.child === undefined) return Promise.resolve(undefined)
+    if (signal?.aborted) return Promise.reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+    const req = this.peer.request('account/rateLimits/read', {}, { timeout })
+    if (signal === undefined) return req
+    return new Promise((resolve, reject) => {
+      const onAbort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      signal.addEventListener('abort', onAbort, { once: true })
+      req.then(
+        (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+        (error) => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
   }
 
   threadFor(dshSessionId) {
@@ -33,6 +71,8 @@ export class CodexEngine {
         dead: false,
         lastTotal: undefined,
         awaitingFirstPrompt: false,
+        activeTools: new Map(),
+        anonymousTools: 0,
         push: event => queue.push(event),
         next: () => queue.next(),
       }
@@ -41,11 +81,77 @@ export class CodexEngine {
     return thread
   }
 
+  resolveThread(sessionOrId) {
+    if (sessionOrId === undefined || sessionOrId === null) return undefined
+    if (typeof sessionOrId === 'object') return sessionOrId
+    if (typeof sessionOrId === 'string') {
+      const byDsh = this.threads.get(sessionOrId)
+      if (byDsh !== undefined) return byDsh
+      for (const entry of this.threads.values()) {
+        if (entry.threadId === sessionOrId) return entry
+      }
+    }
+    return undefined
+  }
+
+  hasActiveTools(thread) {
+    return (thread?.activeTools?.size ?? 0) > 0 || (thread?.anonymousTools ?? 0) > 0
+  }
+
+  clearActiveTools(thread, turnId) {
+    if (thread === undefined) return false
+    const had = this.hasActiveTools(thread)
+    if (!had) return false
+    if (turnId === undefined || thread.turnId === undefined || thread.turnId === turnId) {
+      thread.activeTools.clear()
+      thread.anonymousTools = 0
+    } else {
+      for (const [id, itemTurnId] of thread.activeTools) {
+        if (itemTurnId === turnId) thread.activeTools.delete(id)
+      }
+    }
+    return !this.hasActiveTools(thread)
+  }
+
+  noteToolStarted(thread, item, turnId) {
+    if (turnId !== undefined && turnId === thread.completedTurnId) return
+    const id = toolItemId(item)
+    if (id !== undefined) thread.activeTools.set(id, turnId)
+    else thread.anonymousTools += 1
+  }
+
+  noteToolCompleted(thread, item) {
+    if (!this.hasActiveTools(thread)) return false
+    const id = toolItemId(item)
+    let removed = false
+    if (id !== undefined) {
+      removed = thread.activeTools.delete(id)
+    } else if (item?.type !== undefined && thread.anonymousTools > 0) {
+      thread.anonymousTools -= 1
+      removed = true
+    }
+    return removed && !this.hasActiveTools(thread)
+  }
+
+  // Same contract as AcpEngine/ClaudeEngine: true while a tool item started on
+  // this thread has not completed, so the adapter extends its silence timeout.
+  toolRunning(sessionOrId) {
+    const thread = this.resolveThread(sessionOrId)
+    return thread !== undefined
+      && !thread.dead
+      && this.threads.get(thread.dshSessionId) === thread
+      && this.hasActiveTools(thread)
+  }
+
   async ensure({ probe = false } = {}) {
     // A peer exists before its handshake has finished; other callers wait for it.
     if (this.starting !== undefined) return this.starting
     if (this.peer !== undefined) return this.peer
-    const starting = this.startPeer({ probe })
+    const bin = findEngineExecutableForLaunch(this.engine, this.findExecutable)
+    const starting = bin instanceof Promise ? bin.then(path => {
+      if (this.starting !== starting) throw Object.assign(new Error(`${this.engine.name} closed while starting`), { code: 'LOCAL_AGENT_EXIT' })
+      return this.startPeer({ probe, bin: path })
+    }) : this.startPeer({ probe, bin })
     this.starting = starting
     try {
       return await starting
@@ -54,25 +160,40 @@ export class CodexEngine {
     }
   }
 
-  async startPeer({ probe = false } = {}) {
-    const bin = findEngineExecutable(this.engine, name => this.findExecutable(name))
+  async startPeer({ probe, bin }) {
     if (bin === undefined) throw Object.assign(new Error(`${this.engine.name} is not installed`), { code: 'NO_ADAPTER' })
+    this.bin = bin
     const child = spawnAgent(bin, this.engine.args ?? [], {
       env: (probe ? probeEnv : cleanEnv)(this.engine.env ?? {}),
       stdio: ['pipe', 'pipe', 'inherit'],
       windowsHide: true,
     })
     this.child = child
-    const peer = this.peer = new JsonRpcPeer(line => child.stdin.write(`${JSON.stringify(line)}\n`))
+    const peer = this.peer = new JsonRpcPeer((line, onWritten) => {
+      if (child.stdin.destroyed || child.stdin.writableEnded || !child.stdin.writable) {
+        if (onWritten !== undefined) throw new Error(`${this.engine.name} stdin is closed`)
+        return
+      }
+      child.stdin.write(`${JSON.stringify(line)}\n`, (err) => {
+        onWritten?.(err ?? undefined)
+      })
+    })
     wireProcess(child, peer)
+    child.stdout?.on?.('error', () => {})
+    child.stderr?.on?.('error', () => {})
+    let settledExit = false
     const gone = (error) => {
+      if (settledExit) return
+      settledExit = true
       peer.close(error)
+      destroyChildStreams(child)
       // A process close() let go of must not take the one that replaced it along.
       if (this.child !== child) return
       this.child = undefined
       this.peer = undefined
       for (const thread of this.threads.values()) {
         this.releaseCompaction(thread)
+        this.clearActiveTools(thread)
         thread.dead = true
         thread.push({ type: 'error', error })
       }
@@ -81,8 +202,14 @@ export class CodexEngine {
     // A CLI that cannot start at all (a broken install, a missing interpreter)
     // raises 'error', never 'exit'; unheard it takes the host down.
     child.on('error', error => gone(Object.assign(new Error(`${this.engine.name} could not start: ${error.message}`), { code: 'LOCAL_AGENT_EXIT' })))
-    peer.notificationHandler = (method, params) => this.onNotice(method, params)
-    peer.requestHandler = (method, params) => this.onRequest(method, params)
+    peer.notificationHandler = (method, params) => {
+      if (this.peer !== peer) return
+      this.onNotice(method, params)
+    }
+    peer.requestHandler = (method, params) => {
+      if (this.peer !== peer) return Promise.reject({ code: -32603, message: 'stale peer' })
+      return this.onRequest(method, params)
+    }
     try {
       await peer.request('initialize', { clientInfo: { name: 'ds-bot', title: null, version: '1' } }, { timeout: 30_000 })
       if (this.child !== child) {
@@ -95,7 +222,7 @@ export class CodexEngine {
       if (this.child === child) {
         this.child = undefined
         this.peer = undefined
-        terminateChild(child, probe ? { forceKillAfterMs: PROBE_FORCE_KILL_AFTER_MS } : undefined)
+        this.trackClosing(closeChild(child, { forceKillAfterMs: probe ? PROBE_FORCE_KILL_AFTER_MS : undefined }))
       }
       throw error
     }
@@ -126,24 +253,58 @@ export class CodexEngine {
           const thought = (item.content ?? []).join('') || item.text || ''
           if (thought !== '') thread.push({ type: 'thought', text: thought, turnId })
         } else if (method === 'item/started' && item.type !== undefined && !NON_ACTIVITY_ITEMS.has(item.type)) {
+          this.noteToolStarted(thread, item, turnId)
           const team = item.type === 'mcpToolCall' && (item.server === MCP_SERVER || item.serverName === MCP_SERVER)
           // The CLI's own discovery plumbing (search_tool/use_tool and friends) is
           // noise in the user's chat: a transient status, not an activity line.
           const meta = !team && isMetaToolCall({ name: item.type === 'mcpToolCall' ? item.tool : bareToolName(item.type) })
           thread.push({ type: meta ? 'status' : 'activity', text: meta ? 'Working…' : `▸ ${activityOf(item)}`, turnId, ...(team ? { team: true } : {}) })
+        } else if (method === 'item/completed' && !NON_ACTIVITY_ITEMS.has(item.type)) {
+          // Once the last open tool completes, restore the normal idle window and
+          // clear any stale tool indicator (same contract as AcpEngine/ClaudeEngine).
+          if (this.noteToolCompleted(thread, item)) thread.push({ type: 'idle', turnId })
         }
         break
       }
       case 'turn/completed': {
         if (thread === undefined) break
         const turn = params?.turn ?? {}
+        const turnId = turn.id ?? params?.turnId
         // Only the turn that finished is cleared. A late notice for an earlier turn —
         // one a steer already replaced — must not clear the turn running now: that would
         // make the next input start a turn instead of steering the live one (#1513).
-        thread.completedTurnId = turn.id
-        if (turn.id === undefined || thread.turnId === turn.id) thread.turnId = undefined
-        if (turn.status === 'failed') thread.push({ type: 'error', error: new Error(turn.error?.message ?? 'the turn failed'), turnId: turn.id })
-        else thread.push({ type: 'done', reason: 'stop', turnId: turn.id })
+        thread.completedTurnId = turnId
+        this.clearActiveTools(thread, turnId)
+        if (turnId === undefined || thread.turnId === turnId) thread.turnId = undefined
+        if (turn.status === 'failed') {
+          const error = new Error(turn.error?.message ?? 'the turn failed')
+          if (turn.error !== null && typeof turn.error === 'object') error.data = turn.error
+          thread.push({ type: 'error', error, turnId })
+        } else thread.push({ type: 'done', reason: 'stop', turnId })
+        break
+      }
+      case 'turn/failed':
+      case 'turn/cancelled': {
+        if (thread === undefined) break
+        const turnId = params?.turn?.id ?? params?.turnId
+        const becameIdle = this.clearActiveTools(thread, turnId)
+        if (turnId === undefined || thread.turnId === turnId) thread.turnId = undefined
+        if (becameIdle) thread.push({ type: 'idle', ...(turnId === undefined ? {} : { turnId }) })
+        break
+      }
+      case 'thread/closed': {
+        if (thread !== undefined && this.clearActiveTools(thread)) thread.push({ type: 'idle' })
+        break
+      }
+      case 'error': {
+        if (thread !== undefined && params?.willRetry === false) {
+          const turnId = params?.turnId
+          if (this.clearActiveTools(thread, turnId)) thread.push({ type: 'idle', ...(turnId === undefined ? {} : { turnId }) })
+        }
+        break
+      }
+      case 'account/rateLimits/updated': {
+        this.onQuotaUpdate?.(this.route, params)
         break
       }
       case 'thread/tokenUsage/updated': {
@@ -250,7 +411,7 @@ export class CodexEngine {
       cwd,
       ...(model && model !== 'default' ? { model } : {}),
       ...(mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' && !review ? 'never' : 'on-request' } : {}),
-      ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
+      ...teamMcpConfig(mcp),
     }
     if (thread.threadId !== undefined) {
       thread.awaitingFirstPrompt = true
@@ -266,6 +427,7 @@ export class CodexEngine {
         thread.awaitingFirstPrompt = false
         thread.lastTotal = undefined
         thread.threadId = undefined
+        this.clearActiveTools(thread)
         if (resumeOnly) {
           if (created && this.threads.get(dshSessionId) === thread) this.threads.delete(dshSessionId)
           throw Object.assign(new Error('the saved local agent session could not be resumed'), { code: 'LOCAL_AGENT_SESSION_LOST' })
@@ -273,7 +435,7 @@ export class CodexEngine {
       }
     }
     const resolvedInstructions = typeof instructions === 'function' ? instructions() : instructions
-    const reply = await peer.request('thread/start', { ...params, ...(resolvedInstructions ? { developerInstructions: resolvedInstructions } : {}), ...(ephemeral ? { ephemeral: true } : {}) }, { timeout: 60_000 })
+    const reply = await peer.request('thread/start', { ...params, ...(resolvedInstructions ? { developerInstructions: resolvedInstructions } : {}), ...(ephemeral ? { ephemeral: true } : {}) }, { timeout: 120_000 })
     thread.threadId = reply?.thread?.id ?? reply?.threadId
     thread.cwd = cwd
     thread.resumed = false
@@ -293,7 +455,7 @@ export class CodexEngine {
       ...(cwd ? { cwd } : {}),
       ...(model && model !== 'default' ? { model } : {}),
       ...(mode ? { sandbox: mode, approvalPolicy: mode === 'danger-full-access' && !review ? 'never' : 'on-request' } : {}),
-      ...(mcp !== undefined ? { config: { mcp_servers: { [MCP_SERVER]: { url: mcp.url, http_headers: { Authorization: `Bearer ${mcp.token}` } } } } } : {}),
+      ...teamMcpConfig(mcp),
       ...(instructions ? { developerInstructions: instructions } : {}),
       ...(ephemeral ? { ephemeral: true } : {}),
     }
@@ -346,6 +508,12 @@ export class CodexEngine {
 
   activateTurn(thread, turnId) {
     if (turnId === undefined) return
+    if (thread.turnId !== turnId) {
+      for (const [id, itemTurnId] of thread.activeTools) {
+        if (itemTurnId !== turnId) thread.activeTools.delete(id)
+      }
+      thread.anonymousTools = 0
+    }
     thread.awaitingFirstPrompt = false
     thread.turnId = turnId
     thread.pendingCompaction = false
@@ -382,6 +550,7 @@ export class CodexEngine {
   }
 
   cancel(thread) {
+    this.clearActiveTools(thread)
     if (thread.pendingCompaction) {
       thread.compactionCancel ??= Promise.withResolvers()
       return thread.compactionCancel.promise
@@ -394,7 +563,10 @@ export class CodexEngine {
   // the pump that waits on this one would swallow its first event.
   forget(dshSessionId) {
     const thread = this.threads.get(dshSessionId)
-    if (thread !== undefined) this.releaseCompaction(thread)
+    if (thread !== undefined) {
+      this.releaseCompaction(thread)
+      this.clearActiveTools(thread)
+    }
     this.threads.delete(dshSessionId)
   }
 
@@ -436,11 +608,25 @@ export class CodexEngine {
     }
   }
 
+  trackClosing(promise) {
+    const tracked = Promise.resolve(promise).catch(() => {})
+    const prev = this.closing
+    const combined = prev === undefined ? tracked : Promise.all([prev, tracked]).then(() => {})
+    this.closing = combined
+    combined.finally(() => {
+      if (this.closing === combined) this.closing = undefined
+    })
+    return combined
+  }
+
   async close({ forceKillAfterMs } = {}) {
     const probes = [...this.probeEngines]
     this.probeEngines.clear()
-    await Promise.all(probes.map(engine => engine.close({ forceKillAfterMs }).catch(() => {})))
-    for (const thread of this.threads.values()) this.releaseCompaction(thread)
+    for (const thread of this.threads.values()) {
+      this.releaseCompaction(thread)
+      this.clearActiveTools(thread)
+      thread.dead = true
+    }
     this.threads.clear()
     const child = this.child
     const peer = this.peer
@@ -448,14 +634,63 @@ export class CodexEngine {
     this.peer = undefined
     this.starting = undefined
     peer?.close?.(new Error(`${this.engine.name} closed`))
-    if (child === undefined) return this.closing
-    if (child.exitCode !== null || child.signalCode !== null) return
-    this.closing = new Promise((resolve) => {
-      child.once('close', () => resolve())
-      terminateChild(child, forceKillAfterMs === undefined ? undefined : { forceKillAfterMs })
-    })
-    return this.closing
+    const waits = probes.map(engine => engine.close({ forceKillAfterMs }).catch(() => {}))
+    if (child !== undefined) waits.push(closeChild(child, { forceKillAfterMs }))
+    if (waits.length === 0) return this.closing
+    return this.trackClosing(Promise.all(waits).then(() => {}))
   }
+}
+
+function destroyChildStreams(child) {
+  try { child?.stdout?.removeAllListeners?.('data') } catch {}
+  try { child?.stdout?.removeAllListeners?.('end') } catch {}
+  for (const stream of [child?.stdin, child?.stdout, child?.stderr]) {
+    if (stream == null) continue
+    try { stream.destroy?.() } catch {}
+  }
+}
+
+// Wait for `close`, `exit` (in case a grandchild inherited stdout and keeps
+// the pipe open past process exit), or `error` (spawn failure), bounded by
+// SIGTERM -> SIGKILL escalation plus a short post-kill grace window.
+function closeChild(child, { forceKillAfterMs } = {}) {
+  if (child === undefined || child === null) return Promise.resolve()
+  if (child.exitCode != null || child.signalCode != null) {
+    destroyChildStreams(child)
+    return Promise.resolve()
+  }
+  const killAfterMs = forceKillAfterMs === undefined ? DEFAULT_FORCE_KILL_AFTER_MS : Math.max(0, forceKillAfterMs)
+  const maxWaitMs = killAfterMs + POST_KILL_CLOSE_MS
+  return new Promise((resolve) => {
+    let settled = false
+    let timer
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      child.off?.('close', finish)
+      child.off?.('exit', finish)
+      child.off?.('error', finish)
+      destroyChildStreams(child)
+      resolve()
+    }
+    child.once?.('close', finish)
+    child.once?.('exit', finish)
+    child.once?.('error', finish)
+    timer = setTimeout(finish, maxWaitMs)
+    try {
+      if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) child.stdin.end()
+    } catch {}
+    terminateChild(child, forceKillAfterMs === undefined ? undefined : { forceKillAfterMs })
+    if (child.exitCode != null || child.signalCode != null) finish()
+  })
+}
+
+function toolItemId(item) {
+  const id = item?.id
+  if (typeof id === 'string' && id !== '') return id
+  if (typeof id === 'number' && Number.isFinite(id)) return String(id)
+  return undefined
 }
 
 function codexInput(blocks) {

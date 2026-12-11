@@ -103,11 +103,16 @@ export function stackReplies(replies) {
     if (reply.kind === 'working' && last?.reply.kind === 'working'
       && reply.botId !== undefined && reply.botId === last.reply.botId) return
     const texts = reply.kind === undefined && typeof reply.text === 'string' && reply.text !== '' ? [reply.text] : []
+    const refs = texts.length > 0 && reply.mentionRefs !== undefined ? [reply.mentionRefs] : undefined
     const files = reply.kind === undefined ? presentedFiles(reply.presented) : []
     if (reply.kind === undefined && last?.reply.kind === undefined && last?.reply.botId === reply.botId
       && last.claims === undefined && (last.changes === undefined
         || (reply.changes?.sessionId === last.changes.sessionId && reply.changes?.turn === last.changes.turn))) {
+      if (refs !== undefined && last.mentionRefsByText === undefined) last.mentionRefsByText = last.texts.map(() => null)
+      if (texts.length > 0) last.mentionRefsByText?.push(refs?.[0] ?? null)
+      if (texts.length > 0) last.mentionTimesByText.push(reply.time)
       last.texts.push(...texts)
+      if (Number.isInteger(reply.roomSeq) && !last.roomSeqs.includes(reply.roomSeq)) last.roomSeqs.push(reply.roomSeq)
       // A path presented again keeps one card, with its last description and locator.
       if (files.length > 0) {
         last.files = [...last.files.filter(file => !files.some(again => again.path === file.path)), ...files]
@@ -122,6 +127,9 @@ export function stackReplies(replies) {
       items.push({
         reply, index,
         texts,
+        roomSeqs: Number.isInteger(reply.roomSeq) ? [reply.roomSeq] : [],
+        mentionTimesByText: texts.map(() => reply.time),
+        ...(refs === undefined ? {} : { mentionRefsByText: refs }),
         files,
         time: reply.time, duration: reply.duration,
         ...(reply.claims === undefined ? {} : { claims: reply.claims }),

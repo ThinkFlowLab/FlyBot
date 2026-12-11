@@ -7,12 +7,13 @@ import { build } from 'esbuild'
 const { outputFiles } = await build({
   stdin: {
     contents: [
-      "export { ComputerPage, BotComputerCard, ComputerView, PendingAppAccess, AppAccessDock, ComputerIndicator, ComputerCallRow } from './src/client/computer.js'",
+      "export { ComputerPage, BotComputerCard, ComputerView, PendingAppAccess, AppAccessTail, ComputerIslandPod, ComputerCallRow } from './src/client/computer.js'",
+      "export { makeTailContext } from './src/client/request-registry.js'",
     ].join('\n'),
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
-  external: ['react', '@deepseek-ai/dsh-client-ui-primitives'],
+  external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
 let current
 const slot = (make) => {
@@ -40,14 +41,21 @@ const react = {
 }
 const run = (code, sandbox) => {
   const module = { exports: {} }
-  runInNewContext(code, { module, exports: module.exports, require: (name) => name === 'react' ? react : {}, ...sandbox }, { filename: 'bundle.cjs' })
+  runInNewContext(code, { module, exports: module.exports, require: (name) => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}), ...sandbox }, { filename: 'bundle.cjs' })
   return module.exports
 }
 const mod = run(outputFiles[0].text)
+const unwrapCard = (tree) => {
+  if (!tree || typeof tree !== 'object') return tree
+  if (typeof tree.type === 'function' && ['AppAccessCard', 'DeepView', 'PendingFrame', 'SettledFrame', 'IslandPod', 'IslandPanel'].includes(tree.type.name)) {
+    return unwrapCard(tree.type(tree.props))
+  }
+  return tree
+}
 const render = (component, props) => {
   current = { index: 0, slots: [], effects: [] }
   const tree = mod[component](props)
-  return tree
+  return unwrapCard(tree)
 }
 const texts = (node, found = []) => {
   if (typeof node === 'string' || typeof node === 'number') found.push(String(node))
@@ -66,23 +74,45 @@ const buttons = (node, found = []) => {
   return found
 }
 
-test('the app-access card orders its buttons Deny, This time, Always', () => {
-  const actions = { computerAppAnswer: async () => true }
+test('the app-access card orders its buttons Deny, This time, Always, Full access', () => {
+  const answered = []
+  const actions = { computerAppAnswer: async (id, choice) => { answered.push([id, choice]); return true } }
   const ask = { id: 'a1', sessionId: 'w1', botName: 'Writer', appName: 'Notes' }
   const tree = render('PendingAppAccess', { ask, actions, inline: true })
-  assert.deepEqual(buttons(tree), ['Deny', 'This time', 'Always'])
+  const findButtons = (node, list = []) => {
+    if (Array.isArray(node)) node.forEach(item => findButtons(item, list))
+    else if (node && typeof node === 'object') {
+      if (node.type === 'button') list.push(node)
+      if (node.props?.children) findButtons(node.props.children, list)
+    }
+    return list
+  }
+  const rendered = findButtons(tree)
+  assert.deepEqual(rendered.map(btn => texts(btn.props?.children).join('')), ['Deny', 'This time', 'Always', 'Full access'])
+  const fullBtn = rendered.find(btn => texts(btn.props?.children).join('') === 'Full access')
+  assert.ok(fullBtn)
+  assert.match(fullBtn.props.className, /bt-card-btn-danger/)
+  fullBtn.props.onClick()
+  assert.deepEqual(answered, [['a1', 'full']])
+  const roTree = render('PendingAppAccess', { ask, actions, inline: true, readOnly: true })
+  const roBtns = findButtons(roTree)
+  assert.equal(roBtns.every(btn => btn.props?.disabled === true), true)
 })
 
-test('AppAccessDock in a Bot own chat skips group-session asks and shows own-chat asks (#1623)', () => {
+test('AppAccessTail in a Bot own chat skips group-session asks and shows own-chat asks (#1623)', () => {
   const roster = { byId: { w1: { id: 'w1', name: 'Writer' } } }
   const actions = { computerAppAnswer: async () => true }
-  const dock = asks => render('AppAccessDock', {
-    sessionId: 'w1',
-    useRoster: pick => pick(roster),
-    useCards: pick => pick({}),
-    useHeldCards: pick => pick({}),
-    useComputer: pick => pick({ asks }),
-    actions,
+  const dock = asks => render('AppAccessTail', {
+    ctx: mod.makeTailContext({
+      sessionId: 'w1',
+      hooks: {
+        useRoster: pick => pick(roster),
+        useCards: pick => pick({}),
+        useHeldCards: pick => pick({}),
+        useComputer: pick => pick({ asks }),
+      },
+      actions,
+    }),
   })
   assert.equal(dock({ g1: { id: 'g1', botId: 'w1', sessionId: 'r1-w1', roomId: 'r1', appName: 'Notes' } }), null)
   const own = dock({ o1: { id: 'o1', botId: 'w1', sessionId: 'w1', appName: 'Notes' } })
@@ -171,13 +201,28 @@ test('the computer view shows the state, steps and the action buttons', () => {
   assert.ok(texts(tree).includes('Stop'))
 })
 
-test('the indicator lists entries with a localized Stop and Stop all', () => {
+test('ComputerIslandPod lists entries inside the island panel with localized Stop and Stop all', () => {
   const live = { leases: [{ kind: 'app', appKey: 'notes', appName: 'Notes', botId: 'w1' }, { kind: 'app', appKey: 'mail', appName: 'Mail', botId: 'm1' }], bots: {} }
   const roster = { getSnapshot: () => ({ byId: { w1: { name: 'Writer' }, m1: { name: 'Chief' } } }) }
   const useComputer = pick => pick(live)
   const useRoster = pick => pick(roster.getSnapshot())
-  const tree = render('ComputerIndicator', { useComputer, useRoster, actions: { computerStop: async () => {} } })
-  const found = buttons(tree)
+  const pod = render('ComputerIslandPod', { useComputer, useRoster, actions: { computerStop: async () => {} }, open: true, onToggle: () => {} })
+  const expandAll = (node) => {
+    if (Array.isArray(node)) return node.map(expandAll)
+    if (!node || typeof node !== 'object') return node
+    if (typeof node.type === 'function') return expandAll(node.type(node.props))
+    return { ...node, props: { ...node.props, children: expandAll(node.props?.children), panel: expandAll(node.props?.panel), footer: expandAll(node.props?.footer) } }
+  }
+  const tree = expandAll(pod)
+  const buttonTexts = (node, out = []) => {
+    if (Array.isArray(node)) node.forEach(item => buttonTexts(item, out))
+    else if (node && typeof node === 'object') {
+      if (node.type === 'button') out.push(texts(node.props?.children).join(''))
+      if (node.props?.children) buttonTexts(node.props.children, out)
+    }
+    return out
+  }
+  const found = buttonTexts(tree)
   assert.deepEqual(found.filter(name => name === 'Stop').length, 2)
   assert.ok(found.includes('Stop all'))
 })
