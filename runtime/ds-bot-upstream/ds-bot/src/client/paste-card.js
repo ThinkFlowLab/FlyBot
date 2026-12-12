@@ -1,6 +1,7 @@
 import { createElement as h } from 'react'
 import { TextIcon } from './icons.js'
 import { t } from './i18n.js'
+import { visibleCharCount } from '../shared/text-count.js'
 
 // -------------------------------------------------------------------------
 // A long paste lands in the box as a card, not as a wall of text (#256). The text
@@ -57,7 +58,7 @@ export function putBackText({ block, inputActions, draft = '' }) {
 export function PasteCard({ text, onPutBack, onRemove }) {
   return h('div', { className: 'bt-paste-card' },
     h('span', { className: 'bt-paste-icon', 'aria-hidden': true }, h(TextIcon)),
-    h('span', { className: 'bt-paste-label' }, t('Pasted text · {count} characters', { count: text.length.toLocaleString() })),
+    h('span', { className: 'bt-paste-label' }, t('Pasted text · {count} characters', { count: visibleCharCount(text).toLocaleString() })),
     onPutBack === undefined ? null : h('button', {
       type: 'button', className: 'bt-paste-put', title: t('Put back into the box'), onClick: onPutBack,
     }, t('Put back')),
@@ -68,7 +69,9 @@ export function PasteCard({ text, onPutBack, onRemove }) {
 
 export const PASTE_CSS = `
 .bt-paste-guard{display:none}
-.bt-paste-dock{box-sizing:border-box;width:calc(100% - var(--bt-composer-side,0px) - var(--bt-composer-side,0px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));max-width:calc(var(--bt-composer-max-w,748px) - var(--bt-composer-dock-inset,0px) - var(--bt-composer-dock-inset,0px));margin:0 auto calc(0px - var(--bt-composer-gap,8px) + 8px);padding:0 var(--bt-composer-dock-inset,0px);flex:none;display:flex;flex-direction:column;gap:6px}
+.bt-paste-host{display:contents}
+.bt-paste-list{display:flex;flex-direction:column;gap:6px;width:100%;box-sizing:border-box;padding:8px 10px 0}
+.bt-nc-card .bt-paste-list{flex:0 0 100%;padding:4px 4px 2px}
 .bt-paste-card{box-sizing:border-box;display:flex;align-items:center;gap:8px;min-height:36px;padding:4px 5px 4px 10px;border:.5px solid var(--bt-line-2);border-radius:12px;background:var(--bt-main);color:var(--bt-ink);font:inherit;font-size:13px;line-height:18px}
 .bt-paste-icon{flex:none;display:inline-flex;width:16px;height:16px;color:var(--bt-ink-3)}
 .bt-paste-label{min-width:0;flex:auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

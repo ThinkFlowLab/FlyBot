@@ -456,25 +456,22 @@ test('real DSH ReactLoopAgent: bot-steer-queue with empty ids does not steer que
     rig.rt.mustIsolateHiddenWork = origIsolate
   }
 
-  // Local CLI Bot sessions still promote queued rows via bot-steer-queue to next-step
-  // without triggering a host STEER_CUT.
+  // Local CLI Bot sessions promote queued rows via bot-steer-queue and immediately
+  // trigger STEER_CUT so the running CLI turn interrupts instead of stalling until
+  // turn completion (notice callGates.get(1) is never resolved).
   const origLocalCli = rig.rt.isLocalCliSession
   rig.rt.isLocalCliSession = () => true
   try {
     const cliRes = await rig.rt.channelCall('bot-steer-queue', { sessionId: 'dm-a', ids: [q1.id] })
     assert.deepEqual(cliRes, { ok: true, value: { steered: 1 } })
-    assert.equal(rig.agent.inbox.nextTurn.length, 0)
-    assert.deepEqual(rig.agent.inbox.nextStep.map(m => m.id), [q1.id])
-    await Promise.resolve()
-    await Promise.resolve()
-    // Call #1 must still be held (not aborted by STEER_CUT).
-    assert.equal(rig.agent.inbox.nextStep.map(m => m.id)[0], q1.id)
+    await rig.agent.whenIdle()
+    const ends = rig.agent.session.snapshotEvents().filter(event => event.type === 'turn/end')
+    assert.equal(ends[0]?.data?.reason?.kind, 'aborted', 'local CLI session must cut the active turn immediately on steer')
+    assert.equal(ends.at(-1)?.data?.reason?.kind, 'completed')
   } finally {
     rig.rt.isLocalCliSession = origLocalCli
   }
 
-  rig.callGates.get(1).resolve()
-  await rig.agent.whenIdle()
   assert.deepEqual(committedUserTexts(rig.agent), ['BASE', 'Q1'])
 })
 
@@ -610,4 +607,43 @@ test('real Cordis Service proxy: steer wrappers intercept through proxy and rest
   await fiber2.dispose()
   assert.equal(Object.hasOwn(rawTarget, 'prompt'), false)
   assert.deepEqual(rawTarget.calls, [['prompt', 'r1'], ['updateQueue', 'm1'], ['prompt', 'r2']])
+})
+
+test('real DSH ReactLoopAgent: native controller steers demote to queue during hidden peer delegations', async (t) => {
+  const rig = await createSteerLoopRig(t, { holdCallNumbers: new Set([1]) })
+  const origHidden = rig.rt.isHiddenBotWorkTurn
+  let hidden = true
+  rig.rt.isHiddenBotWorkTurn = () => hidden
+  t.after(() => { rig.rt.isHiddenBotWorkTurn = origHidden })
+
+  rig.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'DELEGATED_WORK' }], source: { kind: 'user' } }))
+  await rig.callStarted.get(1).promise
+
+  // Native DSH composer prompt with mode='steer' must be demoted to 'queue' (never entering nextStep).
+  await rig.sessionController.prompt({
+    sessionId: 'dm-a',
+    requestId: 'steer-during-hidden',
+    mode: 'steer',
+    content: [{ type: 'text', text: 'USER_QUESTION' }],
+  })
+  assert.equal(rig.agent.inbox.nextStep.length, 0, 'native steer must not enter hidden delegation nextStep')
+  assert.equal(rig.agent.inbox.nextTurn.length, 1, 'native steer must stay queued in nextTurn')
+  const queuedId = rig.agent.inbox.nextTurn[0].id
+
+  // Native queue promotion via updateQueue steer must also reject cleanly with session/steer-unavailable.
+  await assert.rejects(
+    () => rig.sessionController.updateQueue({ sessionId: 'dm-a', itemId: queuedId, action: { kind: 'steer' } }),
+    err => err?.code === 'session/steer-unavailable',
+  )
+  assert.equal(rig.agent.inbox.nextStep.length, 0)
+  assert.equal(rig.agent.inbox.nextTurn.length, 1)
+
+  // Once the hidden delegation completes, the queued user message runs in its own subsequent turn.
+  hidden = false
+  rig.callGates.get(1).resolve()
+  await rig.agent.whenIdle()
+
+  assert.equal(rig.seenPrompts.length, 2, 'delegation and queued user question must execute as two separate turns')
+  assert.deepEqual(rig.seenPrompts[0].users, ['DELEGATED_WORK'])
+  assert.deepEqual(rig.seenPrompts[1].users, ['DELEGATED_WORK', 'USER_QUESTION'])
 })

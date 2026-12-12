@@ -279,12 +279,24 @@ export function install(rt) {
           }
           return receipt
         } catch (error) {
+          // A rejection whose outcome is definitive must settle as what ACTUALLY happened,
+          // at admission time, in this same atomic lane — never as `uncertain` (which would
+          // poison the request_id forever), and never by post-hoc rewriting: the 10k-row
+          // retroactive scan both lost corrections past the scan limit and flattened
+          // DELIVERED duplicates (input merged as a revision) into `unsent`, so a same-key
+          // retry after the original work finished launched the task a second time.
+          // `delivered` carries the receipt the refusal itself composed, so the retry
+          // replays exactly what the first caller saw instead of running again.
+          const outcome = error?.requestOutcome === 'delivered' || error?.requestOutcome === 'unsent'
+            ? error.requestOutcome
+            : 'uncertain'
           try {
             writeDbEvent(request.caller, settleDedupKey(request.key, epoch), {
               op: 'settle',
               key: request.key,
               fingerprint: request.print,
-              outcome: 'uncertain',
+              outcome,
+              ...(outcome === 'delivered' && error.requestReceipt !== undefined ? { receipt: error.requestReceipt } : {}),
               at: Date.now(),
               epoch,
             })
@@ -336,8 +348,19 @@ export function install(rt) {
         await rt.save().catch(() => {})
         return receipt
       } catch (error) {
-        fresh.outcome = 'uncertain'
-        fresh.at = Date.now()
+        if (error?.requestOutcome === 'delivered' || error?.requestOutcome === 'unsent') {
+          if (error.requestOutcome === 'unsent') {
+            delete legacyReceipts()[request.key]
+          } else {
+            fresh.outcome = 'delivered'
+            fresh.receipt = error.requestReceipt
+            fresh.at = Date.now()
+            legacyReceipts()[request.key] = fresh
+          }
+        } else {
+          fresh.outcome = 'uncertain'
+          fresh.at = Date.now()
+        }
         await rt.save().catch(() => {})
         throw error
       }

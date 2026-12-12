@@ -2,10 +2,9 @@
 // Kept separate from `./reload-action.js` so pure-JS desktop helpers (`retryable-lazy.js`)
 // never pull `react` across the `ds-bot/` package boundary when `ds-bot/node_modules` is absent.
 import { createElement as h, useEffect, useId, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { Dialog } from './ui/dialog.js'
 import { t } from './i18n.js'
 import { useLinger } from './motion.js'
-import { useEscape, useModalFocusTrap } from './overlay-hooks.js'
 import { registerReloadConfirmHost, requestWindowReload } from './reload-action.js'
 
 export { requestWindowReload }
@@ -27,7 +26,7 @@ h('circle', { cx: 10, cy: 14.5, r: 0.7, fill: 'currentColor', stroke: 'none' }))
 
 /**
  * Top-level confirmation dialog host for `requestWindowReload()`.
- * Reuses DS Bot's standard confirmation dialog styling (`.dsb-risk-layer` / `.dsb-risk-dialog`).
+ * Reuses DS Bot's standard confirmation dialog styling (`.dsb-risk-dialog` skin on the Dialog carrier).
  */
 export function ReloadConfirmHost() {
   const [pending, setPending] = useState(null)
@@ -38,11 +37,14 @@ export function ReloadConfirmHost() {
   const cancelRef = useRef(null)
 
   useEffect(() => registerReloadConfirmHost((req) => { setPending(req) }), [])
+  const pendingRef = useRef(null)
+  pendingRef.current = pending
 
-  useModalFocusTrap(dialogRef, Boolean(pending), { initialFocusRef: cancelRef })
-
-  const close = () => { setPending(null) }
-  useEscape(close, Boolean(pending), { priority: 40 })
+  const close = () => {
+    const cancel = pendingRef.current?.cancel
+    setPending(null)
+    cancel?.()
+  }
 
   if (!shown) return null
 
@@ -52,25 +54,26 @@ export function ReloadConfirmHost() {
     action?.()
   }
 
-  const dialog = h('div', {
-    className: 'dsb-risk-layer',
-    role: 'presentation',
-    'data-leaving': leaving ? '' : undefined,
-    onMouseDown: (event) => { if (event.target === event.currentTarget && !leaving) close() },
-  },
-  h('div', {
-    ref: dialogRef,
-    className: 'dsb-risk-dialog',
+  const dialog = h(Dialog, {
+    variant: 'modal',
+    layer: 'ALERT',
+    scrim: 'dark',
     role: 'alertdialog',
-    'aria-modal': 'true',
-    'aria-labelledby': titleId,
-    'aria-describedby': descId,
-    'data-danger': '',
+    portal: true,
+    leaving,
+    focusTrap: true,
+    initialFocusRef: cancelRef,
+    dialogRef,
+    ariaLabelledBy: titleId,
+    escapePriority: 40,
+    onClose: close,
+    className: 'dsb-risk-dialog',
+    dataAttrs: { 'aria-describedby': descId, 'data-danger': '' },
   },
   h('div', { className: 'dsb-risk-head' },
     h('span', { className: 'dsb-risk-ico', 'aria-hidden': true }, h(WarningIcon)),
     h('h3', { id: titleId, className: 'dsb-risk-title' }, t('Reload window?'))),
-  h('p', { id: descId, className: 'dsb-risk-body' }, t('Unsent attachments will be removed.')),
+  h('p', { id: descId, className: 'dsb-risk-body' }, shown.message || t('Unsent attachments will be removed.')),
   h('div', { className: 'dsb-risk-foot' },
     h('button', {
       ref: cancelRef,
@@ -84,7 +87,7 @@ export function ReloadConfirmHost() {
       className: 'bt-q-submit dsb-risk-danger-btn',
       disabled: leaving,
       onClick: confirm,
-    }, t('Reload window')))))
+    }, t('Reload window'))))
 
-  return typeof document !== 'undefined' && document.body ? createPortal(dialog, document.body) : dialog
+  return dialog
 }

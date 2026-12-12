@@ -1,10 +1,17 @@
 // Loads and hot-reloads external desktop UI & theme plugins exposed by `dsbot-engine`
-// at `/api/ui-plugins/manifest` (local `<DSH_HOME>/ui-plugins/` folders and enabled
-// profile bundles declaring `dsBot.ui`).
+// at `/api/ui-plugins/manifest` (local `<DSH_HOME>/ui-plugins/` folders, enabled profile
+// bundles declaring `dsBot.ui`, and third-party DSH Web `dsh.client` plugins).
 import { useCallback, useSyncExternalStore } from 'react'
 import { pluginRuntime as defaultRuntime } from './plugin-runtime.js'
 
 const MANIFEST_URL = '/api/ui-plugins/manifest'
+const CONSENT_URL = '/api/ui-plugins/consent'
+
+let dshBridgePromise = null
+function loadDshBridge() {
+  dshBridgePromise ??= import('./dsh-client-bridge.js')
+  return dshBridgePromise
+}
 
 const state = {
   uiPluginsDir: null,
@@ -39,14 +46,22 @@ function descriptorSignature(desc, epoch) {
     source: desc.source,
     kind: desc.kind,
     url: desc.url ?? null,
+    assetsBase: desc.assetsBase ?? null,
+    clientDir: desc.clientDir ?? null,
+    packageName: desc.packageName ?? null,
     theme: desc.theme ?? null,
     pages: desc.pages ?? [],
     inject: desc.inject ?? [],
+    gateStatus: desc.gateStatus ?? null,
+    consentRequired: desc.consentRequired === true,
+    consentDrifted: desc.consentDrifted === true,
+    killed: desc.killed === true,
+    contentHash: desc.contentHash ?? null,
     error: desc.error ?? null,
   })
 }
 
-function registerDescriptor(runtime, desc, epoch, importer) {
+function registerDescriptor(runtime, desc, epoch, importer, dshLoader) {
   const base = {
     id: desc.id,
     name: desc.name || desc.id,
@@ -55,12 +70,34 @@ function registerDescriptor(runtime, desc, epoch, importer) {
     external: true,
     ...(desc.packageName ? { packageName: desc.packageName } : {}),
     ...(desc.dir ? { dir: desc.dir } : {}),
+    ...(desc.gateStatus ? { gateStatus: desc.gateStatus } : {}),
+    ...(desc.consentRequired ? { consentRequired: true } : {}),
+    ...(desc.consentDrifted ? { consentDrifted: true } : {}),
+    ...(desc.killed ? { killed: true } : {}),
     pages: Array.isArray(desc.pages) ? desc.pages : [],
     inject: Array.isArray(desc.inject) ? desc.inject : [],
   }
 
   if (typeof desc.error === 'string' && desc.error.trim() !== '') {
     return runtime.use({ ...base, initialError: desc.error.trim() })
+  }
+
+  if (desc.kind === 'dsh-client' && desc.url) {
+    const versionedUrl = epoch > 0
+      ? `${desc.url}${desc.url.includes('?') ? '&' : '?'}v=${epoch}`
+      : desc.url
+    return runtime.use({
+      ...base,
+      kind: 'dsh-client',
+      load: async ({ bust, attempt }) => {
+        const bridge = dshLoader ?? await loadDshBridge()
+        if (epoch > 0 || attempt > 0) {
+          bridge.invalidateDshClientPlugin?.(desc.packageName || desc.id)
+          bridge.invalidate?.(desc.packageName || desc.id)
+        }
+        return bridge.loadDshClientPlugin(desc, { url: bust(versionedUrl), runtime })
+      },
+    })
   }
 
   if (desc.url) {
@@ -100,6 +137,7 @@ function registerDescriptor(runtime, desc, epoch, importer) {
 export function syncExternalUiPlugins(runtime = defaultRuntime, {
   fetchImpl = globalThis.fetch,
   importer = defaultModuleImporter,
+  dshLoader = null,
   forceReload = false,
   onlyId = null,
 } = {}) {
@@ -148,7 +186,7 @@ export function syncExternalUiPlugins(runtime = defaultRuntime, {
           try { prev.dispose() } catch { /* ignore */ }
           mounted.delete(targetId)
         }
-        const dispose = registerDescriptor(runtime, match, nextEpoch, importer)
+        const dispose = registerDescriptor(runtime, match, nextEpoch, importer, dshLoader)
         mounted.set(targetId, { sig: descriptorSignature(match, nextEpoch), dispose })
         emitMeta()
         return metaSnapshot
@@ -168,7 +206,7 @@ export function syncExternalUiPlugins(runtime = defaultRuntime, {
           try { prev.dispose() } catch { /* ignore */ }
           mounted.delete(desc.id)
         }
-        const dispose = registerDescriptor(runtime, desc, epoch, importer)
+        const dispose = registerDescriptor(runtime, desc, epoch, importer, dshLoader)
         mounted.set(desc.id, { sig, dispose })
       }
       for (const [id, entry] of Array.from(mounted.entries())) {
@@ -206,6 +244,28 @@ export function loadExternalUiPlugins(runtime = defaultRuntime, options = {}) {
 export function reloadExternalUiPlugins(runtime = defaultRuntime, options = {}) {
   const onlyId = typeof options?.onlyId === 'string' && options.onlyId.trim() !== '' ? options.onlyId.trim() : null
   return syncExternalUiPlugins(runtime, { ...options, forceReload: onlyId === null, onlyId })
+}
+
+export async function approveExternalUiPlugin(id, runtime = defaultRuntime, {
+  fetchImpl = globalThis.fetch,
+  importer = defaultModuleImporter,
+  dshLoader = null,
+} = {}) {
+  const targetId = typeof id === 'string' ? id.trim() : ''
+  if (!targetId) throw new Error('Missing UI plugin id.')
+  if (typeof fetchImpl !== 'function') throw new Error('Fetch is unavailable.')
+  const res = await fetchImpl(CONSENT_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: targetId }),
+    cache: 'no-store',
+  })
+  const payload = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    throw new Error(payload?.error || `HTTP ${res.status}`)
+  }
+  await syncExternalUiPlugins(runtime, { fetchImpl, importer, dshLoader, onlyId: targetId })
+  return payload
 }
 
 export function resetExternalUiPluginsForTest() {

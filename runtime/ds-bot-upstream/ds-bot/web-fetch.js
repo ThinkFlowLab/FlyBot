@@ -74,11 +74,11 @@ const CHALLENGE_MARKERS = [
 ]
 
 const SPA_MARKERS = [
-  /<script[^>]+id=["']__NEXT_DATA__["']/i,
+  /<script[^<>]+id=["']__NEXT_DATA__["']/i,
   /\b__NUXT__\b/i,
-  /<div[^>]+id=["'](?:root|app|__next|__nuxt)["']/i,
+  /<div[^<>]+id=["'](?:root|app|__next|__nuxt)["']/i,
   /\bdata-reactroot\b/i,
-  /<noscript[^>]*>[\s\S]{0,400}(?:javascript|js)/i,
+  /<noscript[^<>]*>[\s\S]{0,400}(?:javascript|js)/i,
 ]
 
 // ---------------------------------------------------------------------------
@@ -363,11 +363,21 @@ export function parseCharset(contentType) {
 
 export function sniffHtmlCharset(bytes) {
   const head = new TextDecoder('latin1').decode(bytes.subarray(0, 4096))
-  const direct = /<meta\b[^>]*\bcharset\s*=\s*["']?\s*([a-z0-9._-]+)/i.exec(head)
-  if (direct?.[1]) return direct[1].toLowerCase()
-  const equiv = /<meta\b[^>]*http-equiv\s*=\s*["']?content-type["']?[^>]*content\s*=\s*["'][^"']*charset\s*=\s*([a-z0-9._-]+)/i.exec(head)
-    ?? /<meta\b[^>]*content\s*=\s*["'][^"']*charset\s*=\s*([a-z0-9._-]+)[^"']*["'][^>]*http-equiv\s*=\s*["']?content-type["']?/i.exec(head)
-  return equiv?.[1]?.toLowerCase()
+  let equivCharset
+  for (const match of head.matchAll(/<meta\b[^<>]*>?/gi)) {
+    const tag = match[0]
+    if (!/\bhttp-equiv\b/i.test(tag) && !/\bcontent\s*=/i.test(tag)) {
+      const direct = /\bcharset\s*=\s*["']?\s*([a-z0-9._-]+)/i.exec(tag)
+      if (direct?.[1]) return direct[1].toLowerCase()
+    }
+    if (equivCharset === undefined && /\bhttp-equiv\s*=\s*["']?content-type["']?/i.test(tag)) {
+      const content = /\bcontent\s*=\s*(?:"([^"]*)(?:"|$)|'([^']*)(?:'|$)|([^\s"'>]+))/i.exec(tag)
+      const val = content?.[1] ?? content?.[2] ?? content?.[3]
+      const cs = val ? /\bcharset\s*=\s*["']?\s*([a-z0-9._-]+)/i.exec(val) : null
+      if (cs?.[1]) equivCharset = cs[1].toLowerCase()
+    }
+  }
+  return equivCharset
 }
 
 function isUtf8Label(label) {
@@ -391,12 +401,132 @@ export function decoderForCharset(charset) {
 // ---------------------------------------------------------------------------
 // Visible text & fallback heuristics
 
+const VISIBLE_TEXT_SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'svg'])
+
+function isAsciiSpace(c) {
+  return c === 32 || c === 9 || c === 10 || c === 12 || c === 13
+}
+
+function isTagStartChar(c) {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c === 47 || c === 33 || c === 63
+}
+
+function findClosingTagEnd(html, tagName, fromIndex) {
+  const len = tagName.length
+  let pos = fromIndex
+  while (pos < html.length) {
+    pos = html.indexOf('</', pos)
+    if (pos === -1) return -1
+    const end = pos + 2 + len
+    if (end < html.length) {
+      const boundary = html.charCodeAt(end)
+      if (boundary === 62 || isAsciiSpace(boundary) || boundary === 47) {
+        let match = true
+        for (let k = 0; k < len; k += 1) {
+          let code = html.charCodeAt(pos + 2 + k)
+          if (code >= 65 && code <= 90) code += 32
+          if (code !== tagName.charCodeAt(k)) { match = false; break }
+        }
+        if (match) {
+          if (boundary === 62) return end + 1
+          const closeGt = html.indexOf('>', end + 1)
+          return closeGt === -1 ? -1 : closeGt + 1
+        }
+      }
+    }
+    pos += 2
+  }
+  return -1
+}
+
 export function extractVisibleText(html) {
   if (typeof html !== 'string' || html.length === 0) return ''
-  return html
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-    .replace(/<(script|style|noscript|template|svg)\b[^>]*>[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
+  const n = html.length
+  const parts = []
+  let noMoreCommentEnd = false
+  const missingCloseTags = new Set()
+  let nextGt = -2
+  let i = 0
+
+  while (i < n) {
+    const lt = html.indexOf('<', i)
+    if (lt === -1) {
+      parts.push(html.slice(i))
+      break
+    }
+    if (lt > i) parts.push(html.slice(i, lt))
+
+    if (lt + 1 >= n) {
+      parts.push('<')
+      break
+    }
+
+    if (!noMoreCommentEnd && html.startsWith('<!--', lt)) {
+      const commentEnd = html.indexOf('-->', lt + 4)
+      if (commentEnd !== -1) {
+        parts.push(' ')
+        i = commentEnd + 3
+        continue
+      }
+      noMoreCommentEnd = true
+    }
+
+    if (!isTagStartChar(html.charCodeAt(lt + 1))) {
+      parts.push('<')
+      i = lt + 1
+      continue
+    }
+
+    if (nextGt !== -1 && (nextGt === -2 || nextGt <= lt)) {
+      nextGt = html.indexOf('>', lt + 1)
+    }
+    if (nextGt === -1) {
+      parts.push(html.slice(lt))
+      break
+    }
+    const nextLt = html.indexOf('<', lt + 1)
+    if (nextLt !== -1 && nextLt < nextGt) {
+      let quote = 0
+      for (let q = lt + 1; q < nextLt; q += 1) {
+        const ch = html.charCodeAt(q)
+        if (quote === 0) {
+          if (ch === 34 || ch === 39) quote = ch
+        } else if (ch === quote) {
+          quote = 0
+        }
+      }
+      if (quote === 0) {
+        parts.push(html.slice(lt, nextLt))
+        i = nextLt
+        continue
+      }
+    }
+    const gt = nextGt
+
+    let nameEnd = lt + 1
+    while (nameEnd < gt) {
+      const c = html.charCodeAt(nameEnd)
+      const isNameChar = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 45 || c === 58
+      if (!isNameChar) break
+      nameEnd += 1
+    }
+    const tagName = nameEnd > lt + 1 ? html.slice(lt + 1, nameEnd).toLowerCase() : ''
+    const isSelfClosingSvg = tagName === 'svg' && html.charCodeAt(gt - 1) === 47
+    if (tagName && VISIBLE_TEXT_SKIP_TAGS.has(tagName) && !isSelfClosingSvg && !missingCloseTags.has(tagName)) {
+      const closeEnd = findClosingTagEnd(html, tagName, gt + 1)
+      if (closeEnd !== -1) {
+        parts.push(' ')
+        i = closeEnd
+        continue
+      }
+      missingCloseTags.add(tagName)
+    }
+
+    parts.push(' ')
+    i = gt + 1
+  }
+
+  return parts.join('')
     .replace(/&nbsp;|&#160;/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -991,6 +1121,21 @@ export function createPlaywrightBrowserFetch({
     let cdp
     let blockedRedirectHost
     let unsupportedContentType
+    // In-flight main-frame navigation response inspections (serverAddr SSRF checks and
+    // status/MIME capture). Every check must be drained — bounded by the deadline — before
+    // the latches are read or any page content is extracted, because `res.serverAddr()` is an
+    // async CDP RPC that can settle after page.goto()/networkidle have already resolved.
+    const pendingResponseChecks = new Set()
+    const seenResponses = new WeakSet()
+    let responseCheckQueue = Promise.resolve()
+    // Wait until every response inspection in flight has settled. Bounded by deadline.signal
+    // so a hung serverAddr() RPC cannot stall the fetch past timeoutMs or caller abort.
+    const drainResponseChecks = async () => {
+      while (pendingResponseChecks.size > 0) {
+        // allSettled iterates the Set synchronously, snapshotting the in-flight checks.
+        await raceWithSignal(Promise.allSettled(pendingResponseChecks), deadline.signal)
+      }
+    }
     const onAbort = () => { void browser?.close?.().catch(() => {}) }
     deadline.signal.addEventListener('abort', onAbort, { once: true })
 
@@ -1044,13 +1189,13 @@ export function createPlaywrightBrowserFetch({
         if (parsed.username.length > 0 || parsed.password.length > 0) return false
         if (!policy.initialPrivateLiteral) {
           if (!policy.isTargetHostAllowed(parsed.hostname)) {
-            if (isDocument) blockedRedirectHost = parsed.hostname
+            if (isDocument) blockedRedirectHost ||= parsed.hostname
             return false
           }
           try {
             const records = await raceWithSignal(resolveHostAddresses(parsed.hostname, lookup), deadline.signal)
             if (!policy.areResolvedRecordsAllowed(parsed.hostname, records)) {
-              if (isDocument) blockedRedirectHost = parsed.hostname
+              if (isDocument) blockedRedirectHost ||= parsed.hostname
               return false
             }
           } catch {
@@ -1084,15 +1229,15 @@ export function createPlaywrightBrowserFetch({
 
       let latestStatus
       let latestContentType = ''
-      page.on('response', async (res) => {
-        const req = res.request()
-        if (!req.isNavigationRequest() || res.frame() !== page.mainFrame()) return
+      const inspectResponse = async (res) => {
+        const req = res.request?.()
         if (!policy.initialPrivateLiteral && typeof res.serverAddr === 'function') {
           const addr = await res.serverAddr().catch(() => null)
           let reqHost = ''
-          try { reqHost = new URL(req.url()).hostname } catch {}
+          try { reqHost = new URL(req?.url?.() ?? '').hostname } catch {}
           if (addr?.ipAddress && !policy.isConnectedIpAllowed(reqHost, addr.ipAddress)) {
-            blockedRedirectHost = addr.ipAddress
+            // Latch the first blocked connected IP; later responses must never clear or mask it.
+            blockedRedirectHost ||= addr.ipAddress
             void cdp?.send('Page.stopLoading').catch(() => {})
             void browser?.close?.().catch(() => {})
             return
@@ -1107,11 +1252,29 @@ export function createPlaywrightBrowserFetch({
         if (ct && classifyContentType(ct) === undefined && !BLOCKED_STATUSES.has(status)) {
           unsupportedContentType = ct
         }
-      })
+      }
+      const trackResponse = (res) => {
+        if (!res || seenResponses.has(res)) return
+        const req = res.request?.()
+        if (typeof req?.isNavigationRequest === 'function' && !req.isNavigationRequest()) return
+        if (typeof res.frame === 'function' && res.frame() !== page.mainFrame()) return
+        seenResponses.add(res)
+        // Serialize inspections in emission order so status/MIME capture of a later navigation
+        // hop cannot be overwritten by an earlier hop whose serverAddr RPC resolved later.
+        const check = responseCheckQueue.then(() => inspectResponse(res)).catch(() => {})
+        responseCheckQueue = check
+        pendingResponseChecks.add(check)
+        void check.then(() => pendingResponseChecks.delete(check))
+      }
+      page.on('response', trackResponse)
 
       const navTimeout = Math.max(1_000, timeoutMs - 3_000)
       const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: navTimeout })
       await page.waitForLoadState('networkidle', { timeout: 2_500 }).catch(() => {})
+      // The response returned by page.goto() is the final main-frame navigation response; the
+      // 'response' event for it may lag or never be emitted, so inspect it directly (deduped).
+      if (response) trackResponse(response)
+      await drainResponseChecks()
       if (deadline.signal.aborted) throw translateTransportError(deadline.signal.reason, deadline, signal)
       if (blockedRedirectHost) {
         throw new WebError(`redirect from public host to private address (${blockedRedirectHost}) is blocked`, 'WEB_REDIRECT_BLOCKED')
@@ -1154,6 +1317,16 @@ export function createPlaywrightBrowserFetch({
         })
       const truncated = raw.length > maxBodyChars
       const content = truncated ? raw.slice(0, maxBodyChars) : raw
+      // A late client-side navigation (meta refresh, JS redirect) can race extraction: drain any
+      // response that arrived during evaluate() before trusting the extracted content. Abort and
+      // timeout rejections must propagate into the catch path, never be swallowed into a success.
+      await drainResponseChecks()
+      if (blockedRedirectHost) {
+        throw new WebError(`redirect from public host to private address (${blockedRedirectHost}) is blocked`, 'WEB_REDIRECT_BLOCKED')
+      }
+      if (unsupportedContentType) {
+        throw new WebError(`unsupported content type "${unsupportedContentType}"`, 'WEB_UNSUPPORTED_CONTENT_TYPE')
+      }
       return {
         url: finalUrl,
         statusCode,
@@ -1161,6 +1334,10 @@ export function createPlaywrightBrowserFetch({
         truncated,
       }
     } catch (error) {
+      // page.goto() may have rejected before a slow serverAddr() verdict latched (or because our
+      // own Page.stopLoading/browser.close() interrupted it); drain in-flight inspections first
+      // so the security verdict is never masked by the resulting transport noise.
+      await drainResponseChecks().catch(() => {})
       if (blockedRedirectHost) {
         throw new WebError(`redirect from public host to private address (${blockedRedirectHost}) is blocked`, 'WEB_REDIRECT_BLOCKED', { cause: error })
       }

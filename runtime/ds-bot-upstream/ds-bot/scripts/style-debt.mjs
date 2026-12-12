@@ -1,4 +1,6 @@
-// Finds the colors, corner radii and springs in src/client that skip the shared ones.
+// Finds the colors, corner radii and springs in src/client that skip the shared ones,
+// plus the app's own stylesheets (`app/ui/src/**/*.css`), frozen `!important` counts,
+// CSS cubic-bezier curves and numeric z-index layer specks outside the LAYER ladder.
 // test/style-debt.json lists the ones written before the check; the test fails when a
 // file gets one more, and when one is gone but still listed.
 //
@@ -11,12 +13,14 @@ import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const PLUGIN = resolve(import.meta.dirname, '..')
+const REPO = resolve(PLUGIN, '..')
 const CLIENT = join(PLUGIN, 'src', 'client')
+const APP_CSS = join(REPO, 'app', 'ui', 'src')
 export const DEBT = join(PLUGIN, 'test', 'style-debt.json')
 
 // The theme colors, the Bot colors, the characters (their models and the generated
 // flat art) and the service logos.
-const PALETTES = new Set(['themes.js', 'inks.js', 'characters.js', 'avatar/models.js', 'connector-marks.js', 'plugin-marks.js', 'browser-marks.js'])
+const PALETTES = new Set(['themes.js', 'inks.js', 'characters.js', 'avatar/models.js', 'connector-marks.js', 'plugin-marks.js', 'browser-marks.js', 'provider-logo-data.js'])
 export const RADII = ['0', '4px', '6px', '8px', '10px', '12px', '16px', '18px', '20px', '22px', '999px', '50%', 'inherit']
 
 const COLOR = /#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})\b|\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([^)]*\)/gi
@@ -101,6 +105,27 @@ export const checks = {
     .flatMap(match => steps(match[1] ?? match[2] ?? match[3]))
     .filter(step => !RADII.includes(step) && !step.startsWith('var(')),
   springs: (file, text) => (file === 'motion.js' ? [] : [...text.matchAll(SPRING)].map(({ 0: call }) => squeeze(call))),
+  // Raw cubic-bezier in stylesheets; JS curves are already frozen by the
+  // UI architecture guard, so this kind only scans .css files.
+  curves: (file, text) => (file.endsWith('.css') ? [...text.matchAll(/\bcubic-bezier\([^)]*\)/g)].map(({ 0: call }) => squeeze(call)) : []),
+  // Frozen !important counts: a file may only ever lose them.
+  importants: (_file, text) => [...text.matchAll(/!important/g)].map(() => '!important'),
+  // Numeric z-index at or above the PANE rung that is not a --bt-z-* token.
+  // Token definitions live in ui/layers.js, which is exempt.
+  layerSpecks: (file, text) => {
+    if (file.endsWith('ui/layers.js')) return []
+    const out = []
+    for (const m of text.matchAll(/z-index\s*:\s*(-?\d+(?:\.\d+)?)/gi)) {
+      if (Number(m[1]) >= 45) out.push(`z-index:${m[1]}`)
+    }
+    for (const m of text.matchAll(/\bzIndex\s*[:=]\s*['"]?(-?\d+(?:\.\d+)?)['"]?/g)) {
+      if (Number(m[1]) >= 45) out.push(`zIndex:${m[1]}`)
+    }
+    for (const m of text.matchAll(/setProperty\(\s*['"]z-index['"]\s*,\s*['"]?(-?\d+(?:\.\d+)?)['"]?/g)) {
+      if (Number(m[1]) >= 45) out.push(`zIndex:${m[1]}`)
+    }
+    return out
+  },
 }
 
 // Comments are not styles. A trailing comment follows a space, which a URL's `://` lacks.
@@ -110,14 +135,22 @@ const code = text => text.split(/\r?\n/)
 
 export function findStyles(dir = CLIENT) {
   const found = Object.fromEntries(Object.keys(checks).map(kind => [kind, {}]))
-  for (const file of readdirSync(dir, { recursive: true }).filter(name => name.endsWith('.js')).map(name => name.replaceAll('\\', '/'))) {
-    const text = code(readFileSync(join(dir, file), 'utf8'))
+  const scan = (file, absolutePath) => {
+    const text = code(readFileSync(absolutePath, 'utf8'))
     for (const [kind, check] of Object.entries(checks)) {
       for (const value of check(file, text)) {
         const counts = (found[kind][file] ??= {})
         counts[value] = (counts[value] ?? 0) + 1
       }
     }
+  }
+  for (const file of readdirSync(dir, { recursive: true }).filter(name => name.endsWith('.js')).map(name => name.replaceAll('\\', '/'))) {
+    scan(file, join(dir, file))
+  }
+  // The desktop app's own stylesheets (app.css & friends) join the same
+  // freeze: colors/radii/springs/curves/importants at their current counts.
+  for (const file of readdirSync(APP_CSS, { recursive: true }).filter(name => name.endsWith('.css')).map(name => name.replaceAll('\\', '/'))) {
+    scan(`app/ui/src/${file}`, join(APP_CSS, file))
   }
   return found
 }

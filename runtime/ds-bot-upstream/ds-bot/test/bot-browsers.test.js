@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { browserAddress, createBotBrowsers, PREVIEW_SCRIPT, READ_PAGE_SCRIPT, serveBrowserReads } from '../src/client/bot-browsers.js'
+import { browserAddress, createBotBrowsers, PREVIEW_SCRIPT, serveBrowserReads } from '../src/client/bot-browsers.js'
+import { READ_PAGE_SCRIPT } from '../src/client/read-page.js'
 import { migrateStorage, STORAGE } from '../src/client/storage.js'
 
 function createSource(initial) {
@@ -545,4 +546,67 @@ test('Classic browser stays excluded from openPages() and blank tabs do not eage
   assert.equal(browsers.pages.getSnapshot()[botBlank].url, '', 'about:blank from appView sync normalizes to empty string')
   assert.deepEqual(browsers.openPages(), {})
   browsers.dispose()
+})
+
+test('serveBrowserReads opens a requested URL through openUrl and answers once per request id', async () => {
+  const opened = []
+  const posted = []
+  const browsers = {
+    pages: createSource({}),
+    openPages: () => ({}),
+    openUrl: async (botId, url) => { opened.push([botId, url]); return true },
+    read: async () => { throw new Error('read must not run for an open request') },
+    noteRead() {},
+  }
+  let pollCount = 0
+  const post = async (endpoint, payload) => {
+    if (endpoint === 'browser-result') { posted.push(payload); return true }
+    pollCount += 1
+    if (pollCount === 1) {
+      return {
+        requests: [
+          { id: 'open-1', botId: 'bot-a', url: 'http://127.0.0.1:5173/demo', open: true },
+          { id: 'open-1', botId: 'bot-a', url: 'http://127.0.0.1:5173/demo', open: true },
+        ],
+      }
+    }
+    // Second poll: hold open so the test can stop cleanly.
+    await new Promise(resolve => setTimeout(resolve, 50))
+    return { requests: [] }
+  }
+  const stop = serveBrowserReads({ browsers, post, clientId: 'w-open', retryMs: 5 })
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  stop()
+  const answers = posted.filter(p => p.id === 'open-1')
+  assert.deepEqual(opened, [['bot-a', 'http://127.0.0.1:5173/demo']], 'a resent open request must not open a second tab')
+  assert.equal(answers.length, 2, 'each delivery is answered (the first submit may be lost)')
+  assert.ok(answers.every(a => a.ok === true && a.opened === true))
+})
+
+test('serveBrowserReads reports an open refusal as an error result, not a silent success', async () => {
+  const posted = []
+  const browsers = {
+    pages: createSource({}),
+    openPages: () => ({}),
+    openUrl: async () => false,
+    read: async () => ({}),
+    noteRead() {},
+  }
+  let pollCount = 0
+  const post = async (endpoint, payload) => {
+    if (endpoint === 'browser-result') { posted.push(payload); return true }
+    pollCount += 1
+    if (pollCount === 1) return { requests: [{ id: 'open-2', botId: 'bot-x', url: 'https://example.com/', open: true }] }
+    await new Promise(resolve => setTimeout(resolve, 50))
+    return { requests: [] }
+  }
+  const stop = serveBrowserReads({ browsers, post, clientId: 'w-open-refused', retryMs: 5 })
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
+  stop()
+  const failed = posted.filter(p => p.id === 'open-2')
+  assert.equal(failed.length, 1)
+  assert.equal(failed[0].ok, false)
+  assert.match(String(failed[0].error), /no browser panel/i)
 })

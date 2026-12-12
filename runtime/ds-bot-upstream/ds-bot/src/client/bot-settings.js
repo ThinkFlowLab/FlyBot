@@ -6,9 +6,13 @@ import { PencilIcon, ChevronRightIcon } from './icons.js'
 import { lookOf, BotMark } from './mark.js'
 import { ModelMenu, modelOf } from './model-menu.js'
 import { AgentPresetMenu, useAgentPresets } from './agent-preset-menu.js'
-import { presetHint, presetUpdate } from './agent-preset.js'
-import { RunModeCard } from './agent-cards.js'
-import { ExtraFolders, FolderMenu } from './folder-menu.js'
+import { presetHint, presetState, presetUpdate } from './agent-preset.js'
+import { CodeModeMenu, codeModeHint } from './code-mode-menu.js'
+import { EngineSwitchConfirm } from './agent-cards.js'
+import { botEngineOf } from './agent-routes.js'
+import { engineSwitchPatch } from './bot-draft.js'
+import { Collapse } from './ui/popover.js'
+import { WorkingFolders } from './folder-menu.js'
 import { BotSchedules } from './schedules.js'
 import { BotCapabilitiesCard } from './capability-settings.js'
 import { BotComputerCard } from './computer.js'
@@ -18,83 +22,18 @@ import { SPRING_SHAPE, SPRING_TAP, spring, useGlide, useLinger } from './motion.
 import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 import { ApprovalSettings } from './approval-settings.js'
+import { BotConnectors } from './bot-connectors.js'
+import { InlineText, SettingCard as Card, SettingRow, Switch, SwitchRow } from './ui/controls.js'
+
+export { Card, InlineText, Switch, SwitchRow }
 
 const capitalize = word => word[0].toUpperCase() + word.slice(1)
 
-// Settings save on blur or Enter, with no Save button; Escape puts the
-// saved value back. A required field never saves empty. Where the field sits in a page
-// other than Settings, `className` styles it, `autoFocus` puts the caret at the end of
-// the text on mount, and `onDone` runs when the edit ends, saved or not.
-export function InlineText({ label, value, placeholder, required = false, maxLength, multiline = false, className, autoFocus = false, disabled = false, onSave, onDone }) {
-  const [draft, setDraft] = useState(null)
-  const reverting = useRef(false)
-  const field = useRef(null)
-  useEffect(() => {
-    const node = field.current
-    if (!autoFocus || disabled || !node) return
-    node.focus()
-    node.setSelectionRange(node.value.length, node.value.length)
-  }, [])
-  const commit = () => {
-    if (disabled) return
-    const next = draft?.trim()
-    if (reverting.current) { reverting.current = false; setDraft(null); onDone?.(); return }
-    if (next === undefined || next === (value ?? '') || (required && next === '')) {
-      setDraft(null)
-      onDone?.()
-      return
-    }
-    const finish = (ok) => {
-      if (ok === false) return
-      setDraft(null)
-      onDone?.()
-    }
-    const outcome = onSave(next)
-    if (outcome && typeof outcome.then === 'function') {
-      void outcome.then(finish, () => {})
-    } else {
-      finish(outcome)
-    }
-  }
-  return h(multiline ? 'textarea' : 'input', {
-    ref: field, className: className ?? (multiline ? 'bt-bs-input bt-bs-area' : 'bt-bs-input'), value: draft ?? value ?? '', placeholder, maxLength, required, disabled, 'aria-label': label, spellCheck: false,
-    onChange: event => { if (!disabled) setDraft(event.target.value) },
-    onBlur: commit,
-    onKeyDown: (event) => {
-      if (event.key === 'Escape' && !event.nativeEvent?.isComposing && event.keyCode !== 229) {
-        event.preventDefault?.()
-        event.stopPropagation?.()
-        event.nativeEvent?.stopPropagation?.()
-        reverting.current = true
-        event.currentTarget.blur()
-      }
-      if (event.key === 'Enter' && !multiline && !event.nativeEvent?.isComposing && event.keyCode !== 229) event.currentTarget.blur()
-    },
-  })
-}
-
 // One labelled card row with its control on the right, or below when `stack`.
 export function Row({ label, hint, stack = false, children }) {
-  return h('label', { className: stack ? 'bt-set-row bt-bs-row bt-bs-stack' : 'bt-set-row bt-bs-row' },
-    h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, label), hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
-    children)
-}
-
-export function Card({ title, children }) {
-  return h('section', { className: 'bt-set-section' }, title ? h('h3', null, title) : null, h('div', { className: 'bt-set-card' }, children))
-}
-
-export function Switch({ on, label, disabled, onChange }) {
-  return h('button', { type: 'button', role: 'switch', className: 'bt-switch', 'aria-checked': on, 'aria-label': label, disabled, onClick: () => onChange(!on) },
-    h('span', { className: 'bt-switch-knob', 'aria-hidden': true }))
-}
-
-// A row with a switch. Not a label: a click on the copy must not flip it twice.
-export function SwitchRow({ label, hint, on, disabled, onChange }) {
-  return h('div', { className: 'bt-set-row bt-bs-row' },
-    h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, label), hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
-    h(Switch, { on, label, disabled, onChange }))
+  return h(SettingRow, { label, hint, stack, asLabel: true }, children)
 }
 
 function modelHint(bot, roster) {
@@ -103,6 +42,56 @@ function modelHint(bot, roster) {
   if (!shown.served && (roster.models ?? []).length > 0) return t('This model is not available now. Pick another one.')
   if (bot.appliedModel && bot.appliedModel === bot.model) return ''
   return t('Applies from the next message.')
+}
+
+// Unified Model & local-agent card in Bot settings: same-engine picks apply immediately;
+// cross-engine picks open an inline confirmation directly beneath the row.
+export function RunModeCard({ bot, roster, actions, run, Card: CardBox = Card, disabled = false, hint, drawer = false }) {
+  const [staged, setStaged] = useState(null)
+  const [confirming, setConfirming] = useState(false)
+  const confirmGenRef = useRef(0)
+  const currentEngine = botEngineOf(bot)
+  const engineName = currentEngine === undefined
+    ? t('Built-in engine')
+    : ((roster?.models ?? []).find(model => model.provider === currentEngine)?.providerName ?? currentEngine)
+  useEffect(() => {
+    confirmGenRef.current += 1
+    setStaged(null)
+    setConfirming(false)
+    return () => { confirmGenRef.current += 1 }
+  }, [bot.id, currentEngine])
+  const confirm = () => {
+    if (!staged || confirming || disabled) return
+    const mine = ++confirmGenRef.current
+    setConfirming(true)
+    void Promise.resolve()
+      .then(() => run(actions.updateBot(bot.id, engineSwitchPatch(bot, staged.target))))
+      .catch(() => false)
+      .then((done) => { if (confirmGenRef.current === mine && done !== false) setStaged(null) })
+      .finally(() => { if (confirmGenRef.current === mine) setConfirming(false) })
+  }
+  const open = staged !== null
+  const modelMenu = h(ModelMenu, {
+    bot, roster, actions, run, disabled: disabled || confirming, allowEngineSwitch: true,
+    onStageEngineSwitch: next => { if (!confirming) setStaged(next ?? null) },
+  })
+  return h(CardBox, { title: t('Model') },
+    drawer
+      ? h('div', { className: 'bt-set-row bt-bs-row bt-bs-stack bt-runmode-drawer-row' },
+          modelMenu,
+          hint ? h('span', { className: 'bt-set-hint bt-runmode-drawer-hint' }, hint) : null)
+      : h('div', { className: 'bt-set-row bt-bs-row' },
+          h('span', { className: 'bt-set-copy' },
+            h('span', { className: 'bt-bs-label' }, engineName),
+            hint ? h('span', { className: 'bt-set-hint' }, hint) : null),
+          modelMenu),
+    h(Collapse, { open },
+      open ? h('div', { className: drawer ? 'bt-runmode bt-runmode-drawer' : 'bt-runmode' },
+        h(EngineSwitchConfirm, {
+          bot, roster, target: staged.target, agent: staged.agent, busy: confirming,
+          compact: drawer,
+          onConfirm: confirm, onCancel: () => setStaged(null),
+        })) : null))
 }
 
 // The selection ring of a picker cell follows the shape: a 1px line 3px outside it.
@@ -168,7 +157,7 @@ export function AvatarEditor({ bot, room, actions, run, onClose, leaving = false
   }, [tab, bot, room])
   const hasPhoto = Boolean(look.image)
   const glide = useGlide(tab, { syncKey: `${t('Bot')}:${t('Upload')}:${t('Library')}` })
-  return h('div', { ref, className: 'bt-avedit', role: 'dialog', 'aria-label': t('Avatar editor'), 'data-leaving': leaving || undefined },
+  return h(Dialog, { variant: 'anchored', dismiss: 'none', dialogRef: ref, leaving, label: t('Avatar editor'), className: 'bt-avedit' },
     h('div', { className: 'bt-avedit-top' },
       h('div', { ref: glide.box, role: 'tablist', 'aria-label': t('Avatar source'), className: 'bt-avedit-tabs' },
         h('span', { ref: glide.thumb, className: 'bt-thumb', 'aria-hidden': true }),
@@ -212,16 +201,25 @@ function MemoryCard({ bot, actions }) {
       h('span', { className: 'bt-mem-row-go' }, t('Manage'), h(ChevronRightIcon))))
 }
 
+// What deleting the Bot also does, as sentences; empty when nothing beyond the
+// archive happens. The host clears the admin only of groups the Bot is in.
+export function deleteConsequences(bot, roster) {
+  const orphaned = (roster?.rooms ?? []).filter(room => room.admin === bot.id && room.members?.includes(bot.id))
+  if (orphaned.length === 0) return []
+  return [t('{names} will have no admin.', { names: orphaned.map(room => room.name).join(', ') })]
+}
+
 // A Bot's settings as grouped cards: who it is (avatar, name, label), what it runs on
 // (model), what it does (instructions), its memory and tasks, its Main Bot role, its
 // sidebar place, and copies.
-export function BotSettingsForm({ bot, roster, actions, run }) {
+export function BotSettingsForm({ bot, roster, actions, run, drawer = false }) {
   const readOnly = Boolean(roster?.readOnly)
   const [editing, setEditing] = useState(false)
   const [editorShown, editorLeaving] = useLinger(editing && !readOnly, 120)
   const [confirming, setConfirming] = useState(false)
-  const { presets, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
+  const { presets, dsBotDefault, error: presetError, refresh: refreshPresets } = useAgentPresets(actions)
   const [savingPreset, setSavingPreset] = useState(false)
+  const [savingCodeMode, setSavingCodeMode] = useState(false)
   const closeEditor = useCallback(() => setEditing(false), [])
   useEffect(() => {
     if (!confirming) return undefined
@@ -244,6 +242,11 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
     setSavingPreset(true)
     void Promise.resolve(run(actions.updateBot(bot.id, { agentPreset: next }))).finally(() => setSavingPreset(false))
   }
+  const saveCodeMode = (next) => {
+    if (readOnly || savingCodeMode) return
+    setSavingCodeMode(true)
+    void Promise.resolve(save({ codeMode: next })).finally(() => setSavingCodeMode(false))
+  }
   const duplicate = () => (readOnly ? undefined : run(actions.duplicateBot(bot.id).then(copy => actions.openSession(copy.id))))
   const remove = () => { if (readOnly) return; if (confirming) void run(actions.deleteBot(bot.id)); else setConfirming(true) }
   const modelNote = modelHint(bot, roster)
@@ -261,24 +264,42 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
         h('span', { className: 'bt-bs-sub' }, [bot.role, isMainBot ? t('Main Bot') : ''].filter(Boolean).join(' · ') || t('Bot')))),
     h(Card, { title: t('Profile') },
       h(Row, { label: t('Name') }, h(InlineText, { label: t('Name'), value: bot.name, placeholder: 'Bob', required: true, maxLength: 40, disabled: readOnly, onSave: name => save({ name }) })),
-      h(Row, { label: t('Label'), hint: t('Optional. Shown under the name.') }, h(InlineText, { label: t('Label'), value: bot.role, placeholder: t('Research, admin…'), maxLength: 24, disabled: readOnly, onSave: role => save({ role }) }))),
-    h(RunModeCard, { bot, roster, actions, run, Card, disabled: readOnly },
+      h(Row, { label: t('Label') }, h(InlineText, { label: t('Label'), value: bot.role, placeholder: t('Research, admin…'), maxLength: 24, disabled: readOnly, onSave: role => save({ role }) }))),
+    h(RunModeCard, { bot, roster, actions, run, Card, disabled: readOnly, hint: modelNote, drawer }),
+    !botEngineOf(bot) ? h(Card, { title: t('Agent preset') },
       h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Model')), modelNote ? h('span', { className: 'bt-set-hint' }, modelNote) : null),
-        h(ModelMenu, { bot, roster, actions, run, disabled: readOnly }))),
-    !bot.engine ? h(Card, { title: t('Agent preset') },
-      h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Agent preset')), h('span', { className: 'bt-set-hint' }, presetHint(bot, presets, presetError))),
+        h('span', { className: 'bt-set-copy' },
+          h('span', { className: 'bt-bs-label' }, t('Agent preset')),
+          h('span', {
+            className: 'bt-set-hint',
+            'data-error': (presetError || presetState(bot.agentPreset, presets, dsBotDefault).error) || undefined,
+            role: (presetError || presetState(bot.agentPreset, presets, dsBotDefault).error) ? 'alert' : undefined,
+          }, presetHint(bot, presets, presetError, dsBotDefault))),
         h(AgentPresetMenu, {
-          value: bot.agentPreset, presets, error: presetError, onRefresh: refreshPresets,
+          value: bot.agentPreset, presets, dsBotDefault, error: presetError, onRefresh: refreshPresets,
           disabled: readOnly || savingPreset, onPick: savePreset,
         }))) : null,
-    h(Card, { title: t('Working folder') },
+    !botEngineOf(bot) ? h(Card, { title: t('Code mode') },
       h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
-        h(FolderMenu, { value: bot.workDir, actions, run, disabled: readOnly, onPick: workDir => save({ workDir }) })),
-      // A private Bot works in its own folder only; a local agent keeps its own file permissions.
-      bot.private === true || bot.engine !== undefined ? null : h(ExtraFolders, { value: bot.extraDirs, actions, run, disabled: readOnly, onSave: extraDirs => save({ extraDirs }) })),
+        h('span', { className: 'bt-set-copy' },
+          h('span', { className: 'bt-bs-label' }, t('Code mode')),
+          h('span', { className: 'bt-set-hint' }, codeModeHint(bot.codeMode))),
+        h(CodeModeMenu, {
+          value: bot.codeMode,
+          disabled: readOnly || savingCodeMode,
+          onPick: saveCodeMode,
+        }))) : null,
+    h(BotConnectors, { bot, roster, actions, run, Card, disabled: readOnly }),
+    h(Card, { title: t('Working folder') },
+      h(WorkingFolders, {
+        workDir: bot.workDir,
+        extraDirs: bot.extraDirs,
+        multiple: bot.private !== true,
+        actions,
+        run,
+        disabled: readOnly,
+        onChange: patch => save(patch),
+      })),
     h(ApprovalSettings, { target: bot, roster, Card }),
     h(Card, { title: t('Privacy') },
       h(SwitchRow, {
@@ -289,7 +310,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
         onChange: value => save({ private: value }),
       })),
     h(Card, { title: t('Instructions') },
-      h(Row, { label: t('What this Bot does'), hint: t('Its job on the team. Part of the Bot\'s system prompt.'), stack: true },
+      h(Row, { label: t('What this Bot does'), stack: true },
         h(InlineText, { label: t('Instructions'), value: bot.instructions, multiline: true, disabled: readOnly, placeholder: t('What this Bot is responsible for…'), onSave: instructions => save({ instructions }) }))),
     h(BotCapabilitiesCard, { bot, roster, actions, run, Card, disabled: readOnly }),
     h(BotComputerCard, { bot, roster, actions, run, Card, Row, disabled: readOnly }),
@@ -312,7 +333,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
     // The Main Bot tile is always first and always shown, like in the context menu.
     h(ChatBackgroundSection, { owner: bot, ownerKind: 'bot', actions, run, Section: Card, disabled: readOnly }),
     isTile ? null : h(Card, { title: t('Sidebar') },
-      h(SwitchRow, { label: t('Pin'), hint: t('Kept above the other chats.'), on: bot.pinned === true, disabled: readOnly, onChange: pinned => run(actions.setFlags(bot.id, { pinned })) }),
+      h(SwitchRow, { label: t('Pin'), on: bot.pinned === true, disabled: readOnly, onChange: pinned => run(actions.setFlags(bot.id, { pinned })) }),
       isMainBot ? null : h(SwitchRow, { label: t('Hide from sidebar'), hint: t('Search still finds it.'), on: bot.hidden === true, disabled: readOnly, onChange: hidden => run(actions.setFlags(bot.id, { hidden })) })),
     h(Card, { title: t('Manage') },
       bot.private === true ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row', disabled: readOnly, onClick: duplicate },
@@ -321,7 +342,7 @@ export function BotSettingsForm({ bot, roster, actions, run }) {
       isMainBot ? null : h('button', { type: 'button', className: 'bt-set-row bt-bs-row bt-bs-danger', disabled: readOnly, 'data-confirm': confirming || undefined, onClick: remove },
         h('span', { className: 'bt-set-copy' },
           h('span', { className: 'bt-bs-label' }, confirming ? t('Delete {name}?', { name: bot.name }) : t('Delete Bot')),
-          h('span', { className: 'bt-set-hint' }, confirming ? t('Click again to delete. Its chats are archived.') : t('Removes the Bot from the team.'))),
+          confirming ? h('span', { className: 'bt-set-hint' }, [t('Click again to delete. Its chats are archived.'), ...deleteConsequences(bot, roster)].join(' ')) : null),
         h('span', { className: 'bt-chevron' }, h(ChevronRightIcon)))))
 }
 
@@ -343,6 +364,9 @@ label.bt-bs-row{cursor:text}
 .bt-bs-input:focus{background:var(--bt-main);border-color:var(--bt-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--bt-accent) 22%,transparent);text-align:left}
 .bt-bs-input::placeholder{color:var(--bt-ink-3)}
 .bt-bs-stack{flex-direction:column;align-items:stretch;gap:8px}
+.bt-bs-row.bt-runmode-drawer-row{gap:6px}
+.bt-bs-row.bt-runmode-drawer-row>.bt-model-trigger{flex:none;width:100%;min-width:0;max-width:100%;box-sizing:border-box;justify-content:space-between;padding:6px 10px 6px 12px}
+.bt-runmode-drawer-hint{padding:0 2px}
 .bt-bs-area{flex:none;width:100%;min-width:0;max-width:100%;min-height:112px;height:auto;margin:0;padding:8px 11px;border:.5px solid var(--bt-line-2);background:var(--bt-card);line-height:19px;text-align:left;resize:vertical}
 .bt-bs-area:hover:not(:focus){background:var(--bt-card);border-color:color-mix(in srgb,var(--bt-ink) 24%,transparent)}
 .bt-bs-danger .bt-bs-label{color:var(--bt-danger)}

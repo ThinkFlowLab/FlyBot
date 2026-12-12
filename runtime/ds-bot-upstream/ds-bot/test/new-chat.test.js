@@ -131,6 +131,40 @@ test('with Enter sending saved off, a plain Enter is the field\'s own newline', 
   assert.deepEqual(calls.rooms, [])
 })
 
+test('New Chat retries an untouched draft but gives a cleared and retyped draft a new ID', async () => {
+  const { view, calls, tree } = await pane()
+  const stored = new Map()
+  const ids = []
+  let rejectRetry
+  view.props.actions.send = async (_id, value, { request }) => {
+    ids.push(request.requestId)
+    stored.set(request.requestId, value)
+    const unavailable = () => Object.assign(new Error('Not confirmed'), {
+      code: 'bot/unavailable', details: { requestId: request.requestId },
+    })
+    if (ids.length === 1) throw unavailable()
+    if (ids.length === 2) await new Promise((_, reject) => { rejectRetry = () => reject(unavailable()) })
+  }
+  const send = () => all(tree(), child => child.props?.className === 'bt-nc-send')[0].props.onClick()
+  send()
+  await tick()
+  send()
+  await tick()
+  assert.equal(ids.length, 2)
+  assert.ok(ids[0])
+  assert.equal(ids[1], ids[0], 'the untouched retry reuses the ID')
+  textarea(tree()).props.onChange({ target: { value: '' } })
+  textarea(tree()).props.onChange({ target: { value: 'hello team' } })
+  rejectRetry()
+  await tick()
+  send()
+  await tick()
+  assert.equal(ids.length, 3)
+  assert.notEqual(ids[2], ids[0])
+  assert.deepEqual([...stored.values()], ['hello team', 'hello team'])
+  assert.equal(calls.closed, 1)
+})
+
 test('a roster still loading keeps a saved off and a first-time default', async () => {
   // The pre-pull roster stays ready:false but already carries the window's saved prefs.
   const saved = await pane({ ready: false, prefs: { enterToSend: false } })

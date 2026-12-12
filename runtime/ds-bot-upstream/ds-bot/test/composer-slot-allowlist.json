@@ -1,0 +1,40 @@
+{
+  "allowed": {
+    "desktopCardDock": {},
+    "desktopChatRoot": {
+      "component:ClassicSessionBar": 1,
+      "component:ClassicStatsFooter": 1,
+      "component:TextSelectionOverlay": 1,
+      "ident:composer": 1,
+      "ident:transcript": 1,
+      "tag:div.dsb-classic-panels": 1,
+      "tag:div.dsb-dropzone": 1
+    },
+    "desktopClassicConv": {
+      "ident:composer": 1,
+      "ident:transcript": 1
+    },
+    "desktopComposerRoot": {
+      "component:Composer": 1,
+      "component:MemoSubagentReadOnlyBar": 1,
+      "dock:queue:component:MemoDesktopQueueDock": 1
+    },
+    "desktopComposerWrap": {
+      "component:ComposerMenu": 1,
+      "component:FailedSendBar": 1,
+      "tag:div.dsb-composer": 1,
+      "tag:div.dsb-composer-notice": 1,
+      "tag:p.dsb-composer-error": 1
+    },
+    "dshComposerDock": {
+      "activity:Nothing": 1,
+      "btw:Nothing": 1,
+      "usage:Nothing": 1
+    },
+    "dshInputDock": {
+      "bot-tail:PluginTail": 1,
+      "queue:SessionQueueDock": 1
+    }
+  },
+  "forbiddenLegacy": {}
+}

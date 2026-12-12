@@ -165,6 +165,12 @@ test('a Bot reply drops DSML closing tags left after a tool call', () => {
     { kind: 'tool-call' },
   ]
   assert.equal(markdownOf(props).length, 0)
+  // Some providers escape the format name with fullwidth bars (#2698).
+  props.node.data.blocks = [
+    { kind: 'text', text: '做到第 3 题。\n</\uFF5C\uFF5CDSML\uFF5C\uFF5C invoke>\n</\uFF5C\uFF5CDSML\uFF5C\uFF5C calls>' },
+    { kind: 'tool-call' },
+  ]
+  assert.equal(markdownOf(props)[0].props.text, '做到第 3 题。')
 })
 
 // #1517: the post/event path uses the same cleanup, keeping Markdown paragraph breaks and indentation.
@@ -174,6 +180,9 @@ test('content text and Bubbles drop DSML closing tags while keeping Markdown str
   assert.equal(contentText([{ type: 'text', text: 'a < b and c > d' }]), 'a < b and c > d')
   assert.equal(contentText([{ type: 'text', text: 'Before\n</DSML invoke>\n\n## After' }]), 'Before\n\n## After')
   assert.equal(contentText([{ type: 'text', text: '    indented()\n</DSML invoke>' }]), '    indented()')
+  // #2698: a provider that escapes the format name with fullwidth bars leaks the same closer.
+  assert.equal(contentText([{ type: 'text', text: '正文\n</\uFF5C\uFF5CDSML\uFF5C\uFF5C invoke>' }]), '正文')
+  assert.equal(contentText([{ type: 'text', text: '</\uFF5C\uFF5CDSML\uFF5C\uFF5C invoke>\n</\uFF5C\uFF5CDSML\uFF5C\uFF5C calls>' }]), '')
   const bubbles = find(expand(AssistantCell({
     ...cellProps().props,
     sessionId: 'b',

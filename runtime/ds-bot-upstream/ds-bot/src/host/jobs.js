@@ -8,6 +8,30 @@ import { serviceOf } from './services.js'
 const SESSION_ID = /^[\w-]{1,128}$/
 const MAX_JOB_ID = 256
 const FEED_COALESCE_MS = 200
+const TERMINAL_STATUSES = new Set(['completed', 'killed', 'failed'])
+const NO_CHANNEL = Symbol('no-channel')
+
+function consumeSegments(segs, byteCount) {
+  const startAt = segs[0]?.at ?? 0
+  let endAt = startAt
+  let remaining = byteCount
+  while (remaining > 0 && segs.length > 0) {
+    const head = segs[0]
+    if (head.bytes <= remaining) {
+      endAt = head.at + head.bytes
+      remaining -= head.bytes
+      segs.shift()
+    } else {
+      endAt = head.at + remaining
+      head.at += remaining
+      head.bytes -= remaining
+      remaining = 0
+    }
+  }
+  return { startAt, endAt }
+}
+
+const stripEnd = ({ end: _end, ...chunk }) => chunk
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const notFound = message => Object.assign(new Error(message), { code: 'bot/not-found' })
@@ -109,8 +133,19 @@ export function install(rt) {
   }, 'ds-bot: background jobs')
 
   async function jobEndpoint(name, body = {}) {
+    await rt.load()
+    await rt.loadSecrets()
     attachEvents()
     const jobs = serviceOf(ctx, 'jobs')
+    const projectJob = (sessionId, job) => {
+      const view = cleanJobView(job)
+      const mask = rt.groupVaultMask?.(sessionId)
+      if (view === null || mask === undefined) return view
+      const { spillPaths: _spillPaths, ...output } = view.output
+      return { ...view, label: mask(view.label), output,
+        ...(view.detail === undefined ? {} : { detail: mask(view.detail) }),
+        ...(view.progress === undefined ? {} : { progress: mask(view.progress) }) }
+    }
 
     if (name === 'list') {
       const sessionId = cleanSessionId(body.sessionId)
@@ -118,7 +153,7 @@ export function install(rt) {
       const list = jobs.list(sessionId)
       return {
         available: true,
-        jobs: (Array.isArray(list) ? list : []).map(cleanJobView).filter(Boolean),
+        jobs: (Array.isArray(list) ? list : []).map(job => projectJob(sessionId, job)).filter(Boolean),
       }
     }
 
@@ -141,10 +176,12 @@ export function install(rt) {
         throw notFound(String(error?.message ?? error))
       }
       if (!current) throw notFound('Job not found')
-      const cursor = from ?? (Number.isFinite(current?.output?.earliest) ? current.output.earliest : 0)
+      let earliest = Number.isFinite(current?.output?.earliest) ? current.output.earliest : 0
+      const cursor = from ?? earliest
+      const mask = rt.groupVaultMask?.(sessionId)
       let read
       try {
-        read = jobs.readAt(jobId, cursor, sessionId)
+        read = jobs.readAt(jobId, mask === undefined ? cursor : earliest, sessionId)
       } catch (error) {
         throw notFound(String(error?.message ?? error))
       }
@@ -152,19 +189,142 @@ export function install(rt) {
       const refreshed = (() => {
         try { return jobs.get(jobId, sessionId) } catch { return current }
       })()
-      const chunks = Array.isArray(read?.chunks) ? read.chunks : []
+      const isTerminal = status => TERMINAL_STATUSES.has(status)
+      const settled = isTerminal(refreshed?.status)
+      let flushable = true
+      if (mask !== undefined && !isTerminal(current?.status) && settled) {
+        // The read snapshot predates settlement: bytes appended with the final chunk
+        // are missing from it, so flushing the held-back suffix now could unmask half
+        // a secret. Re-read once against the post-settlement ring, which never moves
+        // again. When the re-read is unavailable, keep the stale snapshot but treat
+        // the job as not flushable — withholding one extra poll beats a partial leak.
+        const refreshedEarliest = Number.isFinite(refreshed?.output?.earliest) ? refreshed.output.earliest : earliest
+        let again
+        try { again = jobs.readAt(jobId, refreshedEarliest, sessionId) } catch { again = undefined }
+        if (again) {
+          read = again
+          earliest = refreshedEarliest
+        } else {
+          flushable = false
+        }
+      }
+      const projectChunk = chunk => ({
+        at: Number.isFinite(chunk?.at) ? chunk.at : 0,
+        text: typeof chunk?.text === 'string' ? chunk.text : '',
+        ...(typeof chunk?.channel === 'string' ? { channel: chunk.channel } : {}),
+        ...(chunk?.gapBefore === true ? { gapBefore: true } : {}),
+      })
+      let chunks
+      let next
+      if (mask === undefined) {
+        chunks = (Array.isArray(read?.chunks) ? read.chunks : []).map(projectChunk)
+        next = Number.isFinite(read?.next) ? read.next : cursor
+      } else {
+        // Vault-masked reads replay the whole retained stream (readAt from `earliest`)
+        // because a secret can span chunk boundaries. Pending suffixes are tracked per
+        // channel so interleaved stderr/log chunks cannot break a split stdout secret
+        // or mislabel another stream's bytes. Because the wire cursor is a single byte
+        // offset, live reads hold back any slice ending past the earliest active pending
+        // start (`holdCursor`), guaranteeing incremental `from = prev.next` polls neither
+        // duplicate emitted text nor drop held-back bytes.
+        const terminal = settled && flushable
+        let missing = earliest > 0 || read.lossy === true
+        const pendingByChannel = new Map()
+        const entries = []
+        let lastEnd = earliest
+        for (const chunk of Array.isArray(read?.chunks) ? read.chunks : []) {
+          const rawText = typeof chunk?.text === 'string' ? chunk.text : ''
+          const rawBytes = Buffer.byteLength(rawText, 'utf8')
+          const at = Number.isFinite(chunk?.at) ? chunk.at : lastEnd
+          const chunkEnd = at + rawBytes
+          const channel = typeof chunk?.channel === 'string' ? chunk.channel : undefined
+          if (chunk?.gapBefore === true) missing = true
+          if (missing) {
+            // Withheld bytes never cross a gap: prior pending text can no longer be
+            // verified against bytes that are gone, so it must not leak out later.
+            pendingByChannel.clear()
+            if (chunkEnd > cursor) {
+              entries.push({
+                at,
+                end: chunkEnd,
+                text: '[output withheld: earlier text unavailable]',
+                ...(channel !== undefined ? { channel } : {}),
+                ...(chunk?.gapBefore === true ? { gapBefore: true } : {}),
+              })
+            }
+          } else {
+            const key = channel ?? NO_CHANNEL
+            let state = pendingByChannel.get(key)
+            if (state === undefined) {
+              state = { text: '', segs: [], channel }
+              pendingByChannel.set(key, state)
+            }
+            if (rawBytes > 0) {
+              state.text += rawText
+              state.segs.push({ at, bytes: rawBytes })
+            }
+            const cut = mask.pendingAt?.(state.text) ?? state.text.length
+            if (cut > 0) {
+              const emit = state.text.slice(0, cut)
+              state.text = state.text.slice(cut)
+              const { startAt, endAt } = consumeSegments(state.segs, Buffer.byteLength(emit, 'utf8'))
+              entries.push({
+                at: startAt,
+                end: endAt,
+                text: mask(emit),
+                ...(channel !== undefined ? { channel } : {}),
+              })
+            }
+            if (state.text === '') pendingByChannel.delete(key)
+          }
+          lastEnd = chunkEnd
+        }
+        const streamEnd = Number.isFinite(read?.next) ? read.next : lastEnd
+        const maxEnd = Math.max(streamEnd, lastEnd)
+        if (missing) {
+          chunks = entries.filter(entry => entry.end > cursor).sort((a, b) => a.at - b.at).map(stripEnd)
+          next = Number.isFinite(read?.next) ? read.next : cursor
+        } else if (terminal) {
+          // Terminal jobs never produce again: flush each channel's held-back suffix
+          // through the mask so output ending on a secret (or a benign prefix of one,
+          // with no trailing newline) is completed rather than silently truncated.
+          for (const state of pendingByChannel.values()) {
+            if (state.text === '') continue
+            const startAt = state.segs[0]?.at ?? lastEnd
+            const tail = state.segs[state.segs.length - 1]
+            const endAt = tail ? tail.at + tail.bytes : maxEnd
+            entries.push({
+              at: startAt,
+              end: endAt,
+              text: mask(state.text),
+              ...(state.channel !== undefined ? { channel: state.channel } : {}),
+            })
+          }
+          pendingByChannel.clear()
+          chunks = entries.filter(entry => entry.end > cursor).sort((a, b) => a.at - b.at).map(stripEnd)
+          next = streamEnd
+        } else {
+          let holdCursor = null
+          for (const state of pendingByChannel.values()) {
+            const startAt = state.segs[0]?.at
+            if (startAt !== undefined && (holdCursor === null || startAt < holdCursor)) holdCursor = startAt
+          }
+          if (holdCursor === null) {
+            chunks = entries.filter(entry => entry.end > cursor).sort((a, b) => a.at - b.at).map(stripEnd)
+            next = streamEnd
+          } else {
+            chunks = entries.filter(entry => entry.end > cursor && entry.end <= holdCursor).sort((a, b) => a.at - b.at).map(stripEnd)
+            next = holdCursor
+          }
+        }
+      }
       return {
-        job: cleanJobView(refreshed),
+        job: projectJob(sessionId, refreshed),
         from: cursor,
-        next: Number.isFinite(read?.next) ? read.next : cursor,
-        lossy: read?.lossy === true,
+        next,
+        lossy: read.lossy === true || cursor < earliest,
         text: chunksText(chunks),
-        chunks: chunks.map(chunk => ({
-          at: Number.isFinite(chunk?.at) ? chunk.at : 0,
-          text: typeof chunk?.text === 'string' ? chunk.text : '',
-          ...(typeof chunk?.channel === 'string' ? { channel: chunk.channel } : {}),
-          ...(chunk?.gapBefore === true ? { gapBefore: true } : {}),
-        })),
+        chunks,
       }
     }
 
@@ -189,7 +349,7 @@ export function install(rt) {
       })()
       return {
         outcome,
-        job: cleanJobView(updated),
+        job: projectJob(sessionId, updated),
       }
     }
 

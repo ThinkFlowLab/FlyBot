@@ -193,13 +193,37 @@ test('explicitly choosing the detected language already on screen still persists
   assert.deepEqual(selected, ['zh-TW'])
 })
 
-test('permission options use the catalog defaults only, localize builtins, and retain custom names', () => {
+test('permission options use the catalog defaults only, localize builtins, mark Full access danger, and retain custom names', () => {
   assert.deepEqual(plain(permissionOptions(null, key => key)), [])
   assert.deepEqual(plain(permissionOptions({ defaultOptions: [
-    { value: 'read-only', name: 'Read Only' }, { value: 'workspace-write', name: 'My policy' }, { value: 'review', name: 'team-review' },
+    { value: 'read-only', name: 'Read Only' }, { value: 'workspace-write', name: 'My policy' }, { value: 'review', name: 'team-review' }, { value: 'danger-full-access', name: 'Full access' },
   ] }, key => `translated:${key}`)), [
-    { id: 'read-only', label: 'translated:preset.readOnly' }, { id: 'workspace-write', label: 'My policy' }, { id: 'review', label: 'Team Review' },
+    { id: 'read-only', label: 'translated:preset.readOnly' },
+    { id: 'workspace-write', label: 'My policy' },
+    { id: 'review', label: 'Team Review' },
+    { id: 'danger-full-access', label: 'translated:preset.fullAccess', danger: true },
   ])
+})
+
+test('PermissionPreference uses Default permissions title and marks danger options in PreferenceSelect', () => {
+  const prefs = preferences()
+  const result = rows('permission', prefs)
+  const prefRow = result.props.children[0]
+  assert.equal(prefRow.props.title, 'Default permissions')
+  const safeSelect = PreferenceSelect({
+    label: 'Default permissions',
+    value: 'workspace-write',
+    options: [{ id: 'workspace-write', label: 'Workspace' }, { id: 'danger-full-access', label: 'Full access', danger: true }],
+    pick() {},
+  })
+  assert.equal(safeSelect.props.children[0].props['data-danger'], undefined)
+  const dangerSelect = PreferenceSelect({
+    label: 'Default permissions',
+    value: 'danger-full-access',
+    options: [{ id: 'workspace-write', label: 'Workspace' }, { id: 'danger-full-access', label: 'Full access', danger: true }],
+    pick() {},
+  })
+  assert.equal(dangerSelect.props.children[0].props['data-danger'], '')
 })
 
 test('Full access requires acknowledgement and confirmation before writing the default', async () => {

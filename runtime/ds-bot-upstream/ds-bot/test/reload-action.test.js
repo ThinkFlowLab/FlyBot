@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { beforeEach, test } from 'node:test'
+import { STORAGE } from '../src/client/storage.js'
 import { forgetKeptFiles, keepDraft } from '../src/client/draft-keep.js'
 import {
   hasUnsentReloadRisk,
@@ -99,5 +100,63 @@ test('hasUnsentReloadRisk fails closed when a registered guard throws', () => {
   } finally {
     offThrow()
     offClean()
+  }
+})
+
+test('PR #3128 R53 P1-2: debounced draft that fails first write during requestWindowReload blocks reload and retries cleanly once storage recovers', () => {
+  const prevLocalStorage = globalThis.localStorage
+  const map = new Map()
+  let failWrites = true
+  globalThis.localStorage = {
+    getItem: k => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => {
+      if (failWrites) throw new Error('QuotaExceededError')
+      map.set(k, String(v))
+    },
+    removeItem: k => { map.delete(k) },
+  }
+  let reloaded = 0
+  let confirmReq = null
+  const offHost = registerReloadConfirmHost((req) => { confirmReq = req })
+  try {
+    // Plugin debounced save (300ms): no write has been attempted yet.
+    keepDraft({ chatId: 'bot-deb', part: 'p1', text: 'typed before debounce', files: [] }, undefined, { deferMs: 300 })
+
+    // Reload requested before the 300ms timer fires while storage rejects the first write.
+    const status = requestWindowReload({ reload: () => { reloaded += 1 } })
+    assert.equal(status, 'confirming', 'first write failure during pre-reload flush must require confirmation')
+    assert.equal(reloaded, 0)
+    assert.equal(confirmReq?.risk?.unpersistedText, true)
+    assert.match(String(confirmReq?.message), /could not be saved/)
+    assert.equal(map.has(STORAGE.drafts), false)
+
+    // User cancels reload, frees quota, and retries reload -> retained debounced draft persists!
+    failWrites = false
+    const secondStatus = requestWindowReload({ reload: () => { reloaded += 1 } })
+    assert.equal(secondStatus, 'reloaded', 'once storage recovers, retained debounced draft must persist and allow reload')
+    assert.equal(reloaded, 1)
+    assert.equal(JSON.parse(map.get(STORAGE.drafts))['bot-deb'].text, 'typed before debounce')
+  } finally {
+    offHost()
+    if (prevLocalStorage === undefined) delete globalThis.localStorage
+    else globalThis.localStorage = prevLocalStorage
+  }
+})
+
+test('requestWindowReload tells the caller when the confirmation is cancelled', () => {
+  const off = registerReloadGuard(() => true)
+  let confirmReq = null
+  const offHost = registerReloadConfirmHost((req) => { confirmReq = req })
+  try {
+    let reloaded = 0
+    let cancelled = 0
+    assert.equal(requestWindowReload({ reload: () => { reloaded += 1 }, onCancel: () => { cancelled += 1 } }), 'confirming')
+    confirmReq.cancel()
+    assert.equal(cancelled, 1)
+    assert.equal(reloaded, 0)
+    assert.doesNotThrow(() => requestWindowReload({ reload: () => {} }) && confirmReq.cancel())
+  } finally {
+    offHost()
+    off()
   }
 })

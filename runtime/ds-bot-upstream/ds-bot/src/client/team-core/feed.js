@@ -1,6 +1,8 @@
 // Live SSE feed event merger and connection lifecycle controller for standalone
 // frontends (desktop app and future own-UI hosts).
+import { mergeActivityTime } from '../../shared/conversation-order.js'
 import { currentPart } from '../text.js'
+import { reconcileFailedSends } from './drafts.js'
 import { appendTurnOutline } from './sessions.js'
 
 const DEFAULT_RECONNECT_NOTICE_MS = 2_000
@@ -71,7 +73,7 @@ export function createFeedController({
         }
         let effectiveTurn = null
         editRow(sessionId, (row) => {
-          const updatedAt = Math.max(row.updatedAt ?? 0, item.time ?? 0)
+          const updatedAt = mergeActivityTime(row.updatedAt, item.time)
           const replyPatch = countReply
             ? { replyCount: (row.replyCount ?? 0) + 1 }
             : (typeof row.replyCount === 'number' ? {} : { replyCount: 0 })
@@ -119,7 +121,7 @@ export function createFeedController({
           if (typeof data.messageId === 'string') next.outline.find(entry => entry.turn === next.turn).messageId = data.messageId
           return {
             ...row,
-            updatedAt: Math.max(row.updatedAt ?? 0, data.time ?? 0),
+            updatedAt: mergeActivityTime(row.updatedAt, data.time),
             replyCount: (row.replyCount ?? 0) + 1,
             projectionValues: { ...row.projectionValues, turnOutline: next.outline },
           }
@@ -137,6 +139,19 @@ export function createFeedController({
       } else if (streamingReply.delete(data.sessionId)) {
         onNoteLive?.(data.sessionId, 'reply', null)
       }
+    }
+    if (event === 'send-confirmed' && typeof data?.requestId === 'string' && data.requestId.trim() !== '') {
+      const reqId = data.requestId.trim()
+      const keys = new Set()
+      if (typeof data.chatId === 'string' && data.chatId !== '') keys.add(data.chatId)
+      if (typeof data.sessionId === 'string' && data.sessionId !== '') {
+        keys.add(data.sessionId)
+        const r = roster.getSnapshot()
+        const owner = r?.byId?.[data.sessionId]?.id ?? r?.roomsById?.[data.sessionId]?.id
+        if (owner) keys.add(owner)
+      }
+      const receipt = [{ requestId: reqId, durable: true }]
+      for (const key of keys) reconcileFailedSends(key, receipt)
     }
     chat.emit(event, data)
   }

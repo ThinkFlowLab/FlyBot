@@ -1,10 +1,30 @@
 // Standard MCP Streamable HTTP endpoint (/mcp) sharing the exact same Bearer auth,
 // scopes, target whitelist, privacy filters, and Run coordinator as /v1/*.
 import { readFileSync } from 'node:fs'
-import { httpError, readJsonBody, sendJson } from './routes.js'
+import { assertPrincipalCurrent, createRequestAbortSignal, httpError, IMAGE_MIMES, JSON_BODY_LIMIT, MULTIMODAL_JSON_BODY_LIMIT, readJsonBody, sanitizeErrorMessage, sanitizeRunError, sendJson } from './routes.js'
 
 const PKG = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8'))
 const MCP_PROTOCOL_VERSION = '2025-03-26'
+const MCP_MAX_IMAGE_BYTES = 16 * 1024 * 1024 // 16 MiB
+const MCP_MAX_TEXT_BYTES = 256 * 1024 // 256 KiB
+
+const ATTACHMENT_ITEMS_SCHEMA = {
+  type: 'object',
+  properties: {
+    uploadId: { type: 'string', description: 'uploadId returned by POST /v1/uploads' },
+    name: { type: 'string', description: 'Optional filename when passing inline base64 data' },
+    data: { type: 'string', description: 'Base64 string or data:<mime>;base64,... URL (PNG/JPEG/WebP/GIF images or files)' },
+  },
+  additionalProperties: false,
+}
+
+function isTextMime(mime) {
+  const base = String(mime ?? '').split(';')[0].trim().toLowerCase()
+  return base.startsWith('text/')
+    || base === 'application/json'
+    || base === 'application/xml'
+    || base === 'application/javascript'
+}
 
 const TOOL_SPECS = [
   {
@@ -22,35 +42,44 @@ const TOOL_SPECS = [
   {
     name: 'dsbot_send_to_bot',
     scope: 'message',
-    description: 'Send a message or start a background task for an authorized Bot. Supports waitSeconds to wait synchronously for completion or waiting_human.',
+    description: 'Send a message (with optional image or file attachments) to an authorized Bot. Supports waitSeconds to wait synchronously for completion or waiting_human.',
     inputSchema: {
       type: 'object',
       properties: {
         bot: { type: 'string', description: 'Bot ID or exact name' },
-        text: { type: 'string', description: 'Message or task instructions' },
-        mode: { type: 'string', enum: ['chat', 'task'], description: 'chat (default) or task (forked background task)' },
-        title: { type: 'string', description: 'Optional short title when mode is task' },
+        text: { type: 'string', description: 'Message instructions (optional when attachments are provided)' },
+        attachments: {
+          type: 'array',
+          description: 'Optional image or file attachments via uploadId (from POST /v1/uploads) or inline base64 data (32 MiB total limit)',
+          items: ATTACHMENT_ITEMS_SCHEMA,
+        },
+        mode: { type: 'string', enum: ['chat'], description: 'chat (default)' },
         waitSeconds: { type: 'number', description: 'Seconds to wait before returning (default 0, max 300)' },
         idempotencyKey: { type: 'string', description: 'Optional idempotency key to prevent duplicate execution on retries' },
       },
-      required: ['bot', 'text'],
+      required: ['bot'],
       additionalProperties: false,
     },
   },
   {
     name: 'dsbot_send_to_group',
     scope: 'message',
-    description: 'Post a message to an authorized group chat and track the group collaboration batch as a Run.',
+    description: 'Post a message (with optional image or file attachments) to an authorized group chat and track the group collaboration batch as a Run.',
     inputSchema: {
       type: 'object',
       properties: {
         group: { type: 'string', description: 'Group ID or exact name' },
-        text: { type: 'string', description: 'Message to post' },
+        text: { type: 'string', description: 'Message to post (optional when attachments are provided)' },
+        attachments: {
+          type: 'array',
+          description: 'Optional image or file attachments via uploadId (from POST /v1/uploads) or inline base64 data (32 MiB total limit)',
+          items: ATTACHMENT_ITEMS_SCHEMA,
+        },
         mentions: { type: 'array', items: { type: 'string' }, description: 'Optional member IDs or names to @mention' },
         waitSeconds: { type: 'number', description: 'Seconds to wait for the group batch to settle (default 0, max 300)' },
         idempotencyKey: { type: 'string', description: 'Optional idempotency key' },
       },
-      required: ['group', 'text'],
+      required: ['group'],
       additionalProperties: false,
     },
   },
@@ -110,6 +139,19 @@ const TOOL_SPECS = [
         limit: { type: 'number', description: 'Maximum items to return (default 40, max 200)' },
       },
       required: ['kind', 'id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsbot_read_file',
+    scope: 'read',
+    description: 'Read an image or file referenced by a fileRef from run deliverables or conversation history.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fileRef: { type: 'string', description: 'File reference (file_...) returned by dsbot_get_run or dsbot_read_history' },
+      },
+      required: ['fileRef'],
       additionalProperties: false,
     },
   },
@@ -187,14 +229,49 @@ function toolOk(data) {
   return { content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], structuredContent: data }
 }
 
+// Only intentional domain errors may name themselves to the client: the same
+// sanitization the REST gateway's sendError applies to 500s. An unexpected
+// internal failure (a Node runtime error like ENOENT, EACCES, or a raw Error
+// carrying host filesystem paths in its message) surfaces as a generic
+// 'api/internal-error' instead of leaking host internals through the MCP
+// channel. An error proves it is intentional one of two ways: a slash-shaped
+// 'domain/code' (every httpError() in the host uses one, including the 502/503
+// 'bot/read-only', 'api/shutting-down' and 'bot/turn-failed' family), or a
+// client-facing 4xx status — the only statuses whose raw message is written
+// for the caller. A bare integer status of 500 or a non-HTTP number must not
+// promote a raw Error's message and code past this gate.
+// Even a domain error's message is scrubbed before it leaves the process:
+// internal I/O failures (the corrupt-session guidance family) are masked
+// wholesale, and every other message passes the diagnostics cleaner so host
+// filesystem paths, file URIs, and credential-shaped strings never ride a
+// legitimate error code out to the client.
+function publicError(error) {
+  const code = error?.code
+  const domain = typeof code === 'string' && code.length > 0
+    && (code.includes('/') || (Number.isInteger(error?.status) && error.status >= 400 && error.status < 500))
+  if (!domain) return { code: 'api/internal-error', message: 'Internal server error' }
+  return { code, message: sanitizeErrorMessage(code, error?.message) }
+}
+
+// A Run serialized into an MCP tool result must never expose the raw stored
+// error: restart reconciliation and turn failures can persist operator-facing
+// messages carrying absolute session-log paths into `run.error`, and unlike
+// thrown errors those ride inside normal tool results — past publicError. The
+// Run coordinator already sanitizes its public view; this is the MCP boundary's
+// own defense in depth so no service implementation detail can bypass it.
+function sanitizeRun(run) {
+  if (run === null || typeof run !== 'object' || run.error === null || typeof run.error !== 'object') return run
+  return { ...run, error: sanitizeRunError(run.error) }
+}
+
 function toolErr(error) {
   return {
     isError: true,
-    content: [{ type: 'text', text: JSON.stringify({ error: { code: error?.code ?? 'api/error', message: error?.message ?? String(error) } }) }],
+    content: [{ type: 'text', text: JSON.stringify({ error: publicError(error) }) }],
   }
 }
 
-export function createMcpHandler({ service }) {
+export function createMcpHandler({ auth, service }) {
   const legacySends = new Map()
   let legacyAfter = 0
   function allowedTools(principal) {
@@ -254,10 +331,10 @@ export function createMcpHandler({ service }) {
     throw httpError(404, 'mcp/resource-not-found', `Unknown resource URI: ${raw}`)
   }
 
-  async function callTool(principal, name, args = {}, audit) {
+  async function callTool(principal, name, args = {}, audit, { signal } = {}) {
     if (name === 'send_to_bot' || name === 'send_to_group') {
       const mapped = name === 'send_to_bot' ? 'dsbot_send_to_bot' : 'dsbot_send_to_group'
-      const result = await callTool(principal, mapped, args, audit)
+      const result = await callTool(principal, mapped, args, audit, { signal })
       const run = result.structuredContent
       const after = legacyAfter = Math.max(Date.now(), legacyAfter + 1)
       const key = JSON.stringify([principal.keyId, after])
@@ -274,10 +351,29 @@ export function createMcpHandler({ service }) {
       const deadline = Date.now() + timeout
       let run
       do {
-        if (principal.isCurrent?.() === false) throw httpError(403, 'api/token-changed', 'Token authorization changed')
+        if (signal?.aborted) throw httpError(499, 'api/client-closed', 'Client closed request')
+        await auth?.reloadTokensAsync?.()
+        assertPrincipalCurrent(principal)
         run = service.getRun(principal, runId)
         if (['completed', 'failed', 'stopped', 'waiting_human'].includes(run.status) || Date.now() >= deadline) break
-        await new Promise(resolve => setTimeout(resolve, Math.min(100, deadline - Date.now())))
+        await new Promise((resolve) => {
+          let settled = false
+          const wake = () => {
+            if (settled) return
+            settled = true
+            clearTimeout(timer)
+            offChange?.()
+            signal?.removeEventListener?.('abort', wake)
+            resolve()
+          }
+          const offChange = auth?.onTokenChange?.(() => {
+            if (principal.isCurrent?.() === false) wake()
+          })
+          signal?.addEventListener?.('abort', wake, { once: true })
+          const timer = setTimeout(wake, Math.min(100, Math.max(0, deadline - Date.now())))
+          timer.unref?.()
+          if (principal.isCurrent?.() === false) wake()
+        })
       } while (true)
       audit.runId = runId
       return toolOk({
@@ -303,37 +399,39 @@ export function createMcpHandler({ service }) {
       case 'dsbot_send_to_bot': {
         const { run } = await service.sendToBot(principal, args.bot, {
           text: args.text,
+          attachments: args.attachments,
           mode: args.mode,
           title: args.title,
           wait: args.waitSeconds ?? 0,
-        }, { idempotencyKey: args.idempotencyKey })
+        }, { idempotencyKey: args.idempotencyKey, signal })
         audit.targetKind = 'bot'
         audit.targetId = run.target.id
         audit.targetName = run.target.name
         audit.runId = run.runId
-        return toolOk(run)
+        return toolOk(sanitizeRun(run))
       }
       case 'dsbot_send_to_group': {
         const { run } = await service.sendToGroup(principal, args.group, {
           text: args.text,
+          attachments: args.attachments,
           mentions: args.mentions,
           wait: args.waitSeconds ?? 0,
-        }, { idempotencyKey: args.idempotencyKey })
+        }, { idempotencyKey: args.idempotencyKey, signal })
         audit.targetKind = 'group'
         audit.targetId = run.target.id
         audit.targetName = run.target.name
         audit.runId = run.runId
-        return toolOk(run)
+        return toolOk(sanitizeRun(run))
       }
       case 'dsbot_get_run': {
         const run = service.getRun(principal, args.runId)
         audit.runId = run.runId
-        return toolOk(run)
+        return toolOk(sanitizeRun(run))
       }
       case 'dsbot_cancel_run': {
         const run = await service.cancelRun(principal, args.runId)
         audit.runId = run.runId
-        return toolOk(run)
+        return toolOk(sanitizeRun(run))
       }
       case 'dsbot_respond_run': {
         const run = await service.respondRun(principal, args.runId, {
@@ -344,7 +442,7 @@ export function createMcpHandler({ service }) {
           values: args.values,
         })
         audit.runId = run.runId
-        return toolOk(run)
+        return toolOk(sanitizeRun(run))
       }
       case 'dsbot_read_history': {
         if (args.kind === 'group') {
@@ -357,6 +455,38 @@ export function createMcpHandler({ service }) {
         audit.targetKind = 'bot'
         audit.targetId = hist.botId
         return toolOk(hist)
+      }
+      case 'dsbot_read_file': {
+        if (typeof args.fileRef !== 'string' || args.fileRef.trim() === '') {
+          throw httpError(400, 'api/invalid', 'fileRef is required')
+        }
+        const fileRef = args.fileRef.trim()
+        const { bytes, mime, sniffedImageMime, name } = await service.readFile(principal, fileRef)
+        const declaredBase = String(mime ?? '').split(';')[0].trim().toLowerCase()
+        const effectiveMime = sniffedImageMime ?? (IMAGE_MIMES.has(declaredBase) ? 'application/octet-stream' : mime)
+        const meta = { fileRef, name, mime: effectiveMime, size: bytes.length }
+        if (sniffedImageMime !== null && bytes.length <= MCP_MAX_IMAGE_BYTES) {
+          return {
+            content: [
+              { type: 'image', data: bytes.toString('base64'), mimeType: sniffedImageMime },
+              { type: 'text', text: JSON.stringify(meta, null, 2) },
+            ],
+            structuredContent: meta,
+          }
+        }
+        if (isTextMime(effectiveMime) && bytes.length <= MCP_MAX_TEXT_BYTES) {
+          const text = bytes.toString('utf8')
+          return {
+            content: [{ type: 'text', text }],
+            structuredContent: { ...meta, text },
+          }
+        }
+        const downloadPath = `/v1/files/${encodeURIComponent(fileRef)}`
+        return toolOk({
+          ...meta,
+          downloadPath,
+          note: 'File is binary or too large to inline in MCP; download it via GET /v1/files/{fileRef}.',
+        })
       }
       case 'dsbot_read_memory': {
         const mem = await service.readMemory(principal, { kind: args.kind, targetId: args.id, q: args.q })
@@ -381,7 +511,7 @@ export function createMcpHandler({ service }) {
     }
   }
 
-  async function processMessage(msg, principal, audit) {
+  async function processMessage(msg, principal, audit, { signal } = {}) {
     if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
       return rpcError(msg?.id, -32600, 'Invalid JSON-RPC request')
     }
@@ -410,21 +540,31 @@ export function createMcpHandler({ service }) {
     }
     if (method === 'tools/call') {
       try {
-        const result = await callTool(principal, String(params.name ?? ''), params.arguments ?? {}, audit)
+        const result = await callTool(principal, String(params.name ?? ''), params.arguments ?? {}, audit, { signal })
         return isNotification ? null : rpcResult(msg.id, result)
       } catch (error) {
         return isNotification ? null : rpcResult(msg.id, toolErr(error))
       }
     }
     if (method === 'resources/list') {
-      return rpcResult(msg.id, { resources: listResources(principal) })
+      // Listing enumerates bots and groups from storage: an unexpected internal
+      // failure here must be sanitized through publicError exactly like
+      // resources/read and tools/call, or a raw Node error (ENOENT, host
+      // filesystem paths) would ride the JSON-RPC error back to the client.
+      try {
+        return rpcResult(msg.id, { resources: listResources(principal) })
+      } catch (error) {
+        const safe = publicError(error)
+        return isNotification ? null : rpcError(msg.id, -32002, safe.message, { code: safe.code })
+      }
     }
     if (method === 'resources/read') {
       try {
         const result = await readResource(principal, params.uri)
         return isNotification ? null : rpcResult(msg.id, result)
       } catch (error) {
-        return isNotification ? null : rpcError(msg.id, -32002, error?.message ?? 'Resource error', { code: error?.code })
+        const safe = publicError(error)
+        return isNotification ? null : rpcError(msg.id, -32002, safe.message, { code: safe.code })
       }
     }
     return isNotification ? null : rpcError(msg.id, -32601, `Method not found: ${method}`)
@@ -440,8 +580,17 @@ export function createMcpHandler({ service }) {
     if (req.method !== 'POST') {
       throw httpError(405, 'api/method-not-allowed', 'Use POST for MCP Streamable HTTP')
     }
-    const raw = await readJsonBody(req)
-    const response = await processMessage(raw, principal, audit)
+    const maxBody = principal.hasScope('message') ? MULTIMODAL_JSON_BODY_LIMIT : JSON_BODY_LIMIT
+    const raw = await readJsonBody(req, maxBody)
+    await auth?.reloadTokensAsync?.()
+    assertPrincipalCurrent(principal)
+    const abort = createRequestAbortSignal(req, res)
+    let response
+    try {
+      response = await processMessage(raw, principal, audit, { signal: abort.signal })
+    } finally {
+      abort.cleanup()
+    }
     if (response === null) {
       res.writeHead(202)
       res.end()

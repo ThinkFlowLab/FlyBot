@@ -88,8 +88,9 @@ export const DRIVER_REFUSED = new Set([
   'set_agent_cursor_enabled', 'set_agent_cursor_motion', 'set_agent_cursor_theme',
 ])
 
-// The kind a level admits. 'off' sees nothing.
-export const LEVELS = ['off', 'view', 'background', 'foreground']
+// The kind a level admits. 'off' sees nothing; 'full' matches foreground and
+// skips per-app prompts for non-protected apps.
+export const LEVELS = ['off', 'view', 'background', 'foreground', 'full']
 export function levelAllows(level, kind) {
   if (kind === 'observe') return LEVELS.indexOf(level) >= 1
   if (kind === 'background') return LEVELS.indexOf(level) >= 2

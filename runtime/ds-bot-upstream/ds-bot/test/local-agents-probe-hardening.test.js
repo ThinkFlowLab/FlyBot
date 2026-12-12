@@ -30,6 +30,34 @@ function makeNodeScript(dir, name, body) {
   return file
 }
 
+// Writes a CommonJS child that pre-opens sigFile and installs its SIGTERM handler
+// before entering the event loop, then publishes pidFile atomically from setImmediate().
+// Pre-opening avoids an open()->SIGKILL->write() split that leaves an empty sigFile,
+// and setImmediate() guarantees the event loop is polling before callers observe pidFile.
+function makeStubbornScript(dir, name, { pidFile, sigFile, stdout, grandchildScript } = {}) {
+  const pidTmp = `${pidFile}.tmp`
+  const lines = [
+    "const { openSync, renameSync, writeFileSync, writeSync } = require('node:fs')",
+    `const sigFd = openSync(${JSON.stringify(sigFile)}, 'a')`,
+    "const sigBuf = Buffer.from('SIGTERM\\n')",
+    "process.on('SIGTERM', () => { writeSync(sigFd, sigBuf) })",
+  ]
+  if (stdout !== undefined) {
+    lines.push(`writeSync(1, ${JSON.stringify(stdout)})`)
+  }
+  if (grandchildScript !== undefined) {
+    lines.push(
+      "const { spawn } = require('node:child_process')",
+      `spawn(process.execPath, [${JSON.stringify(grandchildScript)}], { stdio: ['ignore', 'inherit', 'inherit'] })`,
+    )
+  }
+  lines.push(
+    'setInterval(() => {}, 1000)',
+    `setImmediate(() => { writeFileSync(${JSON.stringify(pidTmp)}, String(process.pid)); renameSync(${JSON.stringify(pidTmp)}, ${JSON.stringify(pidFile)}) })`,
+  )
+  return makeNodeScript(dir, name, lines.join('\n'))
+}
+
 function isPidAlive(pid) {
   try {
     process.kill(pid, 0)
@@ -39,19 +67,20 @@ function isPidAlive(pid) {
   }
 }
 
-async function waitForFile(file, timeoutMs = 2_000) {
+async function waitForFile(file, timeoutMs = 5_000) {
   const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
+  for (;;) {
     try {
       const content = readFileSync(file, 'utf8').trim()
       if (content !== '') return content
     } catch {}
+    if (Date.now() >= deadline) break
     await new Promise(resolve => setTimeout(resolve, 15))
   }
   throw new Error(`timed out waiting for ${file}`)
 }
 
-async function waitForPidExit(pid, timeoutMs = 1_500) {
+async function waitForPidExit(pid, timeoutMs = 5_000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
     if (!isPidAlive(pid)) return true
@@ -116,55 +145,100 @@ test('runProbeCommand force-kills SIGTERM-ignoring child and grandchild processe
   const root = mkdtempSync(join(tmpdir(), 'dsb-forcekill-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
 
-  const pidFile = join(root, 'pids.json')
+  const parentPidFile = join(root, 'parent-pid.txt')
+  const childPidFile = join(root, 'child-pid.txt')
   const sigFile = join(root, 'sigterm.log')
-  const stubborn = makeNodeScript(root, 'stubborn.mjs', `
-    import { spawn } from 'node:child_process'
-    import { appendFileSync, writeFileSync } from 'node:fs'
-    process.on('SIGTERM', () => { appendFileSync(${JSON.stringify(sigFile)}, 'SIGTERM\\n') })
-    const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] })
-    writeFileSync(${JSON.stringify(pidFile)}, JSON.stringify({ parent: process.pid, child: child.pid }))
-    setInterval(() => {}, 1000)
-  `)
+  const childSigFile = join(root, 'child-sigterm.log')
+  const stubbornGrandchild = makeStubbornScript(root, 'stubborn-grandchild.cjs', {
+    pidFile: childPidFile,
+    sigFile: childSigFile,
+  })
+  const stubborn = makeStubbornScript(root, 'stubborn.cjs', {
+    pidFile: parentPidFile,
+    sigFile,
+    grandchildScript: stubbornGrandchild,
+  })
 
   const started = Date.now()
-  const timeoutMs = 1_200
-  const forceKillAfterMs = 400
+  const timeoutMs = 2_500
+  const forceKillAfterMs = 1_000
   const runningTimeout = runProbeCommand(process.execPath, [stubborn], { timeoutMs, forceKillAfterMs })
-  const pids = JSON.parse(await waitForFile(pidFile, 3_000))
+  const [parentPid, childPid] = (await Promise.all([
+    waitForFile(parentPidFile, 10_000),
+    waitForFile(childPidFile, 10_000),
+  ])).map(Number)
   const result = await runningTimeout
   const elapsed = Date.now() - started
 
   assert.equal(result.ok, false)
   assert.equal(result.timedOut, true)
   assert.equal(result.signal, 'SIGKILL', 'must escalate to SIGKILL after SIGTERM is ignored')
-  assert.match(readFileSync(sigFile, 'utf8'), /SIGTERM/, 'child must have received and ignored SIGTERM first')
-  assert.ok(elapsed < timeoutMs + forceKillAfterMs + 3_000, `expected force-kill within grace period, took ${elapsed}ms`)
-  assert.equal(await waitForPidExit(pids.parent), true, `parent pid ${pids.parent} should be dead`)
-  assert.equal(await waitForPidExit(pids.child), true, `grandchild pid ${pids.child} should be dead`)
+  assert.match(readFileSync(sigFile, 'utf8'), /SIGTERM/, `child must have received and ignored SIGTERM first (elapsed=${elapsed}ms)`)
+  assert.match(readFileSync(childSigFile, 'utf8'), /SIGTERM/, `grandchild must have received and ignored SIGTERM first (elapsed=${elapsed}ms)`)
+  assert.ok(elapsed < timeoutMs + forceKillAfterMs + 4_000, `expected force-kill within grace period, took ${elapsed}ms`)
+  assert.equal(await waitForPidExit(parentPid), true, `parent pid ${parentPid} should be dead`)
+  assert.equal(await waitForPidExit(childPid), true, `grandchild pid ${childPid} should be dead`)
 
-  // Abort path also escalates SIGTERM -> SIGKILL cleanly, and does not flip to timedOut when timeoutMs < forceKillAfterMs.
+  // Abort path escalates SIGTERM -> SIGKILL cleanly after the real child is live in its event loop.
   const abortPidFile = join(root, 'abort-pid.txt')
   const abortSigFile = join(root, 'abort-sig.log')
-  const stubbornAbort = makeNodeScript(root, 'stubborn-abort.mjs', `
-    import { appendFileSync, writeFileSync } from 'node:fs'
-    process.on('SIGTERM', () => { appendFileSync(${JSON.stringify(abortSigFile)}, 'SIGTERM\\n') })
-    writeFileSync(${JSON.stringify(abortPidFile)}, String(process.pid))
-    setInterval(() => {}, 1000)
-  `)
+  const stubbornAbort = makeStubbornScript(root, 'stubborn-abort.cjs', {
+    pidFile: abortPidFile,
+    sigFile: abortSigFile,
+  })
   const controller = new AbortController()
-  const running = runProbeCommand(process.execPath, [stubbornAbort], { timeoutMs: 600, forceKillAfterMs: 1_200, signal: controller.signal })
-  const abortPid = Number(await waitForFile(abortPidFile, 3_000))
+  const abortForceKillAfterMs = 800
+  const running = runProbeCommand(process.execPath, [stubbornAbort], {
+    timeoutMs: 10_000,
+    forceKillAfterMs: abortForceKillAfterMs,
+    signal: controller.signal,
+  })
+  const abortPid = Number(await waitForFile(abortPidFile, 10_000))
   const abortStart = Date.now()
   controller.abort()
   const abortedResult = await running
+  const abortElapsed = Date.now() - abortStart
   assert.equal(abortedResult.ok, false)
   assert.equal(abortedResult.aborted, true)
-  assert.equal(abortedResult.timedOut, false, 'timeoutTimer must be cleared on abort before forceKillAfterMs elapses')
+  assert.equal(abortedResult.timedOut, false)
   assert.equal(abortedResult.signal, 'SIGKILL')
-  assert.match(readFileSync(abortSigFile, 'utf8'), /SIGTERM/)
-  assert.ok(Date.now() - abortStart < 4_000, 'aborted SIGTERM-ignoring child must be force-killed promptly')
+  assert.match(readFileSync(abortSigFile, 'utf8'), /SIGTERM/, `aborted child must have received SIGTERM first (elapsed=${abortElapsed}ms)`)
+  assert.ok(abortElapsed < abortForceKillAfterMs + 4_000, `aborted SIGTERM-ignoring child must be force-killed promptly, took ${abortElapsed}ms`)
   assert.equal(await waitForPidExit(abortPid), true, `aborted pid ${abortPid} should be dead`)
+
+  // Abort must clear timeoutTimer before forceKillAfterMs elapses even when timeoutMs < forceKillAfterMs.
+  // Pre-boot the real detached child so startup latency never races against the short timeoutMs.
+  const clearPidFile = join(root, 'abort-clear-pid.txt')
+  const clearSigFile = join(root, 'abort-clear-sig.log')
+  const clearScript = makeStubbornScript(root, 'stubborn-abort-clear.cjs', {
+    pidFile: clearPidFile,
+    sigFile: clearSigFile,
+  })
+  const preReadyChild = spawn(process.execPath, [clearScript], { stdio: ['ignore', 'pipe', 'pipe'], detached: true })
+  t.after(() => {
+    if (Number.isSafeInteger(preReadyChild.pid) && preReadyChild.pid > 1) {
+      try { process.kill(-preReadyChild.pid, 'SIGKILL') } catch {}
+    }
+  })
+  const clearPid = Number(await waitForFile(clearPidFile, 10_000))
+  const clearController = new AbortController()
+  const clearStart = Date.now()
+  const clearRunning = runProbeCommand(process.execPath, [clearScript], {
+    timeoutMs: 100,
+    forceKillAfterMs: 600,
+    signal: clearController.signal,
+    spawnCommand: () => preReadyChild,
+  })
+  clearController.abort()
+  const clearResult = await clearRunning
+  const clearElapsed = Date.now() - clearStart
+  assert.equal(clearResult.ok, false)
+  assert.equal(clearResult.aborted, true)
+  assert.equal(clearResult.timedOut, false, 'timeoutTimer must be cleared on abort before forceKillAfterMs elapses')
+  assert.equal(clearResult.signal, 'SIGKILL')
+  assert.match(readFileSync(clearSigFile, 'utf8'), /SIGTERM/, `pre-ready aborted child must have received SIGTERM first (elapsed=${clearElapsed}ms)`)
+  assert.ok(clearElapsed < 5_000, `pre-ready aborted child must be force-killed promptly, took ${clearElapsed}ms`)
+  assert.equal(await waitForPidExit(clearPid), true, `pre-ready aborted pid ${clearPid} should be dead`)
 
   // Output overflow terminates noisy probe cleanly and stops accumulating smaller trailing chunks.
   const noisy = makeNodeScript(root, 'noisy.mjs', `
@@ -185,31 +259,28 @@ test('probeVersion, probeSignIn fallback, and terminateChild force-kill SIGTERM-
   const root = mkdtempSync(join(tmpdir(), 'dsb-probe-kill-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
 
-  const makeHangingScript = (name, pidFile, sigFile) => makeNodeScript(root, name, `
-    import { appendFileSync, writeFileSync } from 'node:fs'
-    process.on('SIGTERM', () => { appendFileSync(${JSON.stringify(sigFile)}, 'SIGTERM\\n') })
-    writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
-    setInterval(() => {}, 1000)
-  `)
-
   // 1. probeVersion does not hang on a SIGTERM-ignoring CLI, and drops truncated version output on overflow/timeout.
   const verPidFile = join(root, 'ver-pid.txt')
   const verSigFile = join(root, 'ver-sig.log')
-  const verScript = makeNodeScript(root, 'hanging-ver.mjs', `
-    import { appendFileSync, writeFileSync } from 'node:fs'
-    process.on('SIGTERM', () => { appendFileSync(${JSON.stringify(verSigFile)}, 'SIGTERM\\n') })
-    process.stdout.write('partial 0.0.1\\n')
-    writeFileSync(${JSON.stringify(verPidFile)}, String(process.pid))
-    setInterval(() => {}, 1000)
-  `)
+  const verScript = makeStubbornScript(root, 'hanging-ver.cjs', {
+    pidFile: verPidFile,
+    sigFile: verSigFile,
+    stdout: 'partial 0.0.1\n',
+  })
+  const verTimeoutMs = 2_000
+  const verForceKillAfterMs = 1_000
   const verStart = Date.now()
-  const verPromise = probeVersion(process.execPath, [verScript], undefined, { timeoutMs: 1_200, forceKillAfterMs: 400 })
-  const verPid = Number(await waitForFile(verPidFile, 3_000))
+  const verPromise = probeVersion(process.execPath, [verScript], undefined, {
+    timeoutMs: verTimeoutMs,
+    forceKillAfterMs: verForceKillAfterMs,
+  })
+  const verPid = Number(await waitForFile(verPidFile, 10_000))
   const ver = await verPromise
+  const verElapsed = Date.now() - verStart
   assert.equal(ver.ok, false)
   assert.equal(ver.version, undefined, 'timed-out truncated stdout must not be parsed as a version')
-  assert.match(readFileSync(verSigFile, 'utf8'), /SIGTERM/)
-  assert.ok(Date.now() - verStart < 5_000)
+  assert.match(readFileSync(verSigFile, 'utf8'), /SIGTERM/, `probeVersion child must have received and ignored SIGTERM first (elapsed=${verElapsed}ms)`)
+  assert.ok(verElapsed < verTimeoutMs + verForceKillAfterMs + 4_000, `probeVersion force-kill took ${verElapsed}ms`)
   assert.equal(await waitForPidExit(verPid), true, 'probeVersion child must be dead')
 
   const overflowVerScript = makeNodeScript(root, 'overflow-ver.mjs', 'process.stdout.write("fake 9.9.9\\n" + "z".repeat(4096))')
@@ -220,32 +291,33 @@ test('probeVersion, probeSignIn fallback, and terminateChild force-kill SIGTERM-
   // 2. probeSignIn force-kills the hanging/overflowing status command, ignores truncated stdout, and falls back to credentials.toml.
   const signPidFile = join(root, 'sign-pid.txt')
   const signSigFile = join(root, 'sign-sig.log')
-  const signScript = makeNodeScript(root, 'hanging-sign.mjs', `
-    import { appendFileSync, writeFileSync } from 'node:fs'
-    process.on('SIGTERM', () => { appendFileSync(${JSON.stringify(signSigFile)}, 'SIGTERM\\n') })
-    process.stdout.write('not logged in\\n')
-    writeFileSync(${JSON.stringify(signPidFile)}, String(process.pid))
-    setInterval(() => {}, 1000)
-  `)
+  const signScript = makeStubbornScript(root, 'hanging-sign.cjs', {
+    pidFile: signPidFile,
+    sigFile: signSigFile,
+    stdout: 'not logged in\n',
+  })
   const home = join(root, 'home')
   const devinDir = join(home, '.local', 'share', 'devin')
   mkdirSync(devinDir, { recursive: true })
   writeFileSync(join(devinDir, 'credentials.toml'), 'windsurf_api_key = "tok-fallback"\n')
 
+  const signTimeoutMs = 2_000
+  const signForceKillAfterMs = 1_000
   const signStart = Date.now()
   const check = { args: [signScript], fallback: ENGINES['local-devin-cli'].signedIn.fallback }
   const signPromise = probeSignIn(process.execPath, check, {
     home,
     platform: 'linux',
     env: {},
-    timeoutMs: 1_200,
-    forceKillAfterMs: 400,
+    timeoutMs: signTimeoutMs,
+    forceKillAfterMs: signForceKillAfterMs,
   })
-  const signPid = Number(await waitForFile(signPidFile, 3_000))
+  const signPid = Number(await waitForFile(signPidFile, 10_000))
   const signedIn = await signPromise
+  const signElapsed = Date.now() - signStart
   assert.equal(signedIn, true, 'must ignore truncated timed-out stdout and fall back to credentials.toml')
-  assert.match(readFileSync(signSigFile, 'utf8'), /SIGTERM/)
-  assert.ok(Date.now() - signStart < 5_000)
+  assert.match(readFileSync(signSigFile, 'utf8'), /SIGTERM/, `probeSignIn child must have received and ignored SIGTERM first (elapsed=${signElapsed}ms)`)
+  assert.ok(signElapsed < signTimeoutMs + signForceKillAfterMs + 4_000, `probeSignIn force-kill took ${signElapsed}ms`)
   assert.equal(await waitForPidExit(signPid), true, 'probeSignIn child must be dead')
 
   // Overflowed sign-in output also returns null and falls back instead of trusting truncated output.
@@ -268,15 +340,22 @@ test('probeVersion, probeSignIn fallback, and terminateChild force-kill SIGTERM-
   // 3. terminateChild escalates to SIGKILL after grace period.
   const termPidFile = join(root, 'term-pid.txt')
   const termSigFile = join(root, 'term-sig.log')
-  const termScript = makeHangingScript('hanging-term.mjs', termPidFile, termSigFile)
+  const termScript = makeStubbornScript(root, 'hanging-term.cjs', {
+    pidFile: termPidFile,
+    sigFile: termSigFile,
+  })
   const child = spawn(process.execPath, [termScript], { stdio: 'ignore' })
-  await waitForFile(termPidFile, 3_000)
+  t.after(() => { try { child.kill('SIGKILL') } catch {} })
+  await waitForFile(termPidFile, 10_000)
+  const termForceKillAfterMs = 600
   const killStart = Date.now()
-  terminateChild(child, { forceKillAfterMs: 120 })
-  const [, sig] = await new Promise(resolve => child.once('exit', (code, signal) => resolve([code, signal])))
+  const exitPromise = new Promise(resolve => child.once('exit', (code, signal) => resolve([code, signal])))
+  terminateChild(child, { forceKillAfterMs: termForceKillAfterMs })
+  const [, sig] = await exitPromise
+  const killElapsed = Date.now() - killStart
   assert.equal(sig, 'SIGKILL')
-  assert.match(readFileSync(termSigFile, 'utf8'), /SIGTERM/)
-  assert.ok(Date.now() - killStart < 3_000)
+  assert.match(readFileSync(termSigFile, 'utf8'), /SIGTERM/, `terminateChild target must have received SIGTERM first (elapsed=${killElapsed}ms)`)
+  assert.ok(killElapsed < termForceKillAfterMs + 4_000, `terminateChild force-kill took ${killElapsed}ms`)
   assert.equal(await waitForPidExit(child.pid), true)
 })
 
@@ -408,7 +487,7 @@ test('ACP model probe injects MISE_OFFLINE=1 while live session keeps cleanEnv, 
   t.after(() => refreshAdapter.dispose())
 
   const staleProbe = refreshAdapter.probeModels('local-acp-epoch')
-  await waitForFile(readyRefresh, 3_000)
+  await waitForFile(readyRefresh, 10_000)
 
   // User triggers refresh (drops cache + bumps epoch).
   refreshAdapter.dropModelCache('local-acp-epoch')
@@ -434,7 +513,7 @@ test('ACP model probe injects MISE_OFFLINE=1 while live session keeps cleanEnv, 
   t.after(() => liveAdapter.dispose())
 
   const slowBackgroundProbe = liveAdapter.probeModels('local-acp-epoch')
-  await waitForFile(readyLive, 3_000)
+  await waitForFile(readyLive, 10_000)
 
   const chunks = []
   for await (const chunk of liveAdapter.stream({
@@ -498,7 +577,7 @@ test('ACP model probe injects MISE_OFFLINE=1 while live session keeps cleanEnv, 
   const codexEngine = new CodexEngine('local-codex-cli', { name: 'Codex', command: process.execPath, args: [codexScript] }, { findExecutable: p => p })
   t.after(() => codexEngine.close())
   const codexProbe = codexEngine.listModels()
-  await waitForFile(codexReady, 3_000)
+  await waitForFile(codexReady, 10_000)
   // Concurrent live ensure() on the same CodexEngine spawns its own clean process without MISE_OFFLINE=1.
   await codexEngine.ensure()
   writeFileSync(codexGate, 'go')
@@ -537,7 +616,7 @@ test('dropModelCache without immediate re-probe still discards an in-flight pre-
   t.after(() => adapter.dispose())
 
   const inFlight = adapter.probeModels('local-acp-drop')
-  await new Promise(resolve => setTimeout(resolve, 10))
+  while (releaseOld === undefined) await new Promise(resolve => setTimeout(resolve, 10))
   adapter.dropModelCache()
   releaseOld()
   await inFlight

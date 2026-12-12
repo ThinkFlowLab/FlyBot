@@ -104,12 +104,12 @@ function quotedFrom(room, sessionId) {
 }
 
 // The composer's own side: a quote addressed to its Session inserts its line.
-function composerInserts(sessionId, quote) {
+function composerInserts(sessionId, quote, input = {}) {
   const inserted = []
   const state = { quote }
   render(ComposerVoice, {
     sessionId,
-    inputActions: { insertText: (text) => inserted.push(text), captureInsertion: () => ({}) },
+    inputActions: { insertText: (text) => inserted.push(text), captureInsertion: () => ({}), ...input },
     actions: { clearQuote() {}, speech: () => undefined },
     useUi: select => select(state),
     useRoster: select => select({ ...writers, prefs: {} }),
@@ -140,4 +140,32 @@ test('a quote meant for another chat does not land in this composer', () => {
   assert.deepEqual(composerInserts('group-a', { sessionId: 'group-b-part2', text: 'from B', token: 1 }), [])
   assert.deepEqual(composerInserts('group-b-part2', { sessionId: 'group-b', text: 'the room id', token: 1 }), [],
     'the room id is not the Session the composer draws')
+})
+
+test('hover Reply passes full multiline text to a host with structured quotes', () => {
+  const text = ['  ' + 'long '.repeat(50), '', '```js', '  const result = 42', '```  '].join('\n')
+  const quote = { sessionId: INTACT.sessionId, text, token: 1 }
+  for (const accepted of [true, false]) {
+    const received = []
+    const inserted = composerInserts(INTACT.sessionId, quote, {
+      insertQuote: value => { received.push(value); return accepted },
+    })
+    assert.deepEqual(received, [text], 'native host receives the original body')
+    assert.deepEqual(inserted, [], 'a structured host owns the insertion even when it refuses')
+  }
+})
+
+test('hover Reply keeps the compact fallback for an older host', () => {
+  const text = `  ${'word '.repeat(51)}\n last line  `
+  assert.deepEqual(composerInserts(INTACT.sessionId, { sessionId: INTACT.sessionId, text, token: 1 }), [
+    `> ${'word '.repeat(40)}…\n\n`,
+  ])
+})
+
+test('hover Reply ignores blank text in either host', () => {
+  const quote = { sessionId: INTACT.sessionId, text: ' \n \t ', token: 1 }
+  assert.deepEqual(composerInserts(INTACT.sessionId, quote), [])
+  assert.deepEqual(composerInserts(INTACT.sessionId, quote, {
+    insertQuote: () => assert.fail('a blank quote cannot reach the host'),
+  }), [])
 })

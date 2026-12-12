@@ -1,14 +1,14 @@
-import { validateViewAnswer } from 'deep-view/core'
+import { validateViewAnswer } from '../../deep-view/core.js'
 
 export function imViewChoices(view) {
   const nodes = []
   const visit = node => {
     nodes.push(node)
-    if (node.type === 'stack' || node.type === 'row') node.children.forEach(visit)
+    if ((node.type === 'stack' || node.type === 'row' || node.type === 'tabs') && Array.isArray(node.children)) node.children.forEach(visit)
   }
   visit(view)
-  if (nodes.some(node => ['number', 'slider', 'toggle', 'form'].includes(node.type))) return []
-  if (nodes.some(node => node.type === 'options' && node.multi === true)) return []
+  if (nodes.some(node => ['number', 'slider', 'toggle', 'input', 'form'].includes(node.type))) return []
+  if (nodes.some(node => (node.type === 'options' || node.type === 'choice') && (node.multi === true || node.allowCustom === true))) return []
   const inputs = nodes.filter(node => node.type === 'choice')
   if (inputs.length > 1) return []
   const choices = []

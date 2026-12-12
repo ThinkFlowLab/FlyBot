@@ -39,7 +39,7 @@ const pathArea = (d) => {
 test('the traced art still comes from the shared models, byte for byte', () => {
   // A Windows checkout may have CRLF line ends.
   const printed = execFileSync(process.execPath, [join(PLUGIN, 'dev/characters.mjs')], { encoding: 'utf8' }).replaceAll('\r\n', '\n')
-  const source = readFileSync(join(PLUGIN, 'src/client/characters.js'), 'utf8').replaceAll('\r\n', '\n')
+  const source = readFileSync(join(PLUGIN, 'src/shared/characters.js'), 'utf8').replaceAll('\r\n', '\n')
   const block = source.slice(source.indexOf('export const CHARACTERS = {'), source.indexOf('\n}\n', source.indexOf('export const CHARACTERS = {')) + 2)
   assert.equal(printed.trim(), block.trim())
 })
@@ -685,17 +685,18 @@ const bodyDist = (loops, px, py) => {
   return winding(loops, px, py) !== 0 ? -best : best
 }
 
-// Sidebar main-Bot tile (.bt-tile: width 95px, padding-top 6px, radius 16px) in the
-// 60px hero mark's 0..100 coordinate space: x in [-29.17, 129.17], top y = -10, corner R = 26.67.
-const tileClearance = (x, y, r) => {
+// Sidebar main-Bot tile (.bt-tile: width 95px, padding-top 10px, radius 16px) in the
+// 60px hero mark's 0..100 coordinate space: x in [-29.17, 129.17], top y = -16.67, corner R = 26.67.
+const tileClearance = (x, y, r = 0) => {
   const halfExtra = 17.5 / 0.6
   const leftEdge = -halfExtra
   const rightEdge = 100 + halfExtra
+  const topEdge = -10 / 0.6
   const rad = 16 / 0.6
-  const top = (y - r) - (-10)
+  const top = (y - r) - topEdge
   const left = (x - r) - leftEdge
   const right = rightEdge - (x + r)
-  const cy = -10 + rad
+  const cy = topEdge + rad
   const leftCx = leftEdge + rad
   const rightCx = rightEdge - rad
   const tl = x < leftCx && y < cy ? rad - (Math.hypot(x - leftCx, y - cy) + r) : Infinity
@@ -769,5 +770,50 @@ test('hero flourishes (thinking dots, sleeping z, done sparkle) stay inside the 
     const cx = (topStar[1][0] + topStar[3][0]) / 2
     const cy = (topStar[0][1] + topStar[2][1]) / 2
     assert.ok(bodyDist(shapes.body, cx, cy) > 0, `${id}: nodHappy top sparkle center stays outside silhouette`)
+  }
+})
+
+test('all reachable sidebar body motions stay inside tile and row highlights across all 20 picker shapes', () => {
+  const rowClearance = (x, y) => {
+    const topEdge = -9 / 0.36
+    const botEdge = 100 + 9 / 0.36
+    const leftEdge = -8 / 0.36
+    const rad = 12 / 0.36
+    let best = Math.min(y - topEdge, botEdge - y, x - leftEdge)
+    for (const cy of [topEdge + rad, botEdge - rad]) {
+      const cx = leftEdge + rad
+      if (x < cx && (cy < 50 ? y < cy : y > cy)) best = Math.min(best, rad - Math.hypot(x - cx, y - cy))
+    }
+    return best
+  }
+  const railTopEdge = -6 / 0.44
+  const stateClips = new Set()
+  for (const def of Object.values(STATES)) {
+    for (const bag of [def.enter, def.loop?.bag, def.idle?.bag]) {
+      if (bag) for (const name of Object.keys(bag)) stateClips.add(name)
+    }
+  }
+  const verticalHopClips = new Set(['hop', 'hopHappy', 'attention', 'call'])
+  for (const clip of stateClips) {
+    for (const id of PICKER_SHAPES) {
+      const rig = rigFor(id, SHAPES[id])
+      const baseState = (clip === 'attention' || clip === 'call') ? 'alert' : 'idle'
+      const actor = new Avatar({ seed: 7, size: 60, live: true, tier: 'lively', state: baseState })
+      actor.play(clip)
+      for (let step = 0; step < 90; step += 1) {
+        actor.tick(1 / 30)
+        const shapes = shapesOf(rig, actor.frame)
+        for (const pts of shapes.body) {
+          for (let i = 0; i < pts.length; i += 2) {
+            const x = pts[i], y = pts[i + 1]
+            assert.ok(tileClearance(x, y, 0) >= 0, `${id} ${clip} stays inside .bt-tile highlight (clearance ${tileClearance(x, y, 0).toFixed(2)})`)
+            assert.ok(rowClearance(x, y) >= 0, `${id} ${clip} stays inside .bt-row highlight (clearance ${rowClearance(x, y).toFixed(2)})`)
+            if (verticalHopClips.has(clip)) {
+              assert.ok(y >= railTopEdge, `${id} ${clip} stays below .bt-rail top edge (y=${y.toFixed(2)} vs ${railTopEdge.toFixed(2)})`)
+            }
+          }
+        }
+      }
+    }
   }
 })

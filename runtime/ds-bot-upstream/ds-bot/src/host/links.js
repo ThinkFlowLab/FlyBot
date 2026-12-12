@@ -4,9 +4,8 @@
 // Text that goes on to another Session (a group, another Bot) may land in another folder,
 // so its relative file links are made absolute first.
 import { resolve } from 'node:path'
+import { splitMarkdownCode } from './markdown-code.js'
 
-// Code is left as written: a link there is an example, not a link.
-const CODE = /(```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`)/g
 const LINK = /(!?\[[^\]\n]*\]\()(<[^<>\n]*>|[^\s()<>]+)((?:\s+"[^"\n]*")?\))/g
 const ABSOLUTE = /^(?:\/|[A-Za-z]:[\\/])/
 const SCHEME = /^[a-z][a-z\d+.-]*:/i
@@ -35,7 +34,7 @@ function relativeFile(destination) {
 
 // File checks read the same decoded destination that the chat opens.
 export function fileLinks(text) {
-  return text.split(CODE).flatMap((part, index) => index % 2 === 1 ? [] :
+  return splitMarkdownCode(text).flatMap((part, index) => index % 2 === 1 ? [] :
     [...part.matchAll(LINK)].map(match => fileTarget(match[2])?.path).filter(path => path !== undefined))
 }
 
@@ -48,7 +47,7 @@ const href = path => path.replace(/\\/g, '/').replace(/[%\s()<>#?]/g, char => `%
 
 export function absoluteLinks(text, folder) {
   if (typeof text !== 'string' || !folder || !text.includes('](')) return text
-  return text.split(CODE).map((part, index) => (index % 2 === 1 ? part : part.replace(LINK, (whole, open, destination, close) => {
+  return splitMarkdownCode(text).map((part, index) => (index % 2 === 1 ? part : part.replace(LINK, (whole, open, destination, close) => {
     const file = relativeFile(destination.startsWith('<') ? destination.slice(1, -1) : destination)
     return file === undefined ? whole : `${open}${href(resolve(folder, file.path))}${file.fragment}${close}`
   }))).join('')

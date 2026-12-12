@@ -1,11 +1,12 @@
+import { createElement as h, useLayoutEffect } from 'react'
 import { call } from './api.js'
 import { isHex, inkText, paintCss } from './inks.js'
 import { DEFAULT_MASK, SHAPES, markupCache, maskOf } from './characters.js'
 import {
+  assembleTeamActions,
   createBrowserController,
   createNavigationActions,
   createSource,
-  createStoreActions,
   createTeamPull,
   createTeamStore,
   createUpdateController,
@@ -14,15 +15,15 @@ import {
   pruneRemovedChatDrafts,
   sectionFoldWrites,
   startComputerBridge,
-  teamActions,
 } from './team-core/index.js'
 import { themeCss, shellTokens, surfaceColors, registry, registerShape, registerTheme, allThemes, themesOf, layoutOf, effectsOf, widthOf, flatWidthOf } from './themes.js'
-import { appearanceCss, backgroundShown, onSafeAppearance, pictureUrl, safeAppearance, userCss, watchSafeAppearance } from './appearance.js'
+import { appearanceCss, backgroundShown, disposePictureCache, effectiveBackground, onSafeAppearance, pictureUrl, safeAppearance, setPinnedPicture, userCss, watchSafeAppearance } from './appearance.js'
 import { dshAppearanceCss } from './appearance-dsh.js'
 import { readSkinSurfaceVars, writeSkinSurfaceVars } from './skin.js'
 import { MENTION_ORIGIN, currentPart } from './text.js'
-import { jumpToMountedMessage, messageJumpTarget } from './message-jump.js'
+import { createEarlierContinuation, jumpToMessageThroughHistory, messageJumpTarget, sessionHistoryPaging } from './message-jump.js'
 import { SHELL_CSS, CONVERSATION_CSS, botOwnCss, installStyles, installLastStyles, installCompiledStyles, RETURN_TOKENS } from './styles.js'
+import { UI_CSS } from './ui/index.js'
 import { DSH_CONVERSATION_CSS, DSH_SHELL_CSS, dshThemeCss } from './styles-dsh.js'
 import { installDshAdapter } from './adapter-dsh.js'
 import { lookOf } from './mark.js'
@@ -34,28 +35,30 @@ import { HeaderPill } from './header.js'
 import { watchAgentTerminals } from './agent-terminals.js'
 import { ComposerPlus, ComposerVoice, DraftKeeper, menuIcons } from './composer.js'
 import { CHATS_SOURCE, atSources } from './at-menu.js'
-import { BtwDock, BtwTurnTail } from './btw.js'
+import { BtwTurnTail } from './btw.js'
 import { SIDE_CSS, sideSource } from './side-chat.js'
+import { SIDE_APP_CSS } from './side-app-styles.js'
 import { VOICE_BUNDLE, closingReplyText, requestPreparation } from './speech.js'
-import { QuestionCard, QuestionDock } from './questions.js'
-import { AnsweredReply, WidgetDock, WIDGET_CSS } from './widget-cell.js'
+import { AnsweredReply, WIDGET_CSS } from './widget-cell.js'
+import { MarkdownText } from './dsh-primitives.js'
+import { DeepViewFence, DeepViewHtmlFence, DEEP_VIEW_FENCE_LANGUAGES, DEEP_VIEW_HTML_FENCE_LANGUAGES, english, uiEn, uiZh, setWorkspaceImageReader, getWorkspaceImageReader } from '../deep-view/react.js'
 import { CHANGES_CSS } from './changes-card.js'
-import { HandoffDock, HANDOFF_CSS } from './handoff-card.js'
-import { WorkPauseDock } from './work-pause-card.js'
-import { AppAccessDock, ComputerHandoffDock, ComputerIndicator, COMPUTER_CSS } from './computer.js'
+import { HANDOFF_CSS } from './handoff-card.js'
+import { COMPUTER_CSS } from './computer.js'
+import { PluginTail } from './plugin-tail.js'
 import { installHeaderNavigation } from './header-navigation.js'
-import { AssistantCell, TriggerCell, TurnProcessCell, Nothing, CellEmpty, TurnTailCell, ToolCell } from './cells.js'
+import { AssistantCell, TriggerCell, ProfileUpdateCell, TurnProcessCell, Nothing, CellEmpty, TurnTailCell, ToolCell } from './cells.js'
 import { SaveFileAction } from './file-save.js'
 import { fileMentionSource } from './mention-source.js'
 import { FailureCell, TURN_ERROR_CSS } from './turn-error.js'
-import { Overlays } from './overlays.js'
+import { coversConversation, Overlays } from './overlays.js'
 import { BROWSER_CSS } from './browser-pane.js'
-import { SECRET_CSS, SecretDock } from './secret-card.js'
-import { ConnectorDock, MailDock, CONNECTOR_CSS } from './connectors.js'
+import { SECRET_CSS } from './secret-card.js'
+import { CONNECTOR_CSS } from './connectors.js'
 import { CONNECTORS_PAGE_CSS } from './connectors-page.js'
 import { PROVIDERS_CSS } from './providers-page.js'
-import { LearningDock, LearningTurnTail, PendingLearning, LEARNING_CSS } from './learning-card.js'
-import { MODEL_CSS, ModelChoiceDock, DeepSeekSignIn } from './model-menu.js'
+import { LearningTurnTail, PendingLearning, LEARNING_CSS } from './learning-card.js'
+import { MODEL_CSS, DeepSeekSignIn } from './model-menu.js'
 import { AGENT_PRESET_CSS } from './agent-preset-menu.js'
 import { BOT_SETTINGS_CSS } from './bot-settings.js'
 import { BOT_MODELS_CSS } from './bot-models-page.js'
@@ -69,28 +72,39 @@ import { SCHEDULE_CSS } from './schedules.js'
 import { APPEARANCE_PAGE_CSS } from './appearance-page.js'
 import { SHORTCUTS_PAGE_CSS } from './shortcuts-page.js'
 import { registerPluginShortcuts } from './plugin-shortcuts.js'
+import { resolveMouseShortcutEvent } from './shortcuts-model.js'
+import {
+  attachMouseNavigation,
+  canonicalNavigationTarget,
+  createSessionHistory,
+  isNavigationTargetReachable,
+  isSessionNavigationBlocked,
+} from './session-history.js'
 import { STORAGE } from './storage.js'
 import { freePriority, groupsFor, surfaceGroups, writeMode } from './surface.js'
 import './locales/all.js'
-import { installLocale, t } from './i18n.js'
+import { installLocale, language, t } from './i18n.js'
 import { noteClientError, quietly } from './diagnostics.js'
 import { steerQueued } from './enter-steer.js'
 import { installCommandActions } from './command-actions.js'
+import { newPartSource } from './new-part-source.js'
 import { RIGHTBAR_ATTRIBUTES, columnOpened, createSwitchWindow, drawerOpened, rightColumnOpen } from './right-panel.js'
 import { ErrorToast, FEEDBACK_CSS } from './feedback.js'
 import { PRIVACY_CSS } from './privacy-page.js'
 import { ABOUT_CSS } from './about.js'
 import { INBOX_CSS } from './inbox.js'
-import { MEMBER_CSS, MemberDock } from './member-status.js'
+import { MEMBER_CSS } from './member-status.js'
+import { APPROVAL_CARD_CSS } from './approval-card.js'
 import { TASK_CSS } from './task-board.js'
+import { DELEGATIONS_CSS } from './group-delegations.js'
+import { GROUP_ACTIVITY_CSS } from './group-activity.js'
 import { IM_CSS } from './im-page.js'
 import { GOAL_CSS } from './goal.js'
-import { TASKS_CSS } from './bot-tasks.js'
 import { BotMention, USER_MESSAGE_CSS, UserMessageCell, canDrawUserMessages, installUserBubble } from './user-message.js'
 import { BOT_MENTION_ID, installBotMentionRule } from './user-text-rule.js'
-import { QueueDock, QUEUE_CSS } from './queue-dock.js'
+import { SessionQueueDock, QUEUE_CSS } from './queue-dock.js'
 import { PASTE_CSS } from './paste-card.js'
-import { DSH_PASTE_CSS, PasteDock, PasteGuard } from './paste-card-dsh.js'
+import { DSH_PASTE_CSS, PasteGuard } from './paste-card-dsh.js'
 import { OPENING_CSS, bindOpeningWait } from './opening.js'
 import { noticeApprovals } from './approval-notices.js'
 import { listedOpener } from './open-listed.js'
@@ -105,7 +119,8 @@ import { callServiceMethod, createSessionStatusSource, hasContextProperty, readS
 
 export const inject = ['sessions', 'uiWorkspace', 'uiConversation', 'uiSession', 'slots', 'theme', 'layout']
 
-const WINDOWS = globalThis.navigator?.userAgentData?.platform === 'Windows' || /^Win/u.test(globalThis.navigator?.platform ?? '')
+const WINDOWS = globalThis.navigator?.userAgentData?.platform === 'Windows' || String(globalThis.navigator?.platform ?? '').startsWith('Win')
+const SuppressTakeover = () => h('span', { 'data-bt-suppress-takeover': '', hidden: true })
 
 export function apply(ctx) {
   ctx.effect(() => installTitle(document), 'ds-bot: window title')
@@ -155,7 +170,6 @@ export function apply(ctx) {
     sidebarPref,
     frame,
     questionDrafts,
-    partFor,
   } = store
   // Whether DS Bot holds the settings seat; Overlays draws the Settings dialog while it does not.
   const settingsShellHeld = createSource(false)
@@ -186,10 +200,12 @@ export function apply(ctx) {
   ctx.effect(() => store.attachWindowListeners(window), 'ds-bot: follow other windows and visits')
   const refreshed = new Set()
   const foldWrites = sectionFoldWrites()
+  const sessionQueues = createSource(undefined)
   const { pull, reset: resetPull } = createTeamPull({
     call,
     store,
     foldWrites,
+    onLiveValue: value => sessionQueues.set(value.sessionQueues),
     onChatsRemoved: (gone) => { pruneRemovedChatDrafts(gone, questionDrafts) },
     onHydrated: (indexed) => {
       try {
@@ -237,6 +253,10 @@ export function apply(ctx) {
         ui.set(state => (state.bootFailed ? { ...state, bootFailed: false } : state))
       } catch (error) {
         if (!stopped) {
+          if (sessionQueues.getSnapshot() !== undefined) {
+            sessionQueues.set(undefined)
+            resetPull()
+          }
           console.warn('[ds-bot] state', error)
           // Only a missing Bot API counts toward a failed start: while the
           // host plugin stays unmounted the route answers 404. A network miss
@@ -316,17 +336,32 @@ export function apply(ctx) {
       })) return
       lastReg = reg
       lastSig = bots.map(b => [b.id, b.name, b.color, b.avatar?.shape, b.avatar?.color, b.avatar?.image])
-      const next = bots.map((bot) => {
+      const maskVars = new Map()
+      const maskRef = (uri) => {
+        let name = maskVars.get(uri)
+        if (!name) {
+          name = `--bt-mm-${maskVars.size}`
+          maskVars.set(uri, name)
+        }
+        return `var(${name})`
+      }
+      const defaultMaskRef = maskRef(DEFAULT_MASK)
+      const rules = bots.map((bot) => {
         const anchor = `.bt-bubble a[href="${MENTION_ORIGIN}${bot.id}"]`
         const chip = /\s/.test(bot.name) ? '' : `:is([class*="_userRow"],.bt-uhost) [data-ref-chip="file"][title="@${bot.name.replace(/["\\]/g, '\\$&')}" i]`
         const look = lookOf(bot)
         const marks = chip ? `${anchor}::before,${chip}::before` : `${anchor}::before`
         const mark = look.image
           ? `${marks}{background:center/cover url("${look.image}");-webkit-mask:none;mask:none;border-radius:50%}`
-          : `${marks}{background:${paintCss(look.color)};-webkit-mask-image:${maskOf(look.shape)};mask-image:${maskOf(look.shape)}}`
-        const chipBase = chip ? `${chip}{color:inherit;font-weight:600}${chip}>svg{display:none}${chip}::before{content:"";display:inline-block;flex:none;width:16px;height:16px;margin-right:3px;vertical-align:-3px;-webkit-mask:${DEFAULT_MASK} center/contain no-repeat;mask:${DEFAULT_MASK} center/contain no-repeat}` : ''
+          : (() => {
+            const ref = maskRef(maskOf(look.shape))
+            return `${marks}{background:${paintCss(look.color)};-webkit-mask-image:${ref};mask-image:${ref}}`
+          })()
+        const chipBase = chip ? `${chip}{color:inherit;font-weight:600}${chip}>svg{display:none}${chip}::before{content:"";display:inline-block;flex:none;width:16px;height:16px;margin-right:3px;vertical-align:-3px;-webkit-mask:${defaultMaskRef} center/contain no-repeat;mask:${defaultMaskRef} center/contain no-repeat}` : ''
         return `${anchor}{color:${inkText(look.color)}}${chipBase}${mark}`
-      }).join('\n')
+      })
+      const maskDecl = [...maskVars.entries()].map(([uri, name]) => `${name}:${uri}`).join(';')
+      const next = maskVars.size > 0 ? `:root{${maskDecl}}\n${rules.join('\n')}` : rules.join('\n')
       if (next !== last) style.textContent = last = next
     }
     render()
@@ -347,6 +382,7 @@ export function apply(ctx) {
     let key = ''
     let releaseTokens = null
     let activeTheme = null
+    const pictureOwner = {}
     // A third-party skin's glass sliders change DSH's background tokens; the surfaces
     // follow them through --bt-skin-*, and nothing is set while the tokens are opaque.
     // DS Bot's own background sets the panes itself (appearance.js); the skin bridge then stays out.
@@ -389,6 +425,8 @@ export function apply(ctx) {
       const open = shownSessionId()
       const chat = open === undefined ? undefined : snapshot.byId?.[open] ?? snapshot.roomsById?.[open]
       const safe = safeAppearance()
+      const shownBackground = effectiveBackground(prefs.appearance, chat?.background, safe)
+      setPinnedPicture(pictureOwner, shownBackground?.kind === 'image' ? shownBackground.image : undefined)
       const lookCss = [
         appearanceCss({ appearance: prefs.appearance, theme: themes[id], background: chat?.background, pictureUrl: picture => pictureUrl(picture, call, render), safe, user: false }),
         dshAppearanceCss({ appearance: prefs.appearance, fonts: false }),
@@ -437,6 +475,8 @@ export function apply(ctx) {
       offShown()
       offSafe()
       stopSafe()
+      setPinnedPicture(pictureOwner, undefined)
+      disposePictureCache()
       look.remove()
       userSheet.remove()
       offTheme()
@@ -479,25 +519,48 @@ export function apply(ctx) {
     openReview = changes => scope.sidebarRight.openResource(`dsh-resource://changes-review/session/${encodeURIComponent(changes.sessionId)}/${changes.seq}/${changes.turn}`)
     scope.effect(() => () => { openReview = undefined }, 'ds-bot: change review opener')
   })
+  // Navigation and review polling are singletons for this plugin instance: a newer click
+  // cancels the older timer, and plugin disposal leaves neither one running.
+  const clearEarlierJump = () => ui.set(state => (state.jumpEarlier === undefined || state.jumpEarlier === null ? state : { ...state, jumpEarlier: null }))
+  const earlierMounted = new Map()
+  let cancelMessageJump = null
+  ctx.effect(() => () => {
+    cancelMessageJump?.()
+    cancelMessageJump = null
+    clearEarlierJump()
+    earlierMounted.clear()
+  }, 'ds-bot: message jump')
+  let changesReviewTimer = 0
+  const cancelChangesReview = () => {
+    if (changesReviewTimer !== 0) clearInterval(changesReviewTimer)
+    changesReviewTimer = 0
+  }
+  ctx.effect(() => cancelChangesReview, 'ds-bot: changes review')
   // The one jump into the review: DSH's tab belongs to the Session the shell shows, so the
   // member's Session opens first, and the tab is asked for once its column is mounted.
   // Keeping it here means a future review that can stay in the group replaces one function.
   const openChangesReview = (changes, tries = 60) => {
+    cancelChangesReview()
     actions.openSession(changes.sessionId)
     let left = tries
+    const finish = (timer) => {
+      if (changesReviewTimer === timer) changesReviewTimer = 0
+      clearInterval(timer)
+    }
     const timer = setInterval(() => {
       if (mainView() === changes.sessionId) {
         try {
           openReview(changes)
-          clearInterval(timer)
+          finish(timer)
           return
         } catch { /* the Session's column is still mounting */ }
       }
       if ((left -= 1) <= 0) {
-        clearInterval(timer)
+        finish(timer)
         actions.notice(t('This window cannot open the change review'))
       }
     }, 100)
+    changesReviewTimer = timer
   }
 
   const after = promise => promise.then(async (value) => { await pull().catch(() => {}); return value })
@@ -592,163 +655,292 @@ export function apply(ctx) {
       })
     }
   }
-  const actions = {
-    ...teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites }),
-    ...createStoreActions({ store, clearPanelYieldOnToggle: true }),
-    ...nav.actions,
-    ...updateCtrl.actions,
-    ...browserCtrl.actions,
-    // The files a group row names open DSH's own review tab for that turn. The tab reads
-    // the changes of the Session the shell shows, so that Session is opened first; the same
-    // call then retries until its right column is mounted. This jump is the one place a
-    // different place for the review (in the group, or a review that carries its Session)
-    // would replace. A summary the Host no longer serves, or a window without the column,
-    // says so instead of doing nothing.
-    openChanges: async (changes) => {
-      if (changes === null || typeof changes !== 'object' || typeof changes.sessionId !== 'string'
-        || !Number.isInteger(changes.seq) || !Number.isInteger(changes.turn)) return
-      let available = false
-      try { available = (await call('changes-check', { sessionId: changes.sessionId, seq: changes.seq })) === true } catch { available = false }
-      if (!available) { actions.notice(t('These changes are no longer available')); return }
-      if (openReview === undefined) { actions.notice(t('This window cannot open the change review')); return }
-      openChangesReview(changes)
-    },
-    // The full-pane overlays sit above the conversation, so opening one must dismiss them
-    // or the click appears to do nothing.
-    isAgentSession: id => isAgentSessionId(id),
-    openSession: (id, message) => {
-      // A DSH Agent Session id lands on the plain surface, not the Bot skin.
-      if (isAgentSessionId(id)) return actions.openAgentSession(id)
-      nav.bumpNavSeq()
-      const target = partFor(id)
-      const fromInbox = ui.getSnapshot().inbox === true
-      ui.set(state => (state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.inbox || state.inboxTarget
-        ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? target : null }
-        : state))
-      setPlain(false)
-      show(target)
-      const jump = messageJumpTarget(id, message)
-      const seq = nav.actions.navSeq()
-      if (jump && target === id) jumpToMountedMessage(document, jump, mainView, () => seq === nav.actions.navSeq())
-    },
-    // The conversation replacements withdraw for a plain Session; set the surface
-    // before the navigation so the Bot skin never flashes.
-    openAgentSession: (sessionId) => {
-      nav.bumpNavSeq()
-      const fromInbox = ui.getSnapshot().inbox === true
-      ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
-      setPlain(true)
-      show(sessionId)
-    },
-    addAgent: async () => {
-      const agent = await after(call('add-agent'))
-      if (agent?.sessions?.[0] !== undefined) actions.openAgentSession(agent.sessions[0])
-      return agent
-    },
-    openAgent: (agentId) => {
-      const agent = roster.getSnapshot().agentsById[agentId]
-      if (agent === undefined) return
-      const list = ctx.sessions.list.getSnapshot()
-      const latest = latestAgentSession(agentId, list)
-      if (latest === undefined) return actions.newAgentSession(agentId)
-      actions.openAgentSession(latest)
-    },
-    newAgentSession: async (agentId) => {
-      const agent = roster.getSnapshot().agentsById[agentId]
-      if (agent === undefined) return
-      // One create per Agent at a time, so two clicks in a row make one Session.
-      return singleFlight(agentNewInFlight, agentId, async () => {
-        const list = ctx.sessions.list.getSnapshot()
-        const latest = latestAgentSession(agentId, list)
-        const pending = pendingAgentSession.get(agentId)
-        if (pending !== undefined && list.byId[pending] !== undefined) pendingAgentSession.delete(agentId)
-        const reuse = agentSessionToReuse(list, latest, pending)
-        if (reuse !== undefined) {
-          actions.openAgentSession(reuse)
-          return reuse
+  let atMenu = null
+  let shellSheets = 0
+  let holdSettingsLookFn = () => () => {}
+
+  // The session history behind one chat, for a message jump that reaches past the
+  // mounted window. Resolve `binding(sessionId)?.session` lazily on every poll so a
+  // jump opened while `show(target)` is still refreshing the session list still pages
+  // once the binding lands.
+  const historyPaging = (sessionId) => {
+    if (typeof ctx.sessions?.binding !== 'function') return null
+    return sessionHistoryPaging(() => {
+      try {
+        return ctx.sessions.binding(sessionId)?.session
+      } catch {
+        return undefined
+      }
+    })
+  }
+  // #3091: a group chat's messages continue in its collapsed earlier parts only when
+  // inline handoff earlier parts exist (not single-part or clean-part rooms). The jump
+  // driver starts that walk through the ui store; EarlierParts — the surface that owns
+  // the cursor — does the paging and reports 'done' | 'limited' | 'error' back through
+  // `finishEarlierJump`.
+  const earlierContinuation = (sessionId, messageId) => createEarlierContinuation({
+    sessionId,
+    messageId,
+    room: roster.getSnapshot().roomsById[sessionId],
+    ui,
+    isMounted: id => (earlierMounted.get(id) ?? 0) > 0,
+  })
+
+  const actions = assembleTeamActions({
+    call,
+    after,
+    store,
+    foldWrites,
+    panelFolded,
+    nav,
+    updateCtrl,
+    browserCtrl,
+    earlierMounted,
+    clearPanelYieldOnToggle: true,
+    host: {
+      requireChangesTurn: true,
+      openChanges: (changes, a) => {
+        if (openReview === undefined) { a.notice(t('This window cannot open the change review')); return }
+        openChangesReview(changes)
+      },
+      steerQueued: async (sessionId, { tryBotBatch, reportSteerError }) => {
+        const session = ctx.sessions.binding(sessionId)?.session
+        if (session === undefined) return
+        const steerBatch = roster.getSnapshot().byId?.[sessionId] !== undefined ? tryBotBatch : undefined
+        if (await steerQueued(session, steerBatch) === 'failed') reportSteerError()
+      },
+      isAgentSession: id => isAgentSessionId(id),
+      openTeamSession: ({ id, target, fromInbox, message }) => {
+        ui.set(state => (state.newChat || state.exchange || state.menu || state.palette || state.groupSearch || state.groupActivity || state.inbox || state.inboxTarget
+          ? { ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? target : null }
+          : state))
+        setPlain(false)
+        show(target)
+        const jump = messageJumpTarget(id, message)
+        const seq = nav.actions.navSeq()
+        cancelMessageJump?.()
+        clearEarlierJump()
+        cancelMessageJump = jump && target === id
+          ? jumpToMessageThroughHistory(document, jump, mainView, () => seq === nav.actions.navSeq(), historyPaging(target), {
+            continuation: jump.group === true ? earlierContinuation(target, jump.messageId) : undefined,
+            onFinished: (outcome) => {
+              clearEarlierJump()
+              // #3091: a jump that cannot land must be told, not dropped in silence.
+              if (outcome === 'exhausted') actions.notice(t('Message not found in history'))
+              else if (outcome === 'limited') actions.notice(t('Message is further back; scroll up to load more'))
+              else if (outcome === 'unavailable') actions.notice(t('Could not load earlier messages'))
+            },
+          })
+          : null
+      },
+      // The conversation replacements withdraw for a plain Session; set the surface
+      // before the navigation so the Bot skin never flashes.
+      openAgentSession: (sessionId) => {
+        nav.bumpNavSeq()
+        cancelMessageJump?.()
+        cancelMessageJump = null
+        clearEarlierJump()
+        const fromInbox = ui.getSnapshot().inbox === true
+        ui.set(state => ({ ...state, newChat: null, exchange: null, menu: null, palette: null, groupSearch: null, groupActivity: null, inbox: false, inboxTarget: fromInbox ? sessionId : null, details: null, view: 'details', renaming: false, tab: null, task: null, taskDeck: null }))
+        setPlain(true)
+        show(sessionId)
+      },
+      // Agent mode hands the surface back to the shell; everything open on the Bot
+      // surface closes first so nothing stale reopens on the way back.
+      setSurface: (mode) => {
+        if (mode !== 'bot' && mode !== 'agent') return
+        if (surface.getSnapshot().mode === mode) {
+          if (mode === 'bot') ensureBotHome()
+          return
         }
-        const { sessionId } = await after(call('agent-session', { agentId, workspaceId: workspaceOf(latest) }))
-        if (ctx.sessions.list.getSnapshot().byId[sessionId] === undefined) pendingAgentSession.set(agentId, sessionId)
-        actions.openAgentSession(sessionId)
-        return sessionId
-      })
+        if (mode === 'agent') {
+          ui.set(state => ({ ...state, details: null, view: 'details', task: null, taskDeck: null, settings: null, palette: null, groupSearch: null, groupActivity: null, newChat: null, inbox: false, menu: null, voice: null, exchange: null, memory: null, toast: null, goalOpen: null, goalCompose: null, approvalOpen: null }))
+        }
+        writeMode(mode)
+        surface.set(state => ({ ...state, mode }))
+        if (mode === 'agent' && window.innerWidth >= DSH_NARROW && frame.getSnapshot().collapsed) ctx.layout.toggleSidebar()
+        if (mode !== 'bot') return
+        if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null)
+        ensureBotHome()
+      },
+      agent: {
+        addAgent: async () => {
+          const agent = await after(call('add-agent'))
+          if (agent?.sessions?.[0] !== undefined) actions.openAgentSession(agent.sessions[0])
+          return agent
+        },
+        openAgent: (agentId) => {
+          const agent = roster.getSnapshot().agentsById[agentId]
+          if (agent === undefined) return
+          const list = ctx.sessions.list.getSnapshot()
+          const latest = latestAgentSession(agentId, list)
+          if (latest === undefined) return actions.newAgentSession(agentId)
+          actions.openAgentSession(latest)
+        },
+        newAgentSession: async (agentId) => {
+          const agent = roster.getSnapshot().agentsById[agentId]
+          if (agent === undefined) return
+          return singleFlight(agentNewInFlight, agentId, async () => {
+            const list = ctx.sessions.list.getSnapshot()
+            const latest = latestAgentSession(agentId, list)
+            const pending = pendingAgentSession.get(agentId)
+            if (pending !== undefined && list.byId[pending] !== undefined) pendingAgentSession.delete(agentId)
+            const reuse = agentSessionToReuse(list, latest, pending)
+            if (reuse !== undefined) {
+              actions.openAgentSession(reuse)
+              return reuse
+            }
+            const { sessionId } = await after(call('agent-session', { agentId, workspaceId: workspaceOf(latest) }))
+            if (ctx.sessions.list.getSnapshot().byId[sessionId] === undefined) pendingAgentSession.set(agentId, sessionId)
+            actions.openAgentSession(sessionId)
+            return sessionId
+          })
+        },
+        archiveAgentSession: async (agentId, sessionId) => {
+          await after(call('agent-archive', { agentId, sessionId }))
+          const list = ctx.sessions.list.getSnapshot()
+          const main = Object.values(list.byId ?? {}).find(session => (session?.retainedBy?.mainView ?? 0) > 0)?.id
+          if (main !== sessionId) return
+          const rest = roster.getSnapshot().agentsById[agentId]?.sessions ?? []
+          if (rest.length > 0) actions.openAgent(agentId)
+          else if (roster.getSnapshot().mainBotId) actions.openSession(roster.getSnapshot().mainBotId)
+        },
+        renameAgentSession: (agentId, sessionId, title) => after(call('agent-rename', { agentId, sessionId, title })),
+        forkSession: async (sessionId, options = {}) => {
+          const atSeq = Number.isInteger(options?.atSeq) ? options.atSeq : options?.seq
+          const res = await after(call('session-fork', {
+            sessionId,
+            ...(Number.isInteger(atSeq) && atSeq > 0 ? { atSeq } : {}),
+          }))
+          const forkedId = res?.sessionId
+          if (typeof forkedId === 'string' && forkedId !== '') actions.openAgentSession(forkedId)
+          return forkedId
+        },
+        removeAgent: async (agentId) => {
+          const owned = agentSessions(agentId)
+          const result = await after(call('remove-agent', { agentId }))
+          const list = ctx.sessions.list.getSnapshot()
+          const main = Object.values(list.byId ?? {}).find(session => (session?.retainedBy?.mainView ?? 0) > 0)?.id
+          if (main !== undefined && owned.includes(main) && roster.getSnapshot().mainBotId) actions.openSession(roster.getSnapshot().mainBotId)
+          return result
+        },
+      },
+      selectPanel: id => ctx.layout.selectPanel(id),
+      toggleSidebar: () => ctx.layout.toggleSidebar(),
+      canOpenTerminal: () => ctx.get('sidebarRight') !== undefined && ctx.get('sidebarRightTabs')?.get('terminal') !== undefined,
+      watchAgentTerminals: (sessionId, a) => watchAgentTerminals(ctx.slots, sessionId, error => a.reportError(error, 'right-sidebar')),
+      newTerminal: (a) => {
+        a.closePanel()
+        try {
+          callServiceMethod(ctx, 'sidebarRight', 'openTab', 'terminal')
+        } catch (error) {
+          a.reportError(error, 'right-sidebar')
+        }
+      },
+      canOpenFiles: () => ctx.get('sidebarRight') !== undefined && ctx.get('sidebarRightTabs')?.get('files') !== undefined,
+      openFiles: (a) => {
+        a.closePanel()
+        try {
+          callServiceMethod(ctx, 'sidebarRight', 'openTab', 'files')
+        } catch (error) {
+          a.reportError(error, 'right-sidebar')
+        }
+      },
+      canReferenceChat: () => atMenu !== null,
+      referenceChat: (sessionId, span) => {
+        const controller = atMenu?.controllerOf(sessionId)
+        if (controller === undefined || span === undefined) return
+        controller.toggleSource(CHATS_SOURCE, { trigger: '@', query: '', quoted: false, position: 'inline', span })
+      },
+      speech: () => ctx.get('remote.speech') ?? undefined,
+      voiceSetup: (providerId) => {
+        const navigation = ctx.get('pluginNavigation')
+        if (navigation !== undefined) return { navigate: () => navigation.openBundle(VOICE_BUNDLE) }
+        const speech = ctx.get('remote.speech')
+        return speech === undefined || providerId === undefined ? null : { prepare: () => requestPreparation(speech, providerId) }
+      },
+      closingReply: (sessionId, turn) => {
+        try {
+          const binding = ctx.sessions.binding(sessionId)
+          if (binding === undefined) return null
+          return closingReplyText(ctx.uiConversation.binding(binding).target('chat').getSnapshot(), turn)
+        } catch {
+          return null
+        }
+      },
+      turnFacts: (sessionId) => {
+        try {
+          const binding = ctx.sessions.binding(sessionId)
+          if (binding === undefined) return { turns: undefined, openTurn: undefined }
+          const conversation = ctx.uiConversation.binding(binding)
+          const chat = conversation.target('chat').getSnapshot()
+          return { turns: chat?.timeline?.turns, openTurn: conversation.openTurn.getSnapshot() }
+        } catch {
+          return { turns: undefined, openTurn: undefined }
+        }
+      },
+      watchTurns: (sessionId, listener) => {
+        try {
+          const binding = ctx.sessions.binding(sessionId)
+          if (binding === undefined) return () => {}
+          const conversation = ctx.uiConversation.binding(binding)
+          const offChat = conversation.target('chat').subscribe(listener)
+          const offOpen = conversation.openTurn.subscribe(listener)
+          return () => { offChat(); offOpen() }
+        } catch {
+          return () => {}
+        }
+      },
+      drafts: {
+        draftFiles: (ids) => {
+          const conversation = ctx.get('conversation')
+          if (ids.length === 0 || typeof conversation?.resolveDraftAttachments !== 'function') return []
+          return conversation.resolveDraftAttachments(ids).map(item => ({ kind: item.kind, file: item.file }))
+        },
+        restoreDraftFiles: (sessionId, files) => {
+          const conversation = ctx.get('conversation')
+          if (typeof conversation?.createDrafts !== 'function') return []
+          return conversation.createDrafts(sessionId, files, true).map(item => item.id)
+        },
+        releaseDraftFiles: (ids) => {
+          const conversation = ctx.get('conversation')
+          if (typeof conversation?.releaseDraftAttachment !== 'function') return
+          for (const id of ids) conversation.releaseDraftAttachment(id)
+        },
+      },
+      account: {
+        signInEntry: () => ctx.slots.entries?.('settings.models.sign-in')?.[0] ?? null,
+        canSignIn: () => Boolean(ctx.slots.entries?.('settings.models.sign-in')?.[0]),
+        accountT: () => ctx.get('locale')?.bind?.('settings.account') ?? (key => key),
+      },
+      holdSettingsLook: () => holdSettingsLookFn(),
     },
-    archiveAgentSession: async (agentId, sessionId) => {
-      await after(call('agent-archive', { agentId, sessionId }))
-      const list = ctx.sessions.list.getSnapshot()
-      const main = Object.values(list.byId ?? {}).find(session => (session?.retainedBy?.mainView ?? 0) > 0)?.id
-      if (main !== sessionId) return
-      const rest = roster.getSnapshot().agentsById[agentId]?.sessions ?? []
-      if (rest.length > 0) actions.openAgent(agentId)
-      else if (roster.getSnapshot().mainBotId) actions.openSession(roster.getSnapshot().mainBotId)
+    extra: {
+      // DSH-only settings shell onboarding & seat coordination.
+      openHarnessOnboarding: id => settingsShell?.openOnboarding(id),
+      seatAccount: on => ui.set(state => (state.accountSeated === on ? state : { ...state, accountSeated: on })),
     },
-    renameAgentSession: (agentId, sessionId, title) => after(call('agent-rename', { agentId, sessionId, title })),
-    // Removing the Agent archives every Session it owns; one of them may fill the
-    // main view, and it must not stay there wearing the Bot surface afterwards.
-    removeAgent: async (agentId) => {
-      const owned = agentSessions(agentId)
-      const result = await after(call('remove-agent', { agentId }))
-      const list = ctx.sessions.list.getSnapshot()
-      const main = Object.values(list.byId ?? {}).find(session => (session?.retainedBy?.mainView ?? 0) > 0)?.id
-      if (main !== undefined && owned.includes(main) && roster.getSnapshot().mainBotId) actions.openSession(roster.getSnapshot().mainBotId)
-      return result
-    },
-    selectPanel: (id) => { ctx.layout.selectPanel(id) },
-    toggleSidebar: () => { ctx.layout.toggleSidebar() },
-    // Agent mode hands the surface back to the shell; everything open on the Bot
-    // surface closes first so nothing stale reopens on the way back.
-    setSurface: (mode) => {
-      if (mode !== 'bot' && mode !== 'agent') return
-      // Already there: still worth the landing check — a cold start never calls
-      // setSurface, so this is also how a stuck Bot surface recovers itself.
-      if (surface.getSnapshot().mode === mode) {
-        if (mode === 'bot') ensureBotHome()
-        return
+  })
+
+  // Workspace-relative Image() nodes in Deep View read session files through DSH's image URL.
+  ctx.effect(() => {
+    const reader = async (sessionId, src, _opts, signal) => {
+      try {
+        const url = await ctx.uiConversation.imageUrl(sessionId, { path: src })
+        if (!url) return { ok: false }
+        const res = await fetch(url, signal ? { signal } : undefined)
+        if (!res.ok) return { ok: false }
+        const buf = await res.arrayBuffer()
+        return { ok: true, value: { data: new Uint8Array(buf) } }
+      } catch {
+        return { ok: false }
       }
-      if (mode === 'agent') {
-        ui.set(state => ({ ...state, details: null, view: 'details', task: null, taskDeck: null, settings: null, palette: null, groupSearch: null, newChat: null, inbox: false, menu: null, voice: null, exchange: null, memory: null, toast: null, goalOpen: null, goalCompose: null, approvalOpen: null }))
-      }
-      writeMode(mode)
-      surface.set(state => ({ ...state, mode }))
-      // The Bot view kept the shell's sidebar collapsed under its own column; the
-      // shell's own view gets it back (below DSH_NARROW the shell decides itself).
-      if (mode === 'agent' && window.innerWidth >= DSH_NARROW && frame.getSnapshot().collapsed) ctx.layout.toggleSidebar()
-      if (mode !== 'bot') return
-      ensureBotHome()
-    },
-  }
-  // Whether AccountLauncher holds the shell's settings seat; FooterAccount steps aside if so.
-  actions.signInEntry = () => ctx.slots.entries?.('settings.models.sign-in')?.[0] ?? null
-  actions.canSignIn = () => Boolean(actions.signInEntry())
-  actions.accountT = () => ctx.get('locale')?.bind?.('settings.account') ?? (key => key)
-  // The Voice Input plugin's speech Remote; absent while that plugin is off.
-  actions.speech = () => ctx.get('remote.speech') ?? undefined
-  // One of DSH's onboarding editors, such as the DeepSeek API key form, opened by id
-  // through the settings shell's coordinator.
-  actions.openHarnessOnboarding = id => settingsShell?.openOnboarding(id)
-  // With the plugin manager mounted, setup is its bundle page (the model's size
-  // and download notes live there). Where it is not mounted — the desktop app's
-  // profile has no plugin manager — the speech Remote prepares the provider
-  // itself, and the voice pane follows its progress.
-  actions.voiceSetup = (providerId) => {
-    const navigation = ctx.get('pluginNavigation')
-    if (navigation !== undefined) return { navigate: () => navigation.openBundle(VOICE_BUNDLE) }
-    const speech = ctx.get('remote.speech')
-    return speech === undefined || providerId === undefined ? null : { prepare: () => requestPreparation(speech, providerId) }
-  }
-  // The full text the voice chat reads aloud: the turn's closing Assistant
-  // message, not the turn outline's bounded preview. undefined while the chat
-  // view has not materialized the turn; null when the Session is not bound.
-  actions.closingReply = (sessionId, turn) => {
-    try {
-      const binding = ctx.sessions.binding(sessionId)
-      if (binding === undefined) return null
-      return closingReplyText(ctx.uiConversation.binding(binding).target('chat').getSnapshot(), turn)
-    } catch {
-      return null
     }
-  }
-  actions.seatAccount = on => ui.set(state => (state.accountSeated === on ? state : { ...state, accountSeated: on }))
+    setWorkspaceImageReader(reader)
+    return () => {
+      if (getWorkspaceImageReader() === reader) setWorkspaceImageReader(undefined)
+    }
+  }, 'ds-bot: deep-view workspace image reader')
 
   // The desktop app carries the floating indicator and the tray entries, and reads the
   // OS idle time for the foreground gate; the entries and the pushes ride its bridge.
@@ -780,17 +972,11 @@ export function apply(ctx) {
       },
     }), 'ds-bot: bot shortcuts')
   })
-  // DS Bot holds the settings seat in every mode, Agent mode included: the bundle patch
-  // turns DSH's own shell off, and this one draws DSH's settings pages in DS Bot's dialog.
-  ctx.effect(() => {
-    const offStyles = installCompiledStyles(SETTINGS_SHELL_CSS, 'settings-shell')
-    settingsShell = installSettingsShell(ctx, { face, actions, ui, held: settingsShellHeld })
-    return () => { settingsShell?.dispose(); settingsShell = null; offStyles() }
-  }, 'ds-bot: settings shell')
   // The queue dock's per-session verbs, supplied the way the shell's own dock
   // injects them (the session facade and the conversation service).
   const queueFace = (sessionId) => ({
     ...face(),
+    hooks: { roster, sessionQueues },
     updateQueue: async (itemId, action) => (await ctx.sessions.binding(sessionId)?.session?.updateQueue(itemId, action)) ?? { ok: false },
     loadImage: (attachment) => ctx.uiConversation.imageUrl(sessionId, attachment),
   })
@@ -805,7 +991,15 @@ export function apply(ctx) {
     work,
     roster,
     shownSession: shownSessionId,
-    openSession: id => actions.openSession(id),
+    chatCovered: () => {
+      const { settings, inbox, newChat } = ui.getSnapshot()
+      return Boolean(settings || inbox || newChat || ctx.layout.panelInfo?.getSnapshot().activePanelId)
+    },
+    openSession: (id) => {
+      actions.closeSettings()
+      if (ctx.layout.panelInfo?.getSnapshot().activePanelId) ctx.layout.selectPanel(null)
+      actions.openSession(id)
+    },
   }), 'ds-bot: approval notifications')
   const assistantFace = (sessionId) => {
     const binding = ctx.sessions.binding(sessionId)
@@ -825,91 +1019,6 @@ export function apply(ctx) {
     } }
   }
 
-  // The dock lives outside the chat snapshot, so it subscribes for the turn that
-  // owns a card. Until that turn closes, the card stays by the composer.
-  actions.turnFacts = (sessionId) => {
-    try {
-      const binding = ctx.sessions.binding(sessionId)
-      if (binding === undefined) return { turns: undefined, openTurn: undefined }
-      const conversation = ctx.uiConversation.binding(binding)
-      const chat = conversation.target('chat').getSnapshot()
-      return { turns: chat?.timeline?.turns, openTurn: conversation.openTurn.getSnapshot() }
-    } catch {
-      return { turns: undefined, openTurn: undefined }
-    }
-  }
-  actions.watchTurns = (sessionId, listener) => {
-    try {
-      const binding = ctx.sessions.binding(sessionId)
-      if (binding === undefined) return () => {}
-      const conversation = ctx.uiConversation.binding(binding)
-      const offChat = conversation.target('chat').subscribe(listener)
-      const offOpen = conversation.openTurn.subscribe(listener)
-      return () => { offChat(); offOpen() }
-    } catch {
-      return () => {}
-    }
-  }
-  // Enter on an empty composer while the Bot works sends the user's queued
-  // messages into the running turn (the "+" owns the key; #839).
-  actions.steerQueued = async (sessionId) => {
-    const session = ctx.sessions.binding(sessionId)?.session
-    if (session === undefined) return
-    const steerBatch = roster.getSnapshot().byId?.[sessionId] !== undefined
-      ? async (ids) => {
-          try {
-            const result = await actions.steerQueueBatch(sessionId, ids)
-            return result?.fallback === true ? 'fallback' : 'done'
-          } catch (error) {
-            return error?.code === 'bot/not-found' ? 'fallback' : 'failed'
-          }
-        }
-      : undefined
-    if (await steerQueued(session, steerBatch) === 'failed') {
-      actions.reportError(new Error(t('Couldn’t steer the queued messages. Try again.')), 'steer-queue')
-    }
-  }
-  // The shell's own draft intake, for files a chat's draft gets back (draft-keep.js).
-  actions.draftFiles = (ids) => {
-    const conversation = ctx.get('conversation')
-    if (ids.length === 0 || typeof conversation?.resolveDraftAttachments !== 'function') return []
-    return conversation.resolveDraftAttachments(ids).map(item => ({ kind: item.kind, file: item.file }))
-  }
-  actions.restoreDraftFiles = (sessionId, files) => {
-    const conversation = ctx.get('conversation')
-    if (typeof conversation?.createDrafts !== 'function') return []
-    return conversation.createDrafts(sessionId, files, true).map(item => item.id)
-  }
-  actions.releaseDraftFiles = (ids) => {
-    const conversation = ctx.get('conversation')
-    if (typeof conversation?.releaseDraftAttachment !== 'function') return
-    for (const id of ids) conversation.releaseDraftAttachment(id)
-  }
-  // A terminal tab in DSH's right column, only where the terminal plugin
-  // registered its type and the column face is there.
-  actions.canOpenTerminal = () => ctx.get('sidebarRight') !== undefined && ctx.get('sidebarRightTabs')?.get('terminal') !== undefined
-  // The tabs of the terminals a shown Bot starts, as DSH's own header opens them.
-  actions.watchAgentTerminals = sessionId => watchAgentTerminals(ctx.slots, sessionId, error => actions.reportError(error, 'right-sidebar'))
-  actions.newTerminal = () => {
-    // The column takes the drawer's space: hand it over first.
-    actions.closePanel()
-    try {
-      callServiceMethod(ctx, 'sidebarRight', 'openTab', 'terminal')
-    } catch (error) {
-      actions.reportError(error, 'right-sidebar')
-    }
-  }
-  // The same hand-off for DSH's files tab, where that plugin registered it.
-  actions.canOpenFiles = () => ctx.get('sidebarRight') !== undefined && ctx.get('sidebarRightTabs')?.get('files') !== undefined
-  actions.openFiles = () => {
-    actions.closePanel()
-    try {
-      callServiceMethod(ctx, 'sidebarRight', 'openTab', 'files')
-    } catch (error) {
-      actions.reportError(error, 'right-sidebar')
-    }
-  }
-
   // The drawer and DSH's right column never share the window: whichever the
   // user asked for last wins. The column's state is read off the frame's
   // attributes through a MutationObserver. `mounted` moves before the DOM of a
@@ -921,7 +1030,14 @@ export function apply(ctx) {
     scope.effect(() => {
       let open = rightColumnOpen(document)
       // Long enough for a fullscreen panel's slide, which reports only once it ends.
-      const switchWindow = createSwitchWindow(done => setTimeout(done, 400))
+      let switchTimer = 0
+      const switchWindow = createSwitchWindow((done) => {
+        clearTimeout(switchTimer)
+        switchTimer = setTimeout(() => {
+          switchTimer = 0
+          done()
+        }, 400)
+      })
       const collapseColumn = () => {
         try {
           if (callServiceMethod(scope, 'sidebarRight', 'isExpanded')) callServiceMethod(scope, 'sidebarRight', 'toggleExpanded')
@@ -962,9 +1078,37 @@ export function apply(ctx) {
         if (next && !drawer && drawerOpened(rightColumnOpen(document)) === 'collapse-column') collapseColumn()
         drawer = next
       })
-      return () => { observer.disconnect(); releaseDirectMounted(); mountedFiber.dispose(); offUi() }
+      return () => { clearTimeout(switchTimer); observer.disconnect(); releaseDirectMounted(); mountedFiber.dispose(); offUi() }
     }, 'ds-bot: one right panel')
   })
+
+  // DSH reserves `actions` for a slot's `store.actions`, and third-party slot
+  // wrappers (such as workspace-browser enhancers on `sidebar.workspaces`) can
+  // forward their own `actions` prop or store onto a shadowed entry, clobbering
+  // `inject().actions` (#2278). Pinning DS Bot's action bag on each registered
+  // component guarantees our views keep DS Bot's `actions` across the slot boundary.
+  const pinnedComponents = new WeakMap()
+  const pinActions = (Comp) => {
+    let Bound = pinnedComponents.get(Comp)
+    if (Bound === undefined) {
+      Bound = props => h(Comp, { ...props, actions })
+      Bound.displayName = `DsBot(${Comp.displayName || Comp.name || 'Slot'})`
+      pinnedComponents.set(Comp, Bound)
+    }
+    return Bound
+  }
+  // Track live TeamSidebar mounts so `verifySidebar` recognizes a mounted sidebar
+  // even when another plugin wraps the slot entry's component on `sidebar.workspaces`.
+  let sidebarMounts = 0
+  const SidebarSeat = (props) => {
+    useLayoutEffect(() => {
+      sidebarMounts += 1
+      return () => { sidebarMounts -= 1 }
+    }, [])
+    return h(TeamSidebar, { ...props, actions })
+  }
+  SidebarSeat.displayName = 'DsBot(TeamSidebar)'
+  pinnedComponents.set(SidebarSeat, SidebarSeat)
 
   // A Bot surface owns the cells it shadows. It starts far below the -10 that plugins
   // commonly use and goes below whatever already holds the cell, so a plugin that
@@ -972,12 +1116,11 @@ export function apply(ctx) {
   const BOT_PRIORITY = -100
   const shadow = (name, options, component) => ctx.slots.inject(name, () => ctx.slots.register({
     name, ...options, ...(options.priority === undefined ? {} : { priority: freePriority(ctx.slots.entries(name), options) }),
-  }, component))
-  const installHeader = () => ctx.slots.inject('conversation.session.header', () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning }), HeaderPill, BOT_PRIORITY))
+  }, options.inject === undefined ? component : pinActions(component)))
+  const installHeader = () => ctx.slots.inject('conversation.session.header', () => installHeaderNavigation(ctx.slots, () => ({ ...face(), PendingLearning, inlineCleanHistory: true }), pinActions(HeaderPill), BOT_PRIORITY))
 
   // The "@" menu's Bot group and the chats "+" references. The composer's controller
   // for a Session is the shell's own, so the chats open at its caret.
-  let atMenu = null
   const installAtMenu = () => {
     const fiber = ctx.inject(['inputTriggers'], (scope) => {
       scope.effect(() => {
@@ -990,6 +1133,7 @@ export function apply(ctx) {
         const offs = [
           ...atSources({ roster, sessions: ctx.sessions, launched, iconFor: menuIcons(roster) }).map(source => triggers.registerSource(source)),
           triggers.registerSource(sideSource({ roster, actions })),
+          triggers.registerSource(newPartSource({ roster, actions })),
         ]
         atMenu = { controllerOf }
         return () => {
@@ -999,12 +1143,6 @@ export function apply(ctx) {
       }, 'ds-bot: @ menu')
     })
     return () => fiber.dispose()
-  }
-  actions.canReferenceChat = () => atMenu !== null
-  actions.referenceChat = (sessionId, span) => {
-    const controller = atMenu?.controllerOf(sessionId)
-    if (controller === undefined || span === undefined) return
-    controller.toggleSource(CHATS_SOURCE, { trigger: '@', query: '', quoted: false, position: 'inline', span })
   }
 
   // The panel's yield flag and the drawer's flag follow the frame: opening (or
@@ -1037,7 +1175,7 @@ export function apply(ctx) {
   // so a surface change withdraws the whole group and the outlets re-render.
   // The shell group's sheets. Strip and panel styles also serve the side-chat tabs, which need no bridge.
   const SHELL_SHEETS = [
-    [SHELL_CSS, 'shell'],
+    [UI_CSS + SHELL_CSS, 'shell'],
     [DSH_SHELL_CSS, 'dsh-shell'],
     [SIDEBAR_CSS, 'sidebar'],
     [INBOX_CSS, 'inbox'],
@@ -1053,23 +1191,25 @@ export function apply(ctx) {
     [PRIVACY_CSS, 'privacy'],
     [ABOUT_CSS, 'about'],
     [MEMBER_CSS, 'members'],
+    [APPROVAL_CARD_CSS, 'approvals'],
     [TASK_CSS, 'tasks'],
+    [DELEGATIONS_CSS, 'delegations'],
+    [GROUP_ACTIVITY_CSS, 'group-activity'],
     [PASTE_CSS + DSH_PASTE_CSS, 'paste'],
     [OPENING_CSS, 'opening'],
     [IM_CSS, 'im'],
     [GOAL_CSS, 'goal'],
-    [TASKS_CSS, 'tasks'],
     [USER_MESSAGE_CSS, 'user-messages'],
     [WIDGET_CSS, 'widgets'],
     [CHANGES_CSS, 'changes'],
     [HANDOFF_CSS, 'handoff'],
     [SIDE_CSS, 'side'],
     [BROWSER_CSS, 'browser'],
+    [SIDE_APP_CSS, 'side-apps'],
   ]
   // Settings outside Bot mode (Agent mode) brings DS Bot's own rules and colors while it
   // shows; the shell overrides and DSH's tokens stay as Agent mode has them.
-  let shellSheets = 0
-  actions.holdSettingsLook = () => {
+  holdSettingsLookFn = () => {
     if (shellSheets > 0) return () => {}
     const syncEffects = () => {
       const current = roster.getSnapshot()
@@ -1092,14 +1232,28 @@ export function apply(ctx) {
       for (const off of offs) off()
     }
   }
+  // DS Bot holds the settings seat in every mode, Agent mode included: the bundle patch
+  // turns DSH's own shell off, and this one draws DSH's settings pages in DS Bot's dialog.
+  // Installed after every `actions.*` method is attached so SettingsShell always sees
+  // the complete action bag even on a synchronous mount.
+  ctx.effect(() => {
+    const offStyles = installCompiledStyles(SETTINGS_SHELL_CSS, 'settings-shell')
+    settingsShell = installSettingsShell(ctx, { face, actions, ui, held: settingsShellHeld })
+    return () => { settingsShell?.dispose(); settingsShell = null; offStyles() }
+  }, 'ds-bot: settings shell')
+  const sidebarInject = () => ({ actions, hooks: { ...face().hooks, botCompletions } })
   const installShell = () => [
     () => { shellSheets += 1; return () => { shellSheets -= 1 } },
     ...SHELL_SHEETS.map(([text, tag]) => () => installCompiledStyles(text, tag)),
-    () => installDshAdapter(document),
+    () => installDshAdapter(document, sync => {
+      const updateCover = () => sync(coversConversation(ui.getSnapshot()))
+      updateCover()
+      return ui.subscribe(updateCover)
+    }),
     () => installFrameWatch(frame),
     () => installFrameSync(),
     () => installTheme(),
-    () => shadow('sidebar.workspaces', { priority: BOT_PRIORITY, inject: () => ({ actions, hooks: { ...face().hooks, botCompletions } }) }, TeamSidebar),
+    () => shadow('sidebar.workspaces', { priority: BOT_PRIORITY, inject: sidebarInject }, SidebarSeat),
     () => shadow('sidebar.brand.mark', { priority: BOT_PRIORITY }, BrandMark),
     () => shadow('sidebar.brand.name', { priority: BOT_PRIORITY }, BrandName),
     () => shadow('sidebar.footer.action', { id: 'bot-account', order: -200, inject: face }, FooterAccount),
@@ -1107,7 +1261,6 @@ export function apply(ctx) {
     // The whale wins the seat over a shell account plugin's own launcher (the
     // Desktop's "··· More"), which comes back in Agent mode.
     () => shadow('settings.launcher', { priority: BOT_PRIORITY, inject: face }, AccountLauncher),
-    () => shadow('shell.overlay', { id: 'bot-computer', order: 40, inject: face }, ComputerIndicator),
     () => shadow('shell.overlay', { id: 'bot', order: 50, inject: face }, Overlays),
     () => shadow('shell.overlay', { id: 'bot-signin', order: 55, inject: face }, DeepSeekSignIn),
     () => shadow('shell.overlay', { id: 'bot-toast', order: 60, inject: face }, ErrorToast),
@@ -1142,9 +1295,45 @@ export function apply(ctx) {
     // every message.
     () => shadow('conversation.chat.node', { key: 'question-reply', priority: BOT_PRIORITY, locale: 'chat' }, AnsweredReply),
     () => shadow('conversation.chat.node', { key: 'compaction', priority: BOT_PRIORITY, locale: 'chat' }, CellEmpty),
-    // A Bot chat leaves DSH's context lines (tool updates, injected context) out; a Bot
-    // message spliced in mid-turn gets an event line from the step that reads it instead.
-    () => shadow('conversation.chat.node', { key: 'context', priority: BOT_PRIORITY, locale: 'chat' }, CellEmpty),
+    // A profile update is a chat event even when it arrives as a non-waking note.
+    () => shadow('conversation.chat.node', { key: 'context', priority: BOT_PRIORITY, locale: 'chat' }, ProfileUpdateCell),
+    ...DEEP_VIEW_FENCE_LANGUAGES.map(fenceLang => () => ctx.slots.inject('conversation.chat.markdown.fence', () => ctx.slots.register({
+      name: 'conversation.chat.markdown.fence',
+      id: 'ds-bot-deep-view',
+      key: fenceLang,
+      priority: BOT_PRIORITY,
+    }, function DeepViewFenceSlot(props) {
+      const fenceT = (key, params) => {
+        const en = uiEn[key]
+        if (en !== undefined) {
+          const translated = t(en, params)
+          if (translated !== en) return translated
+        }
+        const active = language() || (typeof document !== 'undefined' ? document.documentElement?.lang || '' : '')
+        const dict = /^zh\b/i.test(active) ? uiZh : uiEn
+        return english(dict[key] ?? en ?? key, params)
+      }
+      const sessionId = props.sessionId ?? props.session?.id ?? props.face?.sessionId
+      return h(DeepViewFence, { ...props, sessionId, t: fenceT, Markdown: MarkdownText })
+    }))),
+    ...DEEP_VIEW_HTML_FENCE_LANGUAGES.map(fenceLang => () => ctx.slots.inject('conversation.chat.markdown.fence', () => ctx.slots.register({
+      name: 'conversation.chat.markdown.fence',
+      id: 'ds-bot-deep-view',
+      key: fenceLang,
+      priority: BOT_PRIORITY,
+    }, function DeepViewHtmlFenceSlot(props) {
+      const fenceT = (key, params) => {
+        const en = uiEn[key]
+        if (en !== undefined) {
+          const translated = t(en, params)
+          if (translated !== en) return translated
+        }
+        const active = language() || (typeof document !== 'undefined' ? document.documentElement?.lang || '' : '')
+        const dict = /^zh\b/i.test(active) ? uiZh : uiEn
+        return english(dict[key] ?? en ?? key, params)
+      }
+      return h(DeepViewHtmlFence, { ...props, t: fenceT })
+    }))),
     ...(canDrawUserMessages(hostDrawsUserText) ? [() => installUserBubble(ctx.slots, () => {
       const offs = ['user', 'steering'].map(key => shadow('conversation.chat.node', { key, priority: BOT_PRIORITY, locale: 'chat', inject: face }, UserMessageCell))
       return () => { for (const off of offs) off() }
@@ -1163,33 +1352,22 @@ export function apply(ctx) {
     () => shadow('conversation.input.model', { priority: BOT_PRIORITY }, Nothing),
     () => shadow('conversation.composer.dock', { id: 'activity', order: 0, priority: BOT_PRIORITY }, Nothing),
     () => shadow('conversation.composer.dock', { id: 'usage', order: 1, priority: BOT_PRIORITY }, Nothing),
-    () => shadow('conversation.composer.dock', { id: 'btw', order: 2, priority: BOT_PRIORITY, inject: face }, BtwDock),
+    () => shadow('conversation.composer.dock', { id: 'btw', order: 2, priority: BOT_PRIORITY }, Nothing),
     () => shadow('conversation.input.left', { id: 'bot-draft', order: -120, inject: face }, DraftKeeper),
     () => shadow('conversation.input.left', { id: 'bot-paste', order: -110, inject: face }, PasteGuard),
     () => shadow('conversation.input.left', { id: 'bot-plus', order: -100, inject: face }, ComposerPlus),
     () => shadow('conversation.input.right', { id: 'bot-voice', order: 100, inject: face }, ComposerVoice),
+    // Blocking question & approval interactions render in the conversation tail via
+    // `PluginTail`; suppress DSH's own composer takeover while keeping the composer visible.
     () => shadow('conversation.composer', {
       priority: BOT_PRIORITY,
-      inject: face,
-      select: owner => (owner.pendingInteraction?.kind === 'question' ? owner.pendingInteraction : null),
-    }, QuestionCard),
-    () => shadow('conversation.input.dock', { id: 'bot-paste', order: -130, inject: face }, PasteDock),
-    () => shadow('conversation.input.dock', { id: 'bot-members', order: -120, inject: face }, MemberDock),
-    () => shadow('conversation.input.dock', { id: 'bot-model', order: -110, inject: face }, ModelChoiceDock),
-    () => shadow('conversation.input.dock', { id: 'bot-question', order: -100, inject: face }, QuestionDock),
-    () => shadow('conversation.input.dock', { id: 'bot-view', order: -95, inject: face }, WidgetDock),
-    () => shadow('conversation.input.dock', { id: 'bot-secret', order: -90, inject: face }, SecretDock),
-    () => shadow('conversation.input.dock', { id: 'bot-connector', order: -89, inject: face }, ConnectorDock),
-    () => shadow('conversation.input.dock', { id: 'bot-mail', order: -88, inject: face }, MailDock),
-    () => shadow('conversation.input.dock', { id: 'bot-work-pause', order: -86, inject: face }, WorkPauseDock),
-    () => shadow('conversation.input.dock', { id: 'bot-handoff', order: -85, inject: face }, HandoffDock),
-    () => shadow('conversation.input.dock', { id: 'bot-computer-handoff', order: -84, inject: face }, ComputerHandoffDock),
-    () => shadow('conversation.input.dock', { id: 'bot-computer-app', order: -83, inject: face }, AppAccessDock),
-    () => shadow('conversation.input.dock', { id: 'bot-learning', order: 850, priority: BOT_PRIORITY, inject: face }, LearningDock),
+      select: owner => (owner.pendingInteraction?.kind === 'question' || owner.pendingInteraction?.kind === 'approval' ? owner.pendingInteraction : null),
+    }, SuppressTakeover),
+    () => shadow('conversation.input.dock', { id: 'bot-tail', order: -100, priority: BOT_PRIORITY, inject: face }, PluginTail),
     // The shell's own queue dock lists every queued inbox row as the user's
     // drafts — including the team's relayed mail. Reusing its id puts ours in
     // its cell; it lists only the sends the user authored (#663).
-    () => shadow('conversation.input.dock', { id: 'queue', order: 20, priority: BOT_PRIORITY, inject: queueFace }, QueueDock),
+    () => shadow('conversation.input.dock', { id: 'queue', order: 20, priority: BOT_PRIORITY, inject: queueFace }, SessionQueueDock),
   ]
   // The return button belongs to neither group: it renders only in Agent mode.
   ctx.effect(() => installCompiledStyles(RETURN_TOKENS + RETURN_CSS, 'return'), 'ds-bot: return styles')
@@ -1310,6 +1488,76 @@ export function apply(ctx) {
   }), 'ds-bot: sidebar completions')
 
   ctx.effect(() => {
+    const history = createSessionHistory()
+    const syncHistory = () => {
+      if (surface.getSnapshot().mode !== 'bot') return
+      const entry = canonicalNavigationTarget({
+        shownId: mainView(),
+        roster: roster.getSnapshot(),
+        ui: ui.getSnapshot(),
+        surfaceMode: 'bot',
+        isAgentSession: isAgentSessionId,
+      })
+      if (entry) history.sync(entry)
+    }
+    const isReachable = entry => isNavigationTargetReachable(entry, {
+      roster: roster.getSnapshot(),
+      isAgentSession: isAgentSessionId,
+      canOpenInbox: typeof actions.openInbox === 'function',
+    })
+    const offList = ctx.sessions.list.subscribe(syncHistory)
+    const offRoster = roster.subscribe(syncHistory)
+    const offUi = ui.subscribe(syncHistory)
+    const offSurface = surface.subscribe(syncHistory)
+    syncHistory()
+    const offMouse = attachMouseNavigation({
+      target: typeof window === 'undefined' ? null : window,
+      isActive: () => surface.getSnapshot().mode === 'bot',
+      resolveEvent: (event) => {
+        const uiSnap = ui.getSnapshot()
+        const blocked = isSessionNavigationBlocked({
+          ui: uiSnap,
+          doc: typeof document === 'undefined' ? null : document,
+        })
+        const res = resolveMouseShortcutEvent(event, {
+          settingsOpen: Boolean(uiSnap.settings),
+          modal: blocked ? 'dialog' : (uiSnap.inbox ? 'inbox' : null),
+          capabilities: {
+            hasSurface: typeof actions.setSurface === 'function',
+            hasBrowser: roster.getSnapshot().browser !== false,
+            hasInbox: typeof actions.openInbox === 'function',
+          },
+        })
+        // Plugin mode delegates keyboard shortcuts to DSH's ShortcutRegistry and hides the
+        // desktop ShortcutsPage, so only history navigation runs here. If another command
+        // happens to be bound to a mouse side button in shared storage, keep `bound: true`
+        // so `preventDefault()` still stops native browser history navigation.
+        if (res.matchedId !== 'history-back' && res.matchedId !== 'history-forward') {
+          return { id: null, matchedId: res.matchedId, bound: res.bound, binding: res.binding }
+        }
+        return res
+      },
+      onCommand: (id) => {
+        const direction = id === 'history-back' ? 'back' : id === 'history-forward' ? 'forward' : null
+        if (!direction) return
+        syncHistory()
+        const target = history.step(direction, isReachable)
+        if (!target) return
+        if (target.kind === 'inbox') actions.openInbox?.()
+        else if (isAgentSessionId(target.id)) actions.openAgentSession(target.id)
+        else actions.openSession(target.id)
+      },
+    })
+    return () => {
+      offMouse()
+      offList()
+      offRoster()
+      offUi()
+      offSurface()
+    }
+  }, 'ds-bot: mouse navigation history')
+
+  ctx.effect(() => {
     const groups = surfaceGroups({ shell: installShell, conversation: installConversation }, {
       onError: (_group, error) => actions.reportError(new Error(t('Bot mode could not be set up here: {error}', { error: error?.message ?? String(error) })), 'surface'),
     })
@@ -1322,10 +1570,15 @@ export function apply(ctx) {
     let verifyAttempts = 0
     const verifySidebar = () => {
       if (!groupsFor(surface.getSnapshot()).shell) return
+      if (sidebarMounts > 0) return
       let landed = false
       let declared = true
       try {
-        landed = ctx.slots.entries('sidebar.workspaces').some(entry => entry.component === TeamSidebar)
+        landed = ctx.slots.entries('sidebar.workspaces').some(entry =>
+          entry.component === SidebarSeat
+          || entry.component === TeamSidebar
+          || entry.inject === sidebarInject
+          || entry.options?.inject === sidebarInject)
         declared = ctx.slots.spec?.('sidebar.workspaces') !== undefined
       } catch {
         declared = false

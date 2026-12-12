@@ -50,7 +50,7 @@ runInNewContext(outputFiles[0].text, {
   clearTimeout: (handle) => { const index = timers.indexOf(handle); if (index !== -1) timers.splice(index, 1) },
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { PASTE_LIMIT, foldPastedText, handOffPaste, liveBlocks: _live, blockLives, pastedName, putBackText, PasteDock, PasteGuard } = module.exports
+const { PASTE_LIMIT, foldPastedText, handOffPaste, liveBlocks: _live, blockLives, pastedName, putBackText, PasteGuard } = module.exports
 void _live
 
 const text = (node, out = []) => {
@@ -121,13 +121,14 @@ test('a card with no composer to write to does nothing', () => {
   assert.equal(putBackText({ block: { id: 'p', text: 'kept' }, inputActions: undefined }), false)
 })
 
-test('the dock draws one card per paste, with its size and its two actions', () => {
+test('PasteGuard draws one card per paste inside .bt-paste-list, with its size and its two actions', () => {
   const blocks = [{ id: 'p', text: 'x'.repeat(3200), name: 'n', attachmentId: 'att-1' }]
-  const tree = expand(PasteDock({
+  const tree = expand(PasteGuard({
     sessionId: 'bot-1', inputActions: inputActions(), actions: { removePaste() {} },
     useUi: select => select({ paste: { 'bot-1': blocks } }),
     useInput: select => select({ draft: '' }),
   }))
+  assert.ok(walk(tree).some(node => node.props?.className === 'bt-paste-list'))
   const text_ = text(tree).join('')
   assert.match(text_, /Pasted text · 3,200 characters/)
   assert.ok(text_.includes('Put back'))
@@ -140,7 +141,7 @@ test('the dock draws one card per paste, with its size and its two actions', () 
 test('the card drops the shell attachment and its own block', () => {
   const calls = []
   const actions = inputActions()
-  const tree = expand(PasteDock({
+  const tree = expand(PasteGuard({
     sessionId: 'bot-1', inputActions: actions,
     actions: { removePaste: (sessionId, ids) => calls.push(['removePaste', sessionId, ids]) },
     useUi: select => select({ paste: { 'bot-1': [{ id: 'p', text: 'x'.repeat(2000), name: 'n', attachmentId: 'att-4' }] } }),
@@ -151,8 +152,9 @@ test('the card drops the shell attachment and its own block', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(calls)), [['removePaste', 'bot-1', ['p']]])
 })
 
-test('the dock draws nothing while no paste waits', () => {
-  assert.equal(PasteDock({ sessionId: 'bot-1', useUi: select => select({ paste: {} }), actions: {} }), null)
+test('PasteGuard draws no paste list while no paste waits', () => {
+  const tree = expand(PasteGuard({ sessionId: 'bot-1', useUi: select => select({ paste: {} }), actions: {} }))
+  assert.equal(walk(tree).some(node => node.props?.className === 'bt-paste-list'), false)
 })
 
 // A paste event over the composer's own file input, as the guard receives it.
@@ -203,8 +205,10 @@ test('the guard draws nothing in the composer', () => {
     sessionId: 'bot-1', inputActions: inputActions(), actions: {},
     useUi: select => select({ paste: {} }), useInput: select => select({ attachmentIds: [] }),
   })
-  assert.equal(tree.type, 'span')
-  assert.equal(tree.props.className, 'bt-paste-guard')
+  const children = [tree.props?.children].flat(Infinity).filter(Boolean)
+  assert.equal(children.length, 1)
+  assert.equal(children[0].type, 'span')
+  assert.equal(children[0].props.className, 'bt-paste-guard')
 })
 
 // The shell's attachment rail, in id order: one titled file card per name.
@@ -280,7 +284,7 @@ function guardMount() {
 }
 
 function dismissPaste(ui, actions, recorder) {
-  const tree = expand(PasteDock({
+  const tree = expand(PasteGuard({
     sessionId: 'bot-1', inputActions: recorder, actions,
     useUi: select => select(ui.getSnapshot()),
     useInput: select => select({ draft: '' }),
@@ -305,7 +309,7 @@ test('a user file added while a paste card waits is not claimed or deleted', () 
   const paint = (fileNames) => {
     const node = composerRail(fileNames)
     const tree = guard.render(props())
-    tree.props.ref.current = node
+    walk(tree).find(item => item.props?.className === 'bt-paste-guard').props.ref.current = node
     guard.flush()
   }
   try {

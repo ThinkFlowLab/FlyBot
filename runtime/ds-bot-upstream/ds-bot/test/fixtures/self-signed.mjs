@@ -22,8 +22,15 @@ export function selfSigned(hostname) {
   const { publicKey, privateKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
   const name = der(0x30, der(0x31, der(0x30, COMMON_NAME, der(0x0c, Buffer.from(hostname)))))
   const now = Date.now()
+  // An IPv4 literal needs an iPAddress SAN (tag 0x87, the four address bytes);
+  // a dNSName entry never matches it, which is the rule the CONNECT-proxy
+  // tests exercise when they point an https: proxy URL at 127.0.0.1.
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/u.exec(hostname)
+  const altName = ipv4
+    ? der(0x87, Buffer.from(ipv4.slice(1).map(Number)))
+    : der(0x82, Buffer.from(hostname))
   const extensions = der(0xa3, der(0x30,
-    der(0x30, SUBJECT_ALT_NAME, der(0x04, der(0x30, der(0x82, Buffer.from(hostname))))),
+    der(0x30, SUBJECT_ALT_NAME, der(0x04, der(0x30, altName))),
     der(0x30, BASIC_CONSTRAINTS, der(0x01, Buffer.from([0xff])), der(0x04, der(0x30, der(0x01, Buffer.from([0xff]))))),
   ))
   const tbs = der(0x30,

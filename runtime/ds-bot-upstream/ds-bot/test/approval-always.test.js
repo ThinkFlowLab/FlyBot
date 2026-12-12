@@ -109,7 +109,7 @@ function setup(t, { privateBot = false, existingExtraDirs = [], readOnly = false
     selfOf: id => (id === 'b1' ? 'b1' : undefined),
     chatOf: id => (id === 'b1' ? 'b1' : undefined),
     bootstrap: async () => {},
-    catalog: async () => [],
+    prepareStateCatalog: async () => {},
     cachedCatalog: () => [],
     cachedDefault: () => null,
     loadSecrets: async () => {},

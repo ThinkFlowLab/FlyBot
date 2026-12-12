@@ -260,11 +260,11 @@ export function matchFileMention(raw, fileMentions) {
   const parsed = parseFileTarget(trimmed)
   if (!parsed) return null
   const byPath = typeof fileMentions.get === 'function' ? fileMentions.get(parsed.path) : fileMentions[parsed.path]
-  if (byPath) return { ...byPath, line: parsed.line ?? byPath.line }
+  if (byPath) return { ...byPath, line: parsed.line ?? byPath.line, endLine: parsed.endLine ?? byPath.endLine ?? null }
   const base = basenameOf(parsed.path)
   if (parsed.path !== base) return null
   const byBase = typeof fileMentions.get === 'function' ? fileMentions.get(base) : fileMentions[base]
-  if (byBase) return { ...byBase, line: parsed.line ?? byBase.line }
+  if (byBase) return { ...byBase, line: parsed.line ?? byBase.line, endLine: parsed.endLine ?? byBase.endLine ?? null }
   return null
 }
 
@@ -335,26 +335,89 @@ function isExplicitPathCandidate(raw, { allowAt = false } = {}) {
   return null
 }
 
+// Full-width CJK punctuation ends an unquoted path: Chinese prose puts no space around it.
+// Inside a URL it does not: there the scan keeps its old token boundaries, so no new chip starts mid-URL.
+// A filename containing the punctuation can still be referenced as `@"quoted"` or inline code.
+const CJK_PUNCT_RE = /[，。、；：！？（）【】《》〈〉「」『』]/
+// Longer tokens keep the old boundaries: rescanning after each cut would be quadratic.
+const MAX_CUT_TOKEN = 1024
+// The cut only fires when its text is a plain path (letters, digits, `._~-/\`, an optional leading `@`, a drive
+// `X:\`, a `:line` or `#L` suffix; no `//` or `www.`) with no ASCII but an opening bracket before it in the same word. No URL can start
+// before such a cut, so it never fires inside one; other tokens keep the old boundaries.
+const PLAIN_PATH_RE =
+  /^@?(?:[A-Za-z]:\\)?[\p{L}\p{N}\p{M}._~\-/\\]*(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L?\d+)?)?$/u
+const URL_HINT_RE = /\/\/|(?:^|[^\p{L}\p{N}])www\./iu
+const WORD_BREAK_RE = /[\s"`<>]/
+// An opening bracket cannot begin a URL, so `(/tmp/a.md，…)` still cuts.
+const OPENERS = '([{'
+
+function startsWord(text, start, floor) {
+  for (let i = start - 1; i >= floor && !WORD_BREAK_RE.test(text[i]); i--) {
+    if ((text.charCodeAt(i) < 0x80 && !OPENERS.includes(text[i])) || start - i > MAX_CUT_TOKEN) return false
+  }
+  return true
+}
+
 // Scanner matching `@"quoted"`, `@path`, Windows paths, `./`/`../` paths, `/abs/paths`, and `dir/file.ext`.
 const USER_PATH_SCAN_RE = /@"([^"\r\n]+)"|@([^\s"'`<>]+)|([A-Za-z]:[\\/][^\s"'`<>]+)|(\.\.?\/[^\s"'`<>]+)|(\/[^\s"'`<>]+)|([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+\/?(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L?\d+)?)?)/g
 
 function scanFileRefs(text, { allowAt = false } = {}) {
   if (typeof text !== 'string' || text === '') return []
   const matches = []
+  let resumedAt = -1
+  let wordFloor = 0
+  // End of the old token a cut split. Inside it the old scan saw nothing else, so a token there that cannot
+  // be cut itself, or that would run past the end, hands back to the old scan at exactly that end. A user's
+  // `@"quoted"` ref is the exception: it is chipped whole.
+  let splitEnd = -1
+  // Text after `@"` on the same line was scanned inside the quotes whenever the quoted ref did not match
+  // there; it is never cut. `quoteAt` is the last `"` on the line before the scan position.
+  let quoteAt = -1
+  let quoteScan = 0
   USER_PATH_SCAN_RE.lastIndex = 0
   let m
   while ((m = USER_PATH_SCAN_RE.exec(text)) !== null) {
     const start = m.index
-    if (!isTokenBoundaryBefore(text, start)) continue
     let raw = m[0]
+    const boundary = isTokenBoundaryBefore(text, start)
+    const quotedRef = m[1] !== undefined && allowAt && boundary
+    if (start < splitEnd && start + raw.length > splitEnd && !quotedRef) {
+      USER_PATH_SCAN_RE.lastIndex = splitEnd
+      splitEnd = -1
+      continue
+    }
     if (m[1] !== undefined) {
-      if (!allowAt) continue
+      if (!quotedRef) continue
       const target = parseFileTarget(m[1])
       if (!target) continue
       matches.push({ start, end: start + raw.length, raw, label: target.display, target })
       continue
     }
+    if (!boundary) continue
     if (raw.startsWith('@') && !allowAt) continue
+    const cut = raw.search(CJK_PUNCT_RE)
+    const head = cut > 0 ? raw.slice(0, cut) : raw
+    const plain = PLAIN_PATH_RE.test(head) && !URL_HINT_RE.test(head) && startsWord(text, start, wordFloor)
+    if (start < splitEnd && !plain) {
+      USER_PATH_SCAN_RE.lastIndex = splitEnd
+      splitEnd = -1
+      continue
+    }
+    for (; quoteScan < start; quoteScan++) {
+      const c = text[quoteScan]
+      if (c === '"') quoteAt = quoteScan
+      else if (c === '\n' || c === '\r') quoteAt = -1
+    }
+    const uncut = quoteAt > 0 && text[quoteAt - 1] === '@'
+    if (cut > 0 && raw.length <= MAX_CUT_TOKEN && !uncut && plain) {
+      if (start >= splitEnd) {
+        splitEnd = start + raw.length
+      }
+      raw = head
+      USER_PATH_SCAN_RE.lastIndex = start + cut
+      resumedAt = start + cut + 1
+      wordFloor = resumedAt
+    }
     const trimmed = trimTrailing(raw)
     if (trimmed === '') continue
     const target = isExplicitPathCandidate(trimmed, { allowAt })
@@ -459,7 +522,11 @@ export function FileRefChip({ target, label, title, onOpenFile, onRevealFolder, 
       else if (typeof onOpenFile === 'function') onOpenFile({ path: target.path, isDir: true })
       return
     }
-    onOpenFile?.({ path: target.path, ...(target.line ? { line: target.line } : {}) })
+    onOpenFile?.({
+      path: target.path,
+      ...(target.line ? { line: target.line } : {}),
+      ...(target.endLine ? { endLine: target.endLine } : {}),
+    })
   }
   const ariaLabel = isDir
     ? t('Reveal folder {path}', { path: target.path })
@@ -471,6 +538,7 @@ export function FileRefChip({ target, label, title, onOpenFile, onRevealFolder, 
     'aria-label': ariaLabel,
     'data-file-ref': target.path,
     'data-file-line': target.line ?? undefined,
+    'data-file-end-line': target.endLine ?? undefined,
     'data-file-dir': isDir ? '' : undefined,
     onClick: handleClick,
   },

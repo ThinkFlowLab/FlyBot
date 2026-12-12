@@ -184,3 +184,25 @@ test('a pending status request cannot restart polling after unmount', async () =
   await settle()
   assert.equal(b.timers.size, 0)
 })
+
+test('polling syncs providers when connection state changes externally and keeps empty-models notice on first sign-in', async () => {
+  let state = 'signed-out'
+  const b = bench({ chatgpt: async () => ({ state, account: state === 'connected' ? { email: 'solo@example.test' } : undefined }) })
+  b.render()
+  await settle()
+  assert.deepEqual(b.calls, [])
+  state = 'connected'
+  const poll = [...b.timers.values()][0]
+  b.timers.clear()
+  await poll()
+  assert.deepEqual(b.calls, ['providers', 'models'])
+  const tree = b.render()
+  assert.match(textOf(tree), /No models are available for this ChatGPT account/)
+  // Email-only account renders primary email without bt-set-hint degradation.
+  const findEmail = node => Array.isArray(node) ? node.flatMap(findEmail) : node && typeof node === 'object' ? [
+    ...(textOf(node) === 'solo@example.test' && node.type === 'span' ? [node] : []),
+    ...findEmail(node.props?.children),
+  ] : []
+  assert.equal(findEmail(tree)[0]?.props?.className, undefined)
+  b.cleanup()
+})

@@ -7,13 +7,13 @@ import { chromium } from 'playwright-core'
 
 const resolveDir = fileURLToPath(new URL('../..', import.meta.url))
 const css = await build({
-  stdin: { contents: "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'", resolveDir },
+  stdin: { contents: "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'; export { UI_CSS } from './src/client/ui/index.js'", resolveDir },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
 const module = { exports: {} }
 runInNewContext(css.outputFiles[0].text, { module, exports: module.exports, require: () => ({ createContext: () => ({}) }) })
-const { SHELL_CSS, botOwnCss } = module.exports
+const { SHELL_CSS, UI_CSS, botOwnCss } = module.exports
 const fixture = await build({
   stdin: {
     resolveDir,
@@ -41,8 +41,8 @@ const fixture = await build({
           { ref: 'official/beta', provider: 'official', providerName: 'Mock', name: 'Beta' },
         ] }
         const run = task => Promise.resolve(task)
-        return h('div', { className: 'bt-settings-layer' },
-          h('div', { className: 'bt-settings', ref: dialogRef },
+        return h('div', { className: 'bt-ui-dialog-mask', 'data-bt-dialog-mask': '', 'data-variant': 'console', 'data-layer': 'CONSOLE' },
+          h('div', { className: 'bt-ui-dialog bt-settings', 'data-variant': 'console', ref: dialogRef },
             h('main', { className: 'bt-settings-main' },
               h('button', { onClick: () => setTour({ mode: 'general', nonce: 1 }) }, 'Open General guide'),
               h('div', { className: 'bt-set-row', 'data-tour': 'default-model' },
@@ -71,8 +71,8 @@ const fixture = await build({
         const [pickedModel, setPickedModel] = useState('')
         const trimmed = query.trim().toLowerCase()
         const pickIm = () => { setQuery(''); setTour(null); setPage('im') }
-        return h('div', { className: 'bt-settings-layer' },
-          h('div', { className: 'bt-settings', ref: dialogRef },
+        return h('div', { className: 'bt-ui-dialog-mask', 'data-bt-dialog-mask': '', 'data-variant': 'console', 'data-layer': 'CONSOLE' },
+          h('div', { className: 'bt-ui-dialog bt-settings', 'data-variant': 'console', ref: dialogRef },
             // A stand-in for any spotlight with its own controls; the real rail hides at
             // phone width, so it is not that rail.
             h('div', { className: 'bt-fixture-rail' },
@@ -131,7 +131,7 @@ test('Settings guide allows saving through owned model and workspace popups', as
         await t.test(`${width} ${method}`, async () => {
           const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 860 } })
           try {
-            await page.setContent(`<style>${botOwnCss(SHELL_CSS)} *{animation:none!important;transition:none!important}</style><div id="root" data-fixture="popups"></div>`)
+            await page.setContent(`<style>${botOwnCss(UI_CSS + SHELL_CSS)} *{animation:none!important;transition:none!important}</style><div id="root" data-fixture="popups"></div>`)
             await page.addScriptTag({ content: fixture.outputFiles[0].text })
             await page.getByRole('button', { name: 'Open General guide', exact: true }).click()
             await page.locator('.bt-tour-layer[data-tour-step="default-model"] .bt-tour-spot').waitFor()
@@ -188,7 +188,7 @@ test('Settings guide lets the spotlight receive clicks while blocking dimmed con
       await t.test(`${viewport.width}x${viewport.height}`, async () => {
         const page = await browser.newPage({ viewport })
         try {
-          await page.setContent(`<style>${botOwnCss(SHELL_CSS)} *{animation:none!important;transition:none!important}</style><div id="root"></div>`)
+          await page.setContent(`<style>${botOwnCss(UI_CSS + SHELL_CSS)} *{animation:none!important;transition:none!important}</style><div id="root"></div>`)
           await page.addScriptTag({ content: fixture.outputFiles[0].text })
           await page.getByRole('button', { name: 'Open guide', exact: true }).click()
           await page.locator('.bt-tour-layer[data-tour-step="search"] .bt-tour-spot').waitFor()
@@ -220,7 +220,7 @@ test('Settings guide contains keyboard focus and prevents dimmed preference save
       await t.test(`${viewport.width}x${viewport.height}`, async () => {
         const page = await browser.newPage({ viewport })
         try {
-          await page.setContent(`<style>${botOwnCss(SHELL_CSS)} *{animation:none!important;transition:none!important}</style><div id="root"></div>`)
+          await page.setContent(`<style>${botOwnCss(UI_CSS + SHELL_CSS)} *{animation:none!important;transition:none!important}</style><div id="root"></div>`)
           await page.addScriptTag({ content: fixture.outputFiles[0].text })
           await page.getByRole('button', { name: 'Open guide', exact: true }).click()
           await page.locator('.bt-tour-layer[data-tour-step="search"] .bt-tour-spot').waitFor()
@@ -276,7 +276,7 @@ test('Settings guide allows clicking search hits, avoids snap-back, and replays 
       await t.test(`${viewport.width}x${viewport.height}`, async () => {
         const page = await browser.newPage({ viewport })
         try {
-          await page.setContent(`<style>${botOwnCss(SHELL_CSS)} *{animation:none!important;transition:none!important}</style><div id="root"></div>`)
+          await page.setContent(`<style>${botOwnCss(UI_CSS + SHELL_CSS)} *{animation:none!important;transition:none!important}</style><div id="root"></div>`)
           await page.addScriptTag({ content: fixture.outputFiles[0].text })
           await page.getByRole('button', { name: 'Open guide', exact: true }).click()
           await page.locator('.bt-tour-layer[data-tour-step="search"] .bt-tour-spot').waitFor()
@@ -310,7 +310,7 @@ test('Settings guide keeps owned portaled .bt-menu controls interactive while di
       await t.test(`${viewport.width}x${viewport.height}`, async () => {
         const page = await browser.newPage({ viewport })
         try {
-          await page.setContent(`<style>${botOwnCss(SHELL_CSS)} *{animation:none!important;transition:none!important}</style><div id="root"></div>`)
+          await page.setContent(`<style>${botOwnCss(UI_CSS + SHELL_CSS)} *{animation:none!important;transition:none!important}</style><div id="root"></div>`)
           await page.addScriptTag({ content: fixture.outputFiles[0].text })
           await page.getByRole('button', { name: 'Open guide', exact: true }).click()
           await page.locator('.bt-tour-layer[data-tour-step="search"] .bt-tour-spot').waitFor()

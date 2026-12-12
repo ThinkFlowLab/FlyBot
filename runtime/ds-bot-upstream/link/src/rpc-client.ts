@@ -1,6 +1,6 @@
 import {
   createRpcRequest,
-  decodeMessage,
+  decodeMessageWithBinary,
   encodeMessage,
   type EventPayload,
   type RpcErrorPayload,
@@ -23,6 +23,7 @@ export class RpcClientError extends Error {
 
 interface PendingCall {
   method: string
+  binaryResult: boolean
   resolve: (value: unknown) => void
   reject: (error: Error) => void
   timer: ReturnType<typeof setTimeout>
@@ -64,20 +65,46 @@ export class RpcClient {
     }
   }
 
+  supportsBinary(): boolean {
+    return this.transport.supportsBinary?.() === true
+  }
+
   rpc<TResult = unknown, TParams = unknown>(
     method: string,
     params: TParams,
     options: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<TResult> {
+    return this.sendRpc<TResult>(method, params, undefined, false, options)
+  }
+
+  rpcBinary<TResult = unknown, TParams = unknown>(
+    method: string,
+    params: TParams,
+    binary?: Uint8Array,
+    options: { signal?: AbortSignal; timeoutMs?: number } = {},
+  ): Promise<{ result: TResult; binary?: Uint8Array }> {
+    if (binary !== undefined && !this.supportsBinary()) {
+      return Promise.reject(new RpcClientError('RPC_ABORTED', `RPC ${method} requires binary support`))
+    }
+    return this.sendRpc<{ result: TResult; binary?: Uint8Array }>(method, params, binary, true, options)
+  }
+
+  private sendRpc<TOut>(
+    method: string,
+    params: unknown,
+    binary: Uint8Array | undefined,
+    binaryResult: boolean,
+    options: { signal?: AbortSignal; timeoutMs?: number },
+  ): Promise<TOut> {
     const { signal } = options
     if (signal?.aborted) return Promise.reject(rpcAbortedError(method, signal.reason))
     const timeoutMs = validTimeout(options.timeoutMs) ?? this.timeoutMs
     const request = createRpcRequest(method, params)
-    const result = new Promise<TResult>((resolve, reject) => {
+    const result = new Promise<TOut>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.rejectPending(request.id, new RpcClientError('RPC_TIMEOUT', `RPC ${method} timed out after ${timeoutMs}ms`))
       }, timeoutMs)
-      const pending: PendingCall = { method, resolve: resolve as (value: unknown) => void, reject, timer }
+      const pending: PendingCall = { method, binaryResult, resolve: resolve as (value: unknown) => void, reject, timer }
       if (signal !== undefined) {
         const onAbort = () => {
           if (this.pending.get(request.id) === pending) this.rejectPending(request.id, rpcAbortedError(method, signal.reason))
@@ -90,7 +117,7 @@ export class RpcClient {
 
     // The write is not awaited, so a timeout, abort or close still settles a call whose send stalls.
     try {
-      this.transport.send(encodeMessage(request)).catch(error => this.rejectPending(request.id, sendError(error)))
+      this.transport.send(encodeMessage(request, binary)).catch(error => this.rejectPending(request.id, sendError(error)))
     } catch (error) {
       this.rejectPending(request.id, sendError(error))
     }
@@ -132,10 +159,13 @@ export class RpcClient {
   }
 
   private handleMessage(data: Uint8Array): void {
-    const message = decodeMessage(data)
+    const { message, binary } = decodeMessageWithBinary(data)
     if (message.type === 'rpc.response') {
       const payload = message.payload as RpcResponsePayload
-      this.takePending(payload.requestId)?.resolve(payload.result)
+      const pending = this.takePending(payload.requestId)
+      if (pending !== undefined) {
+        pending.resolve(pending.binaryResult ? { result: payload.result, binary } : payload.result)
+      }
     } else if (message.type === 'rpc.error') {
       const payload = message.payload as RpcErrorPayload
       this.takePending(payload.requestId)?.reject(Object.assign(new Error(payload.message), { code: payload.code }))

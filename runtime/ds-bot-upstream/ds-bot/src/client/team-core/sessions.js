@@ -217,15 +217,23 @@ export function createSessionStore({
     return active
   }
 
+  const MAX_CLOSING_REPLIES_PER_SESSION = 64
   const recordClosingReply = (sessionId, turn, text, seq = null) => {
     if (!sessionId || !Number.isInteger(turn) || turn < 0 || typeof text !== 'string' || text === '') return
     let map = closingRepliesBySession.get(sessionId)
     if (!map) { map = new Map(); closingRepliesBySession.set(sessionId, map) }
     const prev = map.get(turn)
     if (prev && seq !== null && prev.seq === seq) {
+      map.delete(turn)
       map.set(turn, { text: `${prev.text}\n\n${text}`, seq })
     } else {
+      if (map.has(turn)) map.delete(turn)
       map.set(turn, { text, seq })
+    }
+    while (map.size > MAX_CLOSING_REPLIES_PER_SESSION) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) break
+      map.delete(oldest)
     }
     notifyTurnWatchers(sessionId)
   }
@@ -393,7 +401,7 @@ export function createSessionStore({
           [sessionId]: {
             ...row,
             replyCount: row.replyCount ?? 0,
-            projectionValues: { ...(row.projectionValues ?? {}), turnOutline: nextOutline },
+            projectionValues: { ...row.projectionValues, turnOutline: nextOutline },
           },
         },
       }
@@ -547,10 +555,10 @@ export function createSessionStore({
       for (const id of keys) if (keep(id)) next[id] = state[id]
       return next
     })
-    for (const id of [...turnFactsBySession.keys()]) if (!keep(id)) turnFactsBySession.delete(id)
-    for (const id of [...closingRepliesBySession.keys()]) if (!keep(id)) closingRepliesBySession.delete(id)
-    for (const id of [...lastFeedMessageCursor.keys()]) if (!keep(id)) lastFeedMessageCursor.delete(id)
-    for (const id of [...confirmedUsersBySession.keys()]) if (!keep(id)) confirmedUsersBySession.delete(id)
+    for (const id of turnFactsBySession.keys()) if (!keep(id)) turnFactsBySession.delete(id)
+    for (const id of closingRepliesBySession.keys()) if (!keep(id)) closingRepliesBySession.delete(id)
+    for (const id of lastFeedMessageCursor.keys()) if (!keep(id)) lastFeedMessageCursor.delete(id)
+    for (const id of confirmedUsersBySession.keys()) if (!keep(id)) confirmedUsersBySession.delete(id)
     for (const id of [...evictedConfirmedSeqBySession.keys()]) if (!keep(id)) evictedConfirmedSeqBySession.delete(id)
     for (const id of [...maxConfirmedUserSeqBySession.keys()]) if (!keep(id)) maxConfirmedUserSeqBySession.delete(id)
     for (const id of [...lastFeedReplySeq.keys()]) if (!keep(id)) lastFeedReplySeq.delete(id)

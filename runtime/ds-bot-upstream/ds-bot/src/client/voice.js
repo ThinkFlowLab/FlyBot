@@ -4,7 +4,8 @@ import { MicIcon, CloseIcon } from './icons.js'
 import { BotMark, RoomAvatar } from './mark.js'
 import { speechApi, useDictation } from './composer.js'
 import { Shimmer } from './cells.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 import { t } from './i18n.js'
 import { openCapture, preparationStep, speechCatalog, transcribeWave, turnDetector } from './speech.js'
 import { createSpeechPlayer, replyVoice, settleSpeech } from './speech-playback.js'
@@ -162,11 +163,15 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
   }
   const close = () => { turn.current += 1; transcribeCtl.current?.abort(); stopSpeech(); actions.closeVoice() }
   useEscape(close)
+  useCloseLayer(close)
   const submit = (text) => {
     setHeard(text)
     setPhase('thinking')
     waiting.current = reply.current.split('|')[0]
-    void actions.send(sessionId, text.trim()).catch(() => setPhase('listening'))
+    void actions.send(sessionId, text.trim()).catch((error) => {
+      setNote(error?.message || t('Message could not be sent'))
+      setPhase('listening')
+    })
   }
   const dictation = useDictation((text, final) => {
     setHeard(text)
@@ -380,7 +385,7 @@ export function VoiceMode({ sessionId, paneLeft, roster, actions, useSessions, u
   const caption = phase === 'speaking' ? said : heard
   const shownNote = note || dictation.note
   return h('div', { className: 'bt-pane bt-voice-pane', style: { left: paneLeft } },
-    h('div', { className: 'bt-voice-stage', role: 'dialog', 'aria-label': t('Voice chat with {name}', { name }), 'data-phase': phase === 'transcribing' ? 'thinking' : phase },
+    h(Dialog, { variant: 'stage', label: t('Voice chat with {name}', { name }), onClose: close, registerEscape: false, dismiss: 'none', className: 'bt-voice-stage', dataAttrs: { 'data-phase': phase === 'transcribing' ? 'thinking' : phase } },
       h('div', { ref: orbRef, className: 'bt-voice-orb' },
         h('span', { className: 'bt-voice-ring', 'aria-hidden': true }),
         h('span', { className: 'bt-voice-ring bt-voice-ring-2', 'aria-hidden': true }),

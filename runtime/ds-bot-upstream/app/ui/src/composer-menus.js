@@ -1,16 +1,36 @@
 import { createElement as h, Fragment, useEffect, useRef } from 'react'
 import { chatRows, mentionRows, sessionMention } from '../../../ds-bot/src/client/at-menu.js'
-import { commandEntries } from '../../../ds-bot/src/client/command-actions.js'
-import { canSetGoal } from '../../../ds-bot/src/client/goal.js'
+import { NEW_PART, commandEntries } from '../../../ds-bot/src/client/command-actions.js'
+import { canSetGoal } from '../../../ds-bot/src/client/goal-model.js'
 import { t } from '../../../ds-bot/src/client/i18n.js'
 import {
   BlocksIcon, ChatsIcon, ClockIcon, DownloadIcon, FileIcon, FolderIcon, GoalIcon,
-  InfoIcon, LayersIcon, PeopleIcon, SendIcon, ShieldIcon, SideIcon, SlidersIcon, TerminalIcon,
+  InfoIcon, LayersIcon, PaperclipIcon, PeopleIcon, SendIcon, ShieldIcon, SideIcon, SlidersIcon, TerminalIcon,
 } from '../../../ds-bot/src/client/icons.js'
 import { BotMark } from '../../../ds-bot/src/client/mark.js'
 import { relativeShort } from '../../../ds-bot/src/client/text.js'
 import { ALL_WORDS } from '../../../ds-bot/src/shared/mentions.js'
-import { PlanModeIcon } from './classic-controls.js'
+
+import {
+  BUILTIN_COMMAND_ALIASES,
+  activeComposerTrigger,
+  aliasesOfCommand,
+  applyTriggerText,
+  formatClassicFileMention,
+  resolveClassicCommand,
+} from './composer-triggers.js'
+export {
+  BUILTIN_COMMAND_ALIASES,
+  activeComposerTrigger,
+  aliasesOfCommand,
+  applyTriggerText,
+  formatClassicFileMention,
+  resolveClassicCommand,
+}
+
+const PlanModeIcon = () => h('svg', { width: 14, height: 14, viewBox: '0 0 20 20', fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true },
+  h('rect', { x: 4, y: 3.5, width: 12, height: 13, rx: 2 }),
+  h('path', { d: 'M7 7.5h6M7 10.5h6M7 13.5h3.5' }))
 
 const CLASSIC_COMMAND_FACES = {
   compact: { label: 'Compact conversation', description: 'Summarize earlier messages to free context', icon: LayersIcon },
@@ -33,105 +53,6 @@ function cleanSubtitle(raw, ...duplicates) {
 const SLASH_FILES_LIMIT_EMPTY = 10
 const SLASH_FILES_LIMIT_QUERY = 24
 
-/**
- * Formats a workspace file or directory candidate as DSH `@file` / `@"path with spaces"` prompt text.
- * Directories keep a trailing `/` (and open quote when quoted) so completion can keep descending.
- */
-export function formatClassicFileMention(candidate, preserveQuote = false) {
-  if (!candidate || typeof candidate.path !== 'string' || candidate.path === '') return ''
-  const path = candidate.kind === 'directory' ? `${candidate.path.replace(/\/+$/, '')}/` : candidate.path
-  // eslint-disable-next-line no-control-regex
-  if (/[\x00-\x1f\x7f-\x9f"]/.test(path)) return ''
-  const quoted = preserveQuote || /\s/.test(path)
-  if (!quoted) return `@${path}`
-  if (candidate.kind === 'directory') return `@"${path}`
-  return `@"${path}"`
-}
-
-/**
- * Inspects the composer draft up to `caret` for an active `@` mention or leading `/` command.
- * The query stays bounded by `caret`, while `end` extends through the rest of the token so
- * completing mid-token replaces the whole token cleanly without leaving trailing fragments.
- * When `fileMentions` is true (Classic Agent sessions), `@` also supports paths with slashes/dots
- * and `@"quoted paths`.
- * @param {string} text
- * @param {number} caret
- * @param {{ fileMentions?: boolean }} [options]
- * @returns {{ kind: 'mention' | 'command', start: number, end: number, query: string, quoted?: boolean } | null}
- */
-export function activeComposerTrigger(text, caret, { fileMentions = false } = {}) {
-  if (typeof text !== 'string') return null
-  const pos = Number.isInteger(caret) ? Math.max(0, Math.min(caret, text.length)) : text.length
-  const before = text.slice(0, pos)
-
-  // Leading `/` command: only when the entire prefix before caret is `/<token>` with no spaces.
-  if (before.startsWith('/')) {
-    const body = before.slice(1)
-    if (!/\s/.test(body)) {
-      let end = pos
-      const tokenChar = fileMentions ? /[^\s]/ : /[A-Za-z0-9_-]/
-      while (end < text.length && tokenChar.test(text[end])) end += 1
-      return { kind: 'command', start: 0, end, query: body }
-    }
-  }
-
-  if (fileMentions) {
-    const quotedMatch = /(?:^|\s)(@"([^"]*))$/u.exec(before)
-    if (quotedMatch?.[1] !== undefined && quotedMatch[2] !== undefined) {
-      const start = pos - quotedMatch[1].length
-      let end = pos
-      const closeQuote = text.indexOf('"', pos)
-      // Extend through the matching closing quote on the same line only when the remainder of the
-      // line has an odd number of quotes (meaning this `@"` actually has a closing quote rather
-      // than being unclosed before later balanced prose like `and explain "hello"`).
-      if (closeQuote >= pos) {
-        const between = text.slice(pos, closeQuote)
-        const rest = text.slice(pos)
-        const nlIdx = rest.search(/[\r\n]/)
-        const restOfLine = nlIdx >= 0 ? rest.slice(0, nlIdx) : rest
-        const remainingQuotes = (restOfLine.match(/"/g) ?? []).length
-        if (remainingQuotes % 2 === 1 && !/[\r\n]/.test(between) && !text.slice(pos, closeQuote + 1).includes('@"')) {
-          end = closeQuote + 1
-        }
-      }
-      return { kind: 'mention', start, end, query: quotedMatch[2], quoted: true }
-    }
-  }
-
-  // `@query` preceded by start-of-input or whitespace; no whitespace or second `@` inside query.
-  const atIndex = before.lastIndexOf('@')
-  if (atIndex >= 0) {
-    const prev = atIndex === 0 ? '' : before[atIndex - 1]
-    if (atIndex === 0 || /\s/.test(prev)) {
-      const query = before.slice(atIndex + 1)
-      if (!/[\s@]/.test(query)) {
-        let end = pos
-        const tailChar = fileMentions ? /[\p{L}\p{N}_./-]/u : /[\p{L}\p{N}_-]/u
-        while (end < text.length && tailChar.test(text[end])) end += 1
-        return { kind: 'mention', start: atIndex, end, query }
-      }
-    }
-  }
-  return null
-}
-
-/**
- * Replaces `[trigger.start, trigger.end]` in `text` with `replacement` and returns the new text and caret.
- * Collapses a duplicate space when `replacement` already ends with a space before an existing space.
- * @param {string} text
- * @param {{ start: number, end: number }} trigger
- * @param {string} replacement
- * @returns {{ text: string, caret: number }}
- */
-export function applyTriggerText(text, trigger, replacement) {
-  const source = typeof text === 'string' ? text : ''
-  const start = Math.max(0, Math.min(trigger?.start ?? source.length, source.length))
-  const end = Math.max(start, Math.min(trigger?.end ?? start, source.length))
-  const tailStart = replacement.endsWith(' ') && source[end] === ' ' ? end + 1 : end
-  const next = source.slice(0, start) + replacement + source.slice(tailStart)
-  return { text: next, caret: start + replacement.length }
-}
-
 function fileTitleAndDir(rawPath) {
   const clean = String(rawPath ?? '').replace(/\/+$/, '')
   const slash = clean.lastIndexOf('/')
@@ -149,7 +70,18 @@ function matchesQuery(needle, ...fields) {
  * For Classic Agent chats, merges DSH host commands, user-invocable skills, and workspace files
  * when `classicCatalog` is provided alongside the built-in `/files`, `/terminal`, and `/shortcuts`.
  */
-export function buildSlashCommands({ roster, sessionId, actions, query = '', classicCatalog = null, onRunCommand = null }) {
+export function buildSlashCommands({
+  roster,
+  sessionId,
+  actions,
+  query = '',
+  classicCatalog = null,
+  onRunCommand = null,
+  onOpenModel = null,
+  onAttachFile = null,
+  onOpenPermission = null,
+  onOpenFeedback = null,
+}) {
   if (!roster?.ready || !sessionId) return []
   const room = roster.roomsById?.[sessionId]
   const bot = roster.byId?.[sessionId]
@@ -170,6 +102,8 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
     for (const cmd of hostCommands) {
       if (!cmd?.name || seenCmds.has(cmd.name)) continue
       seenCmds.add(cmd.name)
+      const aliases = aliasesOfCommand(cmd)
+      const aliasTokens = aliases.flatMap(alias => [alias, `/${alias}`])
       if (cmd.name === 'plan') {
         const code = planActive ? '/plan off' : '/plan'
         const label = planActive ? t('Exit plan mode') : t('Enter plan mode')
@@ -178,11 +112,12 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
           label,
           code,
         )
-        if (!matchesQuery(needle, '/plan', code, 'plan', label, description)) continue
+        if (!matchesQuery(needle, '/plan', code, 'plan', ...aliasTokens, label, description)) continue
         items.push({
           key: 'host-cmd:plan',
           kind: 'command',
           name: code,
+          aliases,
           label,
           description,
           icon: PlanModeIcon,
@@ -197,13 +132,42 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
       const rawDescription = face ? (face.description ? t(face.description) : '') : (cmd.description || '')
       const description = cleanSubtitle(rawDescription, label, code)
       const icon = face?.icon ?? TerminalIcon
+      if (!matchesQuery(needle, code, cmd.name, ...aliasTokens, label, description)) continue
+      if (cmd.name === 'permission' && typeof onOpenPermission === 'function') {
+        items.push({
+          key: 'host-cmd:permission',
+          kind: 'command',
+          name: code,
+          aliases,
+          label,
+          description,
+          icon,
+          ...(hasRichCatalog ? { section: t('Commands') } : {}),
+          run: () => onOpenPermission(),
+        })
+        continue
+      }
+      if (cmd.name === 'feedback' && typeof onOpenFeedback === 'function') {
+        items.push({
+          key: 'host-cmd:feedback',
+          kind: 'command',
+          name: code,
+          aliases,
+          label,
+          description,
+          icon,
+          ...(hasRichCatalog ? { section: t('Commands') } : {}),
+          run: () => onOpenFeedback(),
+        })
+        continue
+      }
       // Commands with an input hint insert `/<name> ` so the user can supply arguments.
       const insertOnly = cmd.input !== undefined
-      if (!matchesQuery(needle, code, cmd.name, label, description)) continue
       items.push({
         key: `host-cmd:${cmd.name}`,
         kind: insertOnly ? 'insert' : 'command',
         name: code,
+        aliases,
         label,
         description,
         icon,
@@ -214,6 +178,40 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
       })
     }
 
+    if (typeof onOpenModel === 'function' && !seenCmds.has('model')) {
+      const label = t('Switch model')
+      const description = t('Choose model and thinking level')
+      if (matchesQuery(needle, '/model', 'model', '/模型', '模型', label, description)) {
+        items.push({
+          key: 'cmd:model',
+          kind: 'command',
+          name: '/model',
+          aliases: ['模型'],
+          label,
+          description,
+          icon: SlidersIcon,
+          ...(hasRichCatalog ? { section: t('Commands') } : {}),
+          run: () => onOpenModel(),
+        })
+      }
+    }
+    if (typeof onAttachFile === 'function' && !seenCmds.has('file')) {
+      const label = t('Add files')
+      const description = t('Attach files to this message')
+      if (matchesQuery(needle, '/file', 'file', '/文件', '文件', label, description)) {
+        items.push({
+          key: 'cmd:file',
+          kind: 'command',
+          name: '/file',
+          aliases: ['文件'],
+          label,
+          description,
+          icon: PaperclipIcon,
+          ...(hasRichCatalog ? { section: t('Commands') } : {}),
+          run: () => onAttachFile(),
+        })
+      }
+    }
     if (typeof actions?.openFiles === 'function' && !seenCmds.has('files')) {
       const label = t('Files')
       const description = t('Browse workspace files')
@@ -315,26 +313,31 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
 
   for (const contrib of contributions) {
     if (typeof contrib.available === 'function' && !contrib.available(session)) continue
+    const description = contrib.name === NEW_PART && room
+      ? t('Start a clean part for idle Bots here, or add @Bot')
+      : (typeof contrib.description === 'function' ? contrib.description() : '')
     items.push({
       key: `cmd:${contrib.name}`,
       name: `/${contrib.name}`,
+      ...(Array.isArray(contrib.aliases) && contrib.aliases.length > 0 ? { aliases: contrib.aliases } : {}),
       label: typeof contrib.label === 'function' ? contrib.label() : contrib.name,
-      description: typeof contrib.description === 'function' ? contrib.description() : '',
+      description,
       icon: contrib.icon ?? ClockIcon,
       ...(hasRichCatalog ? { section: t('Commands') } : {}),
       run: () => contrib.ui?.run?.(session),
     })
   }
 
-  if (bot && !room && typeof actions?.newSideChat === 'function') {
+  if (bot && !room && (typeof actions?.newSideChat === 'function' || typeof actions?.openSideChat === 'function')) {
     items.push({
       key: 'cmd:side',
+      kind: 'insert',
       name: '/side',
       label: t('Side chat'),
-      description: t('Open a side chat'),
+      description: t('Ask without interrupting'),
       icon: SideIcon,
       ...(hasRichCatalog ? { section: t('Commands') } : {}),
-      run: () => actions.newSideChat(sessionId),
+      insertText: '/side ',
     })
   }
 
@@ -394,13 +397,28 @@ export function buildSlashCommands({ roster, sessionId, actions, query = '', cla
   if (needle === '') return items
   return items.filter(item => item.name.toLowerCase().includes(needle)
     || item.label.toLowerCase().includes(needle)
-    || item.description.toLowerCase().includes(needle))
+    || item.description.toLowerCase().includes(needle)
+    || (Array.isArray(item.aliases) && item.aliases.some(alias => alias.toLowerCase().includes(needle))))
 }
 
 /**
  * Computes the list of selectable items for a composer trigger menu (`mention`, `reference`, or `command`).
  */
-export function buildComposerMenuItems({ mode, query = '', quoted = false, roster, sessions, sessionId, actions, classicCatalog = null, onRunCommand = null }) {
+export function buildComposerMenuItems({
+  mode,
+  query = '',
+  quoted = false,
+  roster,
+  sessions,
+  sessionId,
+  actions,
+  classicCatalog = null,
+  onRunCommand = null,
+  onOpenModel = null,
+  onAttachFile = null,
+  onOpenPermission = null,
+  onOpenFeedback = null,
+}) {
   if (!roster?.ready || !sessionId) return []
   const isAgent = !roster.byId?.[sessionId] && !roster.roomsById?.[sessionId] && roster.agentOf?.[sessionId] !== undefined
 
@@ -411,16 +429,22 @@ export function buildComposerMenuItems({ mode, query = '', quoted = false, roste
       if (!entry?.path) continue
       const formatted = formatClassicFileMention(entry, quoted)
       if (!formatted) continue
+      const isDir = entry.kind === 'directory'
       const { title, dir } = fileTitleAndDir(entry.path)
-      const label = entry.kind === 'directory' ? `${title}/` : title
+      const label = isDir ? `${title}/` : title
       fileItems.push({
         key: `atfile:${entry.kind}:${entry.path}`,
         kind: 'insert',
-        icon: entry.kind === 'directory' ? FolderIcon : FileIcon,
+        isDirectory: isDir,
+        icon: isDir ? FolderIcon : FileIcon,
         title: label,
         subtitle: cleanSubtitle(dir, label, title),
         section: t('Workspace files'),
-        insertText: entry.kind === 'directory' ? formatted : `${formatted} `,
+        insertText: isDir ? formatted : `${formatted} `,
+        ...(isDir ? {
+          drillText: formatted,
+          enterInsertText: formatClassicFileMention(entry, quoted, { closeDirectory: true }),
+        } : {}),
       })
     }
     if (isAgent) return fileItems
@@ -460,7 +484,18 @@ export function buildComposerMenuItems({ mode, query = '', quoted = false, roste
     }))
   }
   if (mode === 'command') {
-    return buildSlashCommands({ roster, sessionId, actions, query, classicCatalog, onRunCommand }).map(cmd => ({
+    return buildSlashCommands({
+      roster,
+      sessionId,
+      actions,
+      query,
+      classicCatalog,
+      onRunCommand,
+      onOpenModel,
+      onAttachFile,
+      onOpenPermission,
+      onOpenFeedback,
+    }).map(cmd => ({
       key: cmd.key,
       kind: cmd.kind === 'insert' ? 'insert' : 'command',
       icon: cmd.icon,
@@ -480,7 +515,7 @@ const keepFocus = event => event.preventDefault()
 /**
  * Floating listbox above the composer for `@` mentions/files, `+ → Reference a chat`, and `/` commands/skills/files.
  */
-export function ComposerMenu({ items, activeIndex, label, onHover, onSelect }) {
+export function ComposerMenu({ items, activeIndex, label, breadcrumb = '', onHover, onSelect }) {
   const listRef = useRef(null)
   useEffect(() => {
     listRef.current?.querySelector?.('[aria-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
@@ -494,7 +529,11 @@ export function ComposerMenu({ items, activeIndex, label, onHover, onSelect }) {
     role: 'listbox',
     'aria-label': label,
     onMouseDown: keepFocus,
-  }, items.map((item, index) => {
+  },
+  breadcrumb ? h('div', { className: 'dsb-cmenu-crumb', role: 'presentation' },
+    h(FolderIcon),
+    h('span', { className: 'dsb-cmenu-crumb-path' }, breadcrumb)) : null,
+  items.map((item, index) => {
     const selected = index === clamped
     const showHeading = item.section && item.section !== lastSection
     if (item.section) lastSection = item.section
@@ -517,4 +556,14 @@ export function ComposerMenu({ items, activeIndex, label, onHover, onSelect }) {
           item.code ? h('span', { className: 'dsb-cmenu-code' }, item.code) : null),
         item.subtitle ? h('span', { className: 'dsb-cmenu-sub' }, item.subtitle) : null)))
   }))
+}
+
+const syncMenusModule = Object.freeze({ buildComposerMenuItems, buildSlashCommands, ComposerMenu })
+
+export function useComposerMenusModule() {
+  return syncMenusModule
+}
+
+export function loadComposerMenus() {
+  return Promise.resolve(syncMenusModule)
 }

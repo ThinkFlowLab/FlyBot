@@ -21,7 +21,7 @@ async function loadBundle(contents) {
 
 const bundleCode = await loadBundle("export { PluginsPage } from './src/client/plugins-page.js'")
 
-function mountPluginsPage({ view = SAMPLE_VIEW, roster = DEFAULT_ROSTER, actions: extraActions = {}, initialFilter = null, ownWindow } = {}) {
+function mountPluginsPage({ view = SAMPLE_VIEW, roster = DEFAULT_ROSTER, actions: extraActions = {}, initialFilter = null, ownWindow, viewCache } = {}) {
   const states = new Map()
   const effects = new Map()
   const memos = new Map()
@@ -132,8 +132,11 @@ function mountPluginsPage({ view = SAMPLE_VIEW, roster = DEFAULT_ROSTER, actions
   const Section = ({ title, children }) => React.createElement('section', null, React.createElement('h3', null, title), ...(children ?? []))
   const Row = ({ label, hint, children }) => React.createElement('div', null, React.createElement('span', null, label), hint ? React.createElement('span', null, hint) : null, ...(children ?? []))
 
-  const draw = () => render(React.createElement(PluginsPage, { roster, actions, Section, Row, initialFilter, ...(ownWindow === undefined ? {} : { ownWindow }) }))
-  return { draw, calls, copied }
+  const draw = () => render(React.createElement(PluginsPage, { roster, actions, Section, Row, initialFilter, viewCache, ...(ownWindow === undefined ? {} : { ownWindow }) }))
+  const unmount = () => {
+    for (const effect of effects.values()) effect.cleanup?.()
+  }
+  return { draw, unmount, calls, copied }
 }
 
 function findAll(node, pred, out = []) {
@@ -152,6 +155,27 @@ function textOf(node) {
 }
 
 const flush = () => new Promise(r => setTimeout(r, 0))
+
+test('Plugins displays its previous list immediately on return while refreshing it (#2618)', async () => {
+  const viewCache = { current: null }
+  const first = mountPluginsPage({ viewCache })
+  first.draw()
+  await flush()
+  const expected = textOf(first.draw())
+  assert.match(expected, /Browser control/)
+  first.unmount()
+
+  let requests = 0
+  const second = mountPluginsPage({
+    viewCache,
+    actions: { pluginsList: () => { requests++; return new Promise(() => {}) } },
+  })
+  try {
+    assert.equal(textOf(second.draw()), expected)
+    assert.equal(requests, 1)
+  } finally { second.unmount() }
+})
+
 const DEFAULT_ROSTER = { bots: [{ id: 'chief', name: 'Chief' }, { id: 'writer', name: 'Writer' }] }
 
 const SAMPLE_VIEW = {
@@ -169,7 +193,7 @@ const SAMPLE_VIEW = {
       status: 'ready', builtin: true, removable: false, supportsPerBot: false, toolPrefixes: ['read_browser'],
     },
     {
-      id: 'builtin:refs', name: 'Playwright (Refs)', description: 'Click by ref',
+      id: 'builtin:refs', name: 'Playwright Refs', description: 'Click by ref',
       category: 'browser', slot: 'browser', kind: 'builtin', installed: true, enabled: false, active: false,
       status: 'inactive', builtin: true, removable: false, supportsPerBot: false, toolPrefixes: ['browser_open'],
     },
@@ -204,7 +228,7 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   // Browser Control Stage & tiles render official marks; inactive tiles start without data-active.
   const stage = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-stage')[0]
   assert.ok(stage)
-  const refsTileBefore = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright (Refs)'))[0]
+  const refsTileBefore = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright Refs'))[0]
   assert.ok(refsTileBefore)
   assert.equal(refsTileBefore.props['data-active'], undefined)
 
@@ -213,7 +237,7 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   assert.ok(generalSwitch)
   assert.ok(findAll(generalSwitch, n => n.type === 'span' && n.props?.className === 'bt-switch-knob').length === 1)
 
-  // Click "Use" on Playwright (Refs) → stage switches to Playwright emerald and plays activation sweep.
+  // Click "Use" on Playwright Refs → stage switches to Playwright emerald and plays activation sweep.
   const useBtn = findAll(tree, n => n.type === 'button' && textOf(n) === 'Use')[0]
   useBtn.props.onClick()
   await flush()
@@ -226,7 +250,7 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   assert.ok(stageAfter)
   assert.match(textOf(stageAfter), /browser:\/\/playwright\/refs/)
   assert.equal(stageAfter.props['data-fresh'], '')
-  const refsTileAfter = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright (Refs)'))[0]
+  const refsTileAfter = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright Refs'))[0]
   assert.equal(refsTileAfter.props['data-active'], '')
   assert.equal(refsTileAfter.props['data-fresh'], '')
 
@@ -236,7 +260,7 @@ test('PluginsPage renders borderless tiles with switch knobs, switches browser s
   await flush()
   tree = draw()
   tree = draw()
-  const refsTileDeactivated = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright (Refs)'))[0]
+  const refsTileDeactivated = findAll(tree, n => n.type === 'div' && n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright Refs'))[0]
   assert.equal(refsTileDeactivated.props['data-active'], undefined)
   assert.equal(refsTileDeactivated.props['data-fresh'], undefined)
 
@@ -601,6 +625,43 @@ test('PluginsPage shows consent-required with an Approve action, the reason bann
   assert.deepEqual(consentCalls, ['mcp:notes', 'mcp:notes'])
 })
 
+test('PluginsPage shows oversized content-hash consent reason in detail banner with Approve CTA', async () => {
+  const oversizedError = 'Plugin files exceed the content hash limit (Plugin directory exceeds the 256 MB content hash limit.). Its files were not hashed; approve it in Settings → Plugins to run anyway, or remove and reinstall the plugin.'
+  const oversizedView = {
+    ...SAMPLE_VIEW,
+    plugins: SAMPLE_VIEW.plugins.map(p => (p.id === 'dsh:dsh-ego-browser'
+      ? {
+        ...p,
+        installed: true,
+        enabled: false,
+        active: false,
+        status: 'consent-required',
+        consentRequired: true,
+        error: oversizedError,
+      }
+      : p)),
+  }
+  const consentCalls = []
+  const { draw } = mountPluginsPage({
+    view: oversizedView,
+    actions: {
+      pluginsConsent: id => { consentCalls.push(id); return Promise.resolve({ view: oversizedView }) },
+    },
+  })
+  draw()
+  await flush()
+  let tree = draw()
+  findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-main' && textOf(n).includes('Ego Lite Browser'))[0].props.onClick()
+  tree = draw()
+  assert.match(textOf(tree), /exceed the content hash limit/i, 'detail banner shows the oversized reason instead of generic drift text')
+  assert.doesNotMatch(textOf(tree), /This plugin changed since it was approved/)
+  const detailApproves = findAll(tree, n => n.type === 'button' && textOf(n) === 'Approve')
+  assert.equal(detailApproves.length, 1)
+  detailApproves[0].props.onClick()
+  await flush()
+  assert.deepEqual(consentCalls, ['dsh:dsh-ego-browser'])
+})
+
 test('PluginsPage shows killed plugins as stopped without enable controls and unverifiable plugins as unverifiable', async () => {
   const killedView = {
     ...SAMPLE_VIEW,
@@ -677,7 +738,7 @@ test('PluginsPage labels external browser plugins as External window and shows B
   assert.ok(egoTile)
   assert.ok(findAll(egoTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'External window').length === 1)
 
-  const refsTile = findAll(tree, n => n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright (Refs)'))[0]
+  const refsTile = findAll(tree, n => n.props?.className === 'bt-plg-tile' && textOf(n).includes('Playwright Refs'))[0]
   assert.ok(refsTile)
   assert.equal(findAll(refsTile, n => n.type === 'span' && n.props?.className === 'bt-tag' && textOf(n) === 'External window').length, 0)
 
@@ -687,10 +748,10 @@ test('PluginsPage labels external browser plugins as External window and shows B
   assert.match(textOf(tree), /Browser window/)
   assert.match(textOf(tree), /External window/)
 
-  // Navigate back and open Playwright (Refs) details -> Browser window: Sidebar browser
+  // Navigate back and open Playwright Refs details -> Browser window: Sidebar browser
   findAll(tree, n => n.type === 'button' && n.props?.['aria-label'] === 'Back')[0].props.onClick()
   tree = draw()
-  const refsMain = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-main' && textOf(n).includes('Playwright (Refs)'))[0]
+  const refsMain = findAll(tree, n => n.type === 'button' && n.props?.className === 'bt-plg-main' && textOf(n).includes('Playwright Refs'))[0]
   refsMain.props.onClick()
   tree = draw()
   assert.match(textOf(tree), /Browser window/)

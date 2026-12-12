@@ -532,68 +532,8 @@ test('restart settles a handoff task even when DSH page reads this.ctx', async (
   await host.stop()
 })
 
-async function checkUnreadTaskReply(t, inInbox) {
-  const home = mkdtempSync(join(tmpdir(), 'ds-bot-dedup-task-queued-'))
-  const seed = baseSeed()
-  seed.bots.c = { id: 'c', name: 'Reviewer', role: 'Reviewer', sessionId: 'c', createdAt: 3 }
-  seed.bots.b.tasks = [{ id: 'task-1', sessionId: 'b-task', title: 'Peer request', origin: 'bot-handoff', status: 'waiting_work', exchangeId: 'request' }]
-  writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
-
-  seedCoord(home, (db) => {
-    db.ensureForegroundWork({ botId: 'a', workId: 'fg:a', logicalAddress: 'foreground:a', sessionId: 'a' })
-    db.createWork({ workId: 'request', botId: 'b', kind: 'task', logicalAddress: 'task:request', status: 'idle', parentWorkId: 'fg:a', sessionId: 'b-task' })
-    db.createCall({ callId: 'c_request', parentWorkId: 'fg:a', childWorkId: 'request', callerBotId: 'a', calleeBotId: 'b', returnAddress: 'foreground:a' })
-    db.receiveMessage({
-      workId: 'request', kind: 'result', dedupKey: 'review-reply', senderBotId: 'c',
-      bodyPreview: 'Review result.',
-      payload: { role: 'reply', replyTo: 'review', work: 'request', exchangeId: 'review-reply', text: 'Review result.', renderedText: 'Review result.' },
-      wake: true,
-    })
-    if (inInbox) {
-      const clm = db.claimReady({ workId: 'request' })
-      db.beginDeliveryAttempt({ workId: 'request', claimToken: clm.claimToken, throughSeq: clm.claimedInboxSeq, idempotencyKey: 'review-reply', sessionId: 'b-task' })
-    }
-  })
-
-  const logs = new Map([['b-task', [
-    { type: 'turn/start', data: { turn: 1 } },
-    { type: 'user/message', data: { source: { kind: 'bot', role: 'request', exchangeId: 'request', senderSessionId: 'a' } } },
-    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'Waiting for review.' }] } } },
-    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
-  ]]])
-  const host = await createRestartHost(t, home, logs, undefined, {
-    preloadAgents: inInbox ? ['b-task'] : [],
-    agentSetup(sid, agent) {
-      if (inInbox && sid === 'b-task') {
-        agent.inbox.nextTurn.push({
-          id: 'parked-reply-1',
-          source: { kind: 'bot', exchangeId: 'review-reply', idempotencyKey: 'review-reply', role: 'reply' },
-          content: [{ type: 'text', text: 'Review result.' }],
-        })
-      }
-    },
-  })
-  t.after(async () => {
-    await host.stop()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
-  })
-  await host.rt.adoptLiveWork()
-  await host.rt.reconcileTasksAfterRestart()
-
-  // Both cases wake b-task with the single reply (never duplicating, never leaking to b or a foreground).
-  assert.equal(host.agentOf('b-task').calls.length, 1)
-  assert.equal(host.agentOf('b-task').calls[0].source.exchangeId, 'review-reply')
-  assert.equal(host.agentOf('b').calls.length, 0)
-  assert.equal(host.agentOf('a').calls.length, 0)
-  assert.equal(host.rt.state.bots.b.tasks[0].status, 'waiting_work')
-}
-
-test('restart replays an unread child reply in its background task without rerunning the earlier turn', t => checkUnreadTaskReply(t, false))
-
-test('restart adopts and wakes a parked child reply already in the task inbox without duplicating', t => checkUnreadTaskReply(t, true))
-
-test('restart finds an unread task follow-up in the task’s successor inbox without leaking to foreground', async (t) => {
-  const home = mkdtempSync(join(tmpdir(), 'ds-bot-dedup-moved-task-'))
+test('restart retires legacy active background tasks without leaking them into foreground', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-dedup-retired-task-'))
   const seed = baseSeed()
   seed.bots.b.tasks = [{ id: 'task-1', sessionId: 'b-task-new', segments: [{ sessionId: 'b-task-old' }], title: 'Background task', status: 'running' }]
   writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
@@ -601,23 +541,15 @@ test('restart finds an unread task follow-up in the task’s successor inbox wit
     db.ensureForegroundWork({ botId: 'b', workId: 'fg:b', logicalAddress: 'foreground:b', sessionId: 'b' })
     db.createWork({ workId: 'task:task-1', botId: 'b', kind: 'task', logicalAddress: 'task:task-1', status: 'idle', parentWorkId: 'fg:b', sessionId: 'b-task-new' })
   })
-  const host = await createRestartHost(t, home, new Map(), undefined, {
-    preloadAgents: ['b-task-new'],
-    agentSetup(sid, agent) {
-      if (sid === 'b-task-new') {
-        agent.inbox.nextTurn.push({ id: 'fu-1', source: { kind: 'bot', exchangeId: 'followup' }, content: [{ type: 'text', text: 'Only for the task' }] })
-      }
-    },
-  })
+  const host = await createRestartHost(t, home, new Map())
   t.after(async () => {
     await host.stop()
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
   await host.rt.adoptLiveWork()
-  await host.rt.reconcileTasksAfterRestart()
-  assert.deepEqual(host.agentOf('b').calls, [], 'the foreground must not receive the task follow-up')
-  assert.deepEqual(host.agentOf('b-task-new').calls, [], 'the successor inbox already has the follow-up')
-  assert.equal(host.rt.state.bots.b.tasks[0].status, 'running')
+  assert.deepEqual(host.agentOf('b').calls, [], 'the foreground must not receive retired task traffic')
+  assert.equal(host.rt.state.bots.b.tasks[0].status, 'stopped')
+  assert.equal(host.rt.state.bots.b.tasks[0].retired, true)
 })
 
 test('restart never leaks a failed task session into foreground during legacy inflight migration', async (t) => {

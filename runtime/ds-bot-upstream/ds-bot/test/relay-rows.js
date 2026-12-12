@@ -38,13 +38,36 @@ export function waitForRound(promise, ms = 15_000) {
     )
   })
 }
-export async function afterRound(rt, sessionId, value) {
+// A real-clock bound: a round that never goes quiet would otherwise spin here forever, and a
+// hung test reports nothing about which group it was waiting on.
+const QUIET_LIMIT_MS = 60_000
+export async function afterRound(rt, sessionId, value, limitMs = QUIET_LIMIT_MS) {
   const result = JSON.parse(value)
   const roomId = roomOf(rt, sessionId)
+  const deadline = Date.now() + limitMs
   // Rounds run on their own: wait until the group's rounds are all the way done, and for
   // any round one of them opened.
   while (busy(rt, roomId) || rt.roomRounds(roomId).length > 0) {
-    await Promise.all(rt.roomRounds(roomId))
+    if (Date.now() > deadline) {
+      const open = rt.roomRounds(roomId).length
+      const progressing = [...rt.roomProgress.values()].filter(round => round.roomId === roomId).length
+      throw new Error(`afterRound: the group ${roomId} did not go quiet within ${limitMs}ms (open rounds: ${open}, still progressing: ${progressing})`)
+    }
+    const open = rt.roomRounds(roomId)
+    // Waiting on the rounds must not outlast the bound. The tick only runs while there is a round
+    // to wait for, and its timer is cleared as soon as the race ends, so a busy room that opens
+    // nothing does not pile timers up one per loop turn.
+    if (open.length > 0) {
+      let timer
+      try {
+        await Promise.race([
+          Promise.all(open),
+          new Promise((resolve) => { timer = setInterval(() => resolve(), 250); timer.unref?.() }),
+        ])
+      } finally {
+        clearInterval(timer)
+      }
+    }
     await loopTurn()
   }
   const round = rt.ledger.records(`group-${roomId}`).filter(record => record.event === 'round' && record.to >= result.from - 1).at(-1)

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { formatSessionReferenceMention, parseSessionReferenceText } from '@deepseek-ai/dsh-session-reference'
 import { BOTS_SOURCE, CHATS_SOURCE, atSources, chatRows, mentionRows, sessionMention } from '../src/client/at-menu.js'
+import { ensureLocale, installLocale } from '../src/client/i18n.js'
 import { indexRoster } from '../src/client/sources.js'
 
 const roster = indexRoster({
@@ -30,6 +31,32 @@ test('"@" offers a group\'s members and everyone, or every other Bot in a Bot\'s
   assert.deepEqual(mentionRows(roster, 'room', 'k').map(row => row.text), ['@King '])
   assert.equal(mentionRows(roster, 'plain'), null)
   assert.equal(mentionRows(indexRoster({ bots: [], rooms: [] }), 'room'), null)
+})
+
+test('"@" emits canonical @everyone in locales whose Everyone label is not in ROOM_ALL', async () => {
+  let lang = 'en'
+  const packs = new Map()
+  const mockLocale = {
+    current: { getSnapshot: () => lang, subscribe: () => () => {} },
+    register(_ns, id, table) { packs.set(id, table); return () => {} },
+    bind() { return key => packs.get(lang)?.[key] ?? key },
+  }
+  const uninstall = installLocale(mockLocale)
+  try {
+    await ensureLocale('es')
+    lang = 'es'
+    const esRow = mentionRows(roster, 'room', 'tod').find(row => row.room)
+    assert.ok(esRow, 'localized Spanish query "tod" must still match Everyone row')
+    assert.equal(esRow.text, '@everyone ')
+
+    await ensureLocale('zh')
+    lang = 'zh'
+    const zhRow = mentionRows(roster, 'room', '所有').find(row => row.room)
+    assert.ok(zhRow)
+    assert.equal(zhRow.text, '@所有人 ')
+  } finally {
+    uninstall()
+  }
 })
 
 test('the chats are the other Bots\' current parts, then the latest Sessions outside the team', () => {

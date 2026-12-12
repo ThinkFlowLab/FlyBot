@@ -1,5 +1,29 @@
 {
   "colors": {
+    "app/ui/src/app.css": {
+      "#000": 1,
+      "#151517": 1,
+      "#1b1b1c": 1,
+      "#1b1b1e": 1,
+      "#232429": 1,
+      "#26282e": 1,
+      "#2c2c2e": 1,
+      "#4d6bfe": 4,
+      "#ebeef2": 1,
+      "#f1f3f5": 1,
+      "#f6f8fa": 1,
+      "#f9fafb": 1,
+      "#fff": 10,
+      "rgba(15,17,21,.06)": 1,
+      "rgba(255,255,255,.06)": 1,
+      "rgba(255,255,255,.12)": 1
+    },
+    "app/ui/src/composer-classic.css": {
+      "#fff": 1
+    },
+    "app/ui/src/message-parity.css": {
+      "#ffffff": 1
+    },
     "bot-browsers.js": {
       "#fff": 1
     },
@@ -15,9 +39,6 @@
     "mark.js": {
       "#fff": 1
     },
-    "secret-card.js": {
-      "rgba(20,20,20,.08)": 1
-    },
     "sidebar.js": {
       "#4d6bfe": 3,
       "#e5484d": 1,
@@ -32,24 +53,75 @@
       "#ff3e51": 4,
       "#ff5eb1": 1,
       "#ffaf38": 1,
-      "#fff": 7,
-      "rgba(20,20,20,.035)": 1,
-      "rgba(20,20,20,.04)": 1,
+      "#fff": 6,
       "rgba(20,20,20,.05)": 1,
-      "rgba(228,228,228,.04)": 2,
-      "rgba(255,255,255,.08)": 1,
-      "rgba(255,255,255,.12)": 1,
-      "rgba(255,255,255,.16)": 1
+      "rgba(228,228,228,.04)": 2
     },
     "usage-page.js": {
       "#fff": 2
     }
   },
+  "curves": {
+    "app/ui/src/app.css": {
+      "cubic-bezier(.2,0,0,1)": 2
+    },
+    "app/ui/src/message-parity.css": {
+      "cubic-bezier(.22,1,.36,1)": 1,
+      "cubic-bezier(.4,0,1,1)": 1
+    }
+  },
+  "importants": {
+    "app/ui/src/app.css": {
+      "!important": 14
+    },
+    "app/ui/src/composer-classic.css": {
+      "!important": 14
+    },
+    "app/ui/src/message-parity.css": {
+      "!important": 4
+    },
+    "appearance-page.js": {
+      "!important": 1
+    },
+    "browser-pane.js": {
+      "!important": 2
+    },
+    "connectors-page.js": {
+      "!important": 2
+    },
+    "goal.js": {
+      "!important": 1
+    },
+    "inbox.js": {
+      "!important": 1
+    },
+    "paste-card-dsh.js": {
+      "!important": 1
+    },
+    "schedules.js": {
+      "!important": 2
+    },
+    "styles-dsh.js": {
+      "!important": 168
+    },
+    "styles.js": {
+      "!important": 62
+    },
+    "usage-page.js": {
+      "!important": 2
+    }
+  },
+  "layerSpecks": {},
   "radii": {
+    "app/ui/src/app.css": {
+      "14px": 1,
+      "3px": 1,
+      "5px": 3,
+      "9px": 1
+    },
     "browser-pane.js": {
       "2px": 1,
-      "3px": 2,
-      "5px": 1
+      "3px": 2
     },
     "styles.js": {
       "1px": 1

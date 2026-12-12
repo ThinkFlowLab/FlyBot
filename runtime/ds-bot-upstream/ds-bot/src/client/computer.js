@@ -1,9 +1,12 @@
-import { createElement as h, useEffect, useId, useRef, useState } from 'react'
-import { CheckIcon } from './icons.js'
+import { createElement as h, useEffect, useId, useState } from 'react'
 import { BotAvatar } from './mark.js'
 import { useDockHold } from './card-hold.js'
 import { heldCardKey } from './sources.js'
 import { CellEmpty } from './cell-empty.js'
+import { DeepView } from './ui/deep-view.js'
+import { useCardAction } from './ui/deep-view-blocks.js'
+import { IslandPanel, IslandPod } from './ui/island.js'
+import { AppAccessCard } from './approval-card.js'
 import { lookOf } from './characters.js'
 import { inkFill } from './inks.js'
 import { t } from './i18n.js'
@@ -20,13 +23,14 @@ export const LEVELS = [
   ['view', 'View only'],
   ['background', 'Background'],
   ['foreground', 'Foreground'],
+  ['full', 'Full access'],
 ]
 const levelId = bot => LEVELS.some(([id]) => id === bot?.computer?.level) ? bot.computer.level : 'background'
 
 export function LevelPicker({ bot, actions, run, disabled }) {
   const level = levelId(bot)
   return h(SelectMenu, {
-    className: 'bt-level-pick',
+    className: level === 'full' ? 'bt-level-pick bt-level-pick-danger' : 'bt-level-pick',
     'aria-label': t('Computer use level'),
     value: level,
     disabled,
@@ -145,35 +149,28 @@ export function ComputerView({ bot, actions, hooks }) {
 }
 
 // ---- The app-access card: "Allow {bot} to use {app}?" ----
-export function PendingAppAccess({ ask, actions, inline }) {
+export function PendingAppAccess({ ask, actions, inline, readOnly = false }) {
   const [closed, setClosed] = useState(false)
-  const busyRef = useRef(false)
   const titleId = useId()
   const keep = useDockHold(ask.sessionId, 'computer-app', ask.id, actions, inline)
-  const answer = (choice) => {
-    if (busyRef.current) return
-    busyRef.current = true
+  const onAnswer = (choice) => {
     keep()
     setClosed(true)
-    void Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => {
+    return Promise.resolve(actions.computerAppAnswer(ask.id, choice)).catch((error) => {
       setClosed(false)
-      actions.reportError?.(error, 'computer')
-    }).finally(() => { busyRef.current = false })
+      throw error
+    })
   }
-  return h('div', {
-    className: inline ? 'bt-q-inline' : 'bt-q-dock',
-    style: closed ? { display: 'none' } : undefined,
+  return h(AppAccessCard, {
+    ask,
+    actions,
+    readOnly,
+    onAnswer,
+    titleId,
+    hidden: closed,
     onFocusCapture: keep,
     onPointerDownCapture: keep,
-  },
-    h('section', { className: inline ? 'bt-q' : 'bt-q bt-q-raised', role: 'group', 'aria-labelledby': titleId },
-      h('div', { className: 'bt-q-head' },
-        h('div', { className: 'bt-q-text' },
-          h('p', { className: 'bt-q-title', id: titleId }, t('Allow {name} to use {app}?', { name: ask.botName ?? 'a Bot', app: ask.appName })))),
-      h('div', { className: 'bt-q-foot' },
-        h('button', { type: 'button', className: 'bt-q-btn', onClick: () => answer('deny') }, t('Deny')),
-        h('button', { type: 'button', className: 'bt-q-btn', onClick: () => answer('once') }, t('This time')),
-        h('button', { type: 'button', className: 'bt-q-submit', onClick: () => answer('always') }, t('Always')))))
+  })
 }
 
 // One line per computer call: the app and the action. A screenshot result adds a
@@ -214,19 +211,21 @@ export function AppAccessCall({ sessionId, callId, roster, actions, heldCards, h
   const ask = hooks.useComputer?.(map => Object.values(map.asks ?? {}).find(item => item.callId === callId))
   if (!bot || ask === undefined || !actions.computerAppAnswer) return h(CellEmpty)
   if (heldCards?.[heldCardKey('computer-app', ask.id)] > 0) return h(CellEmpty)
-  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true })
+  return h('div', { className: 'bt-q-inline' }, h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: true, readOnly: Boolean(roster?.readOnly) }))
 }
 
-// An app ask docked above the composer of the Bot's own chat: its own-chat
+// An app ask in the conversation tail of the Bot's own chat: its own-chat
 // turn when not drawn inline. Group-session asks live in the group's header
 // island and details panel instead (#1623).
-export function AppAccessDock({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
-  const bot = useRoster(value => value.byId[sessionId])
-  const ask = useComputer?.(map => (bot ? Object.values(map.asks ?? {}).find(item => item.botId === bot.id && item.roomId === undefined) : undefined))
-  const drawn = useCards?.(state => ask?.callId !== undefined && state[sessionId]?.[ask.callId] > 0) === true
-  const held = useHeldCards?.(state => state[sessionId]?.[heldCardKey('computer-app', ask?.id)] > 0) === true
+export function AppAccessTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  const bot = use.roster(value => value.byId?.[sessionId])
+  const readOnly = use.roster(value => Boolean(value?.readOnly))
+  const ask = use.computer(map => (bot ? Object.values(map.asks ?? {}).find(item => item.botId === bot.id && item.roomId === undefined) : undefined))
+  const drawn = ctx.useDrawn(ask?.callId)
+  const held = ctx.useHeld('computer-app', ask?.id)
   if (!bot || ask === undefined || !actions.computerAppAnswer || (drawn && !held)) return null
-  return h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false })
+  return h('div', { className: 'bt-q-inline' }, h(PendingAppAccess, { key: ask.id, ask: { ...ask, botName: bot.name }, actions, inline: false, readOnly }))
 }
 
 // ---- The handoff card's computer variant ----
@@ -241,43 +240,47 @@ const handoffTitle = hold => t(HANDOFF_TITLES[hold.reason] ?? HANDOFF_TITLES.oth
 
 export function PendingComputerHandoff({ sessionId, bot, hold, actions, inline }) {
   const [closed, setClosed] = useState(false)
-  const busyRef = useRef(false)
   const titleId = useId()
   const keep = useDockHold(sessionId, 'handoff', hold.callId ?? hold.id, actions, inline)
   const taken = hold.by === 'user'
-  const run = (make, close) => {
-    if (busyRef.current) return
-    busyRef.current = true
-    keep()
-    if (close) setClosed(true)
-    void Promise.resolve().then(make).catch((error) => {
-      setClosed(false)
-      actions.reportError?.(error, 'handoff')
-    }).finally(() => { busyRef.current = false })
+  const { busy, run } = useCardAction(
+    (make, close) => {
+      keep()
+      if (close) setClosed(true)
+      return make()
+    },
+    {
+      onError: (error) => {
+        setClosed(false)
+        actions.reportError?.(error, 'handoff')
+      },
+    },
+  )
+  const answer = outcome => { void run(() => actions.computerHoldAnswer(bot.id, { callId: hold.callId ?? hold.id, outcome }), true) }
+  const takeOver = () => {
+    void run(async () => {
+      await actions.computerTakeover(bot.id)
+      actions.showDetails?.(sessionId, 'computer')
+    }, false)
   }
-  const answer = outcome => run(() => actions.computerHoldAnswer(bot.id, { callId: hold.callId ?? hold.id, outcome }), true)
-  const takeOver = () => run(async () => {
-    await actions.computerTakeover(bot.id)
-    actions.showDetails?.(sessionId, 'computer')
-  }, false)
-  return h('div', {
-    className: inline ? 'bt-q-inline' : 'bt-q-dock',
-    style: closed ? { display: 'none' } : undefined,
+  return h(DeepView, {
+    className: 'bt-handoff',
+    titleId,
+    hidden: closed,
+    busy,
     onFocusCapture: keep,
     onPointerDownCapture: keep,
-  },
-    h('section', { className: inline ? 'bt-q bt-handoff' : 'bt-q bt-q-raised bt-handoff', role: 'group', 'aria-labelledby': titleId },
-      h('div', { className: 'bt-q-head' },
-        h('div', { className: 'bt-q-text' },
-          h('p', { className: 'bt-q-title', id: titleId }, handoffTitle(hold)),
-          hold.note ? h('div', { className: 'bt-q-detail' }, hold.note) : null,
-          taken ? h('div', { className: 'bt-handoff-state', role: 'status' },
-            h('span', { className: 'bt-handoff-dot', 'aria-hidden': true }),
-            t('You control the computer')) : null)),
-      h('div', { className: 'bt-q-foot' },
-        h('button', { type: 'button', className: 'bt-q-btn', onClick: () => answer('skip') }, t('Skip')),
-        taken ? null : h('button', { type: 'button', className: 'bt-q-btn', onClick: takeOver }, t('Take over')),
-        h('button', { type: 'button', className: 'bt-q-submit', onClick: () => answer('done') }, t("I'm done")))))
+    title: handoffTitle(hold),
+    detail: hold.note || null,
+    headMeta: taken ? h('div', { className: 'bt-handoff-state', role: 'status' },
+      h('span', { className: 'bt-handoff-dot', 'aria-hidden': true }),
+      t('You control the computer')) : null,
+    buttons: [
+      { key: 'skip', label: t('Skip'), variant: 'secondary', disabled: busy, onClick: () => answer('skip') },
+      taken ? null : { key: 'takeover', label: t('Take over'), variant: 'secondary', disabled: busy, onClick: takeOver },
+      { key: 'done', label: t("I'm done"), variant: 'primary', disabled: busy, onClick: () => answer('done') },
+    ],
+  })
 }
 
 export function ComputerHandoffCall({ sessionId, callId, roster, actions, heldCards, hooks }) {
@@ -285,17 +288,18 @@ export function ComputerHandoffCall({ sessionId, callId, roster, actions, heldCa
   const hold = hooks.useComputer?.(map => (bot ? map.holds?.[bot.id] : undefined))
   if (!bot || hold?.callId !== callId || !actions.computerHoldAnswer) return h(CellEmpty, { className: 'bt-q-gone' })
   if (heldCards?.[heldCardKey('handoff', callId)] > 0) return h(CellEmpty)
-  return h(PendingComputerHandoff, { key: callId, sessionId, bot, hold, actions, inline: true })
+  return h('div', { className: 'bt-q-inline' }, h(PendingComputerHandoff, { key: callId, sessionId, bot, hold, actions, inline: true }))
 }
 
-export function ComputerHandoffDock({ sessionId, useRoster, useCards, useHeldCards, useComputer, actions }) {
-  const bot = useRoster(value => value.byId[sessionId])
-  const hold = useComputer?.(map => (bot ? map.holds?.[bot.id] : undefined))
+export function ComputerHandoffTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  const bot = use.roster(value => value.byId?.[sessionId])
+  const hold = use.computer(map => (bot ? map.holds?.[bot.id] : undefined))
   const holdKey = hold?.callId ?? hold?.id
-  const drawn = useCards?.(state => state[sessionId]?.[holdKey] > 0) === true
-  const held = useHeldCards?.(state => state[sessionId]?.[heldCardKey('handoff', holdKey)] > 0) === true
+  const drawn = ctx.useDrawn(holdKey)
+  const held = ctx.useHeld('handoff', holdKey)
   if (!bot || holdKey === undefined || !actions.computerHoldAnswer || (drawn && !held)) return null
-  return h(PendingComputerHandoff, { key: JSON.stringify([sessionId, holdKey]), sessionId, bot, hold, actions, inline: false })
+  return h('div', { className: 'bt-q-inline' }, h(PendingComputerHandoff, { key: JSON.stringify([sessionId, holdKey]), sessionId, bot, hold, actions, inline: false }))
 }
 
 // The settled card, for a persisted computer handoff reply.
@@ -303,53 +307,88 @@ export function SettledComputerHandoff({ handoff }) {
   const skipped = handoff.outcome === 'skipped'
   const returned = handoff.outcome === 'returned'
   const title = t(HANDOFF_TITLES[handoff.reason] ?? HANDOFF_TITLES.other)
-  return h('div', { className: 'bt-q-inline' },
-    h('div', { className: skipped ? 'bt-q bt-q-settled bt-q-dismissed' : 'bt-q bt-q-settled', role: 'group', 'aria-label': title },
-      h('div', { className: 'bt-q-head' },
-        h('div', { className: 'bt-q-text' }, h('p', { className: 'bt-q-title' }, title)),
-        skipped || returned
-          ? h('span', { className: 'bt-q-badge' }, t(skipped ? 'Skipped' : 'Returned'))
-          : h('span', { className: 'bt-q-check', title: t('Done') }, h(CheckIcon)))))
+  return h('div', { className: 'bt-q-inline' }, h(DeepView, {
+    settled: true,
+    title,
+    dismissed: skipped,
+    badge: skipped || returned ? h('span', { className: 'bt-q-badge' }, t(skipped ? 'Skipped' : 'Returned')) : null,
+    checked: !skipped && !returned,
+    checkedLabel: t('Done'),
+  }))
 }
 
-// ---- The indicator: who is on the computer, with a Stop for each. ----
-export function ComputerIndicator({ useComputer, useRoster, actions }) {
+// ---- DynamicIsland pod: who is on the computer, with a Stop for each. ----
+export function computerLeasesOf(live) {
+  const leases = Array.isArray(live?.leases) ? live.leases : []
+  const waiting = Object.entries(live?.bots ?? {}).filter(([, entry]) => entry?.waitingFor === 'user-idle')
+  return { leases, waiting, total: leases.length + waiting.length }
+}
+
+export function ComputerIslandPod({ useComputer, useRoster, actions, open = false, onToggle }) {
   const live = useComputer?.(map => map) ?? {}
   const roster = useRoster(value => value)
-  const leases = live.leases ?? []
-  const waiting = Object.entries(live.bots ?? {}).filter(([, entry]) => entry.waitingFor === 'user-idle')
+  const { leases, waiting } = computerLeasesOf(live)
   if (leases.length === 0 && waiting.length === 0) return null
-  const botOf = id => roster.byId[id]
+  const botOf = id => roster.byId?.[id]
   const nameOf = id => botOf(id)?.name ?? t('a Bot')
   const avatarOf = (id) => {
     const look = lookOf(botOf(id))
-    if (typeof look.image === 'string' && look.image.startsWith('data:image/')) return h('img', { className: 'bt-cbar-ava', src: look.image, alt: '' })
-    return h('span', { className: 'bt-cbar-ava bt-cbar-ava-dot', style: { background: inkFill(look.color) } }, String(nameOf(id)).slice(0, 1))
+    if (typeof look.image === 'string' && look.image.startsWith('data:image/')) return h('img', { className: 'bt-cuse-ava', src: look.image, alt: '' })
+    return h('span', { className: 'bt-cuse-ava bt-cuse-ava-dot', style: { background: inkFill(look.color) } }, String(nameOf(id)).slice(0, 1))
   }
   const entries = [
     ...leases.map(entry => ({ key: `l:${entry.botId}`, botId: entry.botId, waiting: false, app: entry.kind === 'foreground' ? t('In the foreground') : entry.appName })),
     ...waiting.map(([botId]) => ({ key: `w:${botId}`, botId, waiting: true, app: t('waits for the computer') })),
   ]
-  return h('div', { className: 'bt-cbar', role: 'status' },
-    h('span', { className: 'bt-cbar-live', title: t('Computer use') }),
-    ...entries.flatMap((entry, index) => [
-      index > 0 ? h('span', { key: `s${index}`, className: 'bt-cbar-sep' }) : null,
-      h('span', { key: entry.key, className: entry.waiting ? 'bt-cbar-entry bt-cbar-wait' : 'bt-cbar-entry' },
-        avatarOf(entry.botId),
-        h('span', { className: 'bt-cbar-text' },
-          h('b', { className: 'bt-cbar-name' }, nameOf(entry.botId)),
-          h('i', { className: 'bt-cbar-app' }, entry.app)),
-        entry.waiting
-          ? h('button', { type: 'button', className: 'bt-cbar-go', onClick: () => void actions.computerAllowForeground(entry.botId) }, t('Let it continue'))
-          : h('button', { type: 'button', className: 'bt-cbar-stop', 'aria-label': t('Stop'), title: t('Stop'), onClick: () => void actions.computerStop(entry.botId) },
-              h('span', { className: 'bt-cbar-stopsq' }))),
-    ]),
-    leases.length > 1 ? h('button', { type: 'button', className: 'bt-cbar-all', onClick: () => void actions.computerStop(null, true) }, t('Stop all')) : null)
+  const [first] = entries
+  const label = `${nameOf(first.botId)} · ${first.app}`
+  const faces = h('span', { className: 'bt-goal-faces', 'aria-hidden': true },
+    entries.slice(0, 3).map(entry => h('span', { key: entry.key, className: 'bt-goal-face' }, avatarOf(entry.botId))))
+  const panel = h(IslandPanel, {
+    label: t('Computer use'),
+    className: 'bt-cuse-island-panel',
+    footer: leases.length > 1
+      ? h('button', {
+          type: 'button',
+          className: 'bt-q-btn bt-card-btn-danger bt-cuse-all',
+          onClick: () => void actions.computerStop(null, true),
+        }, t('Stop all'))
+      : null,
+  },
+  entries.map(entry => h('div', { key: entry.key, className: 'bt-cuse-row', 'data-waiting': entry.waiting || undefined },
+    avatarOf(entry.botId),
+    h('span', { className: 'bt-cuse-text' },
+      h('span', { className: 'bt-cuse-name' }, nameOf(entry.botId)),
+      h('span', { className: 'bt-cuse-app' }, entry.app)),
+    entry.waiting
+      ? h('button', {
+          type: 'button',
+          className: 'bt-cuse-go',
+          onClick: () => void actions.computerAllowForeground(entry.botId),
+        }, t('Let it continue'))
+      : h('button', {
+          type: 'button',
+          className: 'bt-cuse-stop',
+          'aria-label': t('Stop'),
+          title: t('Stop'),
+          onClick: () => void actions.computerStop(entry.botId),
+        }, t('Stop')))))
+  return h(IslandPod, {
+    dotTone: 'danger',
+    label,
+    count: entries.length > 1 ? entries.length : null,
+    faces,
+    open,
+    onClick: onToggle,
+    barClassName: 'bt-cuse-island-bar',
+    panel,
+  })
 }
 
 export const COMPUTER_CSS = `
 .bt-comp-bot{display:inline-flex;align-items:center;gap:8px;min-width:0}
 .bt-sel.bt-level-pick{max-width:200px}
+.bt-sel.bt-level-pick-danger{color:var(--bt-danger);border-color:color-mix(in srgb,var(--bt-danger) 24%,var(--bt-line-2))}
 .bt-perm-state{font-size:13px;color:var(--bt-ink-2);margin-right:8px}
 .bt-perm-state[data-on]{color:var(--bt-green)}
 .bt-cview{display:flex;flex-direction:column;gap:12px}
@@ -363,22 +402,16 @@ export const COMPUTER_CSS = `
 .bt-cview-step{display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--bt-ink-2)}
 .bt-cview-step[data-ok=no]{color:var(--bt-danger)}
 .bt-cview-step-err{font-size:11px}
-.bt-cbar{position:absolute;top:8px;left:50%;transform:translateX(-50%);z-index:60;display:flex;align-items:center;gap:8px;max-width:min(760px,calc(100vw - 32px));padding:6px 12px;border-radius:999px;background:var(--bt-glass-bg);border:.5px solid var(--bt-glass-rim);box-shadow:var(--bt-glass-shadow);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);font-size:12.5px}
-.bt-cbar-live{flex:none;width:7px;height:7px;border-radius:50%;corner-shape:round;background:var(--bt-danger);box-shadow:0 0 0 3px var(--bt-danger-glow)}
-.bt-cbar-sep{flex:none;width:1px;height:14px;background:var(--bt-line);opacity:.7}
-.bt-cbar-entry{display:flex;align-items:center;gap:6px;min-width:0}
-.bt-cbar-ava{flex:none;width:16px;height:16px;border-radius:50%;corner-shape:round;object-fit:cover}
-.bt-cbar-ava-dot{display:inline-flex;align-items:center;justify-content:center;color:var(--bt-accent-ink);font-size:9px;font-weight:600;line-height:1}
-.bt-cbar-text{display:flex;align-items:baseline;gap:5px;min-width:0;overflow:hidden}
-.bt-cbar-name{flex:none;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bt-cbar-app{font-style:normal;color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:120px}
-.bt-cbar-stop{flex:none;position:relative;width:22px;height:22px;border:0;border-radius:50%;corner-shape:round;background:var(--bt-hover);color:var(--bt-ink-2);cursor:pointer;display:inline-flex;align-items:center;justify-content:center}
-.bt-cbar-stop::after{content:"";position:absolute;inset:-4px}
-.bt-cbar-stopsq{width:8px;height:8px;border-radius:4px;background:currentColor}
-.bt-cbar-stop:hover{background:var(--bt-danger);color:var(--bt-accent-ink)}
-.bt-cbar-go,.bt-cbar-all{flex:none;border-radius:999px;padding:3px 10px;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap;border:1px solid var(--bt-line-2)}
-.bt-cbar-go{background:var(--bt-accent-soft);color:var(--bt-accent);border-color:var(--bt-accent-soft)}
-.bt-cbar-all{background:var(--bt-danger-soft);color:var(--bt-danger);border-color:var(--bt-danger-soft)}
+.bt-cuse-ava{flex:none;width:18px;height:18px;border-radius:50%;corner-shape:round;object-fit:cover}
+.bt-cuse-ava-dot{display:inline-flex;align-items:center;justify-content:center;color:var(--bt-accent-ink);font-size:10px;font-weight:600;line-height:1}
+.bt-cuse-row{display:flex;align-items:center;gap:8px;min-width:0;padding:4px 2px}
+.bt-cuse-text{flex:1 1 auto;min-width:0;display:flex;align-items:baseline;gap:6px;overflow:hidden;font-size:13px;line-height:18px}
+.bt-cuse-name{flex:none;font-weight:600;color:var(--bt-ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-cuse-app{min-width:0;color:var(--bt-ink-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-cuse-go,.bt-cuse-stop{flex:none;height:26px;padding:0 10px;border-radius:999px;font:inherit;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;border:1px solid var(--bt-line-2)}
+.bt-cuse-go{background:var(--bt-accent-soft);color:var(--bt-accent);border-color:var(--bt-accent-soft)}
+.bt-cuse-stop{background:var(--bt-danger-soft);color:var(--bt-danger);border-color:var(--bt-danger-soft)}
+.bt-cuse-all{margin-left:auto;height:28px;font-size:12px}
 .bt-cstep{display:flex;align-items:center;gap:10px;padding:3px 0;color:var(--bt-ink-2);font-size:12.5px}
 .bt-cstep-shot{flex:none;border:1px solid var(--bt-line);border-radius:8px;padding:0;background:none;cursor:zoom-in;overflow:hidden;max-height:40px}
 .bt-cstep-shot img{display:block;max-height:40px;max-width:72px;object-fit:cover}

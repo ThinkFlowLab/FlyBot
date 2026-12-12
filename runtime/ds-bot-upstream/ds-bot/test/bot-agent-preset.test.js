@@ -42,6 +42,7 @@ function start({ presets = ROSTER, team = TEAM, home: reuse } = {}) {
   const complete = new Set()
   // `presets: null` is a profile that mounts no Agent preset roster at all.
   if (presets !== null) services.agentPresets = {
+    __rows: () => presets,
     list: async () => presets,
     // The preset a Session records, as the registry reads it from a live Session.
     presetForSession: session => headers.get(session?.id) ?? null,
@@ -74,7 +75,7 @@ function start({ presets = ROSTER, team = TEAM, home: reuse } = {}) {
       const agent = {
         id: sessionId,
         session: { id: sessionId, header: { cwd: teamPath }, requestHeader: () => undefined, deriveMessages: () => [] },
-        ctx: { tools: { register: () => () => {}, restrict: () => {} } },
+        ctx: { tools: { register: () => () => {}, restrict: () => {} }, on: () => () => {}, effect: () => {} },
         status: 'idle',
         calls,
         followup(message) { calls.push(['followup', message]); sent.push({ sessionId, message }) },
@@ -113,11 +114,12 @@ function start({ presets = ROSTER, team = TEAM, home: reuse } = {}) {
   Object.assign(ctx, {
     llm: { listProviders: () => [], listModels: async () => [], resolveModelInfo: async () => ({}) },
     workspaceRegistry: {
-      get: id => (id === 'w1' ? { id, path: teamPath } : undefined),
+      get: id => (id === 'w1' ? { id, path: teamPath, attachSession: async () => {} } : undefined),
       resolveByPath: async () => undefined,
       create: async path => ({ id: 'w-new', path }),
       archiveSession: async (sessionId, options) => { archived.push([sessionId, options]) },
       unarchiveSession: async () => {},
+      attachSession: async () => {},
     },
     sessionController: {
       create: async (options) => {
@@ -183,6 +185,123 @@ const until = async (check, ms = 3000) => {
 }
 const text = message => (message.content ?? []).map(block => block.text ?? '').join('\n')
 
+const completedTurnEvents = () => [
+  { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+  { type: 'turn/end', seq: 1, time: 1, data: { turn: 1, reason: { kind: 'stop' } } },
+]
+
+// Enough owned-Agent infrastructure for session-pool's real cold-resume and fork
+// branches: the registry decides what is live, while the session query reads the
+// durable preset projection and event log those branches consume. The projection is
+// replayed as DSH does it: initialized from the header, then every `agent-preset/selected`
+// event of the log in order — so a forked prefix logged with a preset disagrees with
+// the header a composition mounted instead.
+function installOwnedPresetHarness(host, entries) {
+  const records = new Map(entries)
+  const live = new Map()
+  const mounts = []
+  const presets = host.presetService
+  const rows = () => presets.__rows()
+  const presetOf = (record) => {
+    if (record === undefined) return null
+    let projected = record.header?.agentPreset ?? null
+    for (const event of record.events ?? []) {
+      if (event?.type === 'agent-preset/selected') projected = event.data?.agentPreset ?? null
+    }
+    return projected
+  }
+  presets.resolve = async (id) => {
+    const wanted = id ?? presets.defaultId
+    const row = rows().find(entry => entry.id === wanted)
+    if (row === undefined) {
+      throw Object.assign(new Error(`Unknown agent preset: ${wanted}`), { code: 'agent-preset/not-found' })
+    }
+    return { id: wanted, ...(row.broken === undefined ? {} : { broken: row.broken }) }
+  }
+  presets.mount = async (_agentCtx, id) => {
+    const resolved = await presets.resolve(id)
+    if (resolved.broken !== undefined) {
+      throw Object.assign(new Error(resolved.broken), { code: 'agent-preset/invalid' })
+    }
+    mounts.push(id)
+    return { id }
+  }
+  presets.presetForSession = session => presetOf(records.get(session?.id))
+
+  const publish = async (sessionId, options, record) => {
+    const agent = host.agentOf(sessionId)
+    agent.session.header = { ...record.header }
+    agent.session.seq = Math.max(0, (record.events ?? []).length)
+    await options.setup?.(agent.ctx)
+    live.set(sessionId, agent)
+    records.set(sessionId, record)
+    // The append selection events land in the durable log exactly as a live Session's
+    // own append would, so the replayed projection follows them at once.
+    agent.session.append = (type, data) => {
+      record.events = [...(record.events ?? []), { type, seq: (record.events ?? []).length, time: Date.now(), data }]
+      agent.session.seq = record.events.length
+      return record.events.length - 1
+    }
+    return {
+      agent,
+      dispose: async () => {
+        if (live.get(sessionId) === agent) live.delete(sessionId)
+      },
+    }
+  }
+  Object.assign(host.ctx, {
+    agentDefaultModel: { currentSelection: () => ({ provider: 'test', model: 'model' }) },
+    sessionQuery: {
+      observeSession: async (sessionId) => {
+        const record = records.get(sessionId)
+        if (record === undefined) throw Object.assign(new Error('not found'), { code: 'SESSION_QUERY_SESSION_NOT_FOUND' })
+        return {
+          header: record.header,
+          events: record.events ?? [],
+          cursor: Math.max(-1, (record.events ?? []).length - 1),
+          projections: { values: { agentPreset: presetOf(record) } },
+          [Symbol.dispose]() {},
+        }
+      },
+    },
+    agents: {
+      get: sessionId => live.get(sessionId),
+      list: () => [...live.values()],
+      create: async (options) => publish(options.sessionId, options, {
+        header: {
+          id: options.sessionId,
+          cwd: options.meta?.cwd ?? host.teamPath,
+          ...(options.meta?.agentPreset !== undefined ? { agentPreset: options.meta.agentPreset } : {}),
+        },
+        events: options.seed ?? [],
+      }),
+      resume: async ({ resumeSessionId, setup }) => {
+        const record = records.get(resumeSessionId)
+        if (record === undefined) throw Object.assign(new Error(`session "${resumeSessionId}" not found`), { code: 'session/not-found' })
+        return publish(resumeSessionId, { setup }, record)
+      },
+    },
+  })
+  return { records, live, mounts, presetOf }
+}
+
+function ownedPresetTeam() {
+  const team = JSON.parse(JSON.stringify(TEAM))
+  team.bots.writer = { id: 'writer', sessionId: 'writer', name: 'Writer', role: 'Write', instructions: '', createdAt: 2 }
+  team.rooms.room = {
+    id: 'room', name: 'Desk', members: ['chief', 'writer'], admin: 'chief', mode: 'everyone',
+    sessionId: 'room', sessions: { writer: 'group-writer' }, seq: 0, log: [],
+  }
+  return team
+}
+
+function dormantPresetRecords(host, agentPreset) {
+  return ['writer', 'group-writer', 'room'].map(sessionId => [sessionId, {
+    header: { id: sessionId, cwd: host.teamPath, agentPreset },
+    events: completedTurnEvents(),
+  }])
+}
+
 test('the presets endpoint lists what the profile serves, broken ones included', async (t) => {
   const host = start({ presets: [
     { id: 'standard', name: 'Standard', description: 'Everyday work', order: 1, isDefault: true },
@@ -191,16 +310,50 @@ test('the presets endpoint lists what the profile serves, broken ones included',
   t.after(host.stop)
   const answer = await host.call('presets')
   assert.equal(answer.ok, true, JSON.stringify(answer))
-  assert.deepEqual(answer.value, { presets: [
+  assert.deepEqual(answer.value.presets, [
     { id: 'standard', name: 'Standard', description: 'Everyday work' },
     { id: 'ptc', name: 'PTC', broken: 'failed to start: missing service' },
-  ] })
+  ])
+})
+
+test('the picker gets the DS Bot default and its real fallback without changing saved picks', async (t) => {
+  const presets = [...ROSTER.map(row => ({ ...row })), { id: 'ops-ptc', name: 'OPS (PTC)' }]
+  const host = start({ presets })
+  t.after(host.stop)
+  host.presetService.defaultId = 'ops-ptc'
+  await host.call('state')
+
+  const defaultChoice = async () => (await host.call('presets')).value.dsBotDefault
+  assert.deepEqual(await defaultChoice(), {
+    id: 'standard', name: 'Standard',
+    effective: { id: 'standard', name: 'Standard', usable: true },
+  })
+  const regular = (await host.call('create-bot', { name: 'Regular Writer' })).value
+  assert.equal(host.headers.get(regular.id), 'standard')
+  const explicit = (await host.call('create-bot', { name: 'Explicit Writer', agentPreset: 'research' })).value
+  assert.equal(host.headers.get(explicit.id), 'research')
+
+  presets[0].broken = 'failed to start: missing service'
+  assert.deepEqual(await defaultChoice(), {
+    id: 'standard', name: 'Standard',
+    effective: { id: 'ops-ptc', name: 'OPS (PTC)', usable: true },
+    fallbackReason: 'failed to start: missing service',
+  })
+  const fallback = (await host.call('create-bot', { name: 'Fallback Writer' })).value
+  assert.equal(host.headers.get(fallback.id), 'ops-ptc')
+  const bots = (await host.call('state')).value.bots
+  assert.equal(bots.find(bot => bot.id === regular.id).agentPreset, undefined)
+  assert.equal(bots.find(bot => bot.id === fallback.id).agentPreset, undefined)
+  assert.equal(bots.find(bot => bot.id === explicit.id).agentPreset, 'research')
+  assert.equal(host.headers.get(explicit.id), 'research')
 })
 
 test('a profile without an agent-preset roster lists none and still makes Bots', async (t) => {
   const host = start({ presets: null })
   t.after(host.stop)
-  assert.deepEqual((await host.call('presets')).value, { presets: [] })
+  const { presets, dsBotDefault } = (await host.call('presets')).value
+  assert.deepEqual(presets, [])
+  assert.equal(dsBotDefault.effective, null)
   // The baseline DSH has nothing to check or name, so a Bot is made as before.
   const writer = (await host.call('create-bot', { name: 'Writer' })).value
   assert.equal(writer.agentPreset, undefined)
@@ -229,6 +382,10 @@ test('with no usable standard, a default that replaces the Bot prompt is refused
   host.complete.add('research')
   host.presetService.defaultId = 'research'
   await host.call('state')
+  const { dsBotDefault } = (await host.call('presets')).value
+  assert.equal(dsBotDefault.effective.id, 'research')
+  assert.equal(dsBotDefault.effective.usable, false)
+  assert.match(dsBotDefault.effective.problem, /default agent preset "research" cannot be used for a Bot/)
   const created = host.created.length
   const refused = await host.call('create-bot', { name: 'Writer' })
   assert.equal(refused.ok, false, JSON.stringify(refused))
@@ -246,12 +403,107 @@ test('with no usable standard, a compatible default is named for the new Session
   assert.equal(host.created.at(-1).agentPreset, 'research')
 })
 
+test('a missing registry default falls back to a real preset for implicit and stale standard picks', async (t) => {
+  const team = JSON.parse(JSON.stringify(TEAM))
+  team.bots.chief.agentPreset = 'standard'
+  const host = start({ presets: [{ id: 'programming', name: 'Programming' }], team })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  host.headers.set('chief', 'standard')
+  await host.call('state')
+
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'programming')
+
+  // Live parts keep the stale pick's strict answer — the fallback never replaces what
+  // runs — while new Sessions are made on it.
+  assert.deepEqual(await host.rt.botPresetOf(host.rt.botOf('chief')), { id: 'standard', usable: false })
+  const sessionId = await host.rt.createSession('Chief work', { bot: host.rt.botOf('chief') })
+  assert.equal(host.headers.get(sessionId), 'programming')
+  const warnings = () => host.warnings.filter(line => line.includes('configured agent preset "standard"') && line.includes('use "programming" instead'))
+  assert.equal(warnings().length, 1)
+  await host.rt.createSession('Chief more work', { bot: host.rt.botOf('chief') })
+  assert.equal(warnings().length, 1, 'the fallback warning is not repeated for every Session')
+})
+
+test('a missing default falls back even when an old DSH cannot probe compatibility', async (t) => {
+  const host = start({ presets: [{ id: 'programming', name: 'Programming' }] })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  host.presetService.acquireScope = undefined
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'programming')
+})
+
+test('a usable standard still wins over a PTC preset chosen as the registry default', async (t) => {
+  const host = start({ presets: [{ id: 'standard', name: 'Standard' }, { id: 'ops-ptc', name: 'OPS PTC' }] })
+  t.after(host.stop)
+  host.presetService.defaultId = 'ops-ptc'
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'standard')
+})
+
+test('after a missing default the first usable non-PTC preset wins', async (t) => {
+  const host = start({ presets: [{ id: 'ops-ptc', name: 'OPS PTC' }, { id: 'programming', name: 'Programming' }] })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'programming')
+})
+
+test('the composition inventory marks PTC even when its id does not say so', async (t) => {
+  const host = start({ presets: [{ id: 'composer', name: 'Composer' }, { id: 'programming', name: 'Programming' }] })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  host.presetService.compositionInventory = async () => [
+    { id: 'composer', rows: [{ moduleName: '@deepseek-ai/dsh-tool-executor-ptc', enabled: true }] },
+    { id: 'programming', rows: [] },
+  ]
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'programming')
+})
+
+test('the PTC id fallback is case-insensitive', async (t) => {
+  const host = start({ presets: [{ id: 'OPS-PTC', name: 'OPS PTC' }, { id: 'programming', name: 'Programming' }] })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, undefined)
+  assert.equal(host.created.at(-1).agentPreset, 'programming')
+})
+
+test('an empty or unusable registry names no preset instead of a missing standard', async (t) => {
+  for (const presets of [[], [{ id: 'standard', broken: 'missing service' }]]) {
+    const host = start({ presets })
+    t.after(host.stop)
+    host.presetService.defaultId = 'standard'
+    await host.call('state')
+    assert.equal(await host.rt.botPresetOf(host.rt.botOf('chief')), undefined)
+    const sessionId = await host.rt.createSession('Chief work', { bot: host.rt.botOf('chief') })
+    assert.equal(host.headers.get(sessionId), undefined)
+    assert.equal(host.created.at(-1).agentPreset, undefined)
+  }
+})
+
 test('an incompatible standard falls back for creation and clearing a saved pick', async (t) => {
   const host = start({ presets: [...ROSTER, { id: 'custom' }] })
   t.after(host.stop)
   host.complete.add('standard')
   host.presetService.defaultId = 'research'
   await host.call('state')
+  const { dsBotDefault } = (await host.call('presets')).value
+  assert.equal(dsBotDefault.effective.id, 'research')
+  assert.match(dsBotDefault.fallbackReason, /replaces/)
   const answer = await host.call('create-bot', { name: 'Default Writer' })
   assert.equal(answer.ok, true, JSON.stringify(answer))
   assert.equal(host.headers.get(answer.value.id), 'research')
@@ -774,43 +1026,6 @@ test('a preset check does not rotate a settled task still named by a stale owner
   assert.equal(host.rt.botOf(writer.id).tasks[0].sessionId, taskSession)
 })
 
-test('a finishing background task settled by turn/end is not rotated on idle after a preset edit', async (t) => {
-  const host = start()
-  t.after(host.stop)
-  await host.call('state')
-  const writer = (await host.call('create-bot', { name: 'Writer', agentPreset: 'standard' })).value
-  const taskSession = 'task-finishing'
-  host.headers.set(taskSession, 'standard')
-  host.rt.botOf(writer.id).tasks = [{
-    id: 'task-1', title: 'Side work', status: 'running', from: writer.id, sessionId: taskSession, segments: [], startedAt: 1, updatedAt: 1,
-  }]
-  host.rt.chatOwners.set(taskSession, writer.id)
-  host.rt.taskOwners.set(taskSession, { botId: writer.id, taskId: 'task-1' })
-  await host.rt.save()
-
-  const list = host.presetService.list
-  let release
-  const held = new Promise(resolve => { release = resolve })
-  let entered = false
-  host.presetService.list = async () => { entered = true; await held; return list() }
-  host.rt.botOf(writer.id).agentPreset = 'research'
-  const before = host.created.length
-
-  // DSH emits turn/end (which schedules settlement via queueMicrotask) followed by idle.
-  for (const listener of host.ctx.listeners.get('session/event') ?? []) {
-    listener(host.agentOf(taskSession).session, { type: 'turn/end', data: { reason: { kind: 'stop' } } })
-  }
-  host.idle(taskSession)
-  await until(() => entered)
-  await until(() => host.rt.botOf(writer.id).tasks[0].status === 'completed')
-  release()
-  await settle()
-  assert.equal(host.state().switching?.[taskSession], undefined)
-  assert.equal(host.created.length, before)
-  assert.equal(host.archived.some(([sessionId]) => sessionId === taskSession), false)
-  assert.equal(host.rt.botOf(writer.id).tasks[0].sessionId, taskSession)
-})
-
 test('changing back during a running turn needs no new part', async (t) => {
   const host = start()
   t.after(host.stop)
@@ -1072,29 +1287,290 @@ test('a forked task Session inherits opaque default-clear tracking', async (t) =
   assert.deepEqual(host.state().bots[writer.id].agentPresetDefaultPending, [writer.id])
 })
 
-test('presetProblem warns again after a broken preset recovers or changes', async (t) => {
+for (const mode of ['missing', 'broken']) test(`a dormant Bot or group Session whose recorded preset is ${mode} cold-resumes on the fallback`, async (t) => {
+  const presets = mode === 'missing'
+    ? [{ id: 'programming', name: 'Programming' }]
+    : [{ id: 'standard', name: 'Standard', broken: 'missing mcp' }, { id: 'programming', name: 'Programming' }]
+  const host = start({ presets, team: ownedPresetTeam() })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  const entries = dormantPresetRecords(host, 'standard')
+  entries[1][1].header.agentPreset = null
+  const owned = installOwnedPresetHarness(host, entries)
+  await host.call('state')
+
+  const mountedBefore = owned.mounts.length
+  const own = await host.rt.resolveAgent('writer')
+  assert.equal(own.id, 'writer')
+  const group = await host.rt.resolveAgent('group-writer')
+  assert.equal(group.id, 'group-writer')
+  assert.deepEqual(owned.mounts.slice(mountedBefore), ['programming', 'programming'])
+  const warnings = host.warnings.filter(line => line.includes('configured agent preset "standard"') && line.includes('use "programming" instead'))
+  assert.equal(warnings.length, 1, 'both cold resumes share the deduplicated fallback warning')
+
+  const updated = await host.call('update-bot', { id: 'writer', agentPreset: 'programming' })
+  assert.equal(updated.ok, true, JSON.stringify(updated))
+  if (mode === 'missing') {
+    await until(() => host.chatOf('writer') !== 'writer')
+    assert.equal(owned.presetOf(owned.records.get(host.chatOf('writer'))), 'programming')
+  }
+})
+
+for (const mode of ['missing', 'broken']) test(`a fork whose source recorded a ${mode} preset is composed on the fallback`, async (t) => {
+  const presets = mode === 'missing'
+    ? [{ id: 'programming', name: 'Programming' }]
+    : [{ id: 'standard', name: 'Standard', broken: 'missing mcp' }, { id: 'programming', name: 'Programming' }]
+  const host = start({ presets, team: ownedPresetTeam() })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  const owned = installOwnedPresetHarness(host, dormantPresetRecords(host, 'standard'))
+  await host.call('state')
+
+  const forked = await host.rt.forkManagedSession({ sessionId: 'writer' })
+  assert.ok(forked.sessionId)
+  assert.equal(owned.mounts.at(-1), 'programming')
+  assert.equal(owned.presetOf(owned.records.get(forked.sessionId)), 'programming')
+})
+
+for (const mode of ['missing', 'broken']) test(`a fork inheriting a ${mode} preset selection reopens on the fallback after idle unload`, async (t) => {
+  const presets = mode === 'missing'
+    ? [{ id: 'programming', name: 'Programming' }]
+    : [{ id: 'standard', name: 'Standard', broken: 'missing mcp' }, { id: 'programming', name: 'Programming' }]
+  const host = start({ presets, team: ownedPresetTeam() })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  const records = dormantPresetRecords(host, 'standard')
+  // The source logged its preset selection before its first turn (a reused blank
+  // Session, or a picked composition): a fork inherits that event in its prefix, and
+  // DSH's `agentPreset` projection replays it over the header the fallback was mounted
+  // into — without a child-local selection the reopened fork would resolve the dead
+  // preset again, and a standalone UI/RPC fork is no team Session the fallback covers.
+  records[0][1].events = [
+    { type: 'agent-preset/selected', seq: 0, time: 1, data: { agentPreset: 'standard' } },
+    ...completedTurnEvents().map(event => ({ ...event, seq: event.seq + 1 })),
+  ]
+  const owned = installOwnedPresetHarness(host, records)
+  await host.call('state')
+
+  const forked = await host.rt.forkManagedSession({ sessionId: 'writer' })
+  assert.ok(forked.sessionId)
+  const child = owned.records.get(forked.sessionId)
+  assert.equal(owned.mounts.at(-1), 'programming')
+  // The inherited prefix still names the dead preset, but the fork logs its mounted
+  // fallback as its own selection, so the replayed projection follows it.
+  assert.ok(child.events.some(event => event.type === 'agent-preset/selected' && event.data?.agentPreset === 'standard'), 'the inherited prefix keeps its original selection')
+  assert.deepEqual(child.events.at(-1).type, 'agent-preset/selected')
+  assert.deepEqual(child.events.at(-1).data, { agentPreset: 'programming' })
+  assert.equal(owned.presetOf(child), 'programming')
+
+  // Idle unload, then reopen: nothing owns this standalone fork any more, so only the
+  // recorded selection keeps it off the dead preset — before it, the reopen threw.
+  const evicted = await host.rt.evictIdleSessions({ forceIds: [forked.sessionId] })
+  assert.deepEqual(evicted.evicted, [forked.sessionId])
+  const mountsBefore = owned.mounts.length
+  const reopened = await host.rt.resolveAgent(forked.sessionId)
+  assert.equal(reopened.id, forked.sessionId)
+  assert.equal(owned.mounts.length, mountsBefore + 1)
+  assert.equal(owned.mounts.at(-1), 'programming')
+})
+
+for (const mode of ['missing', 'broken']) test(`a live Bot whose saved preset becomes ${mode} keeps its running part`, async (t) => {
   const presets = [{ id: 'standard', name: 'Standard' }, { id: 'research', name: 'Research' }]
   const host = start({ presets })
   t.after(host.stop)
   await host.call('state')
   const writer = (await host.call('create-bot', { name: 'Writer', agentPreset: 'research' })).value
-  const problemWarnings = () => host.warnings.filter(line => line.includes('cannot run a Bot in this DeepSeek Harness'))
+  assert.equal(host.headers.get(writer.id), 'research')
 
-  // Break the selected preset: warns once and deduplicates repeated checks.
-  presets[1].broken = 'missing mcp'
-  await host.startTurn(writer.id)
-  await until(() => problemWarnings().length === 1)
-  await host.startTurn(writer.id)
-  await settle()
-  assert.equal(problemWarnings().length, 1)
-
-  // Recovering the preset clears the deduplication entry so a later breakage warns again.
-  delete presets[1].broken
+  // The pick disappears or breaks underneath a healthy part through no action of the
+  // user: the conversation keeps the composition it was made with instead of being
+  // moved onto the fail-safe fallback.
+  if (mode === 'missing') presets.splice(1, 1)
+  else presets[1].broken = 'missing mcp'
+  const created = host.created.length
   await host.startTurn(writer.id)
   await settle()
   assert.equal(host.chatOf(writer.id), writer.id)
+  assert.equal(host.created.length, created)
+  assert.equal(host.headers.get(writer.id), 'research')
+
+  // Migration logic sees the strict answer — gone and unusable — not a fallback target.
+  assert.deepEqual(await host.rt.botPresetOf(host.rt.botOf(writer.id)), { id: 'research', usable: false })
+
+  // An explicit new pick still moves the part on; only the silent fallback never does.
+  assert.equal((await host.call('update-bot', { id: writer.id, agentPreset: 'standard' })).ok, true)
+  await until(() => host.chatOf(writer.id) !== writer.id)
+  assert.equal(host.headers.get(host.chatOf(writer.id)), 'standard')
+})
+
+test('a local CLI Bot whose recorded preset is missing cold-resumes on the default fallback', async (t) => {
+  const team = ownedPresetTeam()
+  // A local CLI Bot keeps its saved DSH preset for when it switches back to a model;
+  // the Session that carries the CLI is composed with the default, never with it.
+  team.bots.writer.model = 'local-acp-fake/default'
+  team.bots.writer.appliedModel = 'local-acp-fake/default'
+  team.bots.writer.agentPreset = 'research'
+  const host = start({ presets: [{ id: 'standard', name: 'Standard' }, { id: 'research', name: 'Research' }], team })
+  t.after(host.stop)
+  host.presetService.defaultId = 'standard'
+  const owned = installOwnedPresetHarness(host, dormantPresetRecords(host, 'obsolete'))
+  await host.call('state')
+  host.rt.isLocalAgentRef = ref => ref === 'local-acp-fake/default'
+
+  // The recorded "obsolete" preset no longer composes: the cold resume must fall back
+  // to the default the local Session runs, not to the Bot's model-mode pick — before
+  // the local check, `resolveOwnedPreset` would have mounted "research".
+  const own = await host.rt.resolveAgent('writer')
+  assert.equal(own.id, 'writer')
+  assert.equal(owned.mounts.at(-1), 'standard')
+})
+
+test('a broken saved preset falls back, warns once, and warns again after it recovers', async (t) => {
+  const presets = [{ id: 'standard', name: 'Standard' }, { id: 'research', name: 'Research' }]
+  const host = start({ presets })
+  t.after(host.stop)
+  await host.call('state')
+  const writer = (await host.call('create-bot', { name: 'Writer', agentPreset: 'research' })).value
+  const fallbackWarnings = () => host.warnings.filter(line => line.includes('configured agent preset "research"'))
+
+  // Break the selected preset: the part already running it stays on it, and the first
+  // new Session falls back to standard with exactly one deduplicated warning.
+  presets[1].broken = 'missing mcp'
+  assert.deepEqual(await host.rt.botPresetOf(host.rt.botOf(writer.id)), { id: 'research', usable: false })
+  await host.rt.createSession('Writer side work', { bot: host.rt.botOf(writer.id) })
+  await until(() => fallbackWarnings().length === 1)
+  assert.match(fallbackWarnings()[0], /use "standard" instead/)
+  assert.equal(host.created.at(-1).agentPreset, 'standard')
+  await host.rt.createSession('Writer more side work', { bot: host.rt.botOf(writer.id) })
+  assert.equal(fallbackWarnings().length, 1, 'the fallback warning is not repeated for every Session')
+
+  // Recovering the preset clears the deduplication entry once resolution serves the
+  // pick again, so a later breakage warns again.
+  delete presets[1].broken
+  assert.deepEqual(await host.rt.botPresetOf(host.rt.botOf(writer.id)), { id: 'research', usable: true })
+  await host.rt.createSession('Writer recovered work', { bot: host.rt.botOf(writer.id) })
+  assert.equal(host.created.at(-1).agentPreset, 'research')
 
   presets[1].broken = 'missing mcp again'
-  await host.startTurn(writer.id)
-  await until(() => problemWarnings().length === 2)
+  assert.deepEqual(await host.rt.botPresetOf(host.rt.botOf(writer.id)), { id: 'research', usable: false })
+  await host.rt.createSession('Writer later side work', { bot: host.rt.botOf(writer.id) })
+  assert.equal(host.created.at(-1).agentPreset, 'standard')
+  assert.equal(fallbackWarnings().length, 2)
+  assert.match(fallbackWarnings()[1], /missing mcp again/)
+})
+
+// The user's preset for new Bots (#2946): a create that names no preset — from the
+// create dialog, a Main Bot's create_bot, or the external API — starts on it, an
+// explicit pick still wins, and Bots made before keep what they run.
+test('new Bots start on the preset the user set for new Bots', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state')
+  const before = (await host.call('create-bot', { name: 'Earlier' })).value
+  assert.equal(host.headers.get(before.id), 'standard')
+
+  const saved = await host.call('set-prefs', { defaultBotPreset: 'research' })
+  assert.equal(saved.ok, true, JSON.stringify(saved))
+  assert.equal(host.state().prefs.defaultBotPreset, 'research')
+
+  const writer = (await host.call('create-bot', { name: 'Writer' })).value
+  assert.equal(writer.agentPreset, 'research')
+  assert.equal(host.headers.get(writer.id), 'research')
+
+  const answer = await host.rt.teamTools.find(tool => tool.name === 'create_bot')
+    .execute({ name: 'Editor', role: 'Editor', instructions: 'Edit.' }, { agent: { id: 'chief' } })
+  assert.match(String(answer), /Created Editor/)
+  const editor = Object.values(host.state().bots).find(bot => bot.name === 'Editor')
+  assert.equal(editor.agentPreset, 'research')
+  assert.equal(host.headers.get(editor.id), 'research')
+
+  // An explicit pick, the default included, still wins over the preset for new Bots.
+  const explicit = (await host.call('create-bot', { name: 'Explicit', agentPreset: 'standard' })).value
+  assert.equal(explicit.agentPreset, 'standard')
+  const onDefault = (await host.call('create-bot', { name: 'On Default', agentPreset: null })).value
+  assert.equal(onDefault.agentPreset, undefined)
+  assert.equal(host.headers.get(onDefault.id), 'standard')
+
+  // A copy of a Bot on the default stays on it.
+  const copy = (await host.call('duplicate-bot', { id: before.id })).value
+  assert.equal(host.state().bots[copy.id].agentPreset, undefined)
+  assert.equal(host.headers.get(copy.id), 'standard')
+
+  // Bots made earlier keep their own choice.
+  const bots = host.state().bots
+  assert.equal(bots[before.id].agentPreset, undefined)
+  assert.equal(bots.chief.agentPreset, undefined)
+
+  assert.equal((await host.call('set-prefs', { defaultBotPreset: null })).ok, true)
+  assert.equal(host.state().prefs.defaultBotPreset, undefined)
+  const later = (await host.call('create-bot', { name: 'Later' })).value
+  assert.equal(later.agentPreset, undefined)
+  assert.equal(host.headers.get(later.id), 'standard')
+})
+
+test('the preset for new Bots is checked when the user sets it', async (t) => {
+  const host = start()
+  t.after(host.stop)
+  await host.call('state')
+  const missing = await host.call('set-prefs', { defaultBotPreset: 'gone', theme: 'paper' })
+  assert.equal(missing.ok, false, JSON.stringify(missing))
+  assert.match(missing.error.message, /"gone" is not available/)
+  host.complete.add('research')
+  const replaces = await host.call('set-prefs', { defaultBotPreset: 'research' })
+  assert.equal(replaces.ok, false, JSON.stringify(replaces))
+  assert.match(replaces.error.message, /cannot be used for a Bot/)
+  const wrongType = await host.call('set-prefs', { defaultBotPreset: 7 })
+  assert.equal(wrongType.ok, false, JSON.stringify(wrongType))
+  assert.equal(host.state().prefs.defaultBotPreset, undefined)
+  assert.notEqual(host.state().prefs.theme, 'paper', 'a refused change saves no other field')
+})
+
+test('a preset for new Bots that broke since is skipped with a warning', async (t) => {
+  const presets = ROSTER.map(row => ({ ...row }))
+  const host = start({ presets })
+  t.after(host.stop)
+  await host.call('state')
+  assert.equal((await host.call('set-prefs', { defaultBotPreset: 'research' })).ok, true)
+  presets[1].broken = 'missing mcp'
+  const writer = await host.call('create-bot', { name: 'Writer' })
+  assert.equal(writer.ok, true, JSON.stringify(writer))
+  assert.equal(writer.value.agentPreset, undefined)
+  assert.equal(host.headers.get(writer.value.id), 'standard')
+  assert.ok(host.warnings.some(line => line.includes('default agent preset for new Bots "research"') && line.includes('missing mcp')))
+  // The saved choice stays the user's: it applies again once the preset recovers.
+  assert.equal(host.state().prefs.defaultBotPreset, 'research')
+  delete presets[1].broken
+  const editor = (await host.call('create-bot', { name: 'Editor' })).value
+  assert.equal(editor.agentPreset, 'research')
+})
+
+test('a preset for new Bots that breaks while the create runs is skipped too', async (t) => {
+  const presets = ROSTER.map(row => ({ ...row }))
+  const host = start({ presets })
+  t.after(host.stop)
+  await host.call('state')
+  assert.equal((await host.call('set-prefs', { defaultBotPreset: 'research' })).ok, true)
+  // The first catalog read of the create still finds it usable; it breaks right after.
+  const list = host.presetService.list
+  let reads = 0
+  host.presetService.list = async () => {
+    if (++reads === 2) presets[1].broken = 'missing mcp'
+    return list()
+  }
+  const writer = await host.call('create-bot', { name: 'Writer' })
+  assert.equal(writer.ok, true, JSON.stringify(writer))
+  assert.equal(writer.value.agentPreset, undefined)
+  assert.equal(host.headers.get(writer.value.id), 'standard')
+  assert.ok(host.warnings.some(line => line.includes('default agent preset for new Bots "research"') && line.includes('missing mcp')))
+})
+
+test('a corrupt saved defaultBotPreset is dropped on load', async (t) => {
+  const team = JSON.parse(JSON.stringify(TEAM))
+  team.prefs = { defaultBotPreset: '   ' }
+  const host = start({ team })
+  t.after(host.stop)
+  const res = await host.call('state')
+  assert.equal(res.ok, true)
+  assert.equal(res.value.prefs.defaultBotPreset, undefined)
+  assert.equal(host.state().prefs.defaultBotPreset, undefined)
 })

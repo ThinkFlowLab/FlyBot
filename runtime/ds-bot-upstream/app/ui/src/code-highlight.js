@@ -277,10 +277,24 @@ export function renderTokenList(tokens, keyPrefix = 't') {
     : tok.text))
 }
 
+const MAX_RENDERED_HIGHLIGHT = 64
+const MAX_RENDERED_HIGHLIGHT_CHARS = 512 * 1024
+const MAX_SINGLE_RENDERED_HIGHLIGHT_CHARS = 64 * 1024
+const renderedHighlightCache = new Map()
+let renderedHighlightChars = 0
+
 /**
  * Renders highlighted tokens across newlines as flat React children for a fenced code block.
  */
 export function renderHighlightedBlock(html) {
+  if (typeof html !== 'string') return []
+  const cached = renderedHighlightCache.get(html)
+  if (cached !== undefined) {
+    // Refresh LRU recency on hit.
+    renderedHighlightCache.delete(html)
+    renderedHighlightCache.set(html, cached)
+    return cached
+  }
   const lines = parseHighlightedTokensByLine(html)
   const out = []
   for (let i = 0; i < lines.length; i += 1) {
@@ -292,6 +306,19 @@ export function renderHighlightedBlock(html) {
         ? h('span', { key: `${i}:${j}`, className: tok.className }, tok.text)
         : tok.text)
     }
+  }
+  if (html.length <= MAX_SINGLE_RENDERED_HIGHLIGHT_CHARS) {
+    while (
+      renderedHighlightCache.size > 0
+      && (renderedHighlightCache.size >= MAX_RENDERED_HIGHLIGHT || renderedHighlightChars + html.length > MAX_RENDERED_HIGHLIGHT_CHARS)
+    ) {
+      const oldest = renderedHighlightCache.keys().next().value
+      if (oldest === undefined) break
+      renderedHighlightCache.delete(oldest)
+      renderedHighlightChars = Math.max(0, renderedHighlightChars - oldest.length)
+    }
+    renderedHighlightCache.set(html, out)
+    renderedHighlightChars += html.length
   }
   return out
 }

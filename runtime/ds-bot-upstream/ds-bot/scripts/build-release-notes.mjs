@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { cleanSemver, compareSemver } from '../src/shared/semver.js'
+import { safeHttpsUrl, SPONSOR_PROVIDER_ID } from '../src/shared/release-notes.js'
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 const REPO_ROOT = dirname(PLUGIN)
@@ -15,6 +16,82 @@ export const RELEASE_NOTES_OUTPUT = join(PLUGIN, 'src', 'shared', 'release-notes
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/u
 const LOCALE_KEY = /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/u
 const FALLBACK_MAX_ITEMS = 8
+const USER_COPY_GUARD_SINCE = '0.4.7'
+// Keep one user-visible change per bullet without squeezing unrelated items together.
+const MAX_USER_ITEMS = 20
+const MAX_INTRO_CHARS = { zh: 32, default: 110 }
+const MAX_ITEM_CHARS = { zh: 48, default: 130 }
+const MAX_SPONSOR_TITLE_CHARS = { zh: 24, default: 60 }
+const MAX_SPONSOR_LABEL_CHARS = { zh: 16, default: 32 }
+// Internal implementation jargon, OS/syscall errors, and dev-only terms that must never
+// appear in user-facing in-app "What's new" notes (keep developer detail in CHANGELOG.md).
+const DISALLOWED_USER_JARGON = [
+  /\bObjectURL\b/iu,
+  /\bBlob\/ObjectURL\b/iu,
+  /\bLiveMark\b/u,
+  /\btools\/change\b/iu,
+  /\bkernel32\b/iu,
+  /\bsetTypeOfService\b/u,
+  /\b(?:EINVAL|EPERM|ENOENT|EACCES|EBUSY|EPIPE|DT_UNKNOWN)\b/u,
+  /\bSessionPool\b/u,
+  /\bErrorBoundary\b/u,
+  /\bSQLite\b/iu,
+  /\bWAL\b/u,
+  /\brAF\b/u,
+  /\bCDP\b/u,
+  /reading\s+['"][^'"]+['"]/iu,
+  /写租约|懒加载|掩码|收口|硬线|竞态|句柄/u,
+]
+
+function isZhLocale(locale) {
+  return /^zh(?:-|$)/iu.test(String(locale ?? ''))
+}
+
+function validateUserFacingLocaleNote(note, locale, label) {
+  if (note.items.length > MAX_USER_ITEMS) {
+    throw new Error(`${label}.items has ${note.items.length} items (max ${MAX_USER_ITEMS} for in-app release notes; keep it scannable on one screen)`)
+  }
+  const zh = isZhLocale(locale)
+  const maxIntro = zh ? MAX_INTRO_CHARS.zh : MAX_INTRO_CHARS.default
+  const maxItem = zh ? MAX_ITEM_CHARS.zh : MAX_ITEM_CHARS.default
+  const maxSponsorTitle = zh ? MAX_SPONSOR_TITLE_CHARS.zh : MAX_SPONSOR_TITLE_CHARS.default
+  const maxSponsorLabel = zh ? MAX_SPONSOR_LABEL_CHARS.zh : MAX_SPONSOR_LABEL_CHARS.default
+
+  const checkText = (text, fieldLabel, maxLen) => {
+    if (text.length > maxLen) {
+      throw new Error(`${fieldLabel} is too long (${text.length} chars, max ${maxLen}): keep user-facing release notes short and plain`)
+    }
+    if (/[;；]/u.test(text)) {
+      throw new Error(`${fieldLabel} stacks multiple clauses with semicolons; write one concise sentence per item`)
+    }
+    for (const pattern of DISALLOWED_USER_JARGON) {
+      const match = pattern.exec(text)
+      if (match) {
+        throw new Error(`${fieldLabel} contains internal technical jargon "${match[0]}"; describe the user-visible change in plain language`)
+      }
+    }
+  }
+
+  if (note.intro !== undefined) {
+    checkText(note.intro, `${label}.intro`, maxIntro)
+  }
+  for (let i = 0; i < note.items.length; i += 1) {
+    checkText(note.items[i], `${label}.items[${i}]`, maxItem)
+  }
+  if (note.outro !== undefined) {
+    checkText(note.outro, `${label}.outro`, maxIntro)
+  }
+  if (note.sponsor !== undefined) {
+    checkText(note.sponsor.title, `${label}.sponsor.title`, maxSponsorTitle)
+    checkText(note.sponsor.body, `${label}.sponsor.body`, maxItem)
+    if (note.sponsor.ctaLabel !== undefined) {
+      checkText(note.sponsor.ctaLabel, `${label}.sponsor.ctaLabel`, maxSponsorLabel)
+    }
+    if (note.sponsor.setupLabel !== undefined) {
+      checkText(note.sponsor.setupLabel, `${label}.sponsor.setupLabel`, maxSponsorLabel)
+    }
+  }
+}
 
 /** Strip Markdown formatting and trailing PR/issue/author citations into clean user-facing text. */
 export function cleanChangelogLine(raw) {
@@ -103,6 +180,49 @@ export function parseChangelog(markdown) {
     }))
 }
 
+function normalizeSponsor(raw, label) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`${label} must be an object`)
+  }
+  const allowed = new Set(['provider', 'title', 'body', 'url', 'ctaLabel', 'setupLabel'])
+  for (const key of Object.keys(raw)) {
+    if (!allowed.has(key)) throw new Error(`${label} has unknown field "${key}"`)
+  }
+  if (typeof raw.title !== 'string' || raw.title.trim() === '') {
+    throw new Error(`${label}.title must be a non-empty string`)
+  }
+  if (typeof raw.body !== 'string' || raw.body.trim() === '') {
+    throw new Error(`${label}.body must be a non-empty string`)
+  }
+  const out = { title: raw.title.trim(), body: raw.body.trim() }
+  if (raw.provider !== undefined) {
+    if (typeof raw.provider !== 'string' || !SPONSOR_PROVIDER_ID.test(raw.provider.trim())) {
+      throw new Error(`${label}.provider "${raw.provider}" must be a valid provider id`)
+    }
+    out.provider = raw.provider.trim()
+  }
+  if (raw.url !== undefined) {
+    const normalizedUrl = safeHttpsUrl(raw.url)
+    if (normalizedUrl === undefined) {
+      throw new Error(`${label}.url "${raw.url}" must be a valid https:// URL`)
+    }
+    out.url = normalizedUrl
+  }
+  if (raw.ctaLabel !== undefined) {
+    if (typeof raw.ctaLabel !== 'string' || raw.ctaLabel.trim() === '') {
+      throw new Error(`${label}.ctaLabel must be a non-empty string when present`)
+    }
+    out.ctaLabel = raw.ctaLabel.trim()
+  }
+  if (raw.setupLabel !== undefined) {
+    if (typeof raw.setupLabel !== 'string' || raw.setupLabel.trim() === '') {
+      throw new Error(`${label}.setupLabel must be a non-empty string when present`)
+    }
+    out.setupLabel = raw.setupLabel.trim()
+  }
+  return out
+}
+
 function normalizeLocaleNote(raw, label) {
   if (Array.isArray(raw)) {
     const items = raw.map(item => (typeof item === 'string' ? item.trim() : '')).filter(Boolean)
@@ -112,7 +232,7 @@ function normalizeLocaleNote(raw, label) {
     return { items }
   }
   if (raw !== null && typeof raw === 'object') {
-    const allowed = new Set(['intro', 'items', 'outro'])
+    const allowed = new Set(['intro', 'items', 'outro', 'sponsor'])
     for (const key of Object.keys(raw)) {
       if (!allowed.has(key)) throw new Error(`${label} has unknown field "${key}"`)
     }
@@ -136,9 +256,12 @@ function normalizeLocaleNote(raw, label) {
       }
       out.outro = raw.outro.trim()
     }
+    if (raw.sponsor !== undefined) {
+      out.sponsor = normalizeSponsor(raw.sponsor, `${label}.sponsor`)
+    }
     return out
   }
-  throw new Error(`${label} must be a string[] or { intro?, items, outro? }`)
+  throw new Error(`${label} must be a string[] or { intro?, items, outro?, sponsor? }`)
 }
 
 /** Validate and normalize hand-authored release-notes.json entries. */
@@ -174,11 +297,15 @@ export function validateReleaseNotes(entries) {
       throw new Error(`${prefix}.notes must define at least one locale`)
     }
     const notes = {}
+    const enforceUserCopyGuard = compareSemver(version, USER_COPY_GUARD_SINCE) >= 0
     for (const locale of locales) {
       if (!LOCALE_KEY.test(locale)) {
         throw new Error(`${prefix}.notes has invalid locale key "${locale}"`)
       }
       notes[locale] = normalizeLocaleNote(entry.notes[locale], `${prefix}.notes.${locale}`)
+      if (enforceUserCopyGuard) {
+        validateUserFacingLocaleNote(notes[locale], locale, `${prefix}.notes.${locale}`)
+      }
     }
     if (notes.en === undefined && notes.zh === undefined) {
       throw new Error(`${prefix}.notes must include at least "en" or "zh"`)

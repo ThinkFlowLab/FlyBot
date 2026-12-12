@@ -7,7 +7,7 @@ import { chromium } from 'playwright-core'
 
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'",
+    contents: "export { SHELL_CSS, botOwnCss } from './src/client/styles.js'; export { UI_CSS } from './src/client/ui/index.js'",
     resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -18,12 +18,12 @@ runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
   require: () => ({ createContext: () => ({}) }),
 })
-const { SHELL_CSS, botOwnCss } = module.exports
+const { SHELL_CSS, UI_CSS, botOwnCss } = module.exports
 
 // Match SettingsDialog and DSH's boxless slot wrapper. The plugin styles are a
 // minimal size-contained / self-scrolling page, not a third-party plugin copy.
 const fixture = (content, error = '', after = '') => `<!doctype html><style>
-  ${botOwnCss(SHELL_CSS)}
+  ${botOwnCss(UI_CSS + SHELL_CSS)}
   *{animation:none!important;transition:none!important}
   [data-slot]{display:contents}
   .plugin-page{height:100%;min-height:0;display:flex;flex-direction:column;container-type:size}
@@ -31,7 +31,7 @@ const fixture = (content, error = '', after = '') => `<!doctype html><style>
   .plugin-actions{flex:none;height:32px}
   .plugin-panel{height:1200px}
 </style>
-<div class="bt-settings-layer"><div class="bt-settings">
+<div class="bt-ui-dialog-mask" data-bt-dialog-mask="" data-variant="console" data-layer="CONSOLE"><div class="bt-ui-dialog bt-settings" data-variant="console">
   <nav class="bt-settings-nav">Settings</nav>
   <div class="bt-settings-main">
     <div class="bt-settings-head"><h2>Plugin settings</h2></div>
@@ -62,6 +62,40 @@ async function launchBrowser() {
     return chromium.launch({ channel: 'chrome', headless: true }).catch(() => { throw error })
   }
 }
+
+test('settings tab content starts fully opaque with or without reduced motion (#2618)', async (t) => {
+  let browser
+  try {
+    browser = await launchBrowser()
+  } catch (error) {
+    if (!process.env.CI && /not found|doesn't exist|not installed/i.test(error.message)) {
+      t.skip('Chromium or Chrome is required for the settings layout regression')
+      return
+    }
+    throw error
+  }
+  try {
+    for (const reducedMotion of ['no-preference', 'reduce']) {
+      const page = await browser.newPage({ reducedMotion })
+      try {
+        await page.setContent(`<style>${botOwnCss(SHELL_CSS)}</style><div class="bt-settings-main"></div>`)
+        const opacity = await page.locator('.bt-settings-main').evaluate(root =>
+          ['up', 'in', 'out'].map(move => {
+            root.innerHTML = `<div class="bt-settings-head"><h2>Plugins</h2></div>
+              <div class="bt-settings-page" data-move="${move}"><section>Plugin list</section></div>`
+            return [...root.querySelectorAll('h2, section')].map(element => {
+              for (const animation of element.getAnimations()) {
+                animation.pause()
+                animation.currentTime = 0
+              }
+              return getComputedStyle(element).opacity
+            })
+          }))
+        assert.deepEqual(opacity, [['1', '1'], ['1', '1'], ['1', '1']], reducedMotion)
+      } finally { await page.close() }
+    }
+  } finally { await browser.close() }
+})
 
 test('DS Bot preference rows keep one divider each and empty items vanish (#1815)', async (t) => {
   let browser
@@ -193,10 +227,10 @@ test('DSH settings pages keep usable height and scrolling (#1359)', async (t) =>
       const page = await browser.newPage({ viewport: { width: 800, height: 420 } })
       try {
         await page.setContent(`<!doctype html><style>
-          ${botOwnCss(SHELL_CSS)}
+          ${botOwnCss(UI_CSS + SHELL_CSS)}
           *{animation:none!important;transition:none!important}
         </style>
-        <div class="bt-settings-layer"><div class="bt-settings">
+        <div class="bt-ui-dialog-mask" data-bt-dialog-mask="" data-variant="console" data-layer="CONSOLE"><div class="bt-ui-dialog bt-settings" data-variant="console">
           <nav class="bt-settings-nav">Settings</nav>
           <div class="bt-settings-main">
             <div class="bt-settings-head"><h2>Models</h2></div>
@@ -414,6 +448,7 @@ test('narrow Bot/group/task/IM settings cards stack inputs and pickers instead o
         import { FOLDER_CSS } from './src/client/folder-menu.js'
         import { PERMISSION_CSS } from './src/client/permission-picker.js'
         import { BOT_SETTINGS_CSS } from './src/client/bot-settings.js'
+        import { AGENT_CARDS_CSS } from './src/client/agent-cards.js'
         import { GROUP_SETTINGS_CSS } from './src/client/group-settings.js'
         import { SCHEDULE_CSS } from './src/client/schedules.js'
         import { IM_CSS } from './src/client/im-page.js'
@@ -425,7 +460,7 @@ test('narrow Bot/group/task/IM settings cards stack inputs and pickers instead o
           SHELL_CSS,
           SECRET_CSS + PROVIDERS_CSS,
           AGENT_PRESET_CSS,
-          MODEL_CSS + FOLDER_CSS + PERMISSION_CSS + BOT_SETTINGS_CSS + GROUP_SETTINGS_CSS,
+          MODEL_CSS + FOLDER_CSS + PERMISSION_CSS + BOT_SETTINGS_CSS + AGENT_CARDS_CSS + GROUP_SETTINGS_CSS,
           SCHEDULE_CSS,
           IM_CSS,
         ]
@@ -536,6 +571,56 @@ test('narrow Bot/group/task/IM settings cards stack inputs and pickers instead o
           </button>
         </div>
       </section>
+      <section class="bt-set-section">
+        <div class="bt-set-card" data-card="runmode-drawer-confirm">
+          <div class="bt-set-row bt-bs-row bt-bs-stack bt-runmode-drawer-row" id="row-runmode-drawer">
+            <button type="button" class="bt-model-trigger"><span class="bt-model-copy"><span class="bt-model-name">Muse Ember 1.1</span><span class="bt-model-provider">keepai · Xhigh</span></span><span class="bt-model-caret">▾</span></button>
+          </div>
+          <div class="bt-collapse" data-open="">
+            <div class="bt-collapse-in">
+              <div class="bt-runmode bt-runmode-drawer">
+                <div class="bt-runmode-confirm" role="group">
+                  <div class="bt-runmode-head">
+                    <div class="bt-runmode-title">更换 安卓APP负责人 的运行方式？</div>
+                    <div class="bt-runmode-target"><span class="bt-runmode-logo bt-cli-mono" style="width:16px;height:16px">AN</span><span class="bt-runmode-target-text">Antigravity · Gemini 4 Neon</span></div>
+                  </div>
+                  <ul class="bt-runmode-notes">
+                    <li>下一轮开始前，它的私聊会开新的一段并做好交接。</li>
+                    <li>之前的消息仍可查看，记忆和职责说明不变。</li>
+                  </ul>
+                  <div class="bt-runmode-actions">
+                    <button type="button" class="bt-send bt-runmode-go">更换并开新的一段</button>
+                    <button type="button" class="bt-soft bt-soft-sm">取消</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+      <section class="bt-set-section">
+        <div class="bt-set-card" data-card="runmode-global-confirm">
+          <div class="bt-set-row bt-bs-row" id="row-runmode-global">
+            <span class="bt-set-copy"><span class="bt-bs-label">内置引擎</span></span>
+            <button type="button" class="bt-model-trigger"><span class="bt-model-copy"><span class="bt-model-name">Muse Ember 1.1</span><span class="bt-model-provider">keepai · Xhigh</span></span><span class="bt-model-caret">▾</span></button>
+          </div>
+          <div class="bt-collapse" data-open="">
+            <div class="bt-collapse-in">
+              <div class="bt-runmode">
+                <div class="bt-runmode-confirm" role="group">
+                  <div class="bt-runmode-head">
+                    <span class="bt-runmode-logo bt-cli-mono" style="width:22px;height:22px">AN</span>
+                    <div class="bt-runmode-heading">
+                      <div class="bt-runmode-title">更换 安卓APP负责人 的运行方式？</div>
+                      <div class="bt-runmode-target">Antigravity · Gemini 4 Neon</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
       <div class="bt-create-inline">
         <div class="bt-create-card" id="create-card-probe">
           <div class="bt-create-looks"><div class="bt-shapes"></div></div>
@@ -583,7 +668,30 @@ test('narrow Bot/group/task/IM settings cards stack inputs and pickers instead o
       const provCtrl = provRow.querySelector('.bt-set-control').getBoundingClientRect()
       const provOverlap = provCopy.right > provCtrl.left + 1 && provCopy.bottom > provCtrl.top + 1 && provCtrl.bottom > provCopy.top + 1
       const providerSummary = { copyW: Math.round(provCopy.width), overlap: provOverlap }
-      return { overflowCards, createCardOverflow, providerSummary, rows }
+      const rmCard = scope.querySelector('[data-card="runmode-drawer-confirm"]')
+      const rmTrigger = rmCard.querySelector('#row-runmode-drawer .bt-model-trigger')
+      const rmCollapse = rmCard.querySelector('.bt-collapse')
+      const rmConfirm = rmCard.querySelector('.bt-runmode-drawer > .bt-runmode-confirm')
+      const rmTitle = rmConfirm.querySelector('.bt-runmode-title')
+      const rmCs = getComputedStyle(rmConfirm)
+      const glCard = scope.querySelector('[data-card="runmode-global-confirm"]')
+      const glConfirm = glCard.querySelector('.bt-runmode:not(.bt-runmode-drawer) > .bt-runmode-confirm')
+      const glCs = getComputedStyle(glConfirm)
+      const runModeConfirm = {
+        triggerW: Math.round(rmTrigger.getBoundingClientRect().width),
+        rowInnerW: Math.round(rmCard.querySelector('#row-runmode-drawer').getBoundingClientRect().width - 32),
+        borderTopW: parseFloat(rmCs.borderTopWidth),
+        radius: parseFloat(rmCs.borderTopLeftRadius),
+        padTop: parseFloat(rmCs.paddingTop),
+        flushLeftGap: Math.round(Math.abs(rmConfirm.getBoundingClientRect().left - rmCollapse.getBoundingClientRect().left)),
+        railLeftGap: Math.round(Math.abs(rmTitle.getBoundingClientRect().left - rmTrigger.getBoundingClientRect().left)),
+        titleW: Math.round(rmTitle.getBoundingClientRect().width),
+        globalBorderTopW: parseFloat(glCs.borderTopWidth),
+        globalRadius: parseFloat(glCs.borderTopLeftRadius),
+        globalPadTop: parseFloat(glCs.paddingTop),
+        globalOverflow: glCard.scrollWidth > glCard.clientWidth + 1,
+      }
+      return { overflowCards, createCardOverflow, providerSummary, runModeConfirm, rows }
     }
     return Object.fromEntries([...document.querySelectorAll('.wrap')].map(el => [el.id, inspect(el.id)]))
   }
@@ -609,6 +717,19 @@ test('narrow Bot/group/task/IM settings cards stack inputs and pickers instead o
         const area = report[scopeName].rows['row-instructions']
         assert.equal(area.stacked, true, `${scopeName} instructions should stack: ${JSON.stringify(area)}`)
         assert.ok(area.ctrlW >= area.innerW - 2, `${scopeName} instructions textarea capped: ${JSON.stringify(area)}`)
+        const rm = report[scopeName].runModeConfirm
+        assert.ok(rm.triggerW >= rm.rowInnerW - 2, `${scopeName} drawer runmode trigger should span row inner width: ${JSON.stringify(rm)}`)
+        assert.equal(rm.borderTopW, 0, `${scopeName} drawer integrated confirm must not draw nested border: ${JSON.stringify(rm)}`)
+        assert.equal(rm.radius, 0, `${scopeName} drawer integrated confirm must not draw nested inner radius: ${JSON.stringify(rm)}`)
+        assert.ok(rm.padTop >= 14, `${scopeName} drawer integrated confirm needs generous top padding below hairline: ${JSON.stringify(rm)}`)
+        assert.ok(rm.flushLeftGap <= 1, `${scopeName} drawer integrated confirm must sit full-bleed inside card: ${JSON.stringify(rm)}`)
+        assert.ok(rm.railLeftGap <= 1, `${scopeName} drawer confirm title must align on same 16px rail as model trigger: ${JSON.stringify(rm)}`)
+        assert.ok(rm.titleW >= rm.triggerW - 2, `${scopeName} drawer confirm title must span full inner width: ${JSON.stringify(rm)}`)
+        // Global Settings modal RunModeCard must preserve origin/dev card box styling untouched.
+        assert.equal(rm.globalBorderTopW, 1, `${scopeName} global settings confirm preserves origin/dev 1px border: ${JSON.stringify(rm)}`)
+        assert.equal(rm.globalRadius, 12, `${scopeName} global settings confirm preserves origin/dev 12px radius: ${JSON.stringify(rm)}`)
+        assert.equal(rm.globalPadTop, 12, `${scopeName} global settings confirm preserves origin/dev 12px padding: ${JSON.stringify(rm)}`)
+        assert.equal(rm.globalOverflow, false, `${scopeName} global settings confirm overflowed: ${JSON.stringify(rm)}`)
       }
 
       const stackedInNarrow = ['row-name', 'row-label', 'row-label-de', 'row-group-name', 'row-model', 'row-preset', 'row-computer', 'row-computer-page', 'row-task-target', 'row-task-name', 'row-im']

@@ -62,6 +62,7 @@ export function install(rt) {
   let feedSeq = 0
   let droppedBeforeSeq = 0
   let historyBytes = 0
+  let historyHead = 0
   /** @type {{ seq: number, chunk: Uint8Array, bytes: number }[]} */
   const history = []
   let lastLocalLeftAt = 0
@@ -75,6 +76,7 @@ export function install(rt) {
   const invalidateReplay = () => {
     feedSeq += 1
     history.length = 0
+    historyHead = 0
     historyBytes = 0
     droppedBeforeSeq = feedSeq
   }
@@ -125,15 +127,22 @@ export function install(rt) {
     const bytes = chunk.byteLength
     if (bytes > REPLAY_MAX_BYTES) {
       history.length = 0
+      historyHead = 0
       historyBytes = 0
       droppedBeforeSeq = seq
     } else {
       history.push({ seq, chunk, bytes })
       historyBytes += bytes
-      while (history.length > REPLAY_LIMIT || historyBytes > REPLAY_MAX_BYTES) {
-        const evicted = history.shift()
+      while (history.length - historyHead > REPLAY_LIMIT || historyBytes > REPLAY_MAX_BYTES) {
+        const evicted = history[historyHead]
+        history[historyHead] = undefined
+        historyHead += 1
         historyBytes -= evicted.bytes
         if (evicted.seq > droppedBeforeSeq) droppedBeforeSeq = evicted.seq
+      }
+      if (historyHead >= 256 || historyHead >= history.length) {
+        history.splice(0, historyHead)
+        historyHead = 0
       }
     }
     for (const client of clients) send(client, chunk)
@@ -148,16 +157,22 @@ export function install(rt) {
   // Attempts being streamed, by id. A turn that answers another Bot is hidden from the
   // chat (turns.js marks it before the model is called), so its text is not streamed.
   const writing = new Map()
+  // An attempt that goes away without its own `end` frame still has to say so: a client
+  // that shows the text until `end` (the phone, the desktop) would keep it on screen.
+  const dropWriting = (id, entry) => {
+    writing.delete(id)
+    publish('stream', { botId: entry.botId, sessionId: entry.sessionId, attemptId: id, phase: 'end' })
+  }
   const pruneWriting = (now = Date.now()) => {
     for (const [id, entry] of writing) {
       if (rt.live?.get(entry.sessionId)?.turn !== undefined) continue
-      if (now - entry.updatedAt > WRITING_TTL_MS) writing.delete(id)
+      if (now - entry.updatedAt > WRITING_TTL_MS) dropWriting(id, entry)
     }
   }
   const clearWritingFor = (sessionId) => {
     if (sessionId === undefined) return
     for (const [id, entry] of writing) {
-      if (entry.sessionId === sessionId) writing.delete(id)
+      if (entry.sessionId === sessionId) dropWriting(id, entry)
     }
   }
 
@@ -166,10 +181,13 @@ export function install(rt) {
     ...(rt.noticeCursor ? { api: rt.apiVersion, ...rt.noticeCursor() } : { boot: fallbackBoot }),
     ...extra,
   })
-  const replay = (listener) => {
-    pruneWriting()
+  // What a subscriber is told when it opens: `hello`, then every attempt still being
+  // written. The attempts are read before the first callback runs, so a chunk that arrives
+  // while `hello` is delivered is not both part of this snapshot and a live event.
+  const snapshot = () => [...writing].map(([attemptId, { text, updatedAt: _updatedAt, ...target }]) => ({ attemptId, target, text }))
+  const replay = (listener, attempts = snapshot()) => {
     listener('hello', feedHello())
-    for (const [attemptId, { text, updatedAt: _updatedAt, ...target }] of writing) {
+    for (const { attemptId, target, text } of attempts) {
       listener('stream', { ...target, attemptId, phase: 'start' })
       if (text !== '') listener('stream', { ...target, attemptId, text })
     }
@@ -181,9 +199,35 @@ export function install(rt) {
   rt.feedTap = (listener) => { taps.add(listener); return () => taps.delete(listener) }
   // Remote subscribers (such as `dsBot/feed`) open at `hello` and then track every live event.
   rt.subscribeFeed = (listener) => {
-    const untap = rt.feedTap(listener)
-    try { replay(listener) } catch { /* isolate subscriber errors */ }
+    // Evict stalled attempts before this subscriber is attached: the `end` frames eviction
+    // publishes belong to the subscribers that already had the attempt, and `hello` stays
+    // this one's first frame.
+    pruneWriting()
+    // Nothing runs between the snapshot and the tap, so no event can fall between them; the
+    // events that arrive while the snapshot is replayed wait for `hello` and follow it.
+    const attempts = snapshot()
+    const held = []
+    let open = false
+    const untap = rt.feedTap((event, data) => {
+      if (open) listener(event, data)
+      else held.push([event, data])
+    })
+    try { replay(listener, attempts) } catch { /* isolate subscriber errors */ }
+    // Drain buffered events before flipping `open = true` so a synchronous publish inside a
+    // listener appends to `held` and preserves strict FIFO ordering.
+    while (held.length > 0) {
+      const [event, data] = held.shift()
+      try { listener(event, data) } catch { /* isolate subscriber errors */ }
+    }
+    open = true
     return untap
+  }
+  // A link that fans the feed out to its own clients (the phone link) asks for the same
+  // opening a subscribeFeed listener gets, so a client joining mid-turn receives the
+  // reply streamed so far instead of nothing until the turn lands.
+  rt.replayFeed = (listener) => {
+    pruneWriting()
+    try { replay(listener, snapshot()) } catch { /* isolate subscriber errors */ }
   }
   const listening = () => clients.size > 0 || taps.size > 0 || localReplayActive()
   const offSaved = rt.onSaved(() => {
@@ -233,6 +277,9 @@ export function install(rt) {
   })
   ctx.on?.('agent/disposed', ({ agent }) => {
     clearWritingFor(agent?.id)
+  })
+  rt.onSessionReleased?.((id) => {
+    clearWritingFor(id)
   })
 
   ctx.on('session/event', (session, event) => {
@@ -373,17 +420,20 @@ export function install(rt) {
               chunk: formatSse('hello', feedHello({ resumed: true, feedSeq: cursor.after }), formatFeedId(currentBoot, cursor.after)),
               live: false,
             })
-            for (const entry of history) {
+            for (let i = historyHead; i < history.length; i += 1) {
+              const entry = history[i]
               if (entry.seq > cursor.after) client.pending.push({ chunk: entry.chunk, live: false })
             }
           } else {
-            const baseSeq = feedSeq
             pruneWriting()
+            // The cursor is taken after the eviction, so a later resume does not replay the
+            // `end` frames this snapshot already accounts for.
+            const baseSeq = feedSeq
             client.pending.push({
               chunk: formatSse('hello', feedHello({ resumed: false, feedSeq: baseSeq }), formatFeedId(currentBoot, baseSeq)),
               live: false,
             })
-            for (const [attemptId, { text, updatedAt: _updatedAt, ...target }] of writing) {
+            for (const { attemptId, target, text } of snapshot()) {
               client.pending.push({ chunk: formatSse('stream', { ...target, attemptId, phase: 'start' }), live: false })
               if (text !== '') client.pending.push({ chunk: formatSse('stream', { ...target, attemptId, text }), live: false })
             }
@@ -428,6 +478,7 @@ export function install(rt) {
       rotateGraceUntil = 0
       lastLocalLeftAt = 0
       history.length = 0
+      historyHead = 0
       historyBytes = 0
       localConnected = false
       offSaved()

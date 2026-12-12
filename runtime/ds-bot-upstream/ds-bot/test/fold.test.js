@@ -35,7 +35,7 @@ runInNewContext(bundle.outputFiles[0].text, {
     return react
   },
 })
-const { FOLD_AT, FOLD_HUGE, foldView, stripLongNote, useFold } = module.exports
+const { FOLD_AT, FOLD_HUGE, foldView, stripLongNote, useFold, visibleCharCount } = module.exports
 // The text a folded message shows before it is opened; null when it does not fold.
 const foldPreview = (...args) => foldView(...args)?.head ?? null
 const render = (text, options) => { at = 0; return useFold(text, options) }
@@ -43,6 +43,25 @@ const fresh = () => { slots = [] }
 const buttons = node => (node === null || typeof node !== 'object' ? [] : [...(node.type === 'button' ? [node] : []), ...node.children.flatMap(buttons)])
 const words = node => (node === null || typeof node !== 'object' ? String(node ?? '') : node.children.map(words).join(''))
 const lines = count => Array.from({ length: count }, (_, index) => `line ${index + 1}`).join('\n')
+
+test('expanding an attachment switches to mention offsets for the original text', async () => {
+  fresh()
+  const preview = '@Writer preview'
+  const text = 'literal tag\n@Writer ' + 'x'.repeat(2000)
+  const options = {
+    mentionRefs: [{ start: 0, end: 7, botId: 'writer' }],
+    whole: {
+      length: text.length, load: async () => ({ text, whole: true }),
+      mentionRefs: [{ start: 12, end: 19, botId: 'writer' }],
+    },
+  }
+  const folded = render(preview, options)
+  assert.equal(folded.shownMentionRefs[0].start, 0)
+  await buttons(folded.control)[0].props.onClick()
+  const expanded = render(preview, options)
+  assert.equal(expanded.shown, text)
+  assert.deepEqual(expanded.shownMentionRefs, options.whole.mentionRefs)
+})
 
 test('a text folds past 1,500 characters or 25 lines, and shows its first ten lines', () => {
   assert.equal(foldPreview('x'.repeat(1500)), null)
@@ -74,6 +93,25 @@ test('a long message that opens with a card fence still previews its start', () 
   const card = `\`\`\`dsh-ui\n${'x'.repeat(2000)}`
   const preview = foldPreview(card)
   assert.equal(preview, `\`\`\`\n${'x'.repeat(590)}\n\`\`\``)
+})
+
+// #2665: a complete (closed) dsh-ui fence card in a group chat stays unfolded
+// up to FOLD_HUGE so the Markdown fence renderer can render it instead of
+// turning it into a truncated raw JSON preview.
+test('a complete closed dsh-ui card stays unfolded in useFold under FOLD_AT while unclosed cards still fold', () => {
+  fresh()
+  const jsonLines = Array.from({ length: 32 }, (_, i) => `  "field_${i}": "value_${i}"`).join(',\n')
+  const completeCard = `Here is the summary:\n\n\`\`\`dsh-ui\n{\n${jsonLines}\n}\n\`\`\``
+  const completeResult = render(completeCard, { limit: FOLD_AT, markdown: true })
+  assert.equal(completeResult.folded, undefined)
+  assert.equal(completeResult.control, null)
+  assert.equal(completeResult.shown, completeCard)
+
+  fresh()
+  const unclosedCard = `\`\`\`dsh-ui\n{\n${jsonLines}`
+  const unclosedResult = render(unclosedCard, { limit: FOLD_AT, markdown: true })
+  assert.equal(unclosedResult.folded, true)
+  assert.ok(unclosedResult.control)
 })
 
 // Leading blank lines are not part of the preview; an all-blank message does
@@ -222,4 +260,74 @@ test('copying an attachment refuses an incomplete read', async () => {
   fresh()
   const failed = render(head, { whole: { length: 40000, load: async () => { throw new Error('read failed') } } })
   await assert.rejects(failed.code(), /whole code block/)
+})
+
+test('folded Markdown replies count visible rendered characters instead of raw markup syntax', () => {
+  const mdLines = [
+    '### 安全风险',
+    '- **自动写规则风险**：`correct` 可能把一次性偏好误固化成全局规则。',
+    '- **扫描范围风险**：`plugin_manager` 和 `repo-wide` 遵守 [边界文档](https://example.com/docs_(v2))。',
+    '- **表达式保留**：2 * 3 * 4 和 `**code_stays_literal**` 以及 **包含 `inline_code` 的粗体**。',
+    '| 列 A | 列 B |',
+    '| --- | --- |',
+    '| **值 1** | `a | b` |',
+    '```js',
+    'const x = "**not_stripped**";',
+    '```',
+    ...Array.from({ length: 24 }, (_, i) => `- **条目 ${i + 1}**：检查 \`item_${i + 1}\` 的状态`),
+  ]
+  const rawMd = mdLines.join('\n')
+  const expectedPlain = [
+    '安全风险',
+    '自动写规则风险：correct 可能把一次性偏好误固化成全局规则。',
+    '扫描范围风险：plugin_manager 和 repo-wide 遵守 边界文档。',
+    '表达式保留：2 * 3 * 4 和 **code_stays_literal** 以及 包含 inline_code 的粗体。',
+    '列 A 列 B',
+    '值 1 a | b',
+    'const x = "**not_stripped**";',
+    ...Array.from({ length: 24 }, (_, i) => `条目 ${i + 1}：检查 item_${i + 1} 的状态`),
+  ].join('\n')
+  assert.ok(rawMd.length > expectedPlain.length + 250)
+  assert.equal(visibleCharCount(rawMd, { markdown: true }), expectedPlain.length)
+  fresh()
+  const folded = render(rawMd, { markdown: true })
+  assert.equal(words(buttons(folded.control)[0]), `Show all · ${expectedPlain.length.toLocaleString()} characters`)
+
+  // Plain text messages (markdown: false) keep syntax literally but count code points and normalize CRLF.
+  const plainWithEmoji = Array.from({ length: 30 }, () => '**hello** 😀').join('\r\n')
+  const expectedPlainCount = Array.from(plainWithEmoji.replace(/\r\n/g, '\n')).length
+  assert.equal(visibleCharCount(plainWithEmoji, { markdown: false }), expectedPlainCount)
+  fresh()
+  const foldedPlain = render(plainWithEmoji, { markdown: false })
+  assert.equal(words(buttons(foldedPlain.control)[0]), `Show all · ${expectedPlainCount.toLocaleString()} characters`)
+
+  // Cut messages prefer whole.displayLength when provided and fall back to whole.length.
+  fresh()
+  const cutWithDisplay = render('a short start', { whole: { length: 4144, displayLength: 3758, load: async () => ({ text: 'x', whole: true }) } })
+  assert.equal(words(buttons(cutWithDisplay.control)[0]), 'Show all · 3,758 characters')
+})
+
+test('visibleCharCount handles backslash escapes, CJK intraword underscores, and 200k adversarial single lines in linear time', () => {
+  assert.equal(visibleCharCount('\\*not\\* \\_x\\_ \\*\\*a\\*\\* \\[link\\](url)', { markdown: true }), '*not* _x_ **a** [link](url)'.length)
+  assert.equal(visibleCharCount('`C:\\path\\` and \\`not code\\`', { markdown: true }), 'C:\\path\\ and `not code`'.length)
+  assert.equal(visibleCharCount('中文_强调_中文 与 _真正强调_', { markdown: true }), '中文_强调_中文 与 真正强调'.length)
+
+  const deepNested = '['.repeat(50_000) + 'x' + '](u)'.repeat(50_000)
+  const cases = [
+    '['.repeat(200_000),
+    '[a]('.repeat(50_000),
+    '['.repeat(100_000) + ']'.repeat(100_000) + '()',
+    deepNested,
+    '**b '.repeat(50_000),
+    '~~b '.repeat(50_000),
+    '`a ``b ```c '.repeat(15_000),
+  ]
+  for (const sample of cases) {
+    const start = performance.now()
+    const count = visibleCharCount(sample, { markdown: true })
+    const elapsed = performance.now() - start
+    assert.ok(Number.isInteger(count) && count >= 0)
+    assert.ok(elapsed < 500, `adversarial input (${sample.slice(0, 12)}...) took ${elapsed.toFixed(1)}ms, expected < 500ms`)
+  }
+  assert.equal(visibleCharCount(deepNested, { markdown: true }), 1)
 })

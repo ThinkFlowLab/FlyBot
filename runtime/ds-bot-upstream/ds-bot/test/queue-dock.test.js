@@ -12,7 +12,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { QueueDock } from './src/client/queue-dock.js'",
+    contents: "export * from './src/client/queue-dock.js'",
     resolveDir: PLUGIN,
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -88,4 +88,36 @@ test('a user send still in flight shows as sending', () => {
   const { rows, texts } = collect(tree)
   assert.equal(rows.length, 1)
   assert.ok(texts.includes('Sending…'))
+})
+
+test('the session dock only draws host-projected group rows, never native rows or pending echoes', () => {
+  const SessionQueueDock = module.exports.SessionQueueDock ?? QueueDock
+  const group = { id: 'room', sessionId: 'relay', ownParts: ['old-relay'], parts: ['member', 'old-member'] }
+  const roster = { ready: true, rooms: [group], byId: {}, agentOf: {} }
+  const raw = row('reminder', 'schedule', 'private reminder purpose')
+  let nativeReads = 0
+  const render = (sessionId, queues, snapshot = roster, pendingSubmissions = [], subagent = null) => collect(SessionQueueDock({
+    sessionId,
+    useProjection: () => { nativeReads++; return { 'next-turn': [raw] } },
+    useSession: selector => selector({ running: true, pendingSubmissions, subagent }),
+    useRoster: selector => selector(snapshot),
+    useSessionQueues: selector => selector(queues),
+    updateQueue: async () => ({ ok: true }),
+    actions: { reportError: () => {} },
+  }))
+
+  for (const sessionId of ['relay', 'old-relay', 'member', 'old-member']) {
+    assert.deepEqual(render(sessionId, undefined).texts, [])
+    assert.deepEqual(render(sessionId, {}).texts, [])
+    assert.deepEqual(render(sessionId, { [sessionId]: [row('reminder', 'schedule', '[hidden until vault unlocks]')] }).texts, ['[hidden until vault unlocks]'])
+    const masked = render(sessionId, { [sessionId]: [row('reminder', 'schedule', '[secret]')] })
+    assert.deepEqual(masked.texts, ['[secret]'])
+    assert.equal(masked.rows[0].props.key, raw.id)
+    assert.deepEqual(render(sessionId, undefined, roster, [{ placement: 'queued', requestId: 'pending', text: 'private pending echo' }]).texts, [])
+  }
+  assert.deepEqual(render('member', undefined, { ready: false }).texts, [])
+  assert.deepEqual(render('child', undefined, { ...roster, agentOf: { child: 'agent' } }, [], { address: { parentSessionId: 'member' } }).texts, [])
+  assert.equal(nativeReads, 0)
+  assert.deepEqual(render('private', {}, { ...roster, byId: { private: { id: 'private' } } }).texts, [raw.content[0].text])
+  assert.equal(nativeReads, 1)
 })

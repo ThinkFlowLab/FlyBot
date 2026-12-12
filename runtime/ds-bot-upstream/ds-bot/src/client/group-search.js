@@ -5,7 +5,7 @@ import { createElement as h, useEffect, useRef, useState } from 'react'
 import { call } from './api.js'
 import { t, hostText } from './i18n.js'
 import { SearchIcon, CloseIcon, ChevronRightIcon } from './icons.js'
-import { useEscape } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 import { clockLabel } from './text.js'
 
 const EXIT_MS = 160
@@ -82,7 +82,6 @@ export function GroupSearch({ room, roster, token, actions }) {
     setLeaving(true)
     setTimeout(() => actions.closeGroupSearch(token), EXIT_MS)
   }
-  useEscape(close)
   const terms = termsOf(query)
   const text = query.trim()
   useEffect(() => {
@@ -176,9 +175,13 @@ export function GroupSearch({ room, roster, token, actions }) {
           more)
         : null)
     : null
-  return h('div', { className: 'bt-palette-layer', 'data-leaving': leaving || undefined },
-    h('div', { className: 'bt-backdrop', onMouseDown: close }),
-    h('div', { className: 'bt-palette bt-gs', role: 'dialog', 'aria-modal': true, 'aria-label': t('Search this group') },
+  return h(Dialog, {
+    variant: 'palette',
+    leaving,
+    label: t('Search this group'),
+    onClose: close,
+    className: 'bt-palette bt-gs',
+  },
       h('div', { className: 'bt-palette-head' },
         h('span', { className: 'bt-palette-glyph', 'aria-hidden': true }, h(SearchIcon)),
         h('input', {
@@ -190,5 +193,5 @@ export function GroupSearch({ room, roster, token, actions }) {
           ? h('button', { type: 'button', className: 'bt-palette-clear', 'aria-label': t('Clear search'), onClick: () => { setQuery(''); setPicked(null); input.current?.focus() } }, h(CloseIcon))
           : h('button', { type: 'button', className: 'bt-palette-clear', 'aria-label': t('Close'), onClick: close }, h(CloseIcon))),
       h('div', { className: 'bt-gs-body', 'aria-live': 'polite' }, body),
-      footer))
+      footer)
 }

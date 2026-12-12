@@ -12,6 +12,7 @@ const JOB_TIMEOUT_MS = 20_000
 // The worker holds a decoded photo's memory; it goes when nothing asked for a while.
 const IDLE_MS = 60_000
 const MAX_CONCURRENT = 2
+const MAX_QUEUE = 32
 const WORKER_RESOURCE_LIMITS = { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 64 }
 
 let worker = null
@@ -19,6 +20,7 @@ let idle
 let nextId = 0
 const waiting = new Map()
 const queue = []
+const inFlightByKey = new Map()
 
 function scheduleIdle() {
   clearTimeout(idle)
@@ -111,11 +113,24 @@ function pump() {
 }
 
 /** A JPEG preview of `bytes`, or null when the photo is small already or of a kind kept as it is. */
-export function previewImage(bytes, mime) {
+export function previewImage(bytes, mime, cacheKey) {
   if (!SHRINKS.has(String(mime).toLowerCase()) || bytes.length < PREVIEW_MIN_BYTES) return Promise.resolve(null)
+  const key = typeof cacheKey === 'string' && cacheKey !== '' ? cacheKey : undefined
+  if (key !== undefined && inFlightByKey.has(key)) return inFlightByKey.get(key)
+  if (queue.length >= MAX_QUEUE) {
+    return Promise.reject(Object.assign(new Error('Preview queue is busy'), { transient: true }))
+  }
   const normalized = String(mime).toLowerCase() === 'image/png' ? 'image/png' : 'image/jpeg'
-  return new Promise((resolve, reject) => {
+  const job = new Promise((resolve, reject) => {
     queue.push({ bytes, mime: normalized, resolve, reject })
     pump()
   })
+  if (key !== undefined) {
+    inFlightByKey.set(key, job)
+    const cleanup = () => {
+      if (inFlightByKey.get(key) === job) inFlightByKey.delete(key)
+    }
+    job.then(cleanup, cleanup)
+  }
+  return job
 }

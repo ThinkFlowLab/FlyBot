@@ -8,3 +8,6 @@ export const effectsTier = () => {
 export const systemReducedMotion = () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true
 export const reducedMotion = () => effectsTier() === 'off' || systemReducedMotion()
 export const reducedEffects = () => effectsTier() !== 'full' || systemReducedMotion()
+// A page whose code is still loading marks its placeholder with this attribute; the old
+// page waits for it, so a Settings view transition lands on the page and not on the placeholder.
+export const PAGE_LOADING = 'data-page-loading'

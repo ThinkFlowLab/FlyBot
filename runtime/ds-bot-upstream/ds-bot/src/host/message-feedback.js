@@ -1,6 +1,7 @@
 // Computer-only bridge for DSH `messageFeedback` (`engine-feedback-*` over `api/bot`).
 // Lets the desktop app's own window read, submit, and retract reply feedback in Classic
 // Agent sessions without reaching into DSH services directly.
+import { serviceOf } from './services.js'
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const notFound = message => Object.assign(new Error(message), { code: 'bot/not-found' })
@@ -59,7 +60,7 @@ export function isTeamSession(rt, sessionId) {
 
 export function install(rt) {
   const { ctx } = rt
-  const serviceOf = () => ctx.get?.('messageFeedback') ?? ctx.messageFeedback
+  const feedbackService = () => serviceOf(ctx, 'messageFeedback')
   const writeCheck = () => {
     const why = rt.readOnly?.()
     if (why) throw refused(why, 'bot/read-only')
@@ -72,7 +73,7 @@ export function install(rt) {
   }
 
   rt.feedbackEndpoint = async (name, body = {}) => {
-    const service = serviceOf()
+    const service = feedbackService()
     switch (name) {
       case 'list': {
         const sessionId = requireSessionId(body)

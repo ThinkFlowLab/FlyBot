@@ -537,3 +537,229 @@ test('RelayTransport nulls out socket event handlers when ending a socket', asyn
   assert.equal(socket.onerror, null)
   assert.equal(socket.onclose, null)
 })
+
+test('RelayTransport resolves getAccountToken before creating the socket and aborts cleanly on close', async () => {
+  const events: string[] = []
+  let resolveToken!: (tok: string) => void
+  const sockets: FakeSocket[] = []
+  const transport = new RelayTransport('ws://unused', {
+    deviceId: 'd-phone',
+    identityKey: 'k',
+    accessToken: 't',
+    targetDeviceId: 'd-host',
+    getAccountToken: () => {
+      events.push('token:start')
+      return new Promise<string>(resolve => { resolveToken = resolve })
+    },
+    createSocket: () => {
+      events.push('socket:create')
+      const s = new FakeSocket()
+      sockets.push(s)
+      return s as unknown as WebSocket
+    },
+  })
+  const connecting = transport.connect()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(events, ['token:start'], 'socket must not open before getAccountToken settles')
+  assert.equal(sockets.length, 0)
+  resolveToken('jwt-prefetched')
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(events, ['token:start', 'socket:create'])
+  const socket = sockets[0]!
+  socket.readyState = 1
+  socket.onopen?.()
+  const helloFrame = JSON.parse(String(socket.sent[0])) as { type: string; payload: { accountToken?: string } }
+  assert.equal(helloFrame.type, 'hello')
+  assert.equal(helloFrame.payload.accountToken, 'jwt-prefetched')
+  socket.onmessage?.({ data: JSON.stringify(createControlFrame('hello.ack', { protocol: PROTOCOL_VERSION, capabilities: ['transport.relay'] })) })
+  socket.onmessage?.({ data: JSON.stringify(createControlFrame('connect.accepted', { connectionId: 'c-pre' })) })
+  await connecting
+  await transport.close()
+
+  // Closing while getAccountToken is still pending cancels without opening a socket.
+  let createdAfterClose = 0
+  const aborted = new RelayTransport('ws://unused', {
+    deviceId: 'd-phone',
+    identityKey: 'k',
+    accessToken: 't',
+    targetDeviceId: 'd-host',
+    getAccountToken: () => new Promise<string>(() => {}),
+    createSocket: () => { createdAfterClose += 1; return new FakeSocket() as unknown as WebSocket },
+  })
+  const pending = aborted.connect()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  await aborted.close()
+  await assert.rejects(pending, { code: 'SERVER_UNREACHABLE' })
+  assert.equal(createdAfterClose, 0)
+})
+
+test('RelayTransport.close() while socket is connecting or mid-handshake rejects connect() immediately', async () => {
+  const socket = new FakeSocket()
+  let closes = 0
+  const transport = new RelayTransport('ws://unused', {
+    deviceId: 'd-phone',
+    identityKey: 'k',
+    accessToken: 't',
+    targetDeviceId: 'd-host',
+    handshakeTimeoutMs: 10_000,
+    createSocket: () => socket as unknown as WebSocket,
+  })
+  transport.onClose(() => { closes += 1 })
+  const pending = transport.connect()
+  // Close while socket is still in CONNECTING (before onopen / hello.ack / connect.accepted).
+  await transport.close()
+  await assert.rejects(pending, { code: 'SERVER_UNREACHABLE' })
+  assert.equal(socket.readyState, 3)
+  assert.equal(closes, 0, 'aborting a never-ready socket must not emit a spurious onClose')
+})
+
+test('RelayTransport watchdog re-probes instead of killing a healthy socket after an OS timer suspension jump', async () => {
+  const realNow = Date.now
+  let fakeNow = 100_000
+  Date.now = () => fakeNow
+  try {
+    const socket = new FakeSocket()
+    const transport = new RelayTransport('ws://unused', {
+      deviceId: 'd-phone', identityKey: 'k', accessToken: 't', targetDeviceId: 'd-host',
+      watchdogIntervalMs: 15, watchdogSilenceMs: 20, probeTimeoutMs: 40,
+      createSocket: () => socket as unknown as WebSocket,
+    })
+    let closes = 0
+    transport.onClose(() => { closes += 1 })
+    void transport.connect().catch(() => {})
+    socket.readyState = 1
+    socket.onopen?.()
+    ;(transport as unknown as { connectionId?: string }).connectionId = 'conn-wake'
+    ;(transport as unknown as { finishConnection(): void }).finishConnection()
+
+    // Trigger an initial probe via silence, then simulate an Android Doze timer jump
+    // past probeTimeoutMs before the next watchdog tick.
+    fakeNow += 25
+    await new Promise(r => setTimeout(r, 25))
+    assert.equal(socket.sent.length, 2, 'initial silence ping sent')
+    fakeNow += 200
+    await new Promise(r => setTimeout(r, 25))
+    assert.equal(closes, 0, 'timer suspension jump must re-probe rather than immediately closing')
+    assert.ok(socket.sent.length >= 3, 'fresh wake ping sent after suspension jump')
+
+    // Answering the fresh wake ping keeps the link open.
+    socket.onmessage?.({ data: JSON.stringify(createControlFrame('pong', { nonce: fakeNow })) })
+    fakeNow += 10
+    await new Promise(r => setTimeout(r, 25))
+    assert.equal(closes, 0)
+
+    // Repeated timer suspension jumps with ZERO incoming bytes must NOT keep a dead socket alive forever.
+    fakeNow += 200
+    await new Promise(r => setTimeout(r, 25))
+    assert.equal(closes, 0, 'first suspension jump after healthy traffic gets one grace probe')
+    fakeNow += 200
+    await new Promise(r => setTimeout(r, 25))
+    assert.equal(closes, 1, 'second suspension jump with zero replies closes the dead socket')
+    await transport.close()
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('RelayTransport watchdog grants wake grace on mobile 5s/15s mid-probe stalls and retries ping mid-probe', async () => {
+  const realNow = Date.now
+  const realSetInterval = globalThis.setInterval
+  const realClearInterval = globalThis.clearInterval
+  let fakeNow = 500_000
+  let tick: (() => void) | null = null
+  Date.now = () => fakeNow
+  globalThis.setInterval = ((cb: () => void) => {
+    tick = cb
+    return { ref() { return this }, unref() { return this } } as unknown as ReturnType<typeof setInterval>
+  }) as typeof setInterval
+  globalThis.clearInterval = (() => { tick = null }) as typeof clearInterval
+  try {
+    // 1. Exact production mobile tuple: default 5s watchdogIntervalMs, 30s silence, 15s probeTimeoutMs.
+    const socket = new FakeSocket()
+    const transport = new RelayTransport('ws://unused', {
+      deviceId: 'd-phone', identityKey: 'k', accessToken: 't', targetDeviceId: 'd-host',
+      watchdogSilenceMs: 30_000, probeTimeoutMs: 15_000,
+      createSocket: () => socket as unknown as WebSocket,
+    })
+    let closes = 0
+    transport.onClose(() => { closes += 1 })
+    void transport.connect().catch(() => {})
+    socket.readyState = 1
+    socket.onopen?.()
+    ;(transport as unknown as { connectionId?: string }).connectionId = 'conn-mobile'
+    ;(transport as unknown as { finishConnection(): void }).finishConnection()
+    assert.ok(tick !== null, 'watchdog interval registered')
+    const runTick = () => { tick?.() }
+
+    // Advance smoothly in 5s intervals to silenceMs (30s) -> initial silence ping fires.
+    for (let i = 0; i < 6; i += 1) {
+      fakeNow += 5_000
+      runTick()
+    }
+    assert.equal(socket.sent.length, 2, 'initial silence ping sent at 30s')
+
+    // One normal 5s tick at 35s (below 7.5s mid-probe retry).
+    fakeNow += 5_000
+    runTick()
+    assert.equal(socket.sent.length, 2, 'no retry ping at 5s elapsed (< 7.5s)')
+
+    // Simulate a 12s Android Doze stall (35s -> 47s): >= 2*5s (10s) and < probeTimeoutMs (15s),
+    // while total probe age is 17s (>= 15s). Previously max(2*interval, probeTimeout) = 15s missed this.
+    fakeNow += 12_000
+    runTick()
+    assert.equal(closes, 0, '12s mid-probe stall on 5s/15s mobile timing must grant wake grace probe')
+    assert.equal(socket.sent.length, 3, 'fresh wake grace ping sent')
+
+    // A second stall past probeTimeoutMs with zero replies must close the dead socket.
+    fakeNow += 5_000
+    runTick()
+    assert.equal(closes, 0)
+    fakeNow += 12_000
+    runTick()
+    assert.equal(closes, 1, 'second stall without reply closes dead socket')
+    await transport.close()
+
+    // 2. Smooth ticks during a probe (no stall): verify mid-probe retry fires once past max(1000, probeTimeout/2).
+    const retrySocket = new FakeSocket()
+    const retryTransport = new RelayTransport('ws://unused', {
+      deviceId: 'd-phone', identityKey: 'k', accessToken: 't', targetDeviceId: 'd-host',
+      watchdogSilenceMs: 30_000, probeTimeoutMs: 15_000,
+      createSocket: () => retrySocket as unknown as WebSocket,
+    })
+    let retryCloses = 0
+    retryTransport.onClose(() => { retryCloses += 1 })
+    void retryTransport.connect().catch(() => {})
+    retrySocket.readyState = 1
+    retrySocket.onopen?.()
+    ;(retryTransport as unknown as { connectionId?: string }).connectionId = 'conn-retry'
+    ;(retryTransport as unknown as { finishConnection(): void }).finishConnection()
+
+    for (let i = 0; i < 6; i += 1) {
+      fakeNow += 5_000
+      runTick()
+    }
+    assert.equal(retrySocket.sent.length, 2, 'initial silence ping sent')
+
+    // +5s: below 7.5s retry threshold.
+    fakeNow += 5_000
+    runTick()
+    assert.equal(retryCloses, 0)
+    assert.equal(retrySocket.sent.length, 2, 'no duplicate ping before half of probeTimeoutMs')
+
+    // +10s total: past 7.5s retry threshold and < 15s probe timeout -> single mid-probe retry ping.
+    fakeNow += 5_000
+    runTick()
+    assert.equal(retryCloses, 0, 'socket stays open while waiting for mid-probe retry')
+    assert.equal(retrySocket.sent.length, 3, 'mid-probe retry ping sent at 10s (>= 7.5s)')
+
+    // +15s total with zero replies -> dead socket closes.
+    fakeNow += 5_000
+    runTick()
+    assert.equal(retryCloses, 1, 'dead socket closes once 15s probeTimeoutMs elapses')
+    await retryTransport.close()
+  } finally {
+    Date.now = realNow
+    globalThis.setInterval = realSetInterval
+    globalThis.clearInterval = realClearInterval
+  }
+})
