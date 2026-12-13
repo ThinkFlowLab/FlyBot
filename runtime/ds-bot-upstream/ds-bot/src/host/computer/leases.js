@@ -40,6 +40,13 @@ export function createLeases({ idleMs = IDLE_MS, now = Date.now, onChange = () =
     /** Returns the other Bot's lease that blocks this take, else undefined. */
     takeApp: (appKey, botId, sessionId) => take(`app:${appKey}`, botId, sessionId),
     takeForeground: (botId, sessionId) => take('foreground', botId, sessionId),
+    releaseApp: (appKey, botId) => {
+      const key = `app:${appKey}`
+      if (leases.get(key)?.botId === botId) drop(key)
+    },
+    releaseForeground: (botId) => {
+      if (leases.get('foreground')?.botId === botId) drop('foreground')
+    },
     holderOfApp: appKey => leases.get(`app:${appKey}`),
     holderOfForeground: () => leases.get('foreground'),
     /** Everything this Bot holds (for release and for the indicator). */

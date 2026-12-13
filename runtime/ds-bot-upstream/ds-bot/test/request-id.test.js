@@ -140,8 +140,10 @@ test('the same request id with other content is refused, and nothing goes out', 
   await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'do another thing', request_id: 'r-1' }, 'a'), /request_id "r-1" was already used for a different request/)
   assert.equal(agents.get('b').calls.length, 1)
   // Another target under the same name is another request, and is refused as well.
-  await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-2' }, 'c')
-  await assert.rejects(tool('delegate_work', { to: 'Chief', goal: 'do the thing', request_id: 'r-2' }, 'c'), /request_id "r-2" was already used for a different request/)
+  // (The goals differ on purpose: since #2551 an identical goal for the same Bot is a
+  // duplicate of the running work, not a new request, so it cannot exercise request ids.)
+  await tool('delegate_work', { to: 'Writer', goal: 'do the third thing', request_id: 'r-2' }, 'c')
+  await assert.rejects(tool('delegate_work', { to: 'Chief', goal: 'do the other thing', request_id: 'r-2' }, 'c'), /request_id "r-2" was already used for a different request/)
   assert.equal(agents.get('a')?.calls.length ?? 0, 0)
 })
 

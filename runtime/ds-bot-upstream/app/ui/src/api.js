@@ -137,6 +137,8 @@ export function openFeed(onEvent) {
   let wakeRetry
   let lastSeq = null
   let lastBoot = null
+  let failures = 0
+  let onlineWoken = false
   const buildFeedRequest = () => {
     if (lastSeq === null || lastBoot === null) return { url: 'api/bot/feed', headers: undefined }
     const params = new URLSearchParams({ after: String(lastSeq), boot: lastBoot })
@@ -145,8 +147,23 @@ export function openFeed(onEvent) {
       headers: { 'Last-Event-ID': `${lastBoot}:${lastSeq}` },
     }
   }
+  const onOnline = () => {
+    if (stopped) return
+    failures = 0
+    onlineWoken = true
+    wakeRetry?.()
+  }
+  const onOffline = () => {
+    if (stopped) return
+    controller?.abort()
+  }
+  const hasWinEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+  if (hasWinEvents) {
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+  }
   const run = async () => {
-    for (let failures = 0; !stopped;) {
+    while (!stopped) {
       controller = new AbortController()
       let receivedEvent = false
       let rotated = false
@@ -201,6 +218,7 @@ export function openFeed(onEvent) {
       }
       onEvent('lost', {})
       const delay = RETRY_MS[Math.min(failures, RETRY_MS.length - 1)]
+      onlineWoken = false
       await new Promise((resolve) => {
         wakeRetry = () => {
           if (retryTimer !== undefined) { clearTimeout(retryTimer); retryTimer = undefined }
@@ -210,12 +228,16 @@ export function openFeed(onEvent) {
         retryTimer = setTimeout(wakeRetry, delay)
       })
       if (stopped) return
-      failures += 1
+      if (!onlineWoken) failures += 1
     }
   }
   void run()
   return () => {
     stopped = true
+    if (hasWinEvents) {
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+    }
     controller?.abort()
     wakeRetry?.()
   }
@@ -226,16 +248,17 @@ export function openFeed(onEvent) {
  * Reconnects with backoff on transient drops, stops on terminal errors (`bot/not-found`,
  * `bot/refused`, `bot/invalid`, `bot/stale`), and supports an immediate `reopen()` when the window sees
  * a frame gap or a read-only refresh signal.
- * @param {{ sessionId: string, parent?: string, mode?: string, max?: number, after?: () => number }} request
- * @param {(event: 'frame' | 'error' | 'end' | 'lost', data: any) => void} onEvent
+ * @param {{ sessionId: string, parent?: string, mode?: string, max?: number, after?: () => number, stats?: boolean }} request
+ * @param {(event: 'frame' | 'error' | 'end' | 'lost' | 'classic-stats', data: any) => void} onEvent
  * @returns {{ close: () => void, reopen: () => void }}
  */
-export function openSessionFollow({ sessionId, parent, mode, max, after }, onEvent) {
+export function openSessionFollow({ sessionId, parent, mode, max, after, stats }, onEvent) {
   const followUrl = () => {
     const params = new URLSearchParams({ id: sessionId })
     if (parent) params.set('parent', parent)
     if (mode) params.set('mode', mode)
     if (max !== undefined) params.set('max', String(max))
+    if (stats && !parent) params.set('stats', '1')
     const cursor = typeof after === 'function' ? after() : after
     if (Number.isSafeInteger(cursor) && cursor >= 0) params.set('after', String(cursor))
     return `api/bot/session?${params.toString()}`
@@ -248,10 +271,28 @@ export function openSessionFollow({ sessionId, parent, mode, max, after }, onEve
   let controller = null
   let wakeTimer = 0
   let wakeResolve = null
+  let failures = 0
+  let onlineWoken = false
 
   const wake = () => {
     if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = 0 }
     if (wakeResolve) { const done = wakeResolve; wakeResolve = null; done() }
+  }
+
+  const onOnline = () => {
+    if (stopped || terminal) return
+    failures = 0
+    onlineWoken = true
+    wake()
+  }
+  const onOffline = () => {
+    if (stopped || terminal) return
+    controller?.abort()
+  }
+  const hasWinEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+  if (hasWinEvents) {
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
   }
 
   const sleep = ms => new Promise((resolve) => {
@@ -263,7 +304,7 @@ export function openSessionFollow({ sessionId, parent, mode, max, after }, onEve
     if (running) return
     running = true
     try {
-      for (let failures = 0; !stopped && !terminal;) {
+      while (!stopped && !terminal) {
         reopenNow = false
         controller = new AbortController()
         const myController = controller
@@ -292,6 +333,10 @@ export function openSessionFollow({ sessionId, parent, mode, max, after }, onEve
               onEvent('frame', data)
               return !reopenNow
             }
+            if (event === 'classic-stats' && stats && !parent) {
+              onEvent('classic-stats', data)
+              return !reopenNow
+            }
             if (event === 'error') {
               if (TERMINAL_SESSION_ERRORS.has(data?.code)) terminal = true
               onEvent('error', data ?? { code: 'bot/error', message: 'Session follow failed' })
@@ -317,8 +362,9 @@ export function openSessionFollow({ sessionId, parent, mode, max, after }, onEve
           continue
         }
         if (!sawFrame) onEvent('lost', {})
+        onlineWoken = false
         await sleep(RETRY_MS[Math.min(failures, RETRY_MS.length - 1)])
-        if (!reopenNow) failures += 1
+        if (!reopenNow && !onlineWoken) failures += 1
       }
     } finally {
       running = false
@@ -330,6 +376,10 @@ export function openSessionFollow({ sessionId, parent, mode, max, after }, onEve
   return {
     close() {
       stopped = true
+      if (hasWinEvents) {
+        window.removeEventListener('online', onOnline)
+        window.removeEventListener('offline', onOffline)
+      }
       controller?.abort()
       wake()
     },
@@ -343,3 +393,5 @@ export function openSessionFollow({ sessionId, parent, mode, max, after }, onEve
     },
   }
 }
+
+export { uploadAttachment } from './upload.js'

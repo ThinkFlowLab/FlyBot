@@ -5,13 +5,13 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createSource } from '../src/client/sources.js'
 import { teamActions } from '../src/client/team-actions.js'
-import { openHost } from './inbox-team.js'
+import { openHost, team } from './inbox-team.js'
 import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
 async function load() {
-  const code = await loadClientBundle("export { InboxPane, InboxEntry } from './src/client/inbox.js'")
+  const code = await loadClientBundle("export { InboxPane, InboxEntry } from './src/client/inbox.js'\nexport { waitsOf } from './src/client/inbox-summary.js'")
   const harness = makeStatefulReact()
   const mod = { exports: {} }
   new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (id === 'react-dom' ? { createPortal: el => el } : harness.React))
@@ -48,9 +48,9 @@ const button = (tree, label) => all(tree, node => node.type === 'button' && text
 
 // The page over a real host: the roster is the host's state answer, the actions the
 // client's own, each request going to that host.
-async function openPage(t) {
+async function openPage(t, state) {
   const restore = withDom()
-  const host = openHost(t)
+  const host = openHost(t, state)
   await host.rt.load()
   const page = await load()
   const read = async () => {
@@ -95,10 +95,10 @@ test('the page shows the host\'s list in its three groups, directly actionable w
   const { draw } = await openPage(t)
   const tree = draw()
   const sections = all(tree, node => hasClass(node, 'bt-ib-sec'))
-  assert.deepEqual(sections.map(section => textOf(all(section, node => node.type === 'h3')[0])), ['Your call6', 'Needs a fix3'])
+  assert.deepEqual(sections.map(section => textOf(all(section, node => node.type === 'h3')[0])), ['Your call6', 'Needs a fix2'])
   assert.deepEqual(rows(tree).map(row => row.props['data-item-id']), [
     'connector:con-1', 'secret:sec-1', 'question:q-own', 'question:q-group', 'goal:goal-1', 'mail:mail-1',
-    'room-paused:desk', 'paused:work-1', 'blocked:coder',
+    'room-paused:desk', 'blocked:coder',
   ])
   const headerOf = (id) => {
     const row = rowOf(tree, id)
@@ -111,7 +111,7 @@ test('the page shows the host\'s list in its three groups, directly actionable w
   assert.equal(headerOf('secret:sec-1'), 'Writer | Secret')
   assert.equal(headerOf('mail:mail-1'), 'Chief | Email')
   assert.equal(headerOf('room-paused:desk'), 'Desk | Paused')
-  assert.equal(headerOf('paused:work-1'), 'Chief | Paused')
+  assert.equal(rowOf(tree, 'paused:work-1'), undefined)
   assert.equal(headerOf('blocked:coder'), 'Coder | Stopped')
   // Every item's own card or action is already rendered directly in the list.
   assert.match(textOf(rowOf(tree, 'question:q-group')), /Which branch\?/)
@@ -120,8 +120,148 @@ test('the page shows the host\'s list in its three groups, directly actionable w
   assert.match(textOf(rowOf(tree, 'blocked:coder')), /RATE_LIMIT 429/)
   assert.ok(button(rowOf(tree, 'question:q-group'), 'Open in chat'))
   // The tabs count what waits; the filter pills list every Bot and group something waits in.
-  assert.deepEqual(all(tree, node => node.type === 'button' && node.props['aria-pressed'] !== undefined && !hasClass(node, 'bt-ib-pill')).map(textOf), ['Waiting for you9', 'New replies'])
+  const tabBar = all(tree, node => hasClass(node, 'bt-ib-seg'))[0]
+  assert.deepEqual(all(tabBar, node => node.type === 'button' && node.props['aria-pressed'] !== undefined).map(textOf), ['Waiting for you8', 'New replies'])
   assert.deepEqual(all(tree, node => hasClass(node, 'bt-ib-pill')).map(textOf), ['All', 'Chief', 'Writer', 'Desk', 'Coder'])
+})
+
+test('group failures open the group and Retry forwards the member Session', async (t) => {
+  const state = team()
+  state.bots.writer.blocked = { code: 'LOCAL_AGENT_ERROR', at: 50, roomId: 'desk', sessionId: 'desk-writer' }
+  delete state.questions.writer
+  delete state.secretRequests.writer
+  const { rt, page, roster, draw, opened } = await openPage(t, state)
+  const delivered = []
+  rt.deliver = async target => { delivered.push([target.toId, target.roomId, target.sessionId]) }
+  const row = rowOf(draw(), 'blocked:writer')
+  assert.ok(row)
+  const snap = roster.getSnapshot()
+  assert.equal(page.waitsOf({ inbox: { items: snap.inbox.items.filter(item => item.kind === 'blocked') } }, { botId: 'writer' }).any, false)
+  assert.equal(page.waitsOf(snap, { roomId: 'desk' }).any, true)
+  button(row, 'Open in chat').props.onClick()
+  assert.deepEqual(opened, ['desk'])
+  button(row, 'Retry').props.onClick()
+  for (let i = 0; i < 100 && delivered.length === 0; i += 1) await sleep(5)
+  assert.deepEqual(delivered, [['writer', 'desk', 'desk-writer']])
+})
+
+test('dismissing a blocked item clears it from Inbox, updates the badge, and batch Dismiss all appears for 2+ blocked items', async (t) => {
+  const { draw, rt, roster, refresh } = await openPage(t)
+  assert.equal(roster.getSnapshot().inbox.count, 8)
+  let tree = draw()
+  const blockedRow = rowOf(tree, 'blocked:coder')
+  assert.ok(button(blockedRow, 'Dismiss'), 'blocked card renders a Dismiss button')
+  assert.ok(button(blockedRow, 'Retry'), 'blocked card keeps its Retry button')
+  assert.equal(button(tree, 'Dismiss all'), undefined, 'Dismiss all stays hidden for a single blocked item')
+
+  // Clicking Dismiss clears blocked:coder immediately in host & client roster.
+  button(blockedRow, 'Dismiss').props.onClick()
+  for (let tries = 0; roster.getSnapshot().inbox.items.some(item => item.id === 'blocked:coder'); tries += 1) {
+    assert.ok(tries < 200, 'the client roster settled the dismissed blocked item')
+    await sleep(10)
+  }
+  assert.equal(rt.state.bots.coder.blocked, undefined)
+  assert.equal(roster.getSnapshot().inbox.count, 7)
+  tree = draw()
+  tree = draw()
+  assert.equal(rowOf(tree, 'blocked:coder')?.props['data-gone'], true)
+  assert.match(textOf(rowOf(tree, 'blocked:coder')), /Handled/)
+
+  // When 2+ Bots are blocked, Dismiss all appears in the Needs a fix header and clears only blocked items.
+  rt.state.bots.coder.blocked = { code: 'LOCAL_AGENT_ERROR', provider: 'codex', at: 110 }
+  rt.state.bots.writer.blocked = { code: 'QUOTA', status: 402, provider: 'deepseek', at: 120 }
+  await rt.save()
+  await refresh()
+  tree = draw()
+  const sections = all(tree, node => hasClass(node, 'bt-ib-sec'))
+  assert.deepEqual(sections.map(section => textOf(all(section, node => node.type === 'h3')[0])), ['Your call6', 'Needs a fix3'])
+  const dismissAllBtn = button(tree, 'Dismiss all')
+  assert.ok(dismissAllBtn, 'Dismiss all renders when 2+ blocked items are visible')
+
+  dismissAllBtn.props.onClick()
+  for (let tries = 0; roster.getSnapshot().inbox.items.some(item => item.kind === 'blocked'); tries += 1) {
+    assert.ok(tries < 200, 'Dismiss all cleared all blocked items')
+    await sleep(10)
+  }
+  const remaining = roster.getSnapshot().inbox.items.map(item => item.id)
+  assert.equal(remaining.includes('blocked:coder'), false)
+  assert.equal(remaining.includes('blocked:writer'), false)
+  assert.equal(remaining.includes('room-paused:desk'), true, 'Dismiss all leaves room-paused untouched')
+  assert.equal(remaining.includes('paused:work-1'), false, 'paused work is no inbox item at all')
+})
+
+test('read-only windows disable blocked Dismiss, Retry, Continue, and Dismiss all actions', async (t) => {
+  const restore = withDom()
+  const { harness, InboxPane } = await load()
+  t.after(() => { harness.unmount(); restore() })
+  const called = []
+  const roster = {
+    readOnly: 'Opened in another window',
+    bots: [
+      { id: 'chief', name: 'Chief', sessionId: 'chief', createdAt: 1 },
+      { id: 'coder', name: 'Coder', sessionId: 'coder', createdAt: 2 },
+    ],
+    rooms: [{ id: 'desk', name: 'Desk', sessionId: 'desk', members: ['chief'] }],
+    byId: {
+      chief: { id: 'chief', name: 'Chief', sessionId: 'chief', createdAt: 1 },
+      coder: { id: 'coder', name: 'Coder', sessionId: 'coder', createdAt: 2 },
+    },
+    roomsById: { desk: { id: 'desk', name: 'Desk', sessionId: 'desk', members: ['chief'] } },
+    inbox: {
+      count: 3,
+      counts: { decide: 0, fix: 3, suggest: 0 },
+      items: [
+        { id: 'room-paused:desk', kind: 'room-paused', group: 'fix', ref: 'desk', at: 10, roomId: 'desk', count: 40, limit: 40 },
+        { id: 'blocked:chief', kind: 'blocked', group: 'fix', ref: 'chief', at: 20, botId: 'chief', sessionId: 'chief', text: 'QUOTA' },
+        { id: 'blocked:coder', kind: 'blocked', group: 'fix', ref: 'coder', at: 30, botId: 'coder', sessionId: 'coder', text: 'LOCAL_AGENT_ERROR' },
+      ],
+    },
+  }
+  const actions = {
+    closeInbox: () => {},
+    openSession: () => {},
+    resume: id => called.push(`resume:${id}`),
+    dismissBlocked: arg => called.push(['dismiss', arg]),
+    resumeRoomPause: id => called.push(`room:${id}`),
+    reportError: (err) => { throw err },
+  }
+  const tree = harness.render(harness.React.createElement(InboxPane, {
+    paneLeft: 280, roster, actions,
+    useWork: pick => pick({ approvals: [], paused: [] }),
+    useComputer: pick => pick({ asks: {}, holds: {} }),
+    useBrowserHolds: pick => pick({}),
+    useSessionStatus: pick => pick(new Map()),
+    useBotCompletions: pick => pick({}),
+  }))
+  const dismissBtn = button(rowOf(tree, 'blocked:chief'), 'Dismiss')
+  const retryBtn = button(rowOf(tree, 'blocked:chief'), 'Retry')
+  const continueBtn = button(rowOf(tree, 'room-paused:desk'), 'Continue')
+  const dismissAllBtn = button(tree, 'Dismiss all')
+  assert.equal(dismissBtn.props.disabled, true)
+  assert.equal(retryBtn.props.disabled, true)
+  assert.equal(continueBtn.props.disabled, true)
+  assert.equal(dismissAllBtn.props.disabled, true)
+  dismissBtn.props.onClick()
+  retryBtn.props.onClick()
+  continueBtn.props.onClick()
+  dismissAllBtn.props.onClick()
+  assert.deepEqual(called, [])
+})
+
+test('the private Inbox renders and counts a secret from a group', async (t) => {
+  const state = team()
+  state.secretRequests.writer.push({
+    id: 'sec-group', roomId: 'desk', sessionId: 'desk-writer',
+    name: 'GROUP_DEMO_TOKEN', purpose: 'Private group request', kind: 'fill', status: 'pending', askedAt: 25,
+  })
+  const { draw, roster } = await openPage(t, state)
+  assert.equal(roster.getSnapshot().inbox.count, 9)
+  const tree = draw()
+  const row = rowOf(tree, 'secret:sec-group')
+  assert.ok(row)
+  assert.match(textOf(row), /GROUP_DEMO_TOKEN.*Private group request/)
+  assert.equal(button(row, 'Open in chat'), undefined)
+  assert.ok(button(rowOf(tree, 'secret:sec-1'), 'Open in chat'))
 })
 
 test('answering an item directly in the list settles it in the host and leaves after the grace period', async (t) => {
@@ -210,6 +350,8 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
   const events = []
   let answerCalls = 0
   let resolveAnswer
+  let rejectAnswer
+  const reported = []
   const roster = {
     bots: [{ id: 'writer', name: 'Writer', sessionId: 'writer', createdAt: 1 }],
     rooms: [],
@@ -229,8 +371,8 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
     openSession: id => events.push(`openSession:${id}`),
     openBrowser: id => events.push(`openBrowser:${id}`),
     browserTakeover: async id => { events.push(`takeover:${id}`) },
-    answerApproval: () => { answerCalls += 1; return new Promise(resolve => { resolveAnswer = resolve }) },
-    reportError: (err) => { throw err },
+    answerApproval: () => { answerCalls += 1; return new Promise((resolve, reject) => { resolveAnswer = resolve; rejectAnswer = reject }) },
+    reportError: (err) => { reported.push(err) },
   }
   const draw = () => harness.render(harness.React.createElement(InboxPane, {
     paneLeft: 280, roster, actions,
@@ -252,6 +394,18 @@ test('Take over on a handoff card closes the inbox and focuses the Bot panel; ap
   assert.equal(answerCalls, 1)
   tree = draw()
   assert.equal(button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.disabled, true, 'duplicate click does not clear busy before request resolves')
+  // A failed answer frees the card's buttons and shows the error on it, so the user can retry.
+  rejectAnswer(new Error('host offline'))
+  await sleep(0)
+  await sleep(0)
+  tree = draw()
+  const failedRow = rowOf(tree, 'approval:ap-1')
+  assert.equal(button(failedRow, 'Allow once').props.disabled, false, 'a failed answer frees the buttons')
+  assert.match(textOf(failedRow), /host offline/)
+  assert.equal(reported.length, 0, 'the card shows the failure; no second toast')
+  button(failedRow, 'Allow once').props.onClick()
+  await sleep(0)
+  assert.equal(answerCalls, 2)
   resolveAnswer()
   await sleep(0)
 
@@ -416,7 +570,7 @@ test('Escape closes the inbox on the first press, and filtering holds steady dur
   assert.ok(rowOf(tree, 'question:q1'))
   assert.equal(rowOf(tree, 'blocked:chief'), undefined)
 
-  // Settle Writer's item: during the 900ms leave grace, filter stays on Writer (Chief does not flash in).
+  // Settle Writer's item: during the leave grace, filter stays on Writer (Chief does not flash in).
   currentRoster = {
     ...baseRoster,
     inbox: { count: 1, counts: { decide: 0, fix: 1, suggest: 0 }, items: [baseRoster.inbox.items[1]] },
@@ -591,4 +745,320 @@ test('New replies falls back to sessions preview and timestamp for unread groups
   assert.match(textOf(rows[0]), /Ops/)
   assert.match(textOf(rows[0]), /Group finished deploying/)
   assert.match(textOf(rows[1]), /Chief/)
+})
+
+test('Inbox preserves approval body snapshot across async work/roster updates, shows semantic outcome pills, and glides out in two phases', async (t) => {
+  const restore = withDom()
+  const { harness, InboxPane } = await load()
+  t.after(() => { harness.unmount(); restore() })
+
+  const bot = { id: 'writer', name: 'Writer', sessionId: 'writer', createdAt: 1 }
+  const makeApproval = (id, code, alwaysAllow = { scope: 'bot', label: 'bash' }) => ({
+    id, botId: 'writer', tool: 'bash', detail: { code }, answerable: true, alwaysAllow,
+  })
+  let currentApprovals = [
+    makeApproval('ap-1', 'git status'),
+    makeApproval('ap-2', 'rm -rf tmp'),
+  ]
+  let currentItems = [
+    { id: 'approval:ap-1', kind: 'approval', group: 'decide', ref: 'ap-1', at: 10, botId: 'writer', sessionId: 'writer', tool: 'bash', text: 'git status' },
+    { id: 'approval:ap-2', kind: 'approval', group: 'decide', ref: 'ap-2', at: 20, botId: 'writer', sessionId: 'writer', tool: 'bash', text: 'rm -rf tmp' },
+  ]
+  let failOnce = true
+  const actions = {
+    closeInbox: () => {},
+    openSession: () => {},
+    reportError: (err) => { throw err },
+    answerApproval: async (id) => {
+      if (id === 'ap-1' && failOnce) {
+        failOnce = false
+        throw new Error('temporary hiccup')
+      }
+    },
+  }
+  const draw = () => harness.render(harness.React.createElement(InboxPane, {
+    paneLeft: 280,
+    roster: {
+      bots: [bot], rooms: [], byId: { writer: bot }, roomsById: {},
+      inbox: { count: currentItems.length, counts: { decide: currentItems.length, fix: 0, suggest: 0 }, items: currentItems },
+    },
+    actions,
+    useWork: pick => pick({ approvals: currentApprovals, paused: [] }),
+    useComputer: pick => pick({ asks: {}, holds: {} }),
+    useBrowserHolds: pick => pick({}),
+    useSessionStatus: pick => pick(new Map()),
+    useBotCompletions: pick => pick({}),
+  }))
+
+  let tree = draw()
+  // Track focus handoff from ap-1 to ap-2 once ap-1 settles.
+  const ap1Button = {}
+  const focused = []
+  rowOf(tree, 'approval:ap-1').props.ref?.({ contains: node => node === ap1Button, focus() { focused.push('ap-1') } })
+  rowOf(tree, 'approval:ap-2').props.ref?.({ contains: () => false, focus(opts) { focused.push(['ap-2', opts]) } })
+  globalThis.document.activeElement = ap1Button
+
+  // A failed Reject clears the stale reject outcome so retrying with Allow once shows Approved once.
+  button(rowOf(tree, 'approval:ap-1'), 'Reject').props.onClick()
+  await sleep(0)
+  await sleep(0)
+  tree = draw()
+  assert.match(textOf(rowOf(tree, 'approval:ap-1')), /temporary hiccup/)
+  button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.onClick()
+  await sleep(0)
+
+  // Simulate pull.js updating useWork before roster.inbox drops approval:ap-1.
+  currentApprovals = [currentApprovals[1]]
+  tree = draw()
+  const racing = rowOf(tree, 'approval:ap-1')
+  assert.equal(button(racing, 'Open in chat'), undefined, 'does not flash Open in chat during work/roster race')
+  assert.match(textOf(racing), /git status/, 'keeps full approval command visible')
+  assert.ok(button(racing, 'Always allow'), 'keeps Always allow mounted so card height stays unchanged')
+  assert.match(textOf(racing), /Approved once/)
+  assert.equal(racing.props['data-settled'], true)
+  assert.equal(racing.props['data-tone'], 'ok')
+  assert.equal(all(racing, node => hasClass(node, 'bt-ib-detail'))[0].props['data-locked'], true)
+
+  // Now roster drops ap-1: enters settled phase and shifts focus to ap-2 without scrolling.
+  currentItems = [currentItems[1]]
+  tree = draw()
+  tree = draw()
+  const settled = rowOf(tree, 'approval:ap-1')
+  assert.equal(settled.props['data-gone'], true)
+  assert.equal(settled.props['data-exiting'], undefined)
+  assert.match(textOf(settled), /git status/)
+  assert.match(textOf(settled), /Approved once/)
+  assert.deepEqual(focused, [['ap-2', { preventScroll: true }]])
+
+  // Also reject ap-2 to verify negative tone pill and section-level exit collapse.
+  button(rowOf(tree, 'approval:ap-2'), 'Reject').props.onClick()
+  await sleep(0)
+  currentApprovals = []
+  currentItems = []
+  tree = draw()
+  const rejected = rowOf(tree, 'approval:ap-2')
+  assert.equal(rejected.props['data-tone'], 'reject')
+  assert.match(textOf(rejected), /Rejected/)
+
+  // Wait for exiting phase on both rows + section wrapper.
+  let sawExiting = false
+  let sawSectionExiting = false
+  for (let tries = 0; tries < 60; tries += 1) {
+    await sleep(30)
+    tree = draw()
+    const r1 = rowOf(tree, 'approval:ap-1')
+    const r2 = rowOf(tree, 'approval:ap-2')
+    if (r1?.props['data-exiting'] === true) sawExiting = true
+    const sec = all(tree, node => hasClass(node, 'bt-ib-sec'))[0]
+    if (sec?.props['data-exiting'] === true) sawSectionExiting = true
+    if (!r1 && !r2) break
+  }
+  assert.equal(sawExiting, true, 'settled card enters exiting collapse phase before unmount')
+  assert.equal(sawSectionExiting, true, 'section collapses together with its last exiting card')
+  assert.equal(rowOf(tree, 'approval:ap-1'), undefined)
+  assert.equal(rowOf(tree, 'approval:ap-2'), undefined)
+  assert.equal(all(tree, node => hasClass(node, 'bt-ib-empty'))[0]?.props['data-soft'], true, 'empty state fades in softly after last item leaves')
+})
+
+test('Inbox resets a depleted Bot filter synchronously on unmount and skips exit glide under reduced motion', async (t) => {
+  const restore = withDom()
+  globalThis.window.matchMedia = () => ({ matches: true, addEventListener: () => {}, removeEventListener: () => {} })
+  const { harness, InboxPane } = await load()
+  t.after(() => { harness.unmount(); restore() })
+
+  const chief = { id: 'chief', name: 'Chief', sessionId: 'chief', createdAt: 1 }
+  const writer = { id: 'writer', name: 'Writer', sessionId: 'writer', createdAt: 2 }
+  let currentItems = [
+    { id: 'room-paused:writer', kind: 'room-paused', group: 'fix', ref: 'writer', at: 10, botId: 'writer', roomId: 'writer', count: 5 },
+    { id: 'blocked:chief', kind: 'blocked', group: 'fix', ref: 'chief', at: 20, botId: 'chief', sessionId: 'chief', text: 'RATE_LIMIT' },
+  ]
+  const draw = () => harness.render(harness.React.createElement(InboxPane, {
+    paneLeft: 280,
+    roster: {
+      bots: [chief, writer],
+      rooms: [{ id: 'writer', name: 'Writer', members: ['writer'] }],
+      byId: { chief, writer },
+      roomsById: { writer: { id: 'writer', name: 'Writer', members: ['writer'] } },
+      inbox: { count: currentItems.length, counts: { decide: 0, fix: currentItems.length, suggest: 0 }, items: currentItems },
+    },
+    actions: { closeInbox: () => {}, openSession: () => {}, reportError: (err) => { throw err } },
+    useWork: pick => pick({ approvals: [], paused: [] }),
+    useComputer: pick => pick({ asks: {}, holds: {} }),
+    useBrowserHolds: pick => pick({}),
+    useSessionStatus: pick => pick(new Map()),
+    useBotCompletions: pick => pick({}),
+  }))
+
+  let tree = draw()
+  all(tree, node => hasClass(node, 'bt-ib-pill') && textOf(node) === 'Writer')[0].props.onClick()
+  tree = draw()
+  currentItems = [currentItems[1]]
+  tree = draw()
+  tree = draw()
+  assert.equal(rowOf(tree, 'room-paused:writer')?.props['data-gone'], true)
+  assert.equal(rowOf(tree, 'blocked:chief'), undefined)
+
+  let sawExiting = false
+  let sawEmptyFlash = false
+  for (let tries = 0; tries < 40; tries += 1) {
+    await sleep(25)
+    tree = draw()
+    const w = rowOf(tree, 'room-paused:writer')
+    if (w?.props['data-exiting'] === true) sawExiting = true
+    if (all(tree, node => hasClass(node, 'bt-ib-empty')).length > 0) sawEmptyFlash = true
+    if (!w) break
+  }
+  assert.equal(sawExiting, false, 'reduced motion skips exiting collapse animation')
+  assert.equal(sawEmptyFlash, false, 'depleted filter switches straight to All without flashing empty state')
+  assert.ok(rowOf(tree, 'blocked:chief'), 'remaining item appears once filtered item exits')
+})
+
+test('Inbox scrubs SecretCard on settle, keeps cards mounted across filter switches, remounts restored ids, and preserves focus fixup', async (t) => {
+  const restore = withDom()
+  const { harness, InboxPane } = await load()
+  t.after(() => { harness.unmount(); restore() })
+
+  const writer = { id: 'writer', name: 'Writer', sessionId: 'writer', createdAt: 1 }
+  const chief = { id: 'chief', name: 'Chief', sessionId: 'chief', createdAt: 2 }
+  let approvals = [
+    { id: 'ap-1', botId: 'writer', tool: 'bash', detail: { code: 'echo one' }, answerable: true },
+    { id: 'ap-2', botId: 'writer', tool: 'bash', detail: { code: 'echo two' }, answerable: true },
+  ]
+  let questions = { chief: { id: 'q-1', question: 'Old question?', options: [{ label: 'Yes' }] } }
+  let secrets = {
+    writer: [{ id: 'sec-1', sessionId: 'writer', name: 'API_SECRET', purpose: 'Deploy', kind: 'fill', status: 'pending', askedAt: 5 }],
+  }
+  let items = [
+    { id: 'secret:sec-1', kind: 'secret', group: 'decide', ref: 'sec-1', at: 5, botId: 'writer', sessionId: 'writer', text: 'API_SECRET', need: 'fill' },
+    { id: 'approval:ap-1', kind: 'approval', group: 'decide', ref: 'ap-1', at: 10, botId: 'writer', sessionId: 'writer', tool: 'bash', text: 'echo one' },
+    { id: 'approval:ap-2', kind: 'approval', group: 'decide', ref: 'ap-2', at: 20, botId: 'writer', sessionId: 'writer', tool: 'bash', text: 'echo two' },
+    { id: 'question:q-1', kind: 'question', group: 'decide', ref: 'q-1', at: 30, botId: 'chief', sessionId: 'chief', text: 'Old question?' },
+  ]
+  let answerCalls = 0
+  let resolveAp1
+  const actions = {
+    closeInbox: () => {},
+    openSession: () => {},
+    reportError: (err) => { throw err },
+    answerApproval: () => {
+      answerCalls += 1
+      return new Promise((resolve) => { resolveAp1 = resolve })
+    },
+  }
+  const draw = () => harness.render(harness.React.createElement(InboxPane, {
+    paneLeft: 280,
+    roster: {
+      bots: [writer, chief], rooms: [], byId: { writer, chief }, roomsById: {},
+      questions, secretRequests: secrets,
+      inbox: { count: items.length, counts: { decide: items.length, fix: 0, suggest: 0 }, items },
+    },
+    actions,
+    useWork: pick => pick({ approvals, paused: [] }),
+    useComputer: pick => pick({ asks: {}, holds: {} }),
+    useBrowserHolds: pick => pick({}),
+    useSessionStatus: pick => pick(new Map()),
+    useBotCompletions: pick => pick({}),
+  }))
+
+  let tree = draw()
+  // 1. SecretCard renders input while pending, then immediately unmounts it when settled.
+  assert.ok(all(rowOf(tree, 'secret:sec-1'), node => node.type === 'input' || node.type === 'textarea').length > 0)
+  secrets = { writer: [] }
+  items = items.filter(item => item.id !== 'secret:sec-1')
+  tree = draw()
+  const settledSec = rowOf(tree, 'secret:sec-1')
+  assert.equal(settledSec.props['data-gone'], true)
+  assert.equal(all(settledSec, node => node.type === 'input' || node.type === 'textarea').length, 0, 'SecretCard unmounts immediately on settle')
+  assert.match(textOf(settledSec), /API_SECRET/, 'scrubbed summary remains visible')
+
+  // 2. Switching who filter keeps mounted approval cards intact (in-flight double-click guard survives).
+  button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.onClick()
+  tree = draw()
+  assert.equal(button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.disabled, true)
+  all(tree, node => hasClass(node, 'bt-ib-pill') && textOf(node) === 'Writer')[0].props.onClick()
+  tree = draw()
+  assert.equal(button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.disabled, true, 'in-flight busy state survives filter switch')
+  button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.onClick()
+  await sleep(0)
+  assert.equal(answerCalls, 1, 'duplicate click stays guarded after filter switch')
+  // Also switch back to All.
+  all(tree, node => hasClass(node, 'bt-ib-pill') && textOf(node) === 'All')[0].props.onClick()
+  tree = draw()
+  // Filter pill order stays stable (Writer still precedes Chief while secret:sec-1 is leaving).
+  assert.deepEqual(all(tree, node => hasClass(node, 'bt-ib-pill')).map(textOf), ['All', 'Writer', 'Chief'])
+
+  // 3. Real-browser focus fixup: focus recorded via onFocusCapture, then activeElement drops to document.body during work race.
+  const focused = []
+  rowOf(tree, 'approval:ap-2').props.ref?.({ contains: () => false, focus(opts) { focused.push(['ap-2', opts]) } })
+  const page = all(tree, node => hasClass(node, 'bt-ib-page'))[0]
+  page.props.onFocusCapture({ target: { closest: () => ({ getAttribute: () => 'approval:ap-1' }) } })
+  globalThis.document.activeElement = globalThis.document.body
+  resolveAp1()
+  await sleep(0)
+  approvals = [approvals[1]]
+  tree = draw()
+  assert.deepEqual(focused, [['ap-2', { preventScroll: true }]], 'focus hands off even when browser reset activeElement to document.body during useWork race')
+
+  // Settle ap-1, verify polite live region announces Bot name + outcome, then restore ap-1 within grace window.
+  const ap1Item = items.find(item => item.id === 'approval:ap-1')
+  items = items.filter(item => item.id !== 'approval:ap-1')
+  tree = draw()
+  tree = draw()
+  const live = all(tree, node => node.props?.role === 'status')
+  assert.equal(live.length, 1, 'exactly one persistent live status region is rendered')
+  assert.match(textOf(live[0]), /Writer · Approved once/)
+
+  // 4. Restoring ap-1 mid-grace remounts ItemBody so Allow once is re-enabled and does NOT replay data-entering.
+  approvals = [{ id: 'ap-1', botId: 'writer', tool: 'bash', detail: { code: 'echo one' }, answerable: true }, ...approvals]
+  items = [ap1Item, ...items]
+  tree = draw()
+  tree = draw()
+  assert.equal(button(rowOf(tree, 'approval:ap-1'), 'Allow once').props.disabled, false, 'restored card remounts ItemBody so buttons are enabled again')
+  const ap1Slot = all(tree, node => hasClass(node, 'bt-ib-slot') && rowOf(node, 'approval:ap-1'))[0]
+  assert.equal(ap1Slot.props['data-entering'], undefined, 'restored card does not flicker with data-entering')
+
+  // 5. Replacing question:q-1 with question:q-2 on the same session never overwrites leaving q-1.
+  questions = { chief: { id: 'q-2', question: 'Brand new question?', options: [{ label: 'Go' }] } }
+  items = [
+    ...items.filter(item => item.id !== 'question:q-1'),
+    { id: 'question:q-2', kind: 'question', group: 'decide', ref: 'q-2', at: 40, botId: 'chief', sessionId: 'chief', text: 'Brand new question?' },
+  ]
+  tree = draw()
+  assert.match(textOf(rowOf(tree, 'question:q-1')), /Old question\?/)
+  assert.doesNotMatch(textOf(rowOf(tree, 'question:q-1')), /Brand new question\?/)
+  assert.match(textOf(rowOf(tree, 'question:q-2')), /Brand new question\?/)
+
+  // 6. body[data-bt-effects=off] also skips exiting collapse phase.
+  globalThis.document.body.dataset.btEffects = 'off'
+  items = items.filter(item => item.id !== 'question:q-2')
+  tree = draw()
+  let sawQ2Exiting = false
+  for (let i = 0; i < 30; i += 1) {
+    await sleep(25)
+    tree = draw()
+    const row = rowOf(tree, 'question:q-2')
+    if (row?.props['data-exiting'] === true) sawQ2Exiting = true
+    if (!row) break
+  }
+  assert.equal(sawQ2Exiting, false, 'data-bt-effects=off skips exiting phase')
+
+  // 7. Manual browser takeover (callId === undefined) never matches a bot handoff item.
+  const manualTree = harness.render(harness.React.createElement(InboxPane, {
+    paneLeft: 280,
+    roster: {
+      bots: [writer], rooms: [], byId: { writer }, roomsById: {},
+      inbox: {
+        count: 1, counts: { decide: 1, fix: 0, suggest: 0 },
+        items: [{ id: 'handoff:bh-9', kind: 'handoff', group: 'decide', ref: 'bh-9', at: 50, botId: 'writer', sessionId: 'writer', surface: 'browser', text: 'Sign in' }],
+      },
+    },
+    actions,
+    useWork: pick => pick({ approvals: [], paused: [] }),
+    useComputer: pick => pick({ asks: {}, holds: {} }),
+    useBrowserHolds: pick => pick({ writer: { by: 'user', reason: 'takeover' } }),
+    useSessionStatus: pick => pick(new Map()),
+    useBotCompletions: pick => pick({}),
+  }))
+  const manualRow = rowOf(manualTree, 'handoff:bh-9')
+  assert.equal(all(manualRow, node => node.type === 'button' && textOf(node) === 'Open in chat').length, 1, 'manual hold without callId falls back to single Open in chat card')
 })

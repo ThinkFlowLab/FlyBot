@@ -9,6 +9,9 @@ import {
   isCommandAvailable,
   isMacPlatform,
   isReservedZoomKeyEvent,
+  mouseButtonCodeOfEvent,
+  mouseEventToBinding,
+  setShortcutMouseRecorder,
   setShortcutRecording,
   shortcutsForHost,
   shortcutsStore,
@@ -28,13 +31,16 @@ export function useShortcutOverrides(store = shortcutsStore) {
   return overrides
 }
 
+const LOCALIZED_CAPS = new Set(['Mouse Back', 'Mouse Forward'])
+const displayCap = cap => (LOCALIZED_CAPS.has(cap) ? t(cap) : cap)
+
 /**
  * Renders individual keycaps for a binding or raw label list.
  */
 export function KeyCaps({ caps, className = '' }) {
   if (!caps || caps.length === 0) return null
   return h('span', { className: `bt-kbd-group ${className}`.trim() },
-    caps.map((cap, index) => h('kbd', { key: `${cap}-${index}`, className: 'bt-kbd' }, cap)))
+    caps.map((cap, index) => h('kbd', { key: `${cap}-${index}`, className: 'bt-kbd' }, displayCap(cap))))
 }
 
 function labelForDef(def, classic = false) {
@@ -65,6 +71,37 @@ export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, R
   useEffect(() => {
     if (!recordingId) return undefined
     setShortcutRecording(true)
+    const applyRecordedBinding = (currentId, binding) => {
+      if (!currentId || !binding) return false
+      const result = store.setBinding(currentId, binding)
+      if (result.ok) {
+        setRecordingId(null)
+        setNotice(null)
+        return true
+      }
+      if (result.reason === 'conflict') {
+        setNotice({
+          id: currentId,
+          kind: 'conflict',
+          conflict: result.conflict,
+          binding,
+        })
+      } else if (result.reason === 'need-modifier') {
+        setNotice({
+          id: currentId,
+          kind: 'error',
+          message: t('Include a modifier key (or use F1–F12)'),
+        })
+      } else if (result.reason === 'reserved') {
+        setNotice({
+          id: currentId,
+          kind: 'error',
+          message: t('Reserved system shortcut'),
+        })
+      }
+      return true
+    }
+    const offMouseRecorder = setShortcutMouseRecorder(binding => applyRecordedBinding(recordingRef.current, binding))
     const onKeyDown = (event) => {
       if (isImeComposing(event)) return
       const currentId = recordingRef.current
@@ -105,43 +142,51 @@ export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, R
         })
         return
       }
-      const result = store.setBinding(currentId, binding)
-      if (result.ok) {
-        setRecordingId(null)
-        setNotice(null)
-      } else if (result.reason === 'conflict') {
-        setNotice({
-          id: currentId,
-          kind: 'conflict',
-          conflict: result.conflict,
-          binding,
-        })
-      } else if (result.reason === 'need-modifier') {
-        setNotice({
-          id: currentId,
-          kind: 'error',
-          message: t('Include a modifier key (or use F1–F12)'),
-        })
-      } else if (result.reason === 'reserved') {
-        setNotice({
-          id: currentId,
-          kind: 'error',
-          message: t('Reserved system shortcut'),
-        })
-      }
+      applyRecordedBinding(currentId, binding)
     }
+    let lastRecordedMouse = null
     const onMouseDown = (event) => {
+      if (mouseButtonCodeOfEvent(event)) {
+        event.preventDefault()
+        event.stopPropagation()
+        lastRecordedMouse = null
+        return
+      }
       const row = event.target instanceof Element ? event.target.closest('[data-shortcut-row]') : null
       if (row && row.getAttribute('data-shortcut-row') === recordingRef.current) return
       setRecordingId(null)
       setNotice(null)
     }
+    const handleMouseSideRecord = (event, kind) => {
+      const code = mouseButtonCodeOfEvent(event)
+      if (!code) return
+      event.preventDefault()
+      event.stopPropagation()
+      const currentId = recordingRef.current
+      if (!currentId) return
+      const now = Date.now()
+      if (lastRecordedMouse && lastRecordedMouse.code === code && lastRecordedMouse.kind !== kind && (now - lastRecordedMouse.at) <= 200) {
+        lastRecordedMouse = null
+        return
+      }
+      lastRecordedMouse = { code, kind, at: now }
+      const binding = mouseEventToBinding(event, mac)
+      if (!binding) return
+      applyRecordedBinding(currentId, binding)
+    }
+    const onMouseUp = event => handleMouseSideRecord(event, 'mouseup')
+    const onAuxClick = event => handleMouseSideRecord(event, 'auxclick')
     window.addEventListener('keydown', onKeyDown, true)
     window.addEventListener('mousedown', onMouseDown, true)
+    window.addEventListener('mouseup', onMouseUp, true)
+    window.addEventListener('auxclick', onAuxClick, true)
     return () => {
+      offMouseRecorder()
       setShortcutRecording(false)
       window.removeEventListener('keydown', onKeyDown, true)
       window.removeEventListener('mousedown', onMouseDown, true)
+      window.removeEventListener('mouseup', onMouseUp, true)
+      window.removeEventListener('auxclick', onAuxClick, true)
     }
   }, [recordingId, mac, store])
 
@@ -155,8 +200,10 @@ export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, R
       if (!wanted) return true
       const label = labelForDef(def, classic).toLowerCase()
       const rawLabel = (classic && def.classicLabel ? def.classicLabel : def.label).toLowerCase()
-      const caps = formatBindingCaps(effectiveBinding(def.id, overrides), mac).join(' ').toLowerCase()
-      return label.includes(wanted) || rawLabel.includes(wanted) || caps.includes(wanted)
+      const rawCaps = formatBindingCaps(effectiveBinding(def.id, overrides), mac)
+      const caps = rawCaps.join(' ').toLowerCase()
+      const localizedCaps = rawCaps.map(displayCap).join(' ').toLowerCase()
+      return label.includes(wanted) || rawLabel.includes(wanted) || caps.includes(wanted) || localizedCaps.includes(wanted)
     })
   }, [hasSurface, hasBrowser, hasInbox, hasDetails, hasMemory, hasGroupSearch, classic, wanted, overrides, mac])
 
@@ -181,8 +228,9 @@ export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, R
       ...(classic ? [] : [{ id: 'fixed:mention', label: t('Mention a Bot'), caps: ['@'] }]),
       { id: 'fixed:commands', label: t('Commands'), caps: ['/'] },
       { id: 'fixed:stop-esc', label: t('Stop generating'), caps: ['Esc', 'Esc'] },
-      { id: 'fixed:approval-allow', label: t('Allow approval (card focused)'), caps: ['Enter'] },
-      { id: 'fixed:approval-reject', label: t('Reject approval (card focused)'), caps: ['Esc'] },
+      { id: 'fixed:approval-allow', label: t('Approve focused card'), caps: ['Enter'] },
+      { id: 'fixed:approval-reject', label: t('Reject focused card'), caps: ['Esc'] },
+      { id: 'fixed:close-active', label: t('Close active tab or overlay'), caps: [modCap, 'W'] },
       { id: 'fixed:escape', label: t('Close dialog or menu'), caps: ['Esc'] },
     ]
     if (!wanted) return all
@@ -283,7 +331,7 @@ export function ShortcutsPage({ roster, actions, surfaceMode = 'bot', Section, R
               'data-empty': !isRecording && caps.length === 0 ? '' : undefined,
               'aria-label': isRecording
                 ? t('Press keys for {name}', { name: label })
-                : `${label}: ${caps.length > 0 ? caps.join(' ') : t('Not set')}`,
+                : `${label}: ${caps.length > 0 ? caps.map(displayCap).join(' ') : t('Not set')}`,
               onClick: () => startRecording(def.id),
             },
             isRecording

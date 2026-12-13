@@ -11,7 +11,8 @@ import { format } from 'node:util'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { LlmError } from '@deepseek-ai/dsh-llm'
-import { isContextOnlyMessage, isContextOnlySource } from '../src/host/context-messages.js'
+import { buildReplayPack } from '../src/host/context-pack.js'
+import { isClockSource, isContextOnlyMessage, isContextOnlySource } from '../src/host/context-messages.js'
 import { LocalAgentAdapter } from '../src/host/local-agents/adapter.js'
 import { AcpEngine } from '../src/host/local-agents/acp.js'
 import { CodexEngine } from '../src/host/local-agents/codex.js'
@@ -139,7 +140,10 @@ function makePartsHarness({ local = true, context = { used: 220_000, size: 262_0
     config: {},
     state: { bots: { b1: bot }, rooms: {}, prefs: {}, exchanges: [], capabilities: { items: {} }, switching: {}, questions: {}, views: {} },
     warn: (...args) => warnings.push(format(...args)),
-    async save() {
+    async save({ stage, commit } = {}) {
+      const revert = stage?.()
+      revert?.()
+      commit?.()
       if (bot.sessionId) rt.chatOwners.set(bot.sessionId, bot.id)
     },
     async load() {},
@@ -211,11 +215,17 @@ function makePartsHarness({ local = true, context = { used: 220_000, size: 262_0
 // ---------------------------------------------------------------------------
 
 test('R1: isContextOnlyMessage classifies clocks, memory snapshots/updates/recalls, snapshots, and silent notices', () => {
-  for (const kind of ['runtime-context', 'time-context', 'ds-bot-time-context', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'working-directory', 'compact-checkpoint', 'snapshot']) {
+  for (const kind of ['runtime-context', 'time-context', 'ds-bot-time-context', 'agent-instructions', 'ds-bot-group-memory', 'ds-bot-memory-update', 'ds-bot-memory-recall', 'working-directory', 'compact-checkpoint', 'snapshot']) {
     assert.equal(isContextOnlyMessage(user('u', 'ctx', { kind })), true, kind)
   }
-  assert.equal(isContextOnlyMessage(user('u', 'snap', { kind: 'custom', form: 'snapshot' })), true)
-  for (const role of ['note', 'cancelled', 'stopped']) {
+  for (const form of ['snapshot', 'instructions', 'catalog']) {
+    assert.equal(isContextOnlyMessage(user('u', form, { kind: 'custom', form })), true, form)
+  }
+  for (const form of ['notice', 'relay', 'recall']) {
+    assert.equal(isContextOnlyMessage(user('u', form, { kind: 'custom', form })), false, form)
+  }
+  assert.equal(isContextOnlyMessage(user('u', 'session ref', { kind: 'session-reference', form: 'recall' })), false)
+  for (const role of ['note', 'cancelled', 'stopped', 'update']) {
     assert.equal(isContextOnlyMessage(user('u', 'notice', { kind: 'bot', role })), true, role)
   }
   assert.equal(isContextOnlyMessage(user('u', 'silent', { kind: 'bot', role: 'request', silent: true })), true)
@@ -572,7 +582,164 @@ test('D1: local note failure before reaching CLI (LOCAL_AGENT_BUSY) stays on par
 // L6: Local canMakeRoom ignores DSH tokenMeter & recoverOverflowPart escape hatch
 // ---------------------------------------------------------------------------
 
-test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverOverflowPart starts a clean bare part', async () => {
+test('an input-content block neither auto-recovers as overflow nor wakes queued input in the blocked part', async () => {
+  const failure = { code: 'INVALID_REQUEST', message: '400: {"code":"data_inspection_failed","message":"Prompt is too long"}' }
+  const lastEnd = { type: 'turn/end', data: { reason: { kind: 'error', error: failure } } }
+  const parts = makePartsHarness({ local: false, lastEnd })
+  for (const listener of parts.ctx.listeners.get('agent/request-error') ?? []) {
+    assert.equal(await listener({ agent: parts.agent, failure, signal: AbortSignal.timeout(5000) }, () => 'next'), 'next')
+  }
+  assert.equal(parts.rt.isSwitchingPart('s1'), false)
+  assert.equal(parts.rt.liveOf('s1').overflowFailure, undefined)
+  let wakes = 0
+  parts.agent.inbox.nextTurn.push(user('queued', 'Still waiting to be sent'))
+  parts.agent.inbox.remove = () => true
+  parts.agent.send = () => { wakes += 1 }
+  parts.ctx.emit('agent/status', { agent: parts.agent, status: 'idle' })
+  await Promise.resolve()
+  assert.equal(wakes, 0)
+})
+
+test('a first local policy refusal leaves queued input unwoken and starts a clean part without replay', async () => {
+  const failure = { code: 'LOCAL_AGENT_ERROR', message: 'Your prompt was blocked by the safety system.' }
+  const end = { type: 'turn/end', data: { reason: { kind: 'error', failure } } }
+  for (const fromLedger of [false, true]) {
+    const { rt, ctx, bot, agent, followed, notes } = makePartsHarness({ lastEnd: fromLedger ? undefined : end })
+    bot.failures = { s1: { ...failure, consecutive: 1 } }
+    const queued = user('queued', 'Queued input must not go to the clean part')
+    agent.inbox.nextTurn.push(queued)
+    const lifecycle = []
+    rt.stopBlockedPartRuns = input => lifecycle.push(['stop', ...input.map(message => message.id)])
+    rt.closeLocalAgentSession = async id => { lifecycle.push(['close', id]) }
+    rt.forgetLocalAgentSession = id => lifecycle.push(['forget', id])
+    agent.inbox.remove = () => true
+    agent.send = () => lifecycle.push(['wake'])
+    if (!fromLedger) {
+      ctx.emit('agent/status', { agent, status: 'idle' })
+      await Promise.resolve()
+    }
+    assert.deepEqual(await rt.recoverNewPart('b1', 's1'), { sessionId: 's2' })
+    assert.deepEqual(notes, [])
+    assert.deepEqual(followed, [])
+    assert.deepEqual(lifecycle.filter(([step]) => step === 'stop' || step === 'wake'), [['stop', 'queued']])
+    assert.ok(lifecycle.some(([step, id]) => step === 'close' && id === 's1'))
+    assert.ok(lifecycle.some(([step, id]) => step === 'forget' && id === 's1'))
+  }
+})
+
+test('clean recovery can use a saved content block, but rejects unrelated failures and stale records', async () => {
+  for (const code of ['CONTENT_REFUSED', 'CONTENT_POLICY', 'INVALID_REQUEST']) {
+    const parts = makePartsHarness({ local: false })
+    parts.bot.failures = { s1: { code } }
+    await assert.rejects(parts.rt.recoverNewPart('b1', 's1'), /does not need a recovery switch/)
+  }
+
+  const stale = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+  stale.bot.failures = { s1: { code: 'INPUT_CONTENT_BLOCKED' } }
+  await assert.rejects(stale.rt.recoverNewPart('b1', 's1'), /does not need a recovery switch/)
+
+  const parts = makePartsHarness({ local: false })
+  parts.bot.failures = { s1: { code: 'INPUT_CONTENT_BLOCKED' } }
+  assert.deepEqual(await parts.rt.recoverNewPart('b1', 's1'), { sessionId: 's2' })
+  assert.deepEqual(parts.followed, [])
+})
+
+test('recoverNewPart allows manual /new-part and consecutive >= 2 recoverable failures with clean switch', async () => {
+  // 1) Manual /new-part on an idle Bot DM works even after a completed turn and creates a clean part.
+  const manual = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'completed' } } } })
+  assert.deepEqual(await manual.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), { sessionId: 's2' })
+  assert.equal(manual.bot.sessionId, 's2')
+  assert.equal(manual.bot.segments.at(-1)?.cleanPart, true)
+  assert.deepEqual(manual.followed, [])
+
+  // 2) Manual /new-part still rejects while the Bot is mid-turn.
+  const busy = makePartsHarness({ local: false })
+  busy.agent.status = 'running'
+  await assert.rejects(busy.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), /Wait for the current turn to finish/)
+
+  // 3) Consecutive >= 2 recoverable failures (e.g. INVALID_REQUEST / CONTENT_POLICY / SERVER) allow clean switch without manual.
+  for (const code of ['INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'SERVER']) {
+    const repeated = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code } } } } })
+    repeated.bot.failures = { s1: { turn: 2, code, consecutive: 2 } }
+    assert.deepEqual(await repeated.rt.recoverNewPart('b1', 's1', { clean: true }), { sessionId: 's2' }, code)
+    assert.equal(repeated.bot.sessionId, 's2')
+    assert.equal(repeated.bot.failures, undefined)
+    assert.equal(repeated.bot.segments.at(-1)?.cleanPart, true)
+    assert.deepEqual(repeated.followed, [])
+  }
+
+  // 4) Consecutive >= 2 non-recoverable failures (auth/quota/model/paused/401/402/403) still reject without manual.
+  for (const entry of [
+    { code: 'AUTH' },
+    { code: 'HTTP_401', status: 401 },
+    { code: 'HTTP_403', status: 403 },
+    { code: 'INVALID_REQUEST', status: 401 },
+    { code: 'INVALID_REQUEST', status: 402 },
+    { code: 'INVALID_REQUEST', status: 403 },
+    { code: 'QUOTA' },
+    { code: 'ACCOUNT_QUOTA' },
+    { code: 'UNKNOWN_MODEL' },
+    { code: 'LOCAL_AGENT_SIGNIN' },
+    { code: 'TURN_PAUSED_LOOP' },
+  ]) {
+    const nonRec = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: entry.code } } } } })
+    nonRec.bot.failures = { s1: { turn: 2, code: entry.code, status: entry.status, consecutive: 3 } }
+    await assert.rejects(nonRec.rt.recoverNewPart('b1', 's1', { clean: true }), /does not need a recovery switch/, `${entry.code}:${entry.status ?? ''}`)
+  }
+
+  // 4b) CONTENT_POLICY with HTTP 403 is still eligible for consecutive clean recovery.
+  const policy403 = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'CONTENT_POLICY' } } } } })
+  policy403.bot.failures = { s1: { turn: 2, code: 'CONTENT_POLICY', status: 403, consecutive: 2 } }
+  assert.deepEqual(await policy403.rt.recoverNewPart('b1', 's1', { clean: true }), { sessionId: 's2' })
+
+  // 5) Single failure (consecutive: 1) without manual still rejects.
+  const single = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'SERVER' } } } } })
+  single.bot.failures = { s1: { turn: 1, code: 'SERVER', consecutive: 1 } }
+  await assert.rejects(single.rt.recoverNewPart('b1', 's1', { clean: true }), /does not need a recovery switch/)
+
+  // 6) Manual /new-part forwards race-arriving queued input and migrates pending cards without injecting a handoff package.
+  const racing = makePartsHarness({ local: false })
+  racing.rt.state.questions = { s1: { id: 'q1', callId: 'c1', botId: 'b1' } }
+  const queued = user('race-1', 'Arrived during manual switch')
+  racing.agent.inbox.nextTurn.push(queued)
+  assert.deepEqual(await racing.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), { sessionId: 's2' })
+  assert.equal(racing.bot.sessionId, 's2')
+  assert.equal(racing.rt.state.questions.s1, undefined, 'old part pending card key must be removed')
+  assert.equal(racing.rt.state.questions.s2?.callSessionId, 's1', 'pending card must move to the clean part with callSessionId')
+  assert.equal(racing.followed.some(m => m.source?.handoff === true), false, 'manual clean switch must not inject a handoff package')
+  assert.equal(racing.followed.some(m => m.content?.[0]?.text === 'Arrived during manual switch'), true, 'race-arriving user input must be forwarded')
+
+  // 7) Manual /new-part rejects active background task sessions (only Bot DM current part is allowed).
+  const bgTask = makePartsHarness({ local: false })
+  bgTask.bot.tasks = [{ id: 'task-1', sessionId: 't1', status: 'waiting_work', segments: [] }]
+  bgTask.rt.chatOwners.set('t1', 'b1')
+  await assert.rejects(bgTask.rt.recoverNewPart('b1', 't1', { manual: true, clean: true }), /does not need a recovery switch/)
+
+  // 8) Running session-owned background jobs defer both /new-part and repeated-failure clean switches
+  //    so archiveSession({ stopActivity: true }) cannot cancel live background work.
+  const bgJob = makePartsHarness({ local: false, lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'SERVER' } } } } })
+  bgJob.bot.failures = { s1: { turn: 2, code: 'SERVER', consecutive: 2 } }
+  bgJob.rt.runningJobs = id => (id === 's1' ? [{ id: 'job-1' }] : [])
+  await assert.rejects(bgJob.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), /Wait for the current turn to finish/)
+  await assert.rejects(bgJob.rt.recoverNewPart('b1', 's1', { clean: true }), /Wait for the current turn to finish/)
+  assert.equal(bgJob.bot.sessionId, 's1', 'background job guard must keep the current part intact')
+
+  // 9) Explicit manual /new-part after INPUT_CONTENT_BLOCKED preserves independent queued follow-ups
+  //    without replaying the rejected turn or injecting a handoff package.
+  const blockedManual = makePartsHarness({
+    local: false,
+    lastEnd: { type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'INPUT_CONTENT_BLOCKED', message: 'data_inspection_failed' } } } },
+  })
+  blockedManual.bot.failures = { s1: { turn: 2, code: 'INPUT_CONTENT_BLOCKED' } }
+  blockedManual.agent.inbox.nextTurn.push(user('queued-after-block', 'Separate follow-up question'))
+  assert.deepEqual(await blockedManual.rt.recoverNewPart('b1', 's1', { manual: true, clean: true }), { sessionId: 's2' })
+  assert.equal(blockedManual.bot.sessionId, 's2')
+  assert.equal(blockedManual.bot.segments.at(-1)?.cleanPart, true)
+  assert.equal(blockedManual.followed.some(m => m.source?.handoff === true), false, 'manual /new-part after block must not carry rejected context')
+  assert.equal(blockedManual.followed.some(m => m.content?.[0]?.text === 'Separate follow-up question'), true, 'independent queued follow-up must reach the clean part')
+})
+
+test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverNewPart starts a clean bare part', async () => {
   // Fresh local part with a handoff and NO post-handoff messages + unreported CLI used:
   // canMakeRoom must return false (cannot shrink) instead of falling back to DSH tokenMeter.
   const handoffMsg = user('h1', '[Handoff · part 2]\n...', { kind: 'bot', role: 'handoff', handoff: true })
@@ -595,9 +762,9 @@ test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverOverfl
   assert.equal(parts.bot.sessionId, 's1')
   assert.equal(parts.rt.liveOf('s1').overflowFailure, true)
 
-  // Now invoke recoverOverflowPart (backed by `new-part` endpoint): switches cleanly to bare part s2.
+  // The new-part endpoint switches cleanly to bare part s2.
   parts.bot.failures = { s1: { turn: 1, code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Prompt is too long' } }
-  const result = await parts.rt.recoverOverflowPart('b1', 's1')
+  const result = await parts.rt.recoverNewPart('b1', 's1')
   assert.equal(result.sessionId, 's2')
   assert.equal(parts.bot.sessionId, 's2')
   assert.equal(parts.bot.failures, undefined)
@@ -605,8 +772,7 @@ test('L6: unrecoverable overflow marks CONTEXT_WINDOW_EXCEEDED and recoverOverfl
   assert.match(handoffText, /starts without the latest messages from the previous part/)
   assert.equal(parts.followed.at(-1)?.source?.resume, undefined, 'bare recovery handoff must not auto-resume failing turn')
 
-  // Calling recoverOverflowPart on a healthy part without an overflow failure is rejected.
-  await assert.rejects(parts.rt.recoverOverflowPart('b1', 's2'), /does not need an overflow recovery switch/)
+  await assert.rejects(parts.rt.recoverNewPart('b1', 's2'), /does not need a recovery switch/)
 
   // Helper to run the agent/request-error middleware chain in reverse-prepend order.
   const dispatchRequestError = async (harness, failure) => {
@@ -914,4 +1080,91 @@ test('Claude Code writes long system prompts to a temp file via --append-system-
   assert.equal(existsSync(parsed.filePath), true, 'prompt file stays readable while process lives')
   await adapter.dispose()
   assert.equal(existsSync(parsed.filePath), false, 'prompt temp file must be cleaned up when process exits')
+})
+
+test('#3204: replay labels unread input and preserves context without treating it as a new task', async () => {
+  const old = user('old', 'Previously answered work')
+  const answer = { id: 'answer', role: 'assistant', content: [{ type: 'text', text: 'Already handled' }] }
+  const update = user('update', 'Profile changed', { kind: 'bot', role: 'update' })
+  const note = user('note', 'Read this later', { kind: 'bot', role: 'note' })
+  const handoff = user('handoff', 'Part opened with a handoff', { kind: 'bot', role: 'handoff', handoff: true })
+  const pending = [user('b', 'First unread request'), user('c', 'Second unread request')]
+  const active = await replay3204([old, answer, update, handoff, ...pending, note], [old, ...pending])
+  assert.deepEqual(replayMarkers3204(active), ['First unread request', 'Second unread request'])
+  assert.match(active, /Latest memory[\s\S]*Already handled[\s\S]*Profile changed[\s\S]*Part opened with a handoff[\s\S]*Read this later/)
+  assert.deepEqual(replayMarkers3204(await replay3204([old, answer])), [])
+  assert.deepEqual(replayMarkers3204(await replay3204([old, answer, update, handoff, note])), [])
+  assert.deepEqual(replayMarkers3204(await replay3204([note, pending[0]])), ['First unread request'])
+})
+
+
+async function replay3204(messages, preserve = [], limits) {
+  const blocks = await buildReplayPack({
+    messages, preserve, limits, isClockSource,
+    ownMemorySource: 'ds-bot-own-memory',
+    groupMemorySource: 'ds-bot-group-memory',
+    memoryUpdateSource: 'ds-bot-memory-update',
+    blocksOfMessage: (message, { maxText }) => message.content.map(block =>
+      block.type === 'text' ? { ...block, text: block.text.slice(0, maxText) } : block),
+    mergeTextBlocks: values => values,
+    freshMemory: { own: 'Latest memory' },
+    ownHeading: '# Your memory',
+  })
+  return blocks.map(block => block.text).join('\n')
+}
+
+const replayMarkers3204 = text => [...text.matchAll(/^User: (.*)\n\[Current input\]$/gm)].map(match => match[1])
+
+test('#3204: cold replay preserves every unread input across the history budget without preserve', async () => {
+  const first = 'The entire first unread request must survive'
+  const second = 'The entire second unread request must survive'
+  const messages = [
+    user('completed', 'Discardable answered request'),
+    { role: 'assistant', content: [{ type: 'text', text: 'Completed response' }] },
+    user('first', first),
+    user('second', second),
+    user('note', 'Quiet tail', { kind: 'bot', role: 'note', silent: true }),
+  ]
+  const text = await replay3204(messages, undefined, { messages: 1, totalMax: 2, bytes: 20, lineMax: 8 })
+  assert.deepEqual(replayMarkers3204(text), [first, second])
+  assert.match(text, /Quiet tail/)
+  assert.doesNotMatch(text, /Discardable answered request/)
+})
+
+test('#3204: a mid-turn tool result does not mark the original input answered', async () => {
+  const messages = [
+    user('completed', 'Previous work'),
+    { role: 'assistant', content: [{ type: 'text', text: 'Final answer' }] },
+    user('new', 'Inspect the document'),
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'read-1', name: 'read' }] },
+    { role: 'tool', toolCallId: 'read-1', content: [{ type: 'text', text: 'Document contents' }] },
+    user('steer', 'Also check the summary'),
+  ]
+  assert.deepEqual(replayMarkers3204(await replay3204(messages)), ['Inspect the document', 'Also check the summary'])
+  const complete = { role: 'assistant', content: [{ type: 'text', text: 'Document checked' }] }
+  assert.deepEqual(replayMarkers3204(await replay3204([...messages, complete])), [])
+})
+
+test('#3204: a replay with no unread input does not ask for an answer to a current input', async () => {
+  const text = await replay3204([
+    user('done', 'Answered work'),
+    { role: 'assistant', content: [{ type: 'text', text: 'Finished' }] },
+    user('profile', 'A quiet update', { kind: 'bot', role: 'update' }),
+  ])
+  assert.doesNotMatch(text, /Current input/)
+  assert.match(text, /Do not rerun completed work/)
+  assert.match(text, /continue any explicitly pending work/i)
+})
+
+test('#3337: replay keeps current-turn workspace instructions whole alongside a skill invocation without marking them current input', async () => {
+  const longInstructions = `AGENTS_HEADER_${'x'.repeat(2_500)}_AGENTS_TAIL`
+  const longSkill = `SKILL_HEADER_${'y'.repeat(2_500)}_SKILL_TAIL`
+  const text = await replay3204([
+    user('prompt', 'Run the skill'),
+    user('ws', longInstructions, { kind: 'agent-instructions', form: 'instructions' }),
+    user('skill', longSkill, { kind: 'skill-invocation', form: 'instructions' }),
+  ], undefined, { lineMax: 64, bytes: 128 })
+  assert.deepEqual(replayMarkers3204(text), ['Run the skill'])
+  assert.ok(text.includes(longInstructions), 'workspace instructions must not be truncated at lineMax')
+  assert.ok(text.includes(longSkill), 'skill invocation instructions must not be truncated at lineMax')
 })

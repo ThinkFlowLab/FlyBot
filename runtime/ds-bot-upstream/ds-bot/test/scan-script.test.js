@@ -291,3 +291,19 @@ test('scan.mjs redacts secret prefixes overlapping extra markers, overlapping pr
   assert.equal(zwMixed.status, 1)
   assert.ok(!`${zwMixed.stdout}\n${JSON.stringify(zwMixed.findings)}`.includes(zwMarker))
 })
+
+test('the package scan accepts a lower-bounded peer range and still flags a pinned one', () => {
+  const { repo } = initMinimalGitRepo()
+  const pkgPath = join(repo, 'ds-bot', 'package.json')
+  const base = JSON.parse(readFileSync(pkgPath, 'utf8'))
+  const peerFindings = (peer) => {
+    writeFileSync(pkgPath, JSON.stringify({ ...base, peerDependencies: { '@deepseek-ai/dsh-typert-protocol': peer } }, null, 2))
+    const res = runScan(join(repo, 'scripts', 'scan.mjs'), repo)
+    return res.findings.filter(f => f.id === 'package' && f.file === 'ds-bot/package.json' && f.text?.includes('peer '))
+  }
+
+  assert.deepEqual(peerFindings('*'), [], '"*" stays the default')
+  assert.deepEqual(peerFindings('>=0.2.2-rc.5'), [], 'a lower bound leaves the host free to upgrade')
+  assert.equal(peerFindings('0.2.2-rc.5').length, 1, 'an exact pin still shows up')
+  assert.equal(peerFindings('^0.2.2-rc.5').length, 1, 'a caret range pins the host as well')
+})

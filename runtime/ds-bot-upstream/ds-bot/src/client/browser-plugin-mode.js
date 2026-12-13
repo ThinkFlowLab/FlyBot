@@ -4,9 +4,9 @@ import { language, t } from './i18n.js'
 
 const KNOWN_BROWSER_LABELS = {
   'builtin:readonly': () => t('Read-only Browser'),
-  'builtin:refs': () => t('Playwright (Refs)'),
-  'builtin:script': () => t('Playwright (Script)'),
-  'builtin:task': () => t('Playwright (Task)'),
+  'builtin:refs': () => t('Playwright Refs'),
+  'builtin:script': () => t('Playwright Script'),
+  'builtin:task': () => t('Playwright Task'),
   'mcp:playwright-mcp': () => 'Playwright MCP',
   'mcp:chrome-devtools-mcp': () => 'Chrome DevTools MCP',
 }

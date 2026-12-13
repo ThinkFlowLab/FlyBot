@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { describe, it } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = join(__dirname, '..')
@@ -195,14 +195,14 @@ describe('CI workflow separation and path classification', () => {
     const fullLabelWf = loadWorkflow('full-package.yml')
     const triageWf = loadWorkflow('pr-triage-labels.yml')
     const mergeGuardWf = loadWorkflow('pr-merge-guard.yml')
-    const nightlyWf = loadWorkflow('nightly-release.yml')
+    const alphaWf = loadWorkflow('alpha-release.yml')
     const cutReleaseWf = loadWorkflow('cut-release.yml')
 
     assert.equal(testWf.name, 'Test')
     assert.equal(pkgWf.name, 'Package & Native')
     assert.equal(fullLabelWf.name, 'Full Package (on label)')
     assert.equal(mergeGuardWf.name, 'PR Merge Guard')
-    assert.equal(nightlyWf.name, 'Nightly Release')
+    assert.equal(alphaWf.name, 'Alpha Release')
     assert.equal(cutReleaseWf.name, 'Cut Release')
     assert.equal(triageWf.permissions.contents, 'read')
     assert.ok(pkgWf.on.workflow_call?.inputs?.force_full)
@@ -355,24 +355,36 @@ describe('CI workflow separation and path classification', () => {
     const pkgJobs = Object.keys(pkgWf.jobs).filter((k) => k !== 'result')
     assert.deepEqual([...pkgWf.jobs.result.needs].sort(), [...pkgJobs].sort())
 
-    // Nightly release workflow contract: minimal top-level permissions, daily 20:00 UTC cron, pre-release only, no npm publish, APK checksum consistency.
-    assert.equal(nightlyWf.permissions.contents, 'read')
-    assert.equal(nightlyWf.jobs['publish-nightly'].permissions?.contents, 'write')
-    assert.deepEqual(nightlyWf.on.schedule, [{ cron: '0 20 * * *' }])
-    const nightlyAllRuns = Object.values(nightlyWf.jobs).flatMap((j) => (j.steps || []).map((s) => s.run || '')).join('\n')
-    assert.doesNotMatch(nightlyAllRuns, /npm publish/u, 'nightly-release.yml must never publish to npm')
-    assert.match(nightlyAllRuns, /--prerelease/u)
-    assert.match(nightlyAllRuns, /--latest=false/u)
-    assert.match(nightlyAllRuns, /Release Readiness/u)
-    assert.match(nightlyAllRuns, /needs-product-ok/u)
-    assert.match(nightlyAllRuns, /delete-asset nightly DS-Bot-nightly-android\.apk/u)
+    // Alpha release workflow contract: minimal top-level permissions, twice-daily CST schedule (10:00 & 18:30 -> 02:00 & 10:30 UTC),
+    // pre-release only, never Latest, no inline ${{ }} in run:, alpha update metadata, and detached tag without pushing to dev/main.
+    assert.equal(alphaWf.permissions.contents, 'read')
+    assert.equal(alphaWf.jobs.publish.permissions?.contents, 'write')
+    assert.equal(alphaWf.jobs['publish-npm'].permissions?.['id-token'], 'write')
+    assert.equal(alphaWf.jobs['publish-macos-x64'].permissions?.contents, 'write')
+    assert.deepEqual(alphaWf.on.schedule, [{ cron: '0 2 * * *' }, { cron: '30 10 * * *' }])
+    for (const [jobName, job] of Object.entries(alphaWf.jobs)) {
+      for (const step of job.steps || []) {
+        if (typeof step.run === 'string') {
+          assert.doesNotMatch(step.run, /\$\{\{/u, `alpha-release.yml ${jobName} step "${step.name}" must pass expressions via env:, not inline in run:`)
+        }
+      }
+    }
+    const alphaAllRuns = Object.values(alphaWf.jobs).flatMap((j) => (j.steps || []).map((s) => s.run || '')).join('\n')
+    assert.match(alphaAllRuns, /npm publish "\$tgz" --provenance --access public --tag alpha/u)
+    assert.match(alphaAllRuns, /--prerelease/u)
+    assert.match(alphaAllRuns, /--latest=false/u)
+    assert.match(alphaAllRuns, /alpha\.yml/u)
+    assert.match(alphaAllRuns, /alpha-linux\.yml/u)
+    assert.match(alphaAllRuns, /scripts\/alpha-version\.mjs/u)
+    assert.match(alphaAllRuns, /!rel\.prerelease/u, 'alpha APK reuse must only consider prior Alpha prereleases')
 
     // Cut release workflow contract: no shell interpolation of ${{ ... }} in run:, fail-fast without RELEASE_BOT_TOKEN on auto_publish,
-    // supports fix/hot-*, fetches tags --force, avoids self-lock via --ignore-pr, idempotently writes <!-- auto-fixes --> Fixes #N, polls checks before --watch.
+    // supports fix/hot-*, optional source_ref for Alpha promotion, fetches tags --force, avoids self-lock via --ignore-pr, idempotently writes <!-- auto-fixes --> Fixes #N, polls checks before --watch.
     const cutInputs = cutReleaseWf.on.workflow_dispatch.inputs
     assert.equal(cutInputs.version.required, true)
-    assert.deepEqual(cutInputs.mode.options, ['stable', 'hotfix'])
+    assert.deepEqual(cutInputs.mode.options, ['stable', 'daily', 'hotfix'])
     assert.equal(cutInputs.auto_publish.default, false)
+    assert.equal(cutInputs.source_ref.required, false)
     for (const step of cutReleaseWf.jobs['cut-release'].steps) {
       if (typeof step.run === 'string') {
         assert.doesNotMatch(step.run, /\$\{\{/u, `cut-release.yml step "${step.name}" must pass expressions via env:, not inline in run:`)
@@ -389,19 +401,170 @@ describe('CI workflow separation and path classification', () => {
     assert.match(cutAllRuns, /Hotfix-Source-Sha:/u)
     assert.doesNotMatch(cutAllRuns, /git push[^\n]*--force/u, 'cut-release.yml must reuse existing release branch and never force-push')
     assert.match(cutAllRuns, /<!-- auto-fixes -->/u)
+    assert.match(cutAllRuns, /<!-- daily-train -->/u)
+    assert.match(cutAllRuns, /Daily-Release-Train: true/u)
+    assert.match(cutAllRuns, /--daily-train/u)
     assert.match(cutAllRuns, /Hotfix-Release: true/u)
     assert.match(cutAllRuns, /scripts\/check-release-milestone\.mjs/u)
     assert.match(cutAllRuns, /--latest=false/u)
     assert.match(cutAllRuns, /chore\/merge-main-/u)
+
+    // test.yml and release.yml anchor Daily-Release-Train trailer checks strictly to release: v<version>
+    // commit subjects touching release metadata and keep fork PRs strictly outside daily-train opt-in.
+    assert.match(milestoneRun, /--daily-train/u)
+    assert.match(milestoneRun, /--format='%s%x1f%B'.*':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
+    const releaseWf = loadWorkflow('release.yml')
+    const releaseValidateRuns = (releaseWf.jobs.validate.steps || []).map((s) => s.run || '').join('\n')
+    assert.match(releaseValidateRuns, /<!-- daily-train -->/u)
+    assert.match(releaseValidateRuns, /--format='%s%x1f%B'.*':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
+    assert.match(releaseValidateRuns, /release_range=\(HEAD\^\.\.HEAD\)/u)
+    assert.match(releaseValidateRuns, /--daily-train/u)
+    assert.match(cutAllRuns, /--format='%s%x1f%B' origin\/dev\.\."origin\/\$TARGET_BRANCH" -- ':\(top\)ds-bot\/package\.json' ':\(top\)CHANGELOG\.md' ':\(top\)ds-bot\/src\/shared\/release-notes-generated\.js'/u)
+    assert.match(cutAllRuns, /was previously cut in daily mode/u)
+    assert.match(cutAllRuns, /was previously cut in stable mode/u)
+
+    // Execute the actual test.yml release-milestone step AND release.yml Check release Milestone step
+    // (from working-directory: ds-bot) against a real temp git repo to verify:
+    // (1) fork PR cannot opt into --daily-train, (2) an ordinary dev commit smuggling
+    // Daily-Release-Train: true cannot downgrade a stable release, and (3) a genuine same-repo
+    // `release: v*` commit touching ds-bot/package.json passes --daily-train in both test.yml and
+    // release.yml (even when RELEASE_BODY omits <!-- daily-train --> and cwd is ds-bot/).
+    const milestoneStep = testWf.jobs['release-milestone'].steps.find((s) => String(s.run || '').includes('check-release-milestone.mjs'))
+    const releaseMilestoneStep = releaseWf.jobs.validate.steps.find((s) => String(s.run || '').includes('check-release-milestone.mjs'))
+    assert.ok(milestoneStep?.run)
+    assert.ok(releaseMilestoneStep?.run)
+    const gateDir = mkdtempSync(join(tmpdir(), 'dsb-milestone-step-'))
+    try {
+      const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+      const g = (args) => {
+        const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd: gateDir, encoding: 'utf8', env: gitEnv })
+        assert.equal(r.status, 0, r.stderr)
+        return r.stdout.trim()
+      }
+      g(['init', '-b', 'main'])
+      g(['config', 'user.email', 'test@example.com'])
+      g(['config', 'user.name', 'Test'])
+      mkdirSync(join(gateDir, 'ds-bot'), { recursive: true })
+      mkdirSync(join(gateDir, 'scripts'), { recursive: true })
+      writeFileSync(join(gateDir, 'ds-bot', 'package.json'), '{"version":"0.4.2"}\n')
+      writeFileSync(join(gateDir, 'scripts', 'check-release-milestone.mjs'), 'console.log(JSON.stringify(process.argv.slice(2)))\n')
+      g(['add', '.'])
+      g(['commit', '-m', 'base'])
+      const mainSha = g(['rev-parse', 'HEAD'])
+      g(['update-ref', 'refs/remotes/origin/main', mainSha])
+
+      // Ordinary dev commit smuggling trailer must NOT trigger --daily-train
+      writeFileSync(join(gateDir, 'README.md'), 'hello\n')
+      g(['add', '.'])
+      g(['commit', '-m', 'fix: harmless change', '-m', 'Daily-Release-Train: true'])
+
+      const runGate = (extraEnv) => {
+        const res = spawnSync(BASH_EXE, ['-c', milestoneStep.run], {
+          cwd: gateDir,
+          encoding: 'utf8',
+          env: {
+            ...gitEnv,
+            GITHUB_REPOSITORY: 'Fei-Craft/DS-Bot',
+            PR_NUMBER: '999',
+            PR_BODY: '',
+            IS_FORK: 'false',
+            ...extraEnv,
+          },
+        })
+        assert.equal(res.status, 0, res.stderr)
+        return JSON.parse(res.stdout.trim())
+      }
+
+      const runReleaseValidate = (extraEnv) => {
+        const res = spawnSync(BASH_EXE, ['-c', releaseMilestoneStep.run], {
+          cwd: join(gateDir, 'ds-bot'),
+          encoding: 'utf8',
+          env: {
+            ...gitEnv,
+            GITHUB_REPOSITORY: 'Fei-Craft/DS-Bot',
+            EVENT: 'release',
+            DRY_RUN: 'false',
+            RELEASE_BODY: 'Manual release notes without marker',
+            ...extraEnv,
+          },
+        })
+        assert.equal(res.status, 0, res.stderr)
+        return JSON.parse(res.stdout.trim())
+      }
+
+      const smuggledArgs = runGate({})
+      assert.ok(!smuggledArgs.includes('--daily-train'), 'ordinary dev commit body must never trigger --daily-train')
+      const smuggledReleaseArgs = runReleaseValidate({})
+      assert.ok(!smuggledReleaseArgs.includes('--daily-train'), 'release.yml must ignore smuggled dev commit trailer')
+
+      // Fork PR with marker in body must NOT trigger --daily-train
+      const forkArgs = runGate({ IS_FORK: 'true', PR_BODY: '<!-- daily-train -->' })
+      assert.ok(!forkArgs.includes('--daily-train'), 'fork PR must never opt into --daily-train')
+      assert.ok(forkArgs.includes('--allow-missing-token'))
+
+      // Genuine same-repo release commit touching ds-bot/package.json DOES trigger --daily-train in both workflows
+      writeFileSync(join(gateDir, 'ds-bot', 'package.json'), '{"version":"0.4.3"}\n')
+      g(['add', 'ds-bot/package.json'])
+      g(['commit', '-m', 'release: v0.4.3', '-m', 'Daily-Release-Train: true'])
+      const genuineArgs = runGate({})
+      assert.ok(genuineArgs.includes('--daily-train'), 'release: v* commit with Daily-Release-Train trailer must pass --daily-train')
+      const genuineReleaseArgs = runReleaseValidate({})
+      assert.ok(genuineReleaseArgs.includes('--daily-train'), 'release.yml running from ds-bot/ must detect Daily-Release-Train trailer without PR body marker')
+
+      // Non-merge stable release (squash / fast-forward) after an earlier daily release must NOT
+      // inherit the historical Daily-Release-Train trailer from an ancestor commit.
+      writeFileSync(join(gateDir, 'ds-bot', 'package.json'), '{"version":"0.4.4"}\n')
+      g(['add', 'ds-bot/package.json'])
+      g(['commit', '-m', 'release: v0.4.4'])
+      const stableAfterDailyArgs = runGate({})
+      assert.ok(!stableAfterDailyArgs.includes('--daily-train'), 'test.yml must anchor trailer check to current v0.4.4, not older v0.4.3')
+      const stableAfterDailyReleaseArgs = runReleaseValidate({})
+      assert.ok(!stableAfterDailyReleaseArgs.includes('--daily-train'), 'release.yml must not walk back into ancestors to inherit old Daily-Release-Train trailer')
+
+      // Pre-bumped dev version: ds-bot/package.json already at 0.4.5 on dev, daily release commit
+      // only touches CHANGELOG.md; both workflows still detect Daily-Release-Train: true cleanly.
+      writeFileSync(join(gateDir, 'ds-bot', 'package.json'), '{"version":"0.4.5"}\n')
+      g(['add', 'ds-bot/package.json'])
+      g(['commit', '-m', 'chore: pre-bump 0.4.5 on dev'])
+      writeFileSync(join(gateDir, 'CHANGELOG.md'), '## [0.4.5]\n- daily\n')
+      g(['add', 'CHANGELOG.md'])
+      g(['commit', '-m', 'release: v0.4.5', '-m', 'Daily-Release-Train: true'])
+      const preBumpedGateArgs = runGate({})
+      assert.ok(preBumpedGateArgs.includes('--daily-train'), 'test.yml must detect daily-train commit touching CHANGELOG.md when package.json was pre-bumped')
+      const preBumpedReleaseArgs = runReleaseValidate({})
+      assert.ok(preBumpedReleaseArgs.includes('--daily-train'), 'release.yml must detect daily-train commit touching CHANGELOG.md when package.json was pre-bumped')
+
+      // Body smuggling attack: an ordinary dev commit touching ds-bot/package.json whose BODY
+      // (not subject) quotes `release: v0.4.6` AND `Daily-Release-Train: true` / `Hotfix-Release: true`
+      // must NEVER downgrade a stable v0.4.6 release in test.yml or release.yml (including merge PRs).
+      const preSmuggleMain = g(['rev-parse', 'HEAD'])
+      g(['update-ref', 'refs/remotes/origin/main', preSmuggleMain])
+      g(['checkout', '-b', 'release/v0.4.6'])
+      writeFileSync(join(gateDir, 'ds-bot', 'package.json'), '{"version":"0.4.6"}\n')
+      g(['add', 'ds-bot/package.json'])
+      g(['commit', '-m', 'chore: bump dependency before 0.4.6', '-m', 'Follow-up to:\nrelease: v0.4.6\nDaily-Release-Train: true\nHotfix-Release: true'])
+      writeFileSync(join(gateDir, 'CHANGELOG.md'), '## [0.4.6]\n- stable\n')
+      g(['add', 'CHANGELOG.md'])
+      g(['commit', '-m', 'release: v0.4.6'])
+      const bodySmuggleGateArgs = runGate({})
+      assert.ok(!bodySmuggleGateArgs.includes('--daily-train'), 'test.yml must match release: v* only on commit subject, never body lines')
+      g(['checkout', 'main'])
+      g(['merge', '--no-ff', 'release/v0.4.6', '-m', 'Merge pull request #123 from Fei-Craft/release/v0.4.6'])
+      const bodySmuggleReleaseArgs = runReleaseValidate({})
+      assert.ok(!bodySmuggleReleaseArgs.includes('--daily-train'), 'release.yml must ignore Daily-Release-Train smuggled via non-release commit body')
+      assert.ok(!bodySmuggleReleaseArgs.includes('--hotfix'), 'release.yml must ignore Hotfix-Release smuggled via non-release commit body')
+    } finally {
+      rmSync(gateDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    }
   })
 
-  it('covers every ds-bot file statically imported by mobile/src across test.yml, release.yml, and nightly-release.yml while excluding generated release-notes metadata from Android APK rebuilds', () => {
+  it('covers every ds-bot file statically imported by mobile/src across test.yml, release.yml, and alpha-release.yml while excluding generated release-notes metadata from Android APK rebuilds', () => {
     const { runtimeDsBot, testOnlyDsBot } = discoverMobileDsBotImports()
-    assert.ok(runtimeDsBot.includes('ds-bot/src/client/inbox-text.js'), 'expected mobile/src to import inbox-text.js')
+    assert.ok(runtimeDsBot.includes('ds-bot/src/shared/inbox-text.js'), 'expected mobile/src to import inbox-text.js')
     assert.ok(runtimeDsBot.some((f) => f.startsWith('ds-bot/src/client/locales/')), 'expected transitive locale imports from i18n.js')
 
     const releaseText = readFileSync(join(WORKFLOWS_DIR, 'release.yml'), 'utf8')
-    const nightlyText = readFileSync(join(WORKFLOWS_DIR, 'nightly-release.yml'), 'utf8')
+    const alphaText = readFileSync(join(WORKFLOWS_DIR, 'alpha-release.yml'), 'utf8')
     const testText = readFileSync(join(WORKFLOWS_DIR, 'test.yml'), 'utf8')
 
     const extractPattern = (text, label) => {
@@ -412,23 +575,23 @@ describe('CI workflow separation and path classification', () => {
 
     const releaseExcludeRe = /^ds-bot\/src\/shared\/release-notes(-generated\.js|\.json)$/u
     const releaseMobileRe = extractPattern(releaseText, 'release.yml')
-    const nightlyMobileRe = extractPattern(nightlyText, 'nightly-release.yml')
+    const alphaMobileRe = extractPattern(alphaText, 'alpha-release.yml')
     const testMobileRe = extractPattern(testText, 'test.yml')
 
     assert.match(releaseText, /grep -Ev '\^ds-bot\/src\/shared\/release-notes\(-generated\\\.js\|\\\.json\)\$'/u)
-    assert.match(nightlyText, /grep -Ev '\^ds-bot\/src\/shared\/release-notes\(-generated\\\.js\|\\\.json\)\$'/u)
+    assert.match(alphaText, /grep -Ev '\^ds-bot\/src\/shared\/release-notes\(-generated\\\.js\|\\\.json\)\$'/u)
 
     for (const file of runtimeDsBot) {
       assert.ok(testMobileRe.test(file), `test.yml mobile filter missed imported file: ${file}`)
       if (releaseExcludeRe.test(file)) continue
       assert.ok(releaseMobileRe.test(file), `release.yml android-scope filter missed imported file: ${file}`)
-      assert.ok(nightlyMobileRe.test(file), `nightly-release.yml android filter missed imported file: ${file}`)
+      assert.ok(alphaMobileRe.test(file), `alpha-release.yml android filter missed imported file: ${file}`)
     }
     for (const file of testOnlyDsBot) {
       assert.ok(testMobileRe.test(file), `test.yml mobile filter missed test-imported file: ${file}`)
     }
 
-    // Pure release metadata edits must NOT trigger Android APK rebuilds in release.yml or nightly-release.yml.
+    // Pure release metadata edits must NOT trigger Android APK rebuilds in release.yml or alpha-release.yml.
     const metadataOnly = [
       'ds-bot/package.json',
       'app/package.json',
@@ -438,7 +601,129 @@ describe('CI workflow separation and path classification', () => {
     ].filter((f) => !releaseExcludeRe.test(f))
     for (const file of metadataOnly) {
       assert.equal(releaseMobileRe.test(file), false, `release.yml must not rebuild Android APK for ${file}`)
-      assert.equal(nightlyMobileRe.test(file), false, `nightly-release.yml must not rebuild Android APK for ${file}`)
+      assert.equal(alphaMobileRe.test(file), false, `alpha-release.yml must not rebuild Android APK for ${file}`)
+    }
+  })
+
+  it('executes the cut-release.yml branch-creation step verbatim in temp repos: cross-mode reuse rejected both directions, same-mode rerun allowed', () => {
+    const cutReleaseWf = loadWorkflow('cut-release.yml')
+    const step = cutReleaseWf.jobs['cut-release'].steps.find((s) => String(s.name || '').startsWith('Create release branch'))
+    assert.ok(step?.run, 'cut-release.yml must define the release branch creation step')
+
+    // TARGET_TAG feeds ${TARGET_TAG//./\.} which anchors the release-commit regex; without it
+    // the regex degenerates to ^release: ([[:space:]]|$), never matches, and both mode-conflict
+    // guards silently turn into dead code (bash does not error on unset var substitution here).
+    assert.equal(
+      step.env?.TARGET_TAG,
+      '${{ steps.meta.outputs.tag }}',
+      'cut-release.yml branch-creation step must pass TARGET_TAG via env or the mode-consistency guards never fire',
+    )
+
+    const resolveStepEnv = (envSpec, substitutions) => {
+      const resolved = {}
+      for (const [key, rawValue] of Object.entries(envSpec || {})) {
+        const value = String(rawValue)
+        if (value.includes('${{')) {
+          resolved[key] = value.replace(/\$\{\{\s*([^}]+?)\s*\}\}/gu, (full, expr) => {
+            const key2 = expr.trim()
+            if (!(key2 in substitutions)) throw new Error(`unresolved workflow expression: ${full}`)
+            return substitutions[key2]
+          })
+        } else {
+          resolved[key] = value
+        }
+      }
+      return resolved
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'dsb-cut-branch-'))
+    try {
+      const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' }
+      const gitIn = (cwd, args) => {
+        const r = spawnSync('git', ['-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', env: gitEnv })
+        assert.equal(r.status, 0, r.stderr)
+        return r.stdout.trim()
+      }
+
+      // Build a bare remote with main, dev, and a release branch already carrying a
+      // `release: v0.4.3` commit (either in daily or stable mode) that touches release paths.
+      const makeRemote = (flavor) => {
+        const remote = join(dir, `remote-${flavor}.git`)
+        gitIn(dir, ['init', '--bare', '-b', 'main', remote])
+        const seed = join(dir, `seed-${flavor}`)
+        mkdirSync(seed)
+        gitIn(seed, ['init', '-b', 'main'])
+        gitIn(seed, ['config', 'user.email', 'test@example.com'])
+        gitIn(seed, ['config', 'user.name', 'Test'])
+        gitIn(seed, ['remote', 'add', 'origin', pathToFileURL(remote).href])
+        mkdirSync(join(seed, 'ds-bot', 'src', 'shared'), { recursive: true })
+        mkdirSync(join(seed, 'app'), { recursive: true })
+        writeFileSync(join(seed, 'ds-bot', 'package.json'), '{"name":"ds-bot","version":"0.4.2"}\n')
+        writeFileSync(join(seed, 'ds-bot', 'package-lock.json'), '{"name":"ds-bot","version":"0.4.2","packages":{"":{"version":"0.4.2"}}}\n')
+        writeFileSync(join(seed, 'ds-bot', 'src', 'shared', 'release-notes-generated.js'), 'export const notes = []\n')
+        writeFileSync(join(seed, 'app', 'package.json'), '{"name":"dsbot","version":"0.4.2"}\n')
+        writeFileSync(join(seed, 'app', 'package-lock.json'), '{"name":"dsbot","version":"0.4.2","packages":{"":{"version":"0.4.2"}}}\n')
+        writeFileSync(join(seed, 'README.md'), '# x\n')
+        writeFileSync(join(seed, 'README.zh.md'), '# x\n')
+        writeFileSync(join(seed, 'CHANGELOG.md'), '# Changelog\n\n## [Unreleased]\n')
+        gitIn(seed, ['add', '.'])
+        gitIn(seed, ['commit', '-m', 'base'])
+        gitIn(seed, ['branch', 'dev'])
+        gitIn(seed, ['checkout', '-b', 'chore/release-0.4.3'])
+        writeFileSync(join(seed, 'ds-bot', 'package.json'), '{"name":"ds-bot","version":"0.4.3"}\n')
+        gitIn(seed, ['add', '.'])
+        if (flavor === 'daily') {
+          gitIn(seed, ['commit', '-m', 'release: v0.4.3', '-m', 'Daily-Release-Train: true'])
+        } else {
+          gitIn(seed, ['commit', '-m', 'release: v0.4.3'])
+        }
+        gitIn(seed, ['push', '-q', 'origin', 'main', 'dev', 'chore/release-0.4.3'])
+      }
+
+      const substitutions = {
+        'steps.meta.outputs.version': '0.4.3',
+        'steps.meta.outputs.tag': 'v0.4.3',
+        'steps.meta.outputs.branch': 'chore/release-0.4.3',
+        'steps.meta.outputs.base_ref': 'origin/dev',
+      }
+
+      const runStep = (flavor, mode) => {
+        const work = join(dir, `work-${flavor}-${mode}`)
+        gitIn(dir, ['clone', '-q', pathToFileURL(join(dir, `remote-${flavor}.git`)).href, work])
+        const envSpec = resolveStepEnv(step.env, { ...substitutions, 'steps.meta.outputs.base_sha': gitIn(work, ['rev-parse', 'origin/dev']) })
+        const r = spawnSync(BASH_EXE, ['-c', step.run], {
+          cwd: work,
+          encoding: 'utf8',
+          timeout: 120000,
+          env: {
+            ...gitEnv,
+            ...envSpec,
+            MODE: mode,
+            GITHUB_ACTOR: 'tester',
+            GITHUB_REF_NAME: 'dev',
+          },
+        })
+        return { status: r.status, out: `${r.stdout || ''}\n${r.stderr || ''}` }
+      }
+
+      for (const flavor of ['daily', 'stable']) makeRemote(flavor)
+
+      // Cross-mode reuse must be rejected in BOTH directions.
+      const stableOverDaily = runStep('daily', 'stable')
+      assert.notEqual(stableOverDaily.status, 0, `stable rerun over daily branch must fail, got:\n${stableOverDaily.out}`)
+      assert.match(stableOverDaily.out, /was previously cut in daily mode/u)
+
+      const dailyOverStable = runStep('stable', 'daily')
+      assert.notEqual(dailyOverStable.status, 0, `daily rerun over stable branch must fail, got:\n${dailyOverStable.out}`)
+      assert.match(dailyOverStable.out, /was previously cut in stable mode/u)
+
+      // Same-mode reruns must be allowed and complete the version bump without errors.
+      for (const [flavor, mode] of [['daily', 'daily'], ['stable', 'stable']]) {
+        const same = runStep(flavor, mode)
+        assert.equal(same.status, 0, `${mode} rerun over ${flavor} branch must succeed, got:\n${same.out}`)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }
   })
 
@@ -522,6 +807,15 @@ describe('CI workflow separation and path classification', () => {
     assert.equal(fast.ds_bot_win, 'false')
   })
 
+  it('wires cloud-auth changes to cloud_auth, ds_bot, and mobile without triggering Windows runners', () => {
+    const fast = runClassifier('test.yml', ['cloud-auth/src/index.js'])
+    assert.equal(fast.cloud_auth, 'true')
+    assert.equal(fast.ds_bot, 'true')
+    assert.equal(fast.mobile, 'true')
+    assert.equal(fast.ds_bot_win, 'false')
+    assert.equal(fast.docker, 'false')
+  })
+
   it('runs workflow contract tests in test.yml when workflows or milestone script change', () => {
     for (const file of [
       '.github/workflows/package.yml',
@@ -529,8 +823,9 @@ describe('CI workflow separation and path classification', () => {
       '.github/workflows/pr-triage-labels.yml',
       '.github/workflows/pr-merge-guard.yml',
       '.github/workflows/release.yml',
-      '.github/workflows/nightly-release.yml',
+      '.github/workflows/alpha-release.yml',
       '.github/workflows/cut-release.yml',
+      'scripts/alpha-version.mjs',
       'scripts/check-release-milestone.mjs',
     ]) {
       const fast = runClassifier('test.yml', [file])
@@ -557,6 +852,7 @@ describe('CI workflow separation and path classification', () => {
       assert.equal(fast.app_unit_win, 'true')
       assert.equal(fast.mobile, 'true')
       assert.equal(fast.link, 'true')
+      assert.equal(fast.cloud_auth, 'true')
       assert.equal(fast.docker, 'true')
     }
 

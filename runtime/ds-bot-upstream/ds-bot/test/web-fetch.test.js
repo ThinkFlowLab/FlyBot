@@ -697,6 +697,177 @@ describe('createAutoFetchProvider Tier 1 & Tier 2 behavior', () => {
     )
   })
 
+  // Regression harness for the connected-IP SSRF guard race: page.goto() and networkidle
+  // resolve while the async res.serverAddr() CDP RPC is still in flight.
+  const makeRaceHarness = ({ serverAddrImpl, contentType = 'text/html', emitResponseEvent = true, gotoError = null, extraResponses = [], lateEvaluateResponse = null } = {}) => {
+    const state = { evaluateCalls: 0, stopLoading: 0, closes: 0 }
+    const pw = {
+      chromium: {
+        async launch() {
+          return {
+            async newContext() {
+              return {
+                async newCDPSession() {
+                  const emitter = new EventEmitter()
+                  return {
+                    on: (ev, fn) => emitter.on(ev, fn),
+                    async send(method) { if (method === 'Page.stopLoading') state.stopLoading += 1 },
+                    async detach() {},
+                  }
+                },
+                async newPage() {
+                  const emitter = new EventEmitter()
+                  const frame = {}
+                  const navResponse = {
+                    request: () => ({ isNavigationRequest: () => true, url: () => 'https://example.com/page' }),
+                    frame: () => frame,
+                    status: () => 200,
+                    headers: () => ({ 'content-type': contentType }),
+                    serverAddr: serverAddrImpl,
+                  }
+                  return {
+                    on: (ev, fn) => emitter.on(ev, fn),
+                    mainFrame: () => frame,
+                    url: () => 'https://example.com/page',
+                    async goto() {
+                      if (emitResponseEvent) emitter.emit('response', navResponse)
+                      for (const extra of extraResponses) emitter.emit('response', extra(frame))
+                      if (gotoError) throw gotoError
+                      return navResponse
+                    },
+                    async waitForLoadState() {},
+                    async evaluate() {
+                      state.evaluateCalls += 1
+                      if (lateEvaluateResponse) emitter.emit('response', lateEvaluateResponse(frame))
+                      return '<h1>private intranet body</h1>'
+                    },
+                  }
+                },
+              }
+            },
+            async close() { state.closes += 1 },
+          }
+        },
+      },
+    }
+    const fetchFn = createPlaywrightBrowserFetch({
+      loadPlaywright: async () => pw,
+      findExecutable: () => '/usr/bin/fake-chrome',
+      lookup: async () => [{ address: '93.184.216.34', family: 4 }],
+    })
+    return { state, fetchFn }
+  }
+  const slowServerAddr = (ipAddress, delayMs = 25) => async () => {
+    await new Promise(r => setTimeout(r, delayMs))
+    return { ipAddress }
+  }
+
+  test('slow serverAddr() resolving to a private IP after goto/networkidle still blocks with WEB_REDIRECT_BLOCKED before extraction', async () => {
+    const { state, fetchFn } = makeRaceHarness({ serverAddrImpl: slowServerAddr('127.0.0.1') })
+    await assert.rejects(
+      () => fetchFn({ url: 'https://example.com/page', timeoutMs: 5000, maxBodyChars: 10000 }),
+      err => err instanceof WebError && err.code === 'WEB_REDIRECT_BLOCKED',
+    )
+    assert.equal(state.evaluateCalls, 0, 'page body must never be extracted for a blocked connected IP')
+    assert.ok(state.stopLoading >= 1, 'Page.stopLoading must fire once the private connected IP is known')
+  })
+
+  test('slow serverAddr() on a later navigation response with unsupported content type still rejects WEB_UNSUPPORTED_CONTENT_TYPE', async () => {
+    // The initial goto() response is a fast text/html navigation; a subsequent main-frame
+    // navigation response carries application/pdf whose slow serverAddr() verdict lands after
+    // goto/networkidle resolved. Without draining in-flight inspections, the unsupported
+    // content-type capture is missed entirely (the goto-response headers fallback only sees
+    // text/html) and the binary page is returned as a 200 success.
+    const pdfResponse = (frame) => ({
+      request: () => ({ isNavigationRequest: () => true, url: () => 'https://example.com/file.pdf' }),
+      frame: () => frame,
+      status: () => 200,
+      headers: () => ({ 'content-type': 'application/pdf' }),
+      serverAddr: slowServerAddr('93.184.216.34'),
+    })
+    const { state, fetchFn } = makeRaceHarness({
+      serverAddrImpl: async () => ({ ipAddress: '93.184.216.34' }),
+      contentType: 'text/html',
+      extraResponses: [pdfResponse],
+    })
+    await assert.rejects(
+      () => fetchFn({ url: 'https://example.com/file.pdf', timeoutMs: 5000, maxBodyChars: 10000 }),
+      err => err instanceof WebError && err.code === 'WEB_UNSUPPORTED_CONTENT_TYPE',
+    )
+    assert.equal(state.evaluateCalls, 0)
+  })
+
+  test('page.goto() response is enforced even when no response event is emitted', async () => {
+    const { state, fetchFn } = makeRaceHarness({
+      serverAddrImpl: slowServerAddr('127.0.0.1'),
+      emitResponseEvent: false,
+    })
+    await assert.rejects(
+      () => fetchFn({ url: 'https://example.com/page', timeoutMs: 5000, maxBodyChars: 10000 }),
+      err => err instanceof WebError && err.code === 'WEB_REDIRECT_BLOCKED',
+    )
+    assert.equal(state.evaluateCalls, 0)
+  })
+
+  test('hung serverAddr() respects timeoutMs and caller abort instead of hanging the fetch', async () => {
+    const hung = makeRaceHarness({ serverAddrImpl: () => new Promise(() => {}) })
+    await assert.rejects(
+      () => hung.fetchFn({ url: 'https://example.com/page', timeoutMs: 150, maxBodyChars: 10000 }),
+      err => err instanceof WebError && err.code === 'WEB_FETCH_TIMEOUT',
+    )
+    assert.equal(hung.state.evaluateCalls, 0)
+
+    const aborted = makeRaceHarness({ serverAddrImpl: () => new Promise(() => {}) })
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 30)
+    await assert.rejects(
+      () => aborted.fetchFn({ url: 'https://example.com/page', timeoutMs: 5000, maxBodyChars: 10000 }, ac.signal),
+      err => err instanceof WebError && err.code === 'WEB_ABORTED',
+    )
+    assert.equal(aborted.state.evaluateCalls, 0)
+  })
+
+  test('page.goto() rejection caused by blocked-IP stopLoading/close still surfaces WEB_REDIRECT_BLOCKED', async () => {
+    const { state, fetchFn } = makeRaceHarness({
+      serverAddrImpl: slowServerAddr('127.0.0.1'),
+      gotoError: new Error('Navigation interrupted by browser close'),
+    })
+    await assert.rejects(
+      () => fetchFn({ url: 'https://example.com/page', timeoutMs: 5000, maxBodyChars: 10000 }),
+      err => err instanceof WebError && err.code === 'WEB_REDIRECT_BLOCKED',
+    )
+    assert.equal(state.evaluateCalls, 0)
+  })
+
+  test('late navigation with hung serverAddr() racing extraction rejects timeout/abort instead of returning content', async () => {
+    // The initial navigation checks out fast and extraction starts; a late client-side
+    // navigation response arrives during page.evaluate() whose serverAddr() never resolves.
+    // The post-extraction drain must stay bounded by the deadline so timeoutMs / caller abort
+    // propagate as errors rather than the fetch hanging or returning the extracted content.
+    const hungLateResponse = (frame) => ({
+      request: () => ({ isNavigationRequest: () => true, url: () => 'https://example.com/late' }),
+      frame: () => frame,
+      status: () => 200,
+      headers: () => ({ 'content-type': 'text/html' }),
+      serverAddr: () => new Promise(() => {}),
+    })
+    const fastPublic = async () => ({ ipAddress: '93.184.216.34' })
+
+    const timedOut = makeRaceHarness({ serverAddrImpl: fastPublic, lateEvaluateResponse: hungLateResponse })
+    await assert.rejects(
+      () => timedOut.fetchFn({ url: 'https://example.com/page', timeoutMs: 150, maxBodyChars: 10000 }),
+      err => err instanceof WebError && err.code === 'WEB_FETCH_TIMEOUT',
+    )
+
+    const aborted = makeRaceHarness({ serverAddrImpl: fastPublic, lateEvaluateResponse: hungLateResponse })
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 30)
+    await assert.rejects(
+      () => aborted.fetchFn({ url: 'https://example.com/page', timeoutMs: 5000, maxBodyChars: 10000 }, ac.signal),
+      err => err instanceof WebError && err.code === 'WEB_ABORTED',
+    )
+  })
+
   test('real loopback HTTP contract: registers via apply(ctx), follows redirect, and passes browser UA check', async () => {
     const server = createServer((req, res) => {
       if (req.url === '/redirect') {
@@ -730,5 +901,88 @@ describe('createAutoFetchProvider Tier 1 & Tier 2 behavior', () => {
     } finally {
       await new Promise(resolve => server.close(resolve))
     }
+  })
+
+  test('extractVisibleText, shouldFallbackToBrowser, and sniffHtmlCharset stay linear-time on pathological unclosed HTML', () => {
+    const inputs = [
+      '<!--'.repeat(25_000),
+      '<'.repeat(100_000),
+      `${'<'.repeat(50_000)}>`,
+      `${'<a '.repeat(30_000)}>`,
+      `${'<a "'.repeat(30_000)}>`,
+      '<script '.repeat(12_500),
+      '<div '.repeat(20_000),
+    ]
+    const t0 = performance.now()
+    for (const html of inputs) {
+      extractVisibleText(html)
+      shouldFallbackToBrowser({ statusCode: 200, body: { kind: 'html', content: html } })
+    }
+    sniffHtmlCharset(new TextEncoder().encode('<meta '.repeat(680)))
+    const elapsedMs = performance.now() - t0
+    assert.ok(elapsedMs < 500, `expected linear-time HTML scanning (<500ms), took ${elapsedMs.toFixed(1)}ms`)
+  })
+
+  test('extractVisibleText preserves HTML5 semantics for bare <, custom elements, non-void /> tags, and whitespace closing tags', () => {
+    // Non-void tags with trailing / must still strip their body (only <svg .../> is self-closing).
+    assert.equal(
+      extractVisibleText('<script src=https://cdn.example/a/>SECRET_SCRIPT()</script><p>Hello</p>'),
+      'Hello',
+    )
+    assert.equal(
+      extractVisibleText('<script src="a.js" />SECRET_XHTML()</script><p>World</p>'),
+      'World',
+    )
+    assert.equal(
+      extractVisibleText('<script data-x="<br/>">SECRET_ATTR()</script><p>Clean</p>'),
+      'Clean',
+    )
+    assert.equal(
+      extractVisibleText('<svg viewBox="0 0 10 10" /><p>After self-closing SVG</p>'),
+      'After self-closing SVG',
+    )
+    // Bare '<' in text must not swallow a following <script> open tag.
+    assert.equal(
+      extractVisibleText('<div>a < b<script>LEAK()</script>x</div>'),
+      'a < b x',
+    )
+    assert.equal(
+      extractVisibleText('<div>a <b<script>LEAK2()</script>x</div>'),
+      'a <b x',
+    )
+    // Hyphenated custom elements like <svg-icon> must not be truncated to <svg>.
+    assert.equal(
+      extractVisibleText('<svg-icon>icon</svg-icon><main>Important Article</main><svg>hidden</svg>'),
+      'icon Important Article',
+    )
+    // Closing tags with whitespace or attributes must match.
+    assert.equal(
+      extractVisibleText('<script>HIDDEN_1()</script ><p>Mid</p><SCRIPT>HIDDEN_2()</SCRIPT\t\n><p>End</p>'),
+      'Mid End',
+    )
+  })
+
+  test('sniffHtmlCharset handles unquoted, nested-quote, truncated http-equiv, and ignores meta name content', () => {
+    const enc = s => new TextEncoder().encode(s)
+    assert.equal(
+      sniffHtmlCharset(enc('<meta http-equiv="Content-Type" content=text/html;charset=gb2312>')),
+      'gb2312',
+    )
+    assert.equal(
+      sniffHtmlCharset(enc(`<meta http-equiv="Content-Type" content="text/html; p='a'; charset=gb18030">`)),
+      'gb18030',
+    )
+    // Truncated at the 4096-byte head boundary right before the closing quote
+    const metaTag = '<meta http-equiv="Content-Type" content="text/html; charset=shift_jis">'
+    const pad = ' '.repeat(4096 - (metaTag.length - 2))
+    assert.equal(
+      sniffHtmlCharset(enc(`${pad}${metaTag}`)),
+      'shift_jis',
+    )
+    // <meta name="description" content="charset=foo"> must not override real <meta charset="utf-8">
+    assert.equal(
+      sniffHtmlCharset(enc('<meta name="description" content="charset=latin1"><meta charset="utf-8">')),
+      'utf-8',
+    )
   })
 })

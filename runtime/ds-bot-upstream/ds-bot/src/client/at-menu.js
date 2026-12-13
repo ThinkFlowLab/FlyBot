@@ -31,8 +31,11 @@ export function mentionRows(roster, sessionId, query = '') {
   const needle = query.trim().toLowerCase()
   const rows = bots.filter(bot => bot.name.toLowerCase().includes(needle)).map(bot => ({ bot, text: `@${bot.name} ` }))
   const everyone = t('Everyone')
+  // Only emit localized "@Everyone" when `mentionSpans` recognizes the word (e.g. "Everyone",
+  // "所有人"); otherwise emit canonical "@everyone " so group routing and `/new-part` recognize it.
+  const everyoneText = ROOM_ALL.includes(everyone.toLowerCase()) ? `@${everyone} ` : '@everyone '
   if (here.room && bots.length > 1 && [everyone, ...ROOM_ALL].some(word => word.toLowerCase().startsWith(needle))) {
-    rows.push({ room: here.room, text: `@${everyone} ` })
+    rows.push({ room: here.room, text: everyoneText })
   }
   return rows
 }

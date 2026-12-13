@@ -42,10 +42,10 @@ function capabilityState(cap) {
   return { state: 'off', text: t('Off') }
 }
 
-// The host reports no `enabled` for dictation; its real state is the existing
-// speech Remote's selection plus registration and credentials.
+// Dictation is on unless the host turned it off (`enabled` is absent on older hosts);
+// then it needs the existing speech Remote's selection, registration and credentials.
 function asrState(asr, selection, speechAvailable) {
-  if (!asr) return { state: 'off', text: t('Off') }
+  if (!asr || asr.enabled === false) return { state: 'off', text: t('Off') }
   const selected = selection?.providerId === ASR_PROVIDER
   const reason = asr.reason ? hostText(String(asr.reason)) : ''
   const notReady = reason || (speechAvailable === false ? t('Set up voice input') : t('Not ready'))
@@ -56,6 +56,16 @@ function asrState(asr, selection, speechAvailable) {
   }
   if (selected) return { state: 'ready', text: t('In use') }
   return { state: 'off', text: t('Off') }
+}
+
+// Dictation always has a selected recognizer, so stopping DeepSeek means selecting
+// another registered one, preferring the local recognizer over a second cloud one.
+export function alternativeRecognizer(providers) {
+  const others = (Array.isArray(providers) ? providers : []).filter(item => item?.id && item.id !== ASR_PROVIDER)
+  const pick = others.find(item => item.location === 'host-local') ?? others[0]
+  if (!pick) return null
+  const languages = Array.isArray(pick.languages) ? pick.languages : []
+  return { id: String(pick.id), name: String(pick.name ?? pick.id), language: languages.length === 0 || languages.includes('auto') ? 'auto' : String(languages[0]) }
 }
 
 function Pill({ state, text }) {
@@ -73,11 +83,12 @@ function Choice({ label, value, options, disabled, pick, Segmented }) {
 
 // Pure rendering half, so a mock UI test can drive it with a fixed host status.
 export function ServicesForm({ status, selection, busy, saved, asrBusy, speechAvailable, pluginsAvailable, readOnly = false,
-  save, selectAsr, onOpenModels, onOpenPlugins, onOpenWebSearch, Section, Row, Switch, Segmented }) {
+  save, selectAsr, stopAsr, onOpenModels, onOpenPlugins, onOpenWebSearch, Section, Row, Switch, Segmented }) {
   const prefs = { ...DEFAULTS, ...status?.preferences }
   const key = status?.key ?? {}
   const asr = status?.speech ?? null
-  const selected = selection?.providerId === ASR_PROVIDER
+  const asrOff = asr?.enabled === false
+  const selected = selection?.providerId === ASR_PROVIDER && !asrOff
   const ready = status !== null
   const ocrView = capabilityState(status?.ocr)
   const ttsView = capabilityState(status?.tts)
@@ -93,6 +104,9 @@ export function ServicesForm({ status, selection, busy, saved, asrBusy, speechAv
         : selected && asrUsable
           ? h(Pill, { state: 'ready', text: t('In use') })
           : h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: readOnly || asrBusy || !asrUsable, onClick: selectAsr }, asrBusy ? t('Saving…') : t('Use DeepSeek for dictation'))
+  const stopButton = selected
+    ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: readOnly || asrBusy, onClick: stopAsr }, t('Stop using DeepSeek'))
+    : null
   const asrHint = asr !== null && !asr.registered && asr.reason && asrView.state !== 'missing'
     ? hostText(String(asr.reason))
     : undefined
@@ -131,8 +145,10 @@ export function ServicesForm({ status, selection, busy, saved, asrBusy, speechAv
         })) : null,
       h(Row, { label: t('Speech recognition'), hint: asrHint },
         h('div', { className: 'bt-svc-actions' },
+          asrOff ? h(Pill, { state: 'off', text: t('Off') }) : null,
           asrView.state === 'missing' ? h(Pill, { state: 'missing', text: asrView.text }) : null,
           asrButton,
+          stopButton,
           asr?.registered && pluginsAvailable ? h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: onOpenPlugins }, t('Open Plugins')) : null))))
 }
 
@@ -143,16 +159,20 @@ export function DeepSeekServicesPage({ actions, run, Section, Row, Switch, Segme
   const [saved, setSaved] = useState(false)
   const [asrBusy, setAsrBusy] = useState(false)
   const [loadError, setLoadError] = useState('')
+  const [providers, setProviders] = useState(null)
   const alive = useRef(true)
   useEffect(() => () => { alive.current = false }, [])
+  const readCatalog = result => {
+    if (!alive.current || result?.ok === false) return
+    setSelection(result.value?.selection ?? null)
+    setProviders(result.value?.providers ?? null)
+  }
   useEffect(() => {
     void Promise.resolve().then(() => actions.deepseekServices()).then(value => {
       if (alive.current && value) setStatus(value)
     }).catch(failure => { if (alive.current) setLoadError(hostText(failure?.message ?? String(failure))) })
     const speech = typeof actions.speech === 'function' ? actions.speech() : undefined
-    if (speech) void Promise.resolve().then(() => speech.catalog()).then(result => {
-      if (alive.current && result?.ok !== false) setSelection(result.value?.selection ?? null)
-    }).catch(() => {})
+    if (speech) void Promise.resolve().then(() => speech.catalog()).then(readCatalog).catch(() => {})
   }, [])
   useEffect(() => {
     if (!saved) return undefined
@@ -171,28 +191,38 @@ export function DeepSeekServicesPage({ actions, run, Section, Row, Switch, Segme
       })
       .finally(() => { if (alive.current) setBusy(false) })
   }
-  // The existing speech Remote owns the dictation selection; DS Bot stores no second
-  // preference for it. A missing Remote leaves the browser's dictation path alone.
-  const selectAsr = () => {
+  // The speech Remote owns which recognizer dictation uses; DS Bot stores whether DeepSeek
+  // dictation is allowed (`asr`). Stopping saves the flag first, so a failure after it
+  // never leaves paid dictation running; switching to another recognizer is only the
+  // recovery step. Turning it on selects DeepSeek first and saves the flag last, so a
+  // failure leaves it off.
+  const applyAsr = (patch, flag) => {
     const speech = typeof actions.speech === 'function' ? actions.speech() : undefined
-    if (!speech || asrBusy) return
+    if (asrBusy || (patch && !speech)) return
     setAsrBusy(true)
-    void run(Promise.resolve()
-      .then(() => speech.configure({ providerId: ASR_PROVIDER, language: 'auto' }))
+    const saveFlag = value => Promise.resolve().then(() => actions.setDeepseekServices({ asr: value })).then(next => { if (alive.current && next) setStatus(next) })
+    const configure = () => !patch ? undefined : Promise.resolve()
+      .then(() => speech.configure(patch))
       .then(result => {
         if (result?.ok === false) throw new Error(hostText(result?.error?.message ?? t('Could not save. Try again.')))
         return speech.catalog()
       })
-      .then(result => { if (alive.current && result?.ok !== false) setSelection(result.value?.selection ?? null) }))
-      .finally(() => { if (alive.current) setAsrBusy(false) })
+      .then(readCatalog)
+    const steps = flag === 'on' ? Promise.resolve().then(configure).then(() => saveFlag(true))
+      : flag === 'off' ? saveFlag(false).then(configure)
+        : Promise.resolve().then(configure)
+    void run(steps).finally(() => { if (alive.current) setAsrBusy(false) })
   }
+  const asrAlternative = alternativeRecognizer(providers)
+  const selectAsr = () => applyAsr({ providerId: ASR_PROVIDER, language: 'auto' }, status?.speech?.enabled === false ? 'on' : undefined)
+  const stopAsr = () => applyAsr(asrAlternative ? { providerId: asrAlternative.id, language: asrAlternative.language } : null, 'off')
   const speechAvailable = typeof actions.speech === 'function' && actions.speech() !== undefined
   const pluginsAvailable = typeof actions.hasPlugins !== 'function' || actions.hasPlugins() !== false
   return h(Fragment, null,
     loadError ? h('div', { className: 'bt-error', role: 'alert' }, loadError) : null,
     h(ServicesForm, {
       status, selection, busy, saved, asrBusy, speechAvailable, pluginsAvailable, readOnly,
-      save, selectAsr, onOpenModels: () => actions.openModels?.(),
+      save, selectAsr, stopAsr, onOpenModels: () => actions.openModels?.(),
       // DSH's own Web Search API & engine plugin switches live in the nested
       // `plugins` → `dsh` view when available; otherwise fall back to closing
       // the dialog and calling the legacy `openPlugins` action.

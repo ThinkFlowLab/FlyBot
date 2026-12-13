@@ -7,6 +7,10 @@ import { sameVersion } from '../dsh-offer.js'
 import { t } from '../i18n.js'
 import { lookOf } from '../mark.js'
 import { needsIdleSample } from '../polling.js'
+import { DELIVERY_PHASE, deliveryPhaseOf } from '../rpc-error.js'
+import { newSendRequestId, updateSendRequest } from '../send-request.js'
+import { FILE_TABS_MAX, closeFileTab, getSideApp, isFileApp, isSideApp, openFileTab, parseDescriptor, reopenBody, setTabMode, tabFromDescriptor } from '../side-apps.js'
+import { dropSession } from '../side-file-registry.js'
 import { countCards, createSource, heldCardKey } from '../sources.js'
 import { currentPart } from '../text.js'
 
@@ -29,7 +33,7 @@ export function sectionFoldWrites() {
 // source), requests to the host, and the notes the transcript keeps. The shell around the
 // views adds navigation and its own panels. `after` reads the team again once a request
 // is done; `partFor` maps a Bot id, or any part of its chat, to its current part.
-export function teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites }) {
+export function teamActions({ call, after, partFor, roster, ui, live, cards, heldCards, turnClock, panelFolded, questionDrafts, foldWrites, earlierMounted }) {
   // A memory is a Bot's or a group chat's; both are opened by id.
   const memoryOf = id => (roster.getSnapshot().roomsById[id] ? { roomId: id } : { botId: id })
   const subjectOf = (snap, id) => snap.byId?.[id]?.id ?? snap.roomsById?.[id]?.id ?? id
@@ -99,6 +103,36 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       }
     }
   }
+  const openSideApp = async (sessionId, descriptor, { auto = false, reopen = false } = {}) => {
+    const parsed = parseDescriptor(descriptor)
+    if (parsed === undefined) throw new Error('This card has no file to open.')
+    const tab = tabFromDescriptor(parsed, sessionId)
+    // A card from an earlier part reopens only after the host proves the file again against
+    // the conversation the card came from: an old card never rebinds to another folder, and
+    // a refusal leaves the panel as it was.
+    if (reopen) await call('side-app-open', reopenBody(tab))
+    const snap = roster.getSnapshot()
+    const subject = subjectOf(snap, sessionId)
+    let full = false
+    let replacedSessionId = null
+    ui.set((state) => {
+      const own = state.fileTabs?.[subject] ?? []
+      const prev = own.find(item => item.key === tab.key)
+      const result = openFileTab(own, tab)
+      full = result.full
+      if (result.full) return state
+      if (prev && prev.sessionId && tab.sessionId && prev.sessionId !== tab.sessionId) replacedSessionId = prev.sessionId
+      const keep = auto && state.details && subjectOf(snap, state.details) !== subject
+      return {
+        ...state,
+        fileTabs: { ...state.fileTabs, [subject]: result.tabs },
+        ...(keep ? {} : { details: state.details && subjectOf(snap, state.details) === subject ? state.details : sessionId, view: tab.app, fileTab: tab.key, renaming: false, tab: null, panelYield: yieldTo(state, tab.app) }),
+      }
+    })
+    if (replacedSessionId !== null) dropSession(tab.key, replacedSessionId)
+    if (full) throw new Error(`Close a file tab first: a panel holds at most ${FILE_TABS_MAX}.`)
+    return tab
+  }
   return {
     // The pane starts at the rail's edge, so a floating drawer would stick out from under it.
     openNewChat: (mode, sectionId = null) => { ui.set(state => ({ ...state, ...clearShortcutsPatch(state), newChat: mode, newChatSection: sectionId ?? null, inbox: false, inboxTarget: null, menu: null, palette: null, leftDrawer: false })) },
@@ -113,6 +147,11 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     // Searching one group's own history, from its header.
     openGroupSearch: (roomId) => { if (roomId) ui.set(state => ({ ...state, ...clearShortcutsPatch(state), groupSearch: { roomId, token: Date.now() }, palette: null, newChat: null, menu: null })) },
     closeGroupSearch: (token) => { ui.set(state => (state.groupSearch && (token === undefined || state.groupSearch.token === token) ? { ...state, groupSearch: null } : state)) },
+    openGroupActivity: (roomId, botId, since, switching) => {
+      if (!roster.getSnapshot().roomsById[roomId]?.members.includes(botId)) return
+      ui.set(state => ({ ...state, groupActivity: { roomId, botId, since, switching } }))
+    },
+    closeGroupActivity: () => ui.set(state => (state.groupActivity ? { ...state, groupActivity: null } : state)),
     openExchange: (a, b) => { if (a && b) ui.set(state => ({ ...state, exchange: [a, b] })) },
     openVoice: (id) => { if (id) ui.set(state => ({ ...state, voice: id, menu: null })) },
     closeVoice: () => { ui.set(state => (state.voice ? { ...state, voice: null } : state)) },
@@ -149,7 +188,9 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
           : state.view === 'browser' && snap.byId[id] === undefined ? 'details'
             : state.view === 'side' && !(snap.sideChats?.[snap.byId[id]?.id] ?? []).some(chat => chat?.id === state.side) ? 'details'
               : state.view === 'task' ? 'details'
-                : state.view
+                : isFileApp(state.view) && !(state.fileTabs?.[subjectOf(snap, id)] ?? []).some(tab => tab.key === state.fileTab) ? 'details'
+                  : !hasSubject && getSideApp(state.view)?.teamOnly === true ? 'details'
+                    : state.view
         return { ...state, details: id, view, task: null, renaming: false, tab: null }
       })
     },
@@ -174,9 +215,45 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     beginAgentRename: sessionId => ui.set(state => ({ ...state, renameAgent: sessionId })),
     endAgentRename: () => ui.set(state => (state.renameAgent ? { ...state, renameAgent: null } : state)),
     setPanelView: (view) => {
-      if (view !== 'details' && view !== 'browser' && view !== 'side' && view !== 'task' && view !== 'workspace') return
+      if (!isSideApp(view) && view !== 'workspace') return
       ui.set(state => (state.details && state.view !== view ? { ...state, view, ...(view === 'details' ? { tab: null } : {}), panelYield: yieldTo(state, view) } : state))
     },
+    // The Canvas and Reader tabs of a subject. A descriptor from a card,
+    // a tool result or an unconsumed open names the file; the host proves it again on
+    // every read. `auto` opens never move the user off the conversation they are in.
+    openSideApp,
+    activateSideApp: (sessionId, key) => {
+      ui.set((state) => {
+        const subject = subjectOf(roster.getSnapshot(), sessionId)
+        const found = (state.fileTabs?.[subject] ?? []).find(tab => tab.key === key)
+        if (!found) return state
+        return { ...state, details: sessionId, view: found.app, fileTab: key, renaming: false, tab: null, panelYield: yieldTo(state, found.app) }
+      })
+    },
+    closeSideAppTab: (sessionId, key) => {
+      ui.set((state) => {
+        const subject = subjectOf(roster.getSnapshot(), sessionId)
+        const own = state.fileTabs?.[subject] ?? []
+        const closing = own.find(tab => tab.key === key)
+        if (closing === undefined) return state
+        // Only this tab's own conversation loses its reading state.
+        dropSession(key, closing.sessionId)
+        const rest = closeFileTab(own, key)
+        const leaving = state.fileTab === key && isFileApp(state.view)
+        return { ...state, fileTabs: { ...state.fileTabs, [subject]: rest }, ...(leaving ? { view: 'details', fileTab: null } : {}) }
+      })
+    },
+    setSideAppMode: (sessionId, key, mode) => {
+      ui.set((state) => {
+        const subject = subjectOf(roster.getSnapshot(), sessionId)
+        const own = state.fileTabs?.[subject] ?? []
+        return own.some(tab => tab.key === key && tab.mode !== mode) ? { ...state, fileTabs: { ...state.fileTabs, [subject]: setTabMode(own, key, mode) } } : state
+      })
+    },
+    // Text for a chat's composer: the Reader's "Add to chat". Like a quote, the composer
+    // takes it once and clears it.
+    draftInsert: (sessionId, text) => ui.set(state => ({ ...state, draft: { sessionId: partFor(sessionId), text, token: Date.now() } })),
+    clearDraftInsert: token => ui.set(state => (state.draft?.token === token ? { ...state, draft: null } : state)),
     openTaskDeck: (targetId, taskId = null) => {
       if (!targetId) return
       ui.set(state => ({ ...state, taskDeck: { targetId, taskId, token: Date.now() }, approvalOpen: null, goalOpen: null, goalCompose: null, menu: null, palette: null }))
@@ -193,7 +270,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       ui.set(state => ({ ...state, details: sessionId, view: 'task', task: { botId, taskId }, renaming: false, tab: null, panelYield: yieldTo(state, 'details') }))
     },
     closeTask: () => {
-      ui.set(state => (state.details && state.view === 'task' ? { ...state, view: 'details', task: null, tab: 'tasks' } : { ...state, task: null }))
+      ui.set(state => (state.details && state.view === 'task' ? { ...state, view: 'details', task: null, tab: null } : { ...state, task: null }))
     },
     stopTask: (botId, taskId) => after(call('bot-stop-task', { botId, taskId })),
     sendTask: (botId, taskId, text) => after(call('bot-task-send', { botId, taskId, text })),
@@ -226,7 +303,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     },
     closePanel: () => {
       ui.set(state => (state.details || state.rightPanel
-        ? { ...state, details: null, ...(state.rightPanel !== undefined ? { rightPanel: null } : {}), view: 'details', renaming: false, tab: null, side: null, task: null }
+        ? { ...state, details: null, ...(state.rightPanel !== undefined ? { rightPanel: null } : {}), view: 'details', renaming: false, tab: null, side: null, task: null, fileTab: null }
         : state))
     },
     quote: (sessionId, text) => ui.set(state => ({ ...state, quote: { sessionId, text, token: Date.now() } })),
@@ -273,6 +350,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     setFlags: (id, flags) => after(call('set-flags', { id, ...flags })),
     saveSection,
     reorderSections: ids => after(call('section-order', { ids })),
+    reorderPinned: payload => after(call('pin-order', payload)),
     deleteSection: id => after(call('section-delete', { id })),
     beginSectionRename: id => ui.set(state => ({ ...state, renameSection: id })),
     endSectionRename: () => ui.set(state => (state.renameSection ? { ...state, renameSection: null } : state)),
@@ -290,6 +368,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
           newChatSection: null,
           exchange: null,
           inbox: false,
+          groupActivity: null,
           details: keepPanel ? state.details : null,
           ...(keepPanel || state.rightPanel === undefined ? {} : { rightPanel: null }),
         }
@@ -320,19 +399,54 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     chatgptCancel: () => call('chatgpt-cancel'),
     chatgptSignOut: () => call('chatgpt-sign-out'),
     chatgptModels: () => call('chatgpt-models'),
+    xaiPlan: () => call('xai-plan'),
+    xaiPlanSignIn: body => call('xai-plan-sign-in', body),
+    xaiPlanCode: body => call('xai-plan-code', body),
+    xaiPlanCancel: () => call('xai-plan-cancel'),
+    xaiPlanSignOut: () => call('xai-plan-sign-out'),
+    xaiPlanModels: () => call('xai-plan-models'),
     setProviderKey: (provider, value) => after(call('provider-key', { provider, value })),
     addProvider: body => after(call('provider-add', body)),
     providerModels: body => call('provider-models', body),
+    testProvider: body => call('provider-test', body),
     providerDetail: (provider, options) => call('provider-detail', { provider, ...options }),
     saveProvider: body => after(call('provider-save', body)),
     removeProvider: provider => after(call('provider-remove', { provider })),
     // After a failed turn: the Bot answers the user's last unanswered message, which is never sent again.
-    resume: botId => after(call('resume', { botId })),
-    // Escape hatch when continuous context overflow prevents auto-switching.
-    newPart: (botId, sessionId) => after(call('new-part', { botId, ...(sessionId ? { sessionId } : {}) })),
+    resume: (botId, target) => {
+      const sessionId = typeof target === 'string' ? target : target?.sessionId
+      return after(call('resume', { botId, ...(sessionId === undefined ? {} : { sessionId }), ...(target?.roomId === undefined ? {} : { roomId: target.roomId }) }))
+    },
+    // Dismiss one blocked-Bot failure notice (`botId`, optional `at`) or a batch (`[{ botId, at }]`).
+    dismissBlocked: (botIdOrItems, at) => after(call('dismiss-blocked', Array.isArray(botIdOrItems)
+      ? { items: botIdOrItems }
+      : { botId: botIdOrItems, ...(typeof at === 'number' && Number.isFinite(at) ? { at } : {}) })),
+    // Escape hatch when continuous context overflow prevents auto-switching, or manual `/new-part`.
+    newPart: (botId, sessionId, options) => after(call('new-part', {
+      botId,
+      ...(sessionId ? { sessionId } : {}),
+      ...(options?.manual ? { manual: true } : {}),
+      ...(options?.clean ? { clean: true } : {}),
+    })),
+    // Manual `/new-part` in a group chat: clean-rotates idle target Bots (or all idle members).
+    groupNewPart: (roomId, options) => after(call('group-new-part', {
+      roomId,
+      ...(Array.isArray(options?.botIds) && options.botIds.length > 0 ? { botIds: options.botIds } : {}),
+    })),
     folders: () => call('folders'),
     folderPick: () => call('folder-pick'),
-    folderList: path => call('folder-list', { path: path ?? '' }),
+    folderList: (path, options) => call('folder-list', { path: path ?? '', ...(options?.includeHidden ? { includeHidden: true } : {}) }),
+    folderMkdir: (path, name) => call('folder-mkdir', { path: path ?? '', name: name ?? '' }),
+    openExternalUrl: (url) => {
+      const target = typeof url === 'string' ? url.trim() : ''
+      if (!/^https?:\/\//i.test(target)) return
+      if (typeof window !== 'undefined' && typeof window.dsBotApp?.openExternal === 'function') {
+        return window.dsBotApp.openExternal(target)
+      }
+      if (typeof window !== 'undefined' && typeof window.open === 'function') {
+        window.open(target, '_blank', 'noopener,noreferrer')
+      }
+    },
     setTeamWorkspace: path => after(call('team-workspace', { path })),
     deleteBot: id => after(call('delete-bot', { id })),
     releasePrivate: id => after(call('private-release', { id })),
@@ -346,13 +460,50 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     roomTodoCheck: (roomId, id, done) => after(call('room-todo', { roomId, id, done })),
     roomTodoRemove: (roomId, id) => after(call('room-todo', { roomId, id, action: 'remove' })),
     roomTodoClear: roomId => after(call('room-todo', { roomId, action: 'clear' })),
-    send: (sessionId, text, options = {}) => after(call('send', {
-      sessionId: partFor(sessionId),
-      text,
-      ...(options.mode === 'steer' || options.mode === 'queue' ? { mode: options.mode } : {}),
-      ...(options.images?.length ? { images: options.images } : {}),
-      ...(options.files?.length ? { files: options.files } : {}),
-    })),
+    send: (sessionId, text, options = {}) => {
+      const explicitRequestId = typeof options.requestId === 'string' && options.requestId.trim() !== ''
+        ? options.requestId.trim()
+        : undefined
+      const request = options.request ?? { requestId: explicitRequestId ?? newSendRequestId() }
+      const payload = {
+        sessionId: partFor(sessionId),
+        text,
+        requestId: request.requestId,
+        ...(options.mode === 'steer' || options.mode === 'queue' ? { mode: options.mode } : {}),
+        ...(options.images?.length ? { images: options.images } : {}),
+        ...(options.files?.length ? { files: options.files } : {}),
+      }
+      const dispatch = async body => {
+        const result = await call('send', body)
+        if (result !== true) throw new Error(t('Request failed'))
+        return result
+      }
+      const send = async () => {
+        try {
+          return await dispatch(payload)
+        } catch (error) {
+          if (deliveryPhaseOf(error) === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
+            request.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
+          }
+          if (!updateSendRequest(request, error) || explicitRequestId) throw error
+          try {
+            return await dispatch({ ...payload, requestId: request.requestId })
+          } catch (retryError) {
+            if (deliveryPhaseOf(retryError) === DELIVERY_PHASE.DELIVERED_UNKNOWN) {
+              request.phase = DELIVERY_PHASE.DELIVERED_UNKNOWN
+            }
+            updateSendRequest(request, retryError)
+            throw retryError
+          }
+        }
+      }
+      return send().then((value) => {
+        // Refresh team state in the background once the host confirms durability so a slow
+        // `state` pull never keeps the composer locked on an already-accepted draft.
+        void Promise.resolve(after(Promise.resolve(value))).catch(() => {})
+        return value
+      })
+    },
     stageImage: (mediaType, data, name, signal) => call('stage-image', { mediaType, data, ...(name ? { name } : {}) }, signal),
     stageFile: (name, data, mediaType, signal) => call('stage-file', { name, data, ...(mediaType ? { mediaType } : {}) }, signal),
     stopChat: botId => after(call('stop-chat', { botId })),
@@ -404,19 +555,7 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       goalCompose: state.approvalOpen === roomId ? state.goalCompose : null,
       taskDeck: state.approvalOpen === roomId ? state.taskDeck : null,
     })),
-    openApproval: roomId => ui.set((state) => {
-      const snap = roster.getSnapshot()
-      const activeSet = new Set(['running', 'waiting_work', 'waiting_approval'])
-      const room = snap.roomsById?.[roomId]
-      const bot = snap.byId?.[roomId]
-      const hasTasks = room
-        ? (room.members ?? []).some(id => (snap.byId?.[id]?.tasks ?? []).some(item => item?.roomId === room.id && activeSet.has(item.status)))
-        : (bot?.tasks ?? []).some(item => !item?.roomId && activeSet.has(item.status))
-      if (hasTasks) {
-        return { ...state, taskDeck: { targetId: roomId, taskId: null, token: Date.now() }, approvalOpen: null, goalOpen: null, goalCompose: null }
-      }
-      return { ...state, approvalOpen: roomId, goalOpen: null, goalCompose: null, taskDeck: null }
-    }),
+    openApproval: roomId => ui.set(state => ({ ...state, approvalOpen: roomId, goalOpen: null, goalCompose: null, taskDeck: null })),
     closeApproval: () => ui.set(state => (state.approvalOpen ? { ...state, approvalOpen: null } : state)),
     // Values go out in these requests and never come back in a response.
     secretSet: payload => after(call('secret-set', payload)),
@@ -428,9 +567,9 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     secretEncrypt: passphrase => after(call('secret-encrypt', { passphrase })),
     secretDecrypt: passphrase => after(call('secret-decrypt', { passphrase })),
     secretRefreshExternal: (providerId, resolve = false) => after(call('secret-refresh-external', { ...(providerId ? { providerId } : {}), ...(resolve ? { resolve: true } : {}) })),
-    connectorConnect: (id, payload = {}) => after(call('connector-connect', { id, ...payload })),
+    connectorConnect: (id, payload = {}) => call('connector-connect', { id, ...payload }).then(value => after(Promise.resolve(value)), async (error) => { await after(Promise.resolve()).catch(() => {}); throw error }),
     connectorDisconnect: id => after(call('connector-disconnect', { id })),
-    connectorRetry: id => after(call('connector-retry', { id })),
+    connectorRetry: id => call('connector-retry', { id }).then(value => after(Promise.resolve(value)), async (error) => { await after(Promise.resolve()).catch(() => {}); throw error }),
     connectorSignInCode: (id, input) => after(call('connector-sign-in-code', { id, input })),
     connectorCancel: id => after(call('connector-cancel', { id })),
     connectorClient: (id, clientId, clientSecret) => after(call('connector-client', { id, clientId, clientSecret })),
@@ -456,6 +595,17 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     phonePair: () => after(call('phone-pair')),
     phonePairCancel: () => after(call('phone-pair-cancel')),
     phoneRemove: id => after(call('phone-remove', { id })),
+    phoneProbe: () => after(call('phone-probe')),
+    phoneTest: server => call('phone-test', server === undefined ? {} : { server }),
+    cloudAuthStatus: (refresh = false) => call('cloud-auth-status', { refresh }),
+    cloudAuthStart: (provider, opts) => after(call('cloud-auth-start', {
+      provider,
+      ...(opts?.remote ? { remote: true } : {}),
+      ...(opts?.mode ? { mode: opts.mode } : {}),
+    })),
+    cloudAuthComplete: callbackUrl => after(call('cloud-auth-complete', { callbackUrl })),
+    cloudAuthCancel: () => after(call('cloud-auth-cancel')),
+    cloudAuthSignOut: () => after(call('cloud-auth-signout')),
     apiSet: settings => after(call('api-set', settings)),
     apiTokenCreate: payload => after(call('api-token-create', payload)),
     apiTokenUpdate: (keyId, patch) => after(call('api-token-update', { keyId, ...patch })),
@@ -493,13 +643,15 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     scheduleCreate: task => call('schedule-create', task),
     scheduleDelete: (sessionId, id) => call('schedule-delete', { sessionId, id }),
     schedulePause: (sessionId, id, active) => call('schedule-pause', { sessionId, id, active }),
+    scheduleRun: (id, dryRun = false) => call('schedule-run', { id, dryRun }),
+    scheduleTest: draft => call('schedule-test', draft),
     exchange: (a, b) => call('exchange', { a, b }).catch(() => []),
     exchangeText: (id, a, b) => call('exchange-text', { id, ...(a !== undefined && b !== undefined ? { a, b } : {}) }).catch(() => undefined),
     fileText: file => call('file-text', { file }).catch(() => undefined),
     roomProgress: roomId => call('room-progress', { roomId }).catch(() => []),
     groupRows: (roomId, from, to, anchor) => call('group-rows', { roomId, from, ...(to === undefined ? {} : { to }), ...(anchor === undefined ? {} : { anchor }) }).catch(() => null),
     groupRelayReplies: (sessionId, preview) => call('group-relay-replies', { sessionId, preview }).catch(() => null),
-    earlier: (sessionId, cursor) => call('earlier', { sessionId, cursor: cursor ?? null }),
+    earlier: (sessionId, cursor, deliverables = false) => call('earlier', { sessionId, cursor: cursor ?? null, ...(deliverables ? { deliverables: true } : {}) }),
     // Hours come back in this browser's time zone, so days start at local midnight.
     usage: () => call('usage', { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
     // The details panel's status line: turns, speed, cache hits and context for one Bot.
@@ -529,12 +681,37 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
       ui.set(state => ({ ...state, toast: { text: error?.message ?? String(error), token: Date.now() } }))
     },
     // A message with no failure behind it (a review that expired, a window without the
-    // column): a toast, but not in the client-error log.
-    notice: text => ui.set(state => ({ ...state, toast: { text, token: Date.now() } })),
+    // column, dictation notices, or `/new-part` feedback): a toast, not in the error log.
+    notice: (text, options) => ui.set(state => ({
+      ...state,
+      toast: {
+        text,
+        ...(options?.tone ? { tone: options.tone } : {}),
+        ...(options?.action && typeof options.action.run === 'function' ? { action: options.action } : {}),
+        token: Date.now(),
+      },
+    })),
+    // #3091: the earlier-parts surface reports how a steered jump walk ended ('done' |
+    // 'limited' | 'error'), for the jump driver's continuation channel; null clears it.
+    // The verdict carries the jump id it answers: one whose walk was superseded by a newer
+    // jump before its result arrived must not pollute the new jump's state.
+    finishEarlierJump: (status, id) => ui.set(state => (state.jumpEarlier === undefined || state.jumpEarlier === null
+      || (id !== undefined && state.jumpEarlier.id !== id)
+      ? state
+      : status === null ? { ...state, jumpEarlier: null } : { ...state, jumpEarlier: { ...state.jumpEarlier, status } })),
+    // #3091: track live EarlierParts mount count per sessionId so the plugin jump driver
+    // knows whether an earlier-parts surface is mounted to answer `jumpEarlier`.
+    noteEarlierMounted: (sessionId, mounted) => {
+      if (!earlierMounted || typeof sessionId !== 'string' || sessionId === '') return
+      const next = (earlierMounted.get(sessionId) ?? 0) + (mounted ? 1 : -1)
+      if (next > 0) earlierMounted.set(sessionId, next)
+      else earlierMounted.delete(sessionId)
+    },
     dismissToast: token => ui.set(state => (state.toast && (token === undefined || state.toast.token === token) ? { ...state, toast: null } : state)),
     noteTurnTime: (sessionId, turn, key, time) => {
       if (sessionId === undefined || !Number.isFinite(turn) || !Number.isFinite(time)) return
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set
+      update((state) => {
         const turns = state[sessionId] ?? {}
         const entry = turns[turn] ?? {}
         const next = key === 'first' && entry.first !== undefined ? Math.min(entry.first, time) : time
@@ -544,7 +721,8 @@ export function teamActions({ call, after, partFor, roster, ui, live, cards, hel
     },
     noteTurnPeer: (sessionId, turn, peerId) => {
       if (sessionId === undefined || !Number.isFinite(turn)) return
-      turnClock.set((state) => {
+      const update = turnClock.setBatched ?? turnClock.set
+      update((state) => {
         const turns = state[sessionId] ?? {}
         const entry = turns[turn] ?? {}
         if (entry.peer === peerId) return state
@@ -782,6 +960,7 @@ export function createUpdateController({
     openOwnApp: async () => { await getOwnAppUpdates()?.open?.() },
     downloadOwnApp: async () => { await getOwnAppUpdates()?.download?.() },
     setOwnAppAutoUpdate: async (enabled) => { await getOwnAppUpdates()?.setAutoUpdate?.(enabled === true) },
+    setOwnAppUpdateChannel: async (channel) => { await getOwnAppUpdates()?.setChannel?.(channel) },
   }
 
   return { actions, start }
@@ -917,8 +1096,33 @@ export function createBrowserController({
       browserActivate: (botId, tabId) => ensureBrowsers()?.activate(botId, tabId),
       browserShow: (tabId, box) => ensureBrowsers()?.show(tabId, box),
       browserNavigate: (tabId, input) => ensureBrowsers()?.navigate(tabId, input),
+      // `open_browser` (host) and a clicked local-preview link both land here: a fresh
+      // tab for that Bot, in its own strip, and the right panel switches to the browser.
+      browserOpenUrl: (botId, url) => {
+        const inst = ensureBrowsers()
+        if (!inst || typeof botId !== 'string' || botId === '') return false
+        // Callers may hold a Session id (a chat row) rather than the Bot id.
+        const target = ownerOf(botId) ?? ownerOf(chatOfSession(roster.getSnapshot(), botId)?.id)
+        if (!target) return false
+        inst.ensureTabs(target.ownerId)
+        const tabId = inst.openTab(target.ownerId, url)
+        if (!tabId) return false
+        ui.set(state => ({
+          ...state,
+          inbox: false,
+          details: target.detailsId,
+          view: 'browser',
+          renaming: false,
+          tab: null,
+          panelYield: yieldBrowser(state),
+        }))
+        return true
+      },
       browserCommand: (tabId, name) => ensureBrowsers()?.command(tabId, name),
       browserFocus: tabId => ensureBrowsers()?.focus(tabId),
+      browserExecute: (tabId, script, options) => ensureBrowsers()?.execute(tabId, script, options),
+      browserPreview: (tabId, options) => ensureBrowsers()?.setPreview(tabId, options),
+      browserClearErrors: tabId => ensureBrowsers()?.clearConsoleErrors(tabId),
       browserTakeover: bridge.views ? async (botId) => {
         const result = await call('browser-takeover', { botId })
         await bridge.views.hold(botId, true)
@@ -968,7 +1172,7 @@ export function createBrowserController({
       const snapshot = roster.getSnapshot()
       if (!snapshot.ready) return
       const on = snapshot.browser === true
-      if (on && !stopReads) stopReads = serveBrowserReads({ browsers: inst, post: call })
+      if (on && !stopReads) stopReads = serveBrowserReads({ browsers: { ...inst, openUrl: (botId, url) => actions.browserOpenUrl(botId, url) }, post: call })
       if (!on && stopReads) { stopReads(); stopReads = null }
       const retainIds = [...snapshot.bots.map(bot => bot.id), ...extraRetainIds()]
       void Promise.resolve(inst.retain(retainIds)).catch(() => {})
@@ -1158,4 +1362,170 @@ export function startComputerBridge({
     stopped = true
     for (const cleanup of cleanups) cleanup()
   }
+}
+
+// Canonical settings page ids recognized by `selectPanel` in standalone mode.
+export const SETTINGS_PANEL_IDS = new Set([
+  'overview', 'account', 'general', 'shortcuts', 'appearance',
+  'models', 'local-agents', 'bot-models', 'deepseek-services',
+  'bots', 'groups', 'schedules',
+  'connectors', 'im', 'phone', 'api',
+  'computer', 'browser', 'web-search', 'capabilities', 'secrets',
+  'plugins', 'usage', 'about', 'privacy', 'feedback',
+])
+
+// Shared action assembler: builds the complete shared-view action surface from
+// team-core controllers plus narrow host callbacks, so neither adapter defines
+// shared-view actions directly.
+export function assembleTeamActions({
+  call,
+  after,
+  store,
+  foldWrites,
+  panelFolded,
+  nav,
+  updateCtrl,
+  browserCtrl,
+  earlierMounted,
+  clearPanelYieldOnToggle = false,
+  host = {},
+  extra = {},
+}) {
+  const { roster, ui, live, cards, heldCards, turnClock, questionDrafts, partFor } = store
+  const baseActions = teamActions({
+    call,
+    after,
+    partFor,
+    roster,
+    ui,
+    live,
+    cards,
+    heldCards,
+    turnClock,
+    panelFolded,
+    questionDrafts,
+    foldWrites,
+    earlierMounted,
+  })
+  const storeActions = createStoreActions({ store, clearPanelYieldOnToggle })
+
+  const actions = {}
+  const sharedActions = {
+    ...baseActions,
+    ...storeActions,
+    ...nav.actions,
+    ...updateCtrl.actions,
+    ...browserCtrl.actions,
+
+    closePanel: () => {
+      baseActions.closePanel()
+      host.afterClosePanel?.()
+    },
+    closeOverlay: () => {
+      if (ui.getSnapshot().groupActivity) {
+        actions.closeGroupActivity()
+        return
+      }
+      const hadDialog = Boolean(ui.getSnapshot().newChat || ui.getSnapshot().exchange)
+      baseActions.closeOverlay()
+      if (!hadDialog) host.afterCloseOverlay?.()
+    },
+    toggleDetails: (id, force) => {
+      baseActions.toggleDetails(id, force)
+      host.afterToggleDetails?.()
+    },
+    ...(typeof host.afterPluginsChange === 'function'
+      ? Object.fromEntries(
+        ['pluginsInstall', 'pluginsToggle', 'pluginsRemove', 'pluginsUpdate', 'pluginsConsent', 'pluginsRetry']
+          .map(key => [key, async (...args) => {
+            const res = await baseActions[key](...args)
+            try { await host.afterPluginsChange({ action: key }) } catch { /* host reports UI plugin sync errors */ }
+            return res
+          }]),
+      )
+      : {}),
+
+    openChanges: async (changes) => {
+      if (changes === null || typeof changes !== 'object'
+        || typeof changes.sessionId !== 'string'
+        || !Number.isInteger(changes.seq)
+        || (host.requireChangesTurn === true && !Number.isInteger(changes.turn))) return
+      let available = false
+      try { available = (await call('changes-check', { sessionId: changes.sessionId, seq: changes.seq })) === true } catch { available = false }
+      if (!available) { actions.notice(t('These changes are no longer available')); return }
+      await host.openChanges?.(changes, actions)
+    },
+
+    steerQueued: async (sessionId) => {
+      if (!sessionId || typeof host.steerQueued !== 'function') return
+      const tryBotBatch = async (ids) => {
+        if (roster.getSnapshot().byId?.[sessionId] === undefined) return 'fallback'
+        try {
+          const result = await actions.steerQueueBatch(sessionId, ids)
+          return result?.fallback === true ? 'fallback' : 'done'
+        } catch (error) {
+          return error?.code === 'bot/not-found' ? 'fallback' : 'failed'
+        }
+      }
+      const reportSteerError = () => {
+        actions.reportError(new Error(t('Couldn’t steer the queued messages. Try again.')), 'steer-queue')
+      }
+      await host.steerQueued(sessionId, { tryBotBatch, reportSteerError, actions })
+    },
+
+    isAgentSession: id => Boolean(host.isAgentSession?.(id)),
+    openSession: (id, message) => {
+      if (host.isAgentSession?.(id)) return actions.openAgentSession(id)
+      nav.bumpNavSeq()
+      const target = partFor(id)
+      const fromInbox = ui.getSnapshot().inbox === true
+      return host.openTeamSession?.({ id, target, fromInbox, message, actions })
+    },
+    openAgentSession: sessionId => host.openAgentSession?.(sessionId, { nav, actions }),
+    setSurface: mode => host.setSurface?.(mode, { actions }),
+
+    addAgent: (...args) => host.agent?.addAgent?.(...args),
+    openAgent: (...args) => host.agent?.openAgent?.(...args),
+    newAgentSession: (...args) => host.agent?.newAgentSession?.(...args),
+    archiveAgentSession: (...args) => host.agent?.archiveAgentSession?.(...args),
+    renameAgentSession: (...args) => host.agent?.renameAgentSession?.(...args),
+    forkSession: (...args) => host.agent?.forkSession?.(...args),
+    removeAgent: (...args) => host.agent?.removeAgent?.(...args),
+
+    selectPanel: id => host.selectPanel?.(id, actions),
+    toggleSidebar: () => (host.toggleSidebar ? host.toggleSidebar(actions) : actions.toggleLeftHidden()),
+    setSidebarWide: next => (host.setSidebarWide ? host.setSidebarWide(next, actions) : actions.setSidebarPref(next ? 'open' : 'hidden')),
+
+    canOpenFiles: () => Boolean(host.canOpenFiles?.()),
+    openFiles: () => host.openFiles?.(actions),
+    canOpenTerminal: () => Boolean(host.canOpenTerminal?.()),
+    newTerminal: () => host.newTerminal?.(actions),
+    watchAgentTerminals: sessionId => host.watchAgentTerminals?.(sessionId, actions) ?? (() => {}),
+
+    canReferenceChat: () => Boolean(host.canReferenceChat?.()),
+    referenceChat: (sessionId, arg) => host.referenceChat?.(sessionId, arg),
+
+    speech: () => host.speech?.(),
+    voiceSetup: providerId => host.voiceSetup?.(providerId) ?? null,
+    closingReply: (sessionId, turn) => host.closingReply?.(sessionId, turn),
+    turnFacts: sessionId => host.turnFacts?.(sessionId),
+    watchTurns: (sessionId, listener) => host.watchTurns?.(sessionId, listener) ?? (() => {}),
+
+    draftFiles: ids => host.drafts?.draftFiles?.(ids) ?? [],
+    restoreDraftFiles: (sessionId, files) => host.drafts?.restoreDraftFiles?.(sessionId, files) ?? [],
+    releaseDraftFiles: ids => host.drafts?.releaseDraftFiles?.(ids),
+
+    signInEntry: () => host.account?.signInEntry?.() ?? null,
+    canSignIn: () => Boolean(host.account?.canSignIn?.()),
+    accountT: () => host.account?.accountT?.() ?? (key => key),
+
+    holdSettingsLook: () => (host.holdSettingsLook ? host.holdSettingsLook() : () => {}),
+  }
+
+  for (const key of Object.keys(extra)) {
+    if (Object.hasOwn(sharedActions, key)) {
+      throw new Error(`assembleTeamActions: extra action "${key}" collides with a shared action`)
+    }
+  }
+  return Object.assign(actions, sharedActions, extra)
 }

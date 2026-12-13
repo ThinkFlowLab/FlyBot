@@ -12,7 +12,7 @@
 import { assembleAssistantStream } from '@deepseek-ai/dsh-llm/assistant-stream'
 
 /** @returns {SessionLog} a log that holds nothing yet */
-export const emptyLog = () => ({ header: null, cursor: -1, events: [], hasMore: false, projections: null, writing: null, streamRevision: null, revision: 0 })
+export const emptyLog = () => ({ header: null, cursor: -1, events: [], hasMore: false, projections: null, projectionsCursor: null, writing: null, streamRevision: null, revision: 0 })
 
 const seqOf = event => event.seq
 const changed = (log, change) => ({ ...log, ...change, revision: log.revision + 1 })
@@ -34,11 +34,40 @@ function join(log, header, opening) {
   return { events: [...before, ...opening], joined: before.length > 0 }
 }
 
+const isReasoningChunk = chunk => (
+  (chunk?.type === 'block-start' && chunk?.blockType === 'reasoning')
+  || chunk?.type === 'reasoning-delta'
+)
+
+function streamReasoningStart(stream) {
+  for (const record of Array.isArray(stream) ? stream : []) {
+    if (record?.type === 'reasoning-chunks' && Number.isFinite(record.time0) && record.time0 > 0) {
+      return record.time0
+    }
+    if (record?.type === 'chunk' && isReasoningChunk(record.chunk) && Number.isFinite(record.time) && record.time > 0) {
+      return record.time
+    }
+  }
+  return undefined
+}
+
 // The reply being written. Its chunks are a list that only grows at its end, each node
 // pointing at the one before, so every log keeps the chunks it saw; the assembler is
 // shared by the logs of one attempt and fed forward when a newer log reads it.
 function newWriting({ attemptId, turn, step, startedAfterSeq }, next, stream = []) {
-  return { attemptId, turn, step, startedAfterSeq, next, base: stream, tail: null, count: 0, shared: { tail: null, count: 0, assembler: assembleAssistantStream(stream) } }
+  const reasoningStartedAt = streamReasoningStart(stream)
+  return {
+    attemptId,
+    turn,
+    step,
+    startedAfterSeq,
+    next,
+    base: stream,
+    ...(reasoningStartedAt !== undefined ? { reasoningStartedAt } : {}),
+    tail: null,
+    count: 0,
+    shared: { tail: null, count: 0, assembler: assembleAssistantStream(stream) },
+  }
 }
 
 /**
@@ -52,6 +81,9 @@ export function applyFrame(log, frame) {
     const opening = frame.records.map(record => record.event)
     const { events, joined } = join(log, frame.header, opening)
     const attempt = frame.assistantStream?.activeAttempt
+    const projectionsCursor = Number.isSafeInteger(frame.projections?.asOfSeq)
+      ? frame.projections.asOfSeq
+      : (Number.isSafeInteger(frame.cursor) ? frame.cursor : -1)
     return {
       log: changed(log, {
         header: frame.header,
@@ -59,6 +91,7 @@ export function applyFrame(log, frame) {
         events,
         hasMore: joined ? log.hasMore : frame.hasMore,
         projections: frame.projections ?? null,
+        projectionsCursor,
         writing: attempt === undefined ? null : newWriting(attempt, attempt.nextIndex, attempt.stream),
         streamRevision: frame.assistantStream?.revision ?? null,
       }),
@@ -87,7 +120,25 @@ export function applyFrame(log, frame) {
     if (part.type === 'chunk') {
       if (part.index !== writing.next) return { log, reopen: true }
       const tail = { chunk: part.chunk, before: writing.tail }
-      return { log: changed(log, { ...counted, writing: { ...writing, next: writing.next + 1, tail, count: writing.count + 1 } }), reopen: false }
+      const reasoningStartedAt = writing.reasoningStartedAt === undefined
+        && isReasoningChunk(part.chunk)
+        && Number.isFinite(part.time)
+        && part.time > 0
+        ? part.time
+        : writing.reasoningStartedAt
+      return {
+        log: changed(log, {
+          ...counted,
+          writing: {
+            ...writing,
+            ...(reasoningStartedAt !== undefined ? { reasoningStartedAt } : {}),
+            next: writing.next + 1,
+            tail,
+            count: writing.count + 1,
+          },
+        }),
+        reopen: false,
+      }
     }
     if (part.type === 'end') {
       // An end that names more chunks than came: the reply's last chunks were missed.
@@ -140,10 +191,13 @@ export function writingBlocks(log) {
   let node = writing.tail
   for (let count = writing.count; count > shared.count && node !== null; count -= 1, node = node.before) ahead.push(node.chunk)
   if (node === shared.tail) {
-    for (const chunk of ahead.reverse()) shared.assembler.push(chunk)
-    shared.tail = writing.tail
-    shared.count = writing.count
-    return shared.assembler.blocks()
+    if (ahead.length > 0 || shared.cachedBlocks === undefined) {
+      for (const chunk of ahead.reverse()) shared.assembler.push(chunk)
+      shared.tail = writing.tail
+      shared.count = writing.count
+      shared.cachedBlocks = shared.assembler.blocks()
+    }
+    return shared.cachedBlocks
   }
   // An older log, or another branch: its own chunks from the start.
   const own = []
@@ -196,5 +250,5 @@ export function transcriptOf(log) {
 
 /**
  * @typedef {{ header: object | null, cursor: number, events: object[], hasMore: boolean, projections: object | null,
- *   writing: object | null, streamRevision: number | null, revision: number }} SessionLog
+ *   projectionsCursor: number | null, writing: object | null, streamRevision: number | null, revision: number }} SessionLog
  */

@@ -3,7 +3,8 @@
 // caching rejected dynamic imports.
 import { Suspense, createElement as h } from 'react'
 import { t } from '../../../ds-bot/src/client/i18n.js'
-import { installStyles } from '../../../ds-bot/src/client/styles.js'
+import { PAGE_LOADING } from '../../../ds-bot/src/client/motion.js'
+import { installStyles } from '../../../ds-bot/src/client/style-install.js'
 import { createChunkLoader, createRetryableLazy } from './retryable-lazy.js'
 import { SlotErrorBoundary } from './slots.js'
 
@@ -24,7 +25,7 @@ function lazyPage(load, exportName, { chunkPattern, styles = [], boundary = true
   }, mod => mod[exportName])
 
   function LazySettingsPage(props) {
-    const fallback = boundary ? h('div', { className: 'dsb-engine-loading', role: 'status' }, t('Loading…')) : null
+    const fallback = boundary ? h('div', { className: 'dsb-engine-loading', role: 'status', [PAGE_LOADING]: '' }, t('Loading…')) : null
     const content = h(Suspense, { fallback }, h(Lazy, props))
     if (!boundary) return content
     return h(SlotErrorBoundary, {
@@ -34,6 +35,8 @@ function lazyPage(load, exportName, { chunkPattern, styles = [], boundary = true
     }, content)
   }
   LazySettingsPage.reset = () => { Lazy.reset() }
+  LazySettingsPage.preload = () => Lazy.preload?.()
+  LazySettingsPage.isLoaded = () => Lazy.isLoaded?.() === true
   return LazySettingsPage
 }
 
@@ -147,6 +150,11 @@ export const PhonePage = lazyPage(
   () => import('../../../ds-bot/src/client/phone-page.js'),
   'PhonePage',
   { chunkPattern: /\/phone-page(?:-[^/?#]+)?\.js(?:$|[?#])/i },
+)
+export const CloudAccountPage = lazyPage(
+  () => import('../../../ds-bot/src/client/cloud-account.js'),
+  'CloudAccountPage',
+  { chunkPattern: /\/cloud-account(?:-[^/?#]+)?\.js(?:$|[?#])/i },
 )
 export const PluginsPage = lazyPage(
   () => import('../../../ds-bot/src/client/plugins-page.js'),

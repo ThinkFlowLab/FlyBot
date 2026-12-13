@@ -7,7 +7,7 @@ export const PROTOCOLS = ['openai-completions', 'openai-responses', 'anthropic-m
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 export const RETRY_FALLBACK = {
   modes: ['normal', 'always'],
-  codes: ['EMPTY_RESPONSE', 'MALFORMED_RESPONSE', 'QUOTA', 'RATE_LIMIT', 'SERVER', 'STREAM_CLOSED', 'TIMEOUT', 'TRANSPORT'],
+  codes: ['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'MALFORMED_RESPONSE', 'QUOTA', 'RATE_LIMIT', 'SERVER', 'STREAM_CLOSED', 'TIMEOUT', 'TRANSPORT'],
   defaults: {
     mode: 'normal',
     maxRetries: 5,

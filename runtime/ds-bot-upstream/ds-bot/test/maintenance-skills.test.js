@@ -194,6 +194,7 @@ test('bundled skills follow progressive disclosure, line budgets, valid referenc
     'memory-tidy.js',
     'cursor-cli',
     'schedule_create',
+    teamTool('group_schedule_create'),
     'this_session',
     '1m',
     '5m',

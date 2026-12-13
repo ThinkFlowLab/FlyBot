@@ -108,7 +108,18 @@ async function bootHarness({ enabled = true, externalProvider = false, delayedTo
     ctx: root,
     state,
     load: async () => {},
-    save: async () => {
+    save: async (options = {}) => {
+      if (typeof options.stage === 'function' || typeof options.commit === 'function' || typeof options.beforeCommit === 'function') {
+        const undo = options.stage?.()
+        undo?.()
+        try {
+          options.beforeCommit?.()
+          options.commit?.()
+        } catch (error) {
+          undo?.()
+          throw error
+        }
+      }
       for (const listener of [...savedListeners]) await listener()
     },
     onSaved: (listener) => {

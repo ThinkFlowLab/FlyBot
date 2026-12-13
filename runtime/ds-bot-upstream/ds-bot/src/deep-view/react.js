@@ -1,0 +1,13 @@
+// Browser React entry point for Deep View inside DS Bot.
+export { WidgetView, WidgetCard, ViewMenuList, LegacyViewCard, settledCardSummary, sourceHost } from './react/widget.jsx'
+export { ViewUi, useViewUi, useOptionKeys, keyLetter, DvuiRoot, Segmented, CheckIcon, CopyIcon, DotsIcon, DownloadIcon, TableIcon, InfoIcon, LinkIcon, CloseIcon, english } from './react/ui.jsx'
+export { WidgetChart, ChartTable, chartData, chartCsv, chartMarkdown, formatNumber, niceTicks } from './react/chart.jsx'
+export { HtmlFrame, frameDocument, themeVars, FRAME_POLICY, HTML_CSS } from './react/frame.jsx'
+export { DeepViewFence, streamTitle, fenceViewT } from './react/fence.jsx'
+export { DeepViewHtmlFence } from './react/html-fence.jsx'
+export { InlineHtmlCard, CanvasErrorBar, useCanvasThemeBridge } from './react/canvas/InlineHtmlCard.jsx'
+export { DEEP_VIEW_CSS } from './styles.js'
+export { compileDeepUi, parseDeepUi, DEEP_VIEW_FENCE_LANGUAGES, DEEP_VIEW_HTML_FENCE_LANGUAGES, isDeepViewFenceLanguage } from './parser.js'
+export { uiEn, uiZh } from './copy.js'
+export { createViewT } from './view-keys.js'
+export { setWorkspaceImageReader, getWorkspaceImageReader, createWorkspaceImageResolver } from './workspace-image.js'

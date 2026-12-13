@@ -158,15 +158,20 @@ test('ensureLocale retries transient failures with incrementing ?retry=N busting
 
 test('every literal the client translates has an entry in all supported locales', async () => {
   await loadAllLocales()
-  const dir = new URL('../src/client/', import.meta.url)
+  const dirs = [
+    new URL('../src/client/', import.meta.url),
+    new URL('../src/shared/', import.meta.url),
+  ]
   const missing = []
   const locales = ['zh', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de']
-  for (const name of readdirSync(dir).filter(file => file.endsWith('.js'))) {
-    const text = readFileSync(new URL(name, dir), 'utf8')
-    for (const match of text.matchAll(/\bt\(\s*(['"])((?:\\.|(?!\1).)*)\1/g)) {
-      const key = match[2].replace(/\\'/g, "'")
-      for (const loc of locales) {
-        if (!Object.hasOwn(DICTIONARY[loc] ?? {}, key)) missing.push(`${loc}:${name}: ${key}`)
+  for (const dir of dirs) {
+    for (const name of readdirSync(dir).filter(file => file.endsWith('.js'))) {
+      const text = readFileSync(new URL(name, dir), 'utf8')
+      for (const match of text.matchAll(/\bt\(\s*(['"])((?:\\.|(?!\1).)*)\1/g)) {
+        const key = match[2].replace(/\\'/g, "'")
+        for (const loc of locales) {
+          if (!Object.hasOwn(DICTIONARY[loc] ?? {}, key)) missing.push(`${loc}:${name}: ${key}`)
+        }
       }
     }
   }
@@ -182,6 +187,19 @@ test('every DICTIONARY.zh key exists in all other supported locales', () => {
     }
   }
   assert.deepEqual(missing, [])
+})
+
+test('the group task board heading has its own key, apart from the drawer Tasks tab', async () => {
+  await loadAllLocales()
+  const client = new URL('../src/client/', import.meta.url)
+  assert.match(readFileSync(new URL('task-board.js', client), 'utf8'), /bt-section-title' \}, t\('Task board'\)/)
+  assert.match(readFileSync(new URL('details-drawer.js', client), 'utf8'), /tasks: 'Tasks'/)
+  assert.equal(DICTIONARY.zh['Task board'], '任务板')
+  assert.equal(DICTIONARY.zh.Tasks, '任务')
+  assert.equal(DICTIONARY['zh-TW']['Task board'], '任務板')
+  for (const loc of ['zh', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de']) {
+    assert.notEqual(DICTIONARY[loc]['Task board'], DICTIONARY[loc].Tasks, loc)
+  }
 })
 
 test('copy follows the DSH language across all locales and stays English without a locale service', () => {
@@ -288,6 +306,7 @@ test('user-facing host errors translate across all non-English locales', () => {
     'This file cannot be read here',
     'That wait is no longer open',
     'Nothing to send',
+    'This question is no longer open',
     'This view is no longer open',
     'This is not a photo DS Bot can send',
     'A photo did not arrive. Send it again.',
@@ -568,5 +587,24 @@ test('built plugin client.js registers all 7 non-English locales synchronously w
     assert.equal(mock.bind('ds-bot')('Settings'), 'Settings')
   } finally {
     for (const off of cleanups.reverse()) { try { off() } catch { /* ignore */ } }
+  }
+})
+
+test('message jump notices are translated in every supported locale', async () => {
+  const keys = [
+    'Could not load earlier messages',
+    'Message is further back; scroll up to load more',
+    'Message not found in history',
+  ]
+  const mock = fakeLocale('en')
+  const off = installLocale(mock)
+  try {
+    for (const locale of ['zh', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de']) {
+      mock.setActive(locale)
+      await ensureLocale(locale)
+      for (const key of keys) assert.notEqual(t(key), key, `${locale}: ${key}`)
+    }
+  } finally {
+    off()
   }
 })

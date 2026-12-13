@@ -58,11 +58,21 @@ test('apply registers listeners and effects in a fixed order', (t) => {
   assert.deepEqual(ctx.calls, [
     'effect ds-bot: diagnostics log',
     'effect ds-bot: state lock',
+    'effect ds-bot: session recovery',
+    'on workspace/session-archived',
+    'on workspace/session-unarchiving',
+    'effect ds-bot: session lifecycle',
     'effect ds-bot: coordination db',
     'effect ds-bot: ledger',
+    'on session/event',
     'on agent/pre-step',
     'effect ds-bot: dsh adapter',
     'on agent/pre-step (prepend)',
+    'on agent/assistant-stream',
+    'on session/event',
+    'on agent/inbox/claimed',
+    'on agent/inbox/discarded',
+    'on agent/error',
     'on agent/request-error (prepend)',
     'on llm/adapters-updated',
     'on credentials/reference-updated',
@@ -74,6 +84,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on subagent/start',
     'on subagent/end',
     'on agent/inbox/claimed',
+    'on agent/assistant-stream',
     'on session/event',
     'on subagent/start',
     'on subagent/end',
@@ -84,6 +95,11 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on session/event',
     'effect ds-bot: lost hand-offs',
     'effect ds-bot: requests dedup cache',
+    'on session/event',
+    'on agent/status',
+    'on agent/disposed',
+    'on workspace/session-archived',
+    'effect ds-bot: session pool',
     'effect ds-bot: privacy cache',
     'on tools/execute',
     'on session-manager/session-deleted',
@@ -100,15 +116,24 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on tools/change',
     'tools guard',
     'on agent/created',
+    'on agent/pre-step',
     'on system-prompt/assemble',
     'on llm/stream',
     'on session/event',
     'on agent/disposed',
     'effect ds-bot: deepseek services',
+    // side-app.js: the write/edit diff-base capture, then the module's own cleanup.
+    'on tools/execute',
+    'effect ds-bot: side apps',
     'effect ds-bot: chat index',
     'effect ds-bot: group rounds',
     'on session/event',
     'effect ds-bot: group step lines',
+    // groups.js: group inbox-to-ledger ownership handover, dispatch recovery, and pre-step backstop.
+    'on agent/created',
+    'on session/event',
+    'on agent/status',
+    'on agent/pre-step',
     'on llm/stream',
     'on agent/created',
     'on agent/disposed',
@@ -122,8 +147,9 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on tools/execute',
     'on approval/request (prepend)',
     'effect ds-bot: extra folders section',
-    'prompt bot-extra-folders 642',
+    'prompt bot-extra-folders 10315',
     'effect ds-bot: resume lifecycle',
+    'on session/event',
     'effect ds-bot: memory recovery',
     'effect ds-bot: memory section',
     'prompt bot-memory 10320',
@@ -134,6 +160,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: memory tidy',
     'effect ds-bot: Bot compaction',
     'on agent/created',
+    'on session/event',
     'effect ds-bot: wake parts that wait for their run mode',
     'on agent/pre-step (prepend)',
     'on system-prompt/assemble (prepend)',
@@ -146,12 +173,11 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on llm/stream',
     'on session/event',
     'on agent/disposed',
-    // bot-tasks.js: approval status bridge, foreground inbox handoff, and turn/end task settlement.
-    'effect ds-bot: bot-tasks approval bridge',
+    // bot-tasks.js: retired L3/L4 cleanup, send-admission RPC tracking, and group-relay discard hooks.
+    'effect ds-bot: retired bot-tasks cleanup',
     'on agent/inbox/inserted',
     'on agent/inbox/discarded',
     'on session/event',
-    'on agent/disposed',
     // changes.js: the announced workspace/changes turn, remembered for the group row.
     'on session/event',
     'on llm/stream',
@@ -164,33 +190,49 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'on llm/stream',
     'effect ds-bot: load secrets',
     'effect ds-bot: connectors',
+    'on workspace/session-archived',
     'prompt feature-packs 10310',
     'on session/event',
     'on agent/created',
     'effect ds-bot: capabilities',
     'effect ds-bot: plugins',
+    'on plugin-manager/changed',
+    'on tools/execute',
     'on agent/status',
     'effect ds-bot: learning',
     'on agent/disposed',
+    'on workspace/session-archived',
+    'effect ds-bot: script schedules lifecycle',
     'on tools/pre-execute',
     'on tools/execute',
+    'on agent/inbox/inserted',
+    'on agent/created',
     'on agent/status',
     'on agent/created',
     'on agent/disposed',
     'on tools/change',
     'on user-questions/request (prepend)',
     'on tools/pre-execute',
+    'on tools/result',
     'on tools/execute',
     'on session/event',
     'on llm/stream',
     'effect ds-bot: computer use section',
     'prompt computer-use:ds-bot 0',
+    'on workspace/session-archived',
     'effect ds-bot: computer use',
     'effect ds-bot: inbox',
     'on llm/stream',
+    'on llm-pi-ai/request-headers',
+    'effect ds-bot: xai-plan',
+    'on llm/stream',
+    'effect ds-bot: provider concurrency gate',
     'effect ds-bot: usage ledger',
     'on llm/stream',
     'on session/event',
+    'on session-manager/session-deleted',
+    'on session/disposed',
+    'on agent/disposed',
     'effect ds-bot: update check',
     'effect ds-bot: dsh update install',
     'on session-telemetry/record',
@@ -200,6 +242,7 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'effect ds-bot: mobile room signals',
     'on user-questions/request (prepend)',
     'on session/event',
+    'on goal/activation-changed',
     'effect ds-bot: session controls',
     'on agent/status',
     'on agent/disposed',
@@ -216,17 +259,26 @@ test('apply registers listeners and effects in a fixed order', (t) => {
     'route GET /api/bot/fonts/ds-bot-serif-sc-medium.woff2',
     'effect ds-bot: font route ds-bot-serif-sc-bold.woff2',
     'route GET /api/bot/fonts/ds-bot-serif-sc-bold.woff2',
+    'effect ds-bot: deep-view rich asset route',
+    'route GET /api/bot/deep-view-rich.js',
+    'effect ds-bot: deep-view html frame route',
+    'route GET /api/bot/deep-view-html-frame.html',
     'effect ds-bot: session follow route',
     'route GET /api/bot/session',
     'effect ds-bot: session follows',
     'effect ds-bot: background jobs',
+    'effect ds-bot: engine-settings passive session cache',
+    'effect ds-bot: cloud auth',
     'on session/event',
     'effect ds-bot: im',
+    'on agent/inbox/inserted',
     'effect ds-bot: external API gateway',
     'effect ds-bot: phone link',
     'on agent/inbox/discarded',
     'on agent/disposed',
     'effect ds-bot: api route',
+    'route POST /api/bot/upload',
+    'route GET,HEAD /api/bot/workspace-media',
     'route POST /api/bot',
     'effect ds-bot: load state',
     'effect ds-bot: local agents',
@@ -313,10 +365,11 @@ const TEAM = {
   questions: {},
 }
 
-test('in the Desktop profile read_browser is the last tool and reads through the window', async (t) => {
+test('in the Desktop profile open_browser is the last tool and read_browser reads through the window', async (t) => {
   const { ctx, call, stop } = start(TEAM, { services: { profileContext: { name: 'desktop' } } })
   t.after(stop)
-  assert.equal(rt.teamTools.at(-1).name, 'read_browser')
+  assert.equal(rt.teamTools.at(-1).name, 'open_browser')
+  assert.equal(rt.teamTools.at(-2).name, 'read_browser')
   assert.ok(ctx.calls.indexOf('effect ds-bot: browser channel') < ctx.calls.indexOf('effect ds-bot: api route'))
   const read = args => rt.teamTools.find(d => d.name === 'read_browser').execute(args, { agent: { id: 'b2' } })
 
@@ -335,6 +388,19 @@ test('in the Desktop profile read_browser is the last tool and reads through the
   assert.match(text, /Hello from the page/)
   assert.match(text, /\[1\] link "More" → https:\/\/example\.com\/more/)
   assert.equal((await call('state', {})).value.browser, true)
+  const open = args => rt.teamTools.find(d => d.name === 'open_browser').execute(args, { agent: { id: 'b2' } })
+  assert.match(await open({ url: 'file:///etc/passwd' }), /cannot open in your browser panel/)
+  assert.match(await open({ url: 'http://user:pass@localhost:5173/' }), /cannot open in your browser panel/)
+  const openingPoll = call('browser-wait', { clientId: 'w2', open: {} })
+  await new Promise(resolve => setTimeout(resolve, 10))
+  const opening = open({ url: 'http://localhost:5173/demo' })
+  const openResponse = (await openingPoll).value
+  assert.equal(openResponse.requests.length, 1)
+  assert.equal(openResponse.requests[0].botId, 'b2')
+  assert.equal(openResponse.requests[0].url, 'http://localhost:5173/demo')
+  assert.equal(openResponse.requests[0].open, true)
+  assert.equal((await call('browser-result', { id: openResponse.requests[0].id, ok: true, opened: true })).value, true)
+  assert.match(await opening, /Opened http:\/\/localhost:5173\/demo in your browser panel/)
 })
 
 test('browser takeover and give-back are user-only and publish hold state', async t => {

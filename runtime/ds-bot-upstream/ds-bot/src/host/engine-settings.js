@@ -19,6 +19,8 @@ const APP_BOOT_MODULE = '@deepseek-ai/dsh-app-boot'
 const PLUGIN_INVENTORY_MODULE = '@deepseek-ai/dsh-host-plugin-inventory'
 const CORE_DS_BOT_BUNDLES = new Set(['ds-bot', '@deepseek-ai/ds-bot', 'dsbot-engine', '@deepseek-ai/dsh-base'])
 const MAX_PKG_JSON_BYTES = 256 * 1024
+const INACTIVITY_DAYS = new Set([7, 30, 90])
+const DAY_MS = 86_400_000
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const refused = message => Object.assign(new Error(message), { code: 'bot/refused' })
@@ -247,21 +249,57 @@ export function install(rt) {
     if (readOnly !== undefined) throw Object.assign(new Error(readOnly), { code: 'bot/read-only' })
   }
 
-  async function passiveSessionMap(signal) {
+  const PASSIVE_LIST_TTL_MS = 3_000
+  let passiveCache
+  let passiveInFlight
+  let passiveEpoch = 0
+  const dropPassiveCache = () => {
+    passiveEpoch += 1
+    passiveCache = undefined
+    passiveInFlight = undefined
+  }
+  const offSaved = rt.onSaved?.(dropPassiveCache)
+  const offReleased = rt.onSessionReleased?.(dropPassiveCache)
+  const offUnarchiving = rt.onSessionUnarchiving?.(dropPassiveCache)
+  const safeEffect = (fn, label) => {
+    try {
+      if (typeof ctx.effect === 'function') ctx.effect(fn, label)
+    } catch { /* test stubs may expose a strict Proxy without `effect` */ }
+  }
+  safeEffect(() => () => {
+    offSaved?.()
+    offReleased?.()
+    offUnarchiving?.()
+    passiveEpoch += 1
+    passiveCache = undefined
+    passiveInFlight = undefined
+  }, 'ds-bot: engine-settings passive session cache')
+
+  async function fetchPassiveSessionMap() {
     const byId = new Map()
+    const timeout = AbortSignal.timeout(15_000)
     if (typeof ctx.sessionController?.list === 'function') {
       try {
-        const listed = await ctx.sessionController.list({}, signal ?? AbortSignal.timeout(15_000))
+        const listed = await ctx.sessionController.list({}, timeout)
         const items = Array.isArray(listed?.items) ? listed.items : (Array.isArray(listed) ? listed : [])
         for (const item of items) {
           const id = item?.sessionId ?? item?.id
           if (typeof id !== 'string' || id === '') continue
+          const updatedAt = Number.isFinite(item.updatedAt) ? item.updatedAt : 0
+          const projections = item.projections?.values
+          const lastPromptAt = projections?.sessionListMetadata?.lastPromptAt
           byId.set(id, {
             id,
             title: titleFromItem(item),
-            updatedAt: Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
+            updatedAt,
+            ...(Number.isFinite(lastPromptAt) && lastPromptAt > 0 && updatedAt >= lastPromptAt
+              ? { activityHintAt: updatedAt } : {}),
             running: item.running === true,
             blank: item.blank === true,
+            subagent: item.origin === 'subagent',
+            awaitingInput: (projections?.userQuestions?.active?.length ?? 0) > 0
+              || (projections?.inbox?.['next-turn']?.length ?? 0) > 0
+              || (projections?.inbox?.['next-step']?.length ?? 0) > 0,
             cwd: typeof item.cwd === 'string' ? item.cwd : undefined,
           })
         }
@@ -271,7 +309,7 @@ export function install(rt) {
     const persistence = ctx.get?.('sessionPersistence')
     if (typeof persistence?.list === 'function') {
       try {
-        const snaps = await persistence.list({ signal: signal ?? AbortSignal.timeout(15_000) })
+        const snaps = await persistence.list({ signal: AbortSignal.timeout(15_000) })
         for (const snap of snaps ?? []) {
           const id = snap?.header?.id
           if (typeof id !== 'string' || id === '') continue
@@ -289,6 +327,35 @@ export function install(rt) {
     return byId
   }
 
+  async function passiveSessionMap(signal) {
+    if (signal?.aborted) throw signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' })
+    if (passiveCache !== undefined && Date.now() - passiveCache.at < PASSIVE_LIST_TTL_MS) {
+      return passiveCache.byId
+    }
+    if (passiveInFlight === undefined) {
+      const epoch = passiveEpoch
+      const run = fetchPassiveSessionMap().then((byId) => {
+        if (passiveInFlight === run) passiveInFlight = undefined
+        if (passiveEpoch === epoch) passiveCache = { at: Date.now(), byId }
+        return byId
+      }, (error) => {
+        if (passiveInFlight === run) passiveInFlight = undefined
+        throw error
+      })
+      passiveInFlight = run
+    }
+    const pending = passiveInFlight
+    if (!signal) return pending
+    return await new Promise((resolve, reject) => {
+      const onAbort = () => reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }))
+      signal.addEventListener('abort', onAbort, { once: true })
+      pending.then(
+        (value) => { signal.removeEventListener('abort', onAbort); resolve(value) },
+        (error) => { signal.removeEventListener('abort', onAbort); reject(error) },
+      )
+    })
+  }
+
   function workspaceIdBySession() {
     const map = new Map()
     const workspaces = typeof ctx.workspaceRegistry?.list === 'function' ? ctx.workspaceRegistry.list() : []
@@ -296,6 +363,70 @@ export function install(rt) {
       for (const sid of ws?.sessionIds ?? []) map.set(sid, ws.id)
     }
     return map
+  }
+
+  const ownedByTeam = id => (typeof rt.isTeamSession === 'function'
+    ? rt.isTeamSession(id)
+    : rt.selfOf?.(id) !== undefined
+      || rt.botOf?.(id) !== undefined
+      || rt.roomOf?.(id) !== undefined
+      || rt.pastOwners?.has?.(id) === true)
+
+  function classicSessionIds() {
+    const ids = new Set()
+    for (const agent of Object.values(state.agents ?? {})) {
+      for (const id of agent.sessions ?? []) ids.add(id)
+    }
+    return ids
+  }
+
+  const archivedIds = () => Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
+    ? ctx.workspaceRegistry.archivedSessionIds
+    : []
+
+  function hasBlockedWork(id) {
+    const agent = safeService('agents')?.get?.(id)
+    if (agent?.status === 'running'
+      || (agent?.inbox?.nextTurn?.length ?? 0) > 0
+      || (agent?.inbox?.nextStep?.length ?? 0) > 0
+      || rt.live?.get(id)?.turn !== undefined
+      || rt.hasPendingRecovery?.(id) === true
+      || rt.hasSubagents?.(id) === true
+      || rt.hasPendingApproval?.(id) === true
+      || rt.waitsForApproval?.(id) === true
+      || state.questions?.[id] !== undefined
+      || state.views?.[id] !== undefined
+      || (rt.unreadOf?.(id)?.length ?? 0) > 0) return true
+    if (typeof rt.runningJobs !== 'function') return false
+    const jobs = rt.runningJobs(id)
+    return jobs === undefined || jobs.length > 0
+  }
+
+  async function sessionActivityAt(id, signal) {
+    const query = safeService('sessionQuery')
+    if (typeof query?.observeSession !== 'function') return undefined
+    let observation
+    try {
+      observation = await query.observeSession(id, { projectionMode: 'all', signal })
+      const projections = observation.projections?.values
+      const nextTurn = projections?.inbox?.['next-turn']
+      const nextStep = projections?.inbox?.['next-step']
+      const questions = projections?.userQuestions?.active
+      if (![nextTurn, nextStep, questions].every(items => Array.isArray(items) && items.length === 0)) return undefined
+      let latest
+      for (const event of observation.events) {
+        if (event.type !== 'user/message' && event.type !== 'assistant/message'
+          && !(event.type === 'agent/inbox/spliced'
+            && event.data.inserted.some(message => message.source.kind === 'schedule'))) continue
+        if (!Number.isFinite(event.time) || event.time <= 0) return undefined
+        latest = Math.max(latest ?? 0, event.time)
+      }
+      return latest
+    } catch {
+      return undefined
+    } finally {
+      observation?.[Symbol.dispose]()
+    }
   }
 
   function safeService(name) {
@@ -1048,16 +1179,7 @@ export function install(rt) {
       }
       case 'archived-list': {
         await rt.load()
-        const ids = Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
-          ? [...ctx.workspaceRegistry.archivedSessionIds]
-          : []
-        const ownedByTeam = id => (typeof rt.isTeamSession === 'function'
-          ? rt.isTeamSession(id)
-          : rt.selfOf?.(id) !== undefined
-            || rt.botOf?.(id) !== undefined
-            || rt.roomOf?.(id) !== undefined
-            || rt.pastOwners?.has?.(id) === true)
-        const restorableIds = ids.reverse().filter(id => !ownedByTeam(id))
+        const restorableIds = [...archivedIds()].reverse().filter(id => !ownedByTeam(id))
         const byId = restorableIds.length > 0 ? await passiveSessionMap(signal) : new Map()
         const sessions = restorableIds.map((id) => {
           const meta = byId.get(id)
@@ -1076,18 +1198,10 @@ export function install(rt) {
         await rt.load()
         const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : ''
         if (sessionId === '') throw invalid('A session id is required')
-        const archived = Array.isArray(ctx.workspaceRegistry?.archivedSessionIds)
-          ? ctx.workspaceRegistry.archivedSessionIds
-          : []
-        if (!archived.includes(sessionId)) throw notFound('This session is not archived')
-        const ownedByTeam = typeof rt.isTeamSession === 'function'
-          ? rt.isTeamSession(sessionId)
-          : rt.selfOf?.(sessionId) !== undefined
-            || rt.botOf?.(sessionId) !== undefined
-            || rt.roomOf?.(sessionId) !== undefined
-            || rt.pastOwners?.has?.(sessionId) === true
-        if (ownedByTeam) throw refused('Bot and group conversation segments cannot be restored into Classic mode')
+        if (!archivedIds().includes(sessionId)) throw notFound('This session is not archived')
+        if (ownedByTeam(sessionId)) throw refused('Bot and group conversation segments cannot be restored into Classic mode')
         await ctx.workspaceRegistry.unarchiveSession(sessionId)
+        dropPassiveCache()
         let adoptedAgentId = null
         const ownedByAgent = rt.agentOf?.(sessionId) !== undefined
         if (!ownedByAgent && body.adopt !== false) {
@@ -1232,10 +1346,7 @@ export function install(rt) {
       }
       case 'classic-sessions': {
         await rt.load()
-        const agentIds = new Set()
-        for (const agent of Object.values(state.agents ?? {})) {
-          for (const sid of agent.sessions ?? []) agentIds.add(sid)
-        }
+        const agentIds = classicSessionIds()
         if (agentIds.size === 0) return { sessions: [] }
         const [byId, wsBySession] = await Promise.all([
           passiveSessionMap(signal),
@@ -1253,6 +1364,73 @@ export function install(rt) {
           }
         })
         return { sessions }
+      }
+      case 'inactive-sessions-set': {
+        writeCheck()
+        await rt.load()
+        const { days } = body
+        if (days !== null && !INACTIVITY_DAYS.has(days)) throw invalid('Classic inactivity preview must be Off, 7, 30, or 90 days')
+        const commit = () => {
+          if (days === null) delete state.prefs.classicInactivityDays
+          else state.prefs.classicInactivityDays = days
+        }
+        await rt.save({
+          required: true,
+          stage: () => {
+            const prefs = state.prefs
+            const hadValue = Object.hasOwn(prefs, 'classicInactivityDays')
+            const previous = prefs.classicInactivityDays
+            commit()
+            return () => {
+              if (hadValue) prefs.classicInactivityDays = previous
+              else delete prefs.classicInactivityDays
+            }
+          },
+          commit,
+        })
+        return { enabled: days !== null, days }
+      }
+      case 'inactive-sessions': {
+        await rt.load()
+        const days = state.prefs?.classicInactivityDays
+        if (!INACTIVITY_DAYS.has(days)) return { enabled: false, days: null, sessions: [] }
+        const result = { enabled: true, days, sessions: [] }
+        if (classicSessionIds().size === 0 || rt.schedulesPending?.() === true) return result
+        const [byId, scheduled] = await Promise.all([
+          passiveSessionMap(signal),
+          rt.blockedScheduleSessionIds?.(),
+        ])
+        if (rt.schedulesPending?.() === true) return result
+        const archived = new Set(archivedIds())
+        const workspaces = workspaceIdBySession()
+        const now = Date.now()
+        const cutoff = now - days * DAY_MS
+        const timeout = AbortSignal.timeout(15_000)
+        const historySignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+        for (const id of classicSessionIds()) {
+          const meta = byId.get(id)
+          if (meta?.activityHintAt === undefined || meta.activityHintAt >= cutoff
+            || meta.running || meta.blank || meta.subagent || meta.awaitingInput
+            || ownedByTeam(id) || archived.has(id) || scheduled?.has(id) || hasBlockedWork(id)) continue
+          if (historySignal.aborted) break
+          const activityAt = await sessionActivityAt(id, historySignal)
+          if (activityAt === undefined || hasBlockedWork(id)) continue
+          const updatedAt = Math.max(meta.activityHintAt, activityAt)
+          if (updatedAt >= cutoff) continue
+          result.sessions.push({
+            id,
+            title: meta.title,
+            updatedAt,
+            inactiveDays: Math.floor((now - updatedAt) / DAY_MS),
+            ...(workspaces.has(id) ? { workspaceId: workspaces.get(id) } : {}),
+            ...(meta.cwd ? { cwd: meta.cwd } : {}),
+          })
+        }
+        signal?.throwIfAborted()
+        if (timeout.aborted) throw refused('Classic inactivity preview timed out')
+        if (rt.schedulesPending?.() === true) return { ...result, sessions: [] }
+        result.sessions.sort((a, b) => a.updatedAt - b.updatedAt)
+        return result
       }
       default:
         throw notFound(`Unknown endpoint engine-${name}`)

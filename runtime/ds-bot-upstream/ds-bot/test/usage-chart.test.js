@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { loadClientBundle, makeStatefulReact } from './stateful-react.js'
 
 async function load() {
-  const code = await loadClientBundle("export { Chart, USAGE_CSS } from './src/client/usage-page.js'")
+  const code = await loadClientBundle("export { Chart, UsagePage, USAGE_CSS } from './src/client/usage-page.js'")
   const harness = makeStatefulReact()
   const mod = { exports: {} }
   new Function('module', 'exports', 'require', code)(mod, mod.exports, id => (id === 'react-dom' ? { createPortal: el => el } : harness.React))
@@ -24,6 +24,20 @@ function findAll(node, match, out = []) {
 const textOf = node => (typeof node === 'string' || typeof node === 'number'
   ? String(node)
   : Array.isArray(node) ? node.map(textOf).join('') : (node?.children ?? []).map(textOf).join(''))
+
+test('Usage shows the loading skeleton only after 150 ms (#2618)', async (t) => {
+  const { harness, UsagePage } = await load()
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.after(() => harness.unmount())
+  const actions = { usage: () => new Promise(() => {}) }
+  const draw = () => harness.render(harness.React.createElement(UsagePage, { actions, roster: {} }))
+  const skeletons = tree => findAll(tree, n => n.props?.className === 'bt-us-skel')
+  const initial = draw()
+  assert.equal(initial.props['aria-busy'], true)
+  assert.equal(skeletons(initial).length, 0)
+  t.mock.timers.tick(150)
+  assert.ok(skeletons(draw()).length > 0)
+})
 
 test('Usage Chart renders cohesive hairline-seamed stacks, legend cross-highlighting, and tooltip share %', async (t) => {
   const before = { cancelAnimationFrame: globalThis.cancelAnimationFrame }

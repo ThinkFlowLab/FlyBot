@@ -2,7 +2,10 @@ import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
 import feishu, { decodeFrame, encodeFrame } from '../src/host/im/platforms/feishu.js'
-import { fakeWsServer } from './fake-ws.js'
+import { fakeWsServer, rawWsServer } from './fake-ws.js'
+import { clearProxyEnv } from './proxy-fixture.js'
+
+clearProxyEnv()
 
 // Discovery uses the app credentials in the SDK's request shape. OpenAPI
 // calls still require the tenant token, not the tenantToken() result object.
@@ -514,12 +517,14 @@ test('images arriving together after expiry share one token refresh', async (t) 
   // Slow token replies make a second refresh overtake the first download
   // deterministically; the fake only accepts its newest token.
   fake.slowTokens(50)
-  const image = (id) => fake.dataFrame('event', message({
-    chat_type: 'p2p', chat_id: 'oc_1', message_id: id, message_type: 'image',
+  // The two images belong to different chats: only then do their downloads run
+  // concurrently, and sharing one refresh is what keeps the count at two.
+  const image = (id, chat) => fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: chat, message_id: id, message_type: 'image',
     content: JSON.stringify({ image_key: `key_${id}` }),
   }), { messageId: id })
-  fake.push(ws, image('om_1'))
-  fake.push(ws, image('om_2'))
+  fake.push(ws, image('om_1', 'oc_1'))
+  fake.push(ws, image('om_2', 'oc_2'))
   await until(() => messages.length === 2)
   assert.equal(fake.tokens.length, 2, 'two expired downloads share the one refresh')
   assert.equal(messages[0].images.length, 1)
@@ -733,4 +738,974 @@ test('post skips an unreadable embedded image without dropping text and supports
   assert.ok(warnings.some(w => /om_post_mix/.test(w)), 'unsupported post image logged a warning')
   assert.equal(mediaNoName.files[0].name, 'video-om_media_noname.mp4')
   assert.deepEqual(Buffer.from(mediaNoName.files[0].data), mp4)
+})
+
+test('edit rewrites the chunk the message holds, not the head of the reply', async (t) => {
+  // `send` spreads a long reply over several messages and returns the last one. Slicing
+  // the whole reply to the limit in `edit` wrote the head of it into that last message,
+  // over the tail `send` had put there.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const text = Array.from({ length: 160 }, (_, index) => `line ${index} ${'z'.repeat(40)}`).join('\n')
+  assert.ok(text.length > 4000, `fixture is ${text.length} characters`)
+  const { messageId } = await handle.send({ key: 'oc_1', kind: 'direct' }, { text })
+  const posts = fake.calls.filter(call => call.path.startsWith('/open-apis/im/v1/messages?'))
+  assert.ok(posts.length > 1, 'the reply spans several messages')
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, messageId, { text, sentLength: text.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === `/open-apis/im/v1/messages/${messageId}`)
+  assert.ok(patch, 'message PATCH called')
+  assert.ok(patch.params.content.includes('line 159 '), 'the tail of the reply is what the edit shows')
+  assert.ok(!patch.params.content.includes('line 0 '), 'the head of the reply stays in the first message')
+})
+
+test('edit keeps the card when an answer pushes it past the limit', async (t) => {
+  // Settling a card edits with the card plus `\n— <answer>`. Slicing that combined text
+  // again moved the boundaries: a card that nearly filled the message came back as the
+  // answer alone, so the card the user answered disappeared from the chat.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const card = `Which branch?\n${'z'.repeat(3985)}`
+  assert.equal(card.length, 3999, 'the card nearly fills the message')
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_9', { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_9')
+  assert.ok(patch, 'message PATCH called')
+  assert.ok(patch.params.content.includes('Which branch?'), 'the card keeps its body')
+  assert.ok(patch.params.content.includes('— Yes'), 'the answer still shows')
+})
+
+test('a fenced near-limit card does not swallow the answer', async (t) => {
+  // The Feishu edit path counts code points, but the same trim removed the closing
+  // fence of a card ending in a code block, so the answer rendered as code.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const fenced = '\n```js\nflag = "**FLAGS**"\n```'
+  const prefix = 'Which branch?\n'
+  const card = prefix + 'z'.repeat(3999 - prefix.length - fenced.length) + fenced
+  assert.equal(Array.from(card).length, 3999, 'the card nearly fills the message')
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_10', { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_10')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.ok(Array.from(body).length <= 4000, `PATCH is ${Array.from(body).length} characters`)
+  assert.ok(body.includes('Which branch?'), 'the question stays')
+  assert.ok(body.endsWith('\n— Yes'), 'the answer stays outside the code block')
+  const kept = body.slice(0, -'\n— Yes'.length)
+  assert.equal((kept.match(/```/g) ?? []).length % 2, 0, 'the fence is closed again')
+  assert.ok(kept.includes('flag = "**FLAGS**"'), 'the command the card asks about stays whole')
+})
+
+test('an answer that leaves no room for the closing fence stays within the cap', async (t) => {
+  // Same window as Discord: the card's last chunk began with a code block and the answer
+  // left 3 characters. `slice(0, -1)` keeps all but the last character instead of
+  // nothing, so the edit went out far over the 4,000-character cap and was rejected.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const block = '```js\n' + 'y'.repeat(990) + '\n```'
+  const card = `${'x'.repeat(4000)}\n${block}`
+  const answer = `— ${'a'.repeat(3994)}`
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_12', { text: `${card}\n${answer}`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_12')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.ok(Array.from(body).length <= 4000, `PATCH is ${Array.from(body).length} characters`)
+  assert.ok(body.endsWith(answer), 'the answer is what the edit carries')
+})
+
+test('a card that holds inline triple backticks keeps its body', async (t) => {
+  // A backtick fence cannot carry a backtick in its info string (CommonMark §4.5), so
+  // ```npm test``` is an inline code span. Read as an opening fence it made the edit cut
+  // everything from it onwards, and a card that was never even trimmed lost its body.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const card = 'Run this?\n```npm test```\n1. Yes\n2. No'
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_11', { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_11')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.equal(body, `${card}\n— Yes`, 'the whole card is written back')
+})
+
+test('a CRLF card ending in a code block closes the fence again', async (t) => {
+  // The closing fence was matched with the `\r` still on the line, so a card written on
+  // Windows looked open even when it was closed, and the answer landed inside the block.
+  const fake = await fakeFeishu()
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: () => {} })
+  t.after(() => { handle.stop(); fake.close() })
+  await until(() => fake.sockets[0])
+  await until(() => fake.calls.some(call => call.path === '/open-apis/bot/v3/info'))
+  const fenced = '\r\n```sh\r\ngit status\r\n```'
+  const prefix = 'Run it?\r\n'
+  const card = prefix + 'z'.repeat(3999 - prefix.length - fenced.length) + fenced
+  assert.equal(Array.from(card).length, 3999, 'the card nearly fills the message')
+  await handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_12', { text: `${card}\n— Yes`, sentLength: card.length })
+  const patch = fake.calls.find(call => call.method === 'PATCH' && call.path === '/open-apis/im/v1/messages/om_12')
+  assert.ok(patch, 'message PATCH called')
+  const body = JSON.parse(patch.params.content).body.elements[0].content
+  assert.ok(Array.from(body).length <= 4000, `PATCH is ${Array.from(body).length} characters`)
+  assert.ok(body.endsWith('\n— Yes'), 'the answer stays outside the code block')
+  const keptCrlf = body.slice(0, -'\n— Yes'.length)
+  assert.equal((keptCrlf.match(/```/g) ?? []).length % 2, 0, 'the fence is closed again')
+  assert.ok(keptCrlf.includes('git status'), 'the command the card asks about stays whole')
+})
+
+// A photo followed by a quick text used to overtake: each frame was dispatched
+// concurrently, so the text reached onMessage while the image was still
+// downloading and the chat read the two in reverse. One chat now runs its
+// events in arrival order, while other chats never wait on it.
+test('a slow image download cannot let a later same-chat message overtake it', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6])
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => png }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_fast', message_type: 'text',
+    content: JSON.stringify({ text: '帮看这张图' }),
+  }), { messageId: 'fm_fast' }))
+  // The text is pure local work: if frames still raced it would arrive now.
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(messages.length, 0, 'the text waits behind the image download of its own chat')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['om_slow', 'om_fast'])
+  assert.equal(messages[0].images.length, 1)
+})
+
+test('a blocked download in one chat never holds back another chat', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_2', message_id: 'om_other', message_type: 'text',
+    content: JSON.stringify({ text: 'hi' }),
+  }), { messageId: 'fm_other' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_other'))
+  assert.ok(arrived, 'the other chat arrives without waiting for the blocked download')
+  assert.equal(arrived.text, 'hi')
+})
+
+test('a failing message handler does not stall the next message of the chat', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args.join(' ')) }
+  const handle = feishu.connect(FIELDS, { ...env(fake), log }, {
+    onMessage: async (msg) => {
+      if (msg.messageId === 'om_bad') throw new Error('boom')
+      messages.push(msg)
+    },
+    onAction() {}, onStatus() {},
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_bad', message_type: 'text',
+    content: JSON.stringify({ text: 'first' }),
+  }), { messageId: 'fm_bad' }))
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_good', message_type: 'text',
+    content: JSON.stringify({ text: 'second' }),
+  }), { messageId: 'fm_good' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_good'))
+  assert.ok(arrived, 'the message after the failing one still arrives')
+  assert.equal(arrived.text, 'second')
+  assert.ok(warnings.some(warning => /boom/.test(warning)), 'the failure was logged')
+})
+
+// The ACK is protocol, not chat: it answers the frame the moment it arrives.
+// A download stalled inside the per-chat queue must never hold back the ACKs
+// of the frames that arrive behind it, or the server would retry and drop the
+// connection over a slow CDN.
+test('a frame is ACKed at once even while an earlier frame is stuck in its download', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5, 6])
+  const base = env(fake)
+  let downloadStarted = false
+  let releaseDownload
+  const gate = new Promise(resolve => { releaseDownload = resolve })
+  const fetch = async (url, init) => {
+    if (String(url).includes('/resources/img_slow')) {
+      downloadStarted = true
+      await gate
+      return { ok: true, status: 200, headers: { get: () => null }, arrayBuffer: async () => png }
+    }
+    return base.fetch(url, init)
+  }
+  const handle = feishu.connect(FIELDS, { ...base, fetch }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { releaseDownload(); handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  const acked = (frameId) => fake.frames.some(({ frame }) => frame.method === 1
+    && frame.headers.some(h => h.key === 'biz_rt')
+    && frame.headers.some(h => h.key === 'message_id' && h.value === frameId))
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_slow', message_type: 'image',
+    content: JSON.stringify({ image_key: 'img_slow' }),
+  }), { messageId: 'fm_slow' }))
+  await until(() => downloadStarted)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_fast', message_type: 'text',
+    content: JSON.stringify({ text: 'hi' }),
+  }), { messageId: 'fm_fast' }))
+  // The second frame's chat delivery is stuck behind the download, but its ACK
+  // is already on the wire — neither frame waits in the protocol.
+  assert.equal(await until(() => acked('fm_fast'), 20), true, 'the queued frame was ACKed without waiting for the download')
+  assert.equal(await until(() => acked('fm_slow'), 1), true, 'the downloading frame was ACKed too')
+  assert.equal(messages.length, 0, 'the chat delivery itself still waits behind the download')
+  releaseDownload()
+  await until(() => messages.length === 2)
+  assert.deepEqual(messages.map(msg => msg.messageId), ['om_slow', 'om_fast'])
+})
+
+// A data frame whose payload parses to null — or does not parse at all — is not
+// an event: reading .event off it inside the socket listener threw uncaught and
+// could tear the process down. The frame is dropped with a warning, and the
+// frames behind it still dispatch.
+test('a null or malformed frame payload is dropped with a warning, not an uncaught throw', async (t) => {
+  const fake = await fakeFeishu()
+  const messages = []
+  const warnings = []
+  const log = { warn: (...args) => warnings.push(args.join(' ')) }
+  const handle = feishu.connect(FIELDS, { ...env(fake), log }, { onMessage: async msg => { messages.push(msg) }, onAction() {}, onStatus() {} })
+  t.after(() => { handle.stop(); fake.close() })
+  const ws = await until(() => fake.sockets[0])
+  // JSON.stringify(null) is the string 'null': valid JSON, but no event object.
+  fake.push(ws, fake.dataFrame('event', null, { messageId: 'fm_null' }))
+  const malformed = fake.dataFrame('event', { header: { event_type: 'im.message.receive_v1' } }, { messageId: 'fm_bad' })
+  malformed.payload = Buffer.from('{not json')
+  fake.push(ws, malformed)
+  fake.push(ws, fake.dataFrame('event', message({
+    chat_type: 'p2p', chat_id: 'oc_1', message_id: 'om_alive', message_type: 'text',
+    content: JSON.stringify({ text: 'still here' }),
+  }), { messageId: 'fm_alive' }))
+  const arrived = await until(() => messages.find(msg => msg.messageId === 'om_alive'))
+  assert.ok(arrived, 'the listener survived the bad frames and still dispatches')
+  assert.equal(arrived.text, 'still here')
+  assert.ok(warnings.length >= 2, 'both bad frames were logged')
+  assert.ok(warnings.some(warning => /not an object/.test(warning)), 'the null payload was diagnosed')
+})
+
+// ---- real TCP blackhole tests ----------------------------------------------
+// The long connection is torn down with close() on every reconnect; a peer that
+// blackholes close frames strands the socket in CLOSING forever with Node's
+// built-in WebSocket and leaks its TCP transport on each reconnect. These run
+// the production socket (`ws`) against a real loopback peer: the server-side
+// `closed` flag is the proof the client actually reclaimed the transport.
+
+test('a server-requested reconnect over a blackholed close reclaims the socket and recovers', async (t) => {
+  const raw = await rawWsServer({
+    script(conn) {
+      if (conn.index === 0) {
+        conn.onFrame = () => {
+          // Answer the first client ping, ask for a reconnect, then blackhole:
+          // the close frame the reconnect sends is read but never answered.
+          conn.send(encodeFrame({
+            SeqID: 1, LogID: 1, service: 100, method: 1,
+            headers: [{ key: 'type', value: 'reconnect' }],
+            payload: Buffer.from('{}'),
+          }))
+          conn.onFrame = undefined
+        }
+      }
+      // Later connections stay silent but healthy at TCP level; ready only needs open.
+    },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeFeishu()
+  t.after(() => fake.close())
+  fake.replies['/callback/ws/endpoint'] = { result: { code: 0, msg: 'success', data: { URL: raw.url, ClientConfig: { PingInterval: 90 } } } }
+  const statuses = []
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  t.after(() => handle.stop())
+
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => first.closeReceived, 120), true, 'the reconnect close() reached the blackholed peer')
+  assert.equal(await until(() => first.closed, 120), true, 'the blackholed TCP socket is reclaimed instead of leaked')
+  assert.equal(
+    await until(() => raw.connections.length >= 2 && statuses.filter(status => status.state === 'ready').length >= 2, 160),
+    true, 'the bot rediscovers the endpoint and reaches ready on a fresh socket',
+  )
+})
+
+test('stop() reclaims a blackholed long connection instead of leaking it', async (t) => {
+  const raw = await rawWsServer({
+    script() { /* a gateway that never speaks and never answers close frames */ },
+  })
+  t.after(() => raw.close())
+  const fake = await fakeFeishu()
+  t.after(() => fake.close())
+  fake.replies['/callback/ws/endpoint'] = { result: { code: 0, msg: 'success', data: { URL: raw.url, ClientConfig: { PingInterval: 90 } } } }
+  const statuses = []
+  const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+  const first = await until(() => raw.connections[0])
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the connection reaches ready on open')
+  handle.stop()
+  t.after(() => {})
+  assert.equal(await until(() => first.closeReceived, 60), true, 'stop() sent its close frame')
+  assert.equal(await until(() => first.closed, 120), true, 'stop() reclaims the transport even though the peer never answers')
+})
+
+// stop() while the gateway endpoint lookup is still in flight: the fetch must
+// be aborted with the connection instead of hanging until the server or the OS
+// gives up on it. Two stalls — one that never answers at all, one that stalls
+// inside the body after the headers — because the abort has to reach the body
+// read too, not just the request.
+test('stop() aborts an in-flight gateway endpoint lookup, whether stalled before or after the headers', async (t) => {
+  const runCase = async (stall) => {
+    const state = { requests: 0, closed: 0 }
+    const json = (res, body) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    const http = createServer((req, res) => {
+      // The startup token and identity lookups answer normally; only the
+      // gateway endpoint lookup stalls.
+      if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+        json(res, { code: 0, tenant_access_token: 'fs-tok', expire: 7200 })
+        return
+      }
+      if (req.url === '/open-apis/bot/v3/info') {
+        json(res, { code: 0, bot: { open_id: 'ou_bot', app_name: 'fakebot' } })
+        return
+      }
+      if (req.url !== '/callback/ws/endpoint') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      state.requests += 1
+      res.on('close', () => { state.closed += 1 })
+      if (stall === 'body') {
+        // Headers and half the JSON body, then silence forever.
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"code":0,"msg":"success","data":{"URL":"ws://127.0.0.1:1"')
+        return
+      }
+      // 'head': accept the request and never answer at all.
+    })
+    await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+    const fake = {
+      api: `http://127.0.0.1:${http.address().port}`,
+      close: () => { http.closeAllConnections?.(); http.close() },
+    }
+    const statuses = []
+    const handle = feishu.connect(FIELDS, env(fake), { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+    assert.equal(await until(() => state.requests >= 1, 60), true, `[${stall}] the endpoint lookup is in flight`)
+    handle.stop()
+    t.after(() => {})
+    assert.equal(await until(() => state.closed >= 1, 60), true, `[${stall}] stop() aborts the hanging lookup instead of leaving it open`)
+    assert.equal(statuses.some(status => status.state === 'error'), false, `[${stall}] the abort is a clean stop, not an error verdict`)
+    http.closeAllConnections?.()
+    http.close()
+  }
+  await runCase('head')
+  await runCase('body')
+})
+
+// The endpoint lookup's own timeout — no stop() involved: a gateway endpoint
+// service that accepts the request and stalls must not pin the connection in
+// `connecting` forever. Two stalls, because the deadline has to cover both:
+// one where the response headers never arrive, and one where the headers and
+// half the JSON body flush and the rest never follows — the shape that used
+// to slip past the head-only timeout the old lookup had. The first lookup
+// must abort inside the configured deadline and the retry must reach ready on
+// the rediscovered endpoint; in the body case the abort is also visible
+// server-side as the client dropping the half-answered response.
+test('a stalled gateway endpoint lookup times out without stop() and the retry recovers, for stalled headers and a stalled body', async (t) => {
+  const runCase = async (stall) => {
+    const state = { requests: 0, closed: 0, firstAnswerAt: 0 }
+    const json = (res, body) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(body))
+    }
+    const http = createServer((req, res) => {
+      if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+        json(res, { code: 0, tenant_access_token: 'fs-tok', expire: 7200 })
+        return
+      }
+      if (req.url === '/open-apis/bot/v3/info') {
+        json(res, { code: 0, bot: { open_id: 'ou_bot', app_name: 'fakebot' } })
+        return
+      }
+      if (req.url !== '/callback/ws/endpoint') {
+        res.writeHead(404)
+        res.end()
+        return
+      }
+      state.requests += 1
+      if (state.requests === 1) {
+        state.firstAnswerAt = Date.now()
+        res.on('close', () => { state.closed += 1 })
+        if (stall === 'body') {
+          // Headers and half the JSON body, then silence forever.
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.write('{"code":0,"msg":"success","data":{"URL":"ws://127.0.0.1:1"')
+        }
+        // 'head': accept the request and never answer at all.
+        return
+      }
+      json(res, { code: 0, msg: 'success', data: { URL: wss.url, ClientConfig: { PingInterval: 90, ReconnectInterval: 90 } } })
+    })
+    const wss = await fakeWsServer({ onSocket() {} })
+    await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+    const fake = {
+      api: `http://127.0.0.1:${http.address().port}`,
+      close: () => { wss.close(); http.closeAllConnections?.(); http.close() },
+    }
+    const statuses = []
+    const handle = feishu.connect(FIELDS, {
+      fetch: globalThis.fetch,
+      WebSocket: globalThis.WebSocket,
+      config: { api: fake.api, fetchTimeoutMs: 150 },
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn: () => {} },
+    }, { onMessage: () => {}, onAction: () => {}, onStatus: status => statuses.push(status) })
+    // Every resource of the case dies with the test whether the assertions
+    // pass or fail: a regression in this test must fail fast, never hang the
+    // file on servers nobody closed.
+    t.after(() => {
+      handle.stop()
+      http.closeAllConnections?.()
+      http.close()
+      wss.close()
+    })
+
+    assert.equal(await until(() => state.requests >= 1, 60), true, `[${stall}] the first endpoint lookup is in flight`)
+    assert.equal(
+      await until(() => state.requests >= 2 && statuses.some(status => status.state === 'ready'), 120),
+      true, `[${stall}] the stalled lookup timed out, retried and reached ready — the connection never sat in connecting until stop()`,
+    )
+    const elapsed = Date.now() - state.firstAnswerAt
+    assert.ok(elapsed < 2_000, `[${stall}] the retry recovered inside the deadline window, not after a server or OS timeout (took ${elapsed}ms)`)
+    if (stall === 'body') {
+      assert.equal(state.closed, 1, '[body] the deadline aborted the half-read body — the server saw the response dropped')
+    }
+    assert.equal(statuses.some(status => status.state === 'error'), false, `[${stall}] a stalled endpoint is a retry, never a terminal error`)
+    handle.stop()
+    http.closeAllConnections?.()
+    http.close()
+    wss.close()
+  }
+  await runCase('head')
+  await runCase('body')
+})
+
+// ---- outbound timeout, abort and Retry-After classification -----------------
+// Sends go through a scriptable OpenAPI: the token, identity and discovery
+// endpoints answer canned good responses unless the test overrides them, and
+// everything else is the test's own responder — the shape timeout, abort and
+// refusal classification is checked against. These run a real loopback server
+// so the deadlines are exercised against genuine sockets, not in-memory mocks.
+async function scriptableFeishu(respond) {
+  const calls = []
+  const wss = await fakeWsServer({ onSocket() {} })
+  const json = res => (body, { status = 200, headers } = {}) => {
+    res.writeHead(status, { 'content-type': 'application/json', ...headers })
+    res.end(JSON.stringify(body))
+  }
+  const http = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      // The image upload is multipart, not JSON: only the JSON endpoints parse.
+      let params = {}
+      try { params = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { /* multipart or empty */ }
+      calls.push({ method: req.method, path: req.url, params })
+      const canned = () => {
+        if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+          json(res)({ code: 0, tenant_access_token: `fs-tok-${calls.length}`, expire: 7200 })
+          return true
+        }
+        if (req.url === '/open-apis/bot/v3/info') {
+          json(res)({ code: 0, bot: { open_id: 'ou_bot', app_name: 'fakebot' } })
+          return true
+        }
+        if (req.url === '/callback/ws/endpoint') {
+          json(res)({ code: 0, msg: 'success', data: { URL: wss.url, ClientConfig: { PingInterval: 90 } } })
+          return true
+        }
+        return false
+      }
+      respond({ req, res, params, json: json(res), canned })
+    })
+  })
+  await new Promise(resolve => http.listen(0, '127.0.0.1', resolve))
+  return {
+    api: `http://127.0.0.1:${http.address().port}`,
+    calls,
+    close: () => { wss.close(); http.closeAllConnections?.(); http.close() },
+  }
+}
+
+const scriptableEnv = (fake, extra = {}) => ({
+  fetch: globalThis.fetch,
+  WebSocket: globalThis.WebSocket,
+  config: { api: fake.api, ...extra },
+  runtime: { get: () => ({}), set: () => {} },
+  log: { warn: () => {} },
+})
+
+const boot = async (t, fake, extra = {}) => {
+  const statuses = []
+  const handle = feishu.connect(FIELDS, scriptableEnv(fake, extra), {
+    onMessage() {}, onAction() {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => { handle.stop(); fake.close() })
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true, 'the connection reaches ready')
+  return { handle, statuses }
+}
+
+const outcomeOf = promise => promise.then(
+  () => ({ resolved: true }),
+  error => error,
+)
+
+// The POST that puts a message into a chat may have landed when its answer
+// never arrives: retrying would post twice, so the timeout is unknown, while a
+// stop() that interrupts the same hung send stays retryable for replay.
+test('a message POST that never answers times out as unknown, never a retryable failure', async (t) => {
+  const fake = await scriptableFeishu(({ req, res, canned }) => {
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+  const error = await outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  assert.equal(error.resolved, undefined)
+  assert.equal(error.unknown, true, 'a timed-out delivery is unknown so the queue drops instead of duplicating it')
+  assert.notEqual(error.permanent, true)
+  assert.notEqual(error.stopped, true)
+  assert.match(error.message, /did not answer/i)
+})
+
+test('stop() interrupting a hung message POST rejects retryably, without stopped or unknown', async (t) => {
+  const fake = await scriptableFeishu(({ req, res, canned }) => {
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 60_000 })
+  const pending = outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  assert.equal(await until(() => fake.calls.some(call => call.path.startsWith('/open-apis/im/v1/messages?')), 60), true, 'the message POST is in flight')
+  handle.stop()
+  const error = await pending
+  assert.equal(error.resolved, undefined)
+  assert.match(error.message, /stopped before delivery/)
+  assert.notEqual(error.stopped, true, 'an in-flight send interrupted by stop() is preserved for replay, not dropped')
+  assert.notEqual(error.unknown, true)
+  assert.notEqual(error.permanent, true)
+})
+
+test('send, sendImage and edit after stop() reject with stopped before touching the wire', async (t) => {
+  const fake = await scriptableFeishu(({ res, canned }) => {
+    if (canned()) return
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  handle.stop()
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1])
+  for (const call of [
+    () => handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }),
+    () => handle.sendImage({ key: 'oc_1', kind: 'direct' }, { data: png, mediaType: 'image/png', name: 'x.png' }),
+    () => handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_1', { text: 'hi' }),
+  ]) {
+    const error = await outcomeOf(call())
+    assert.equal(error.stopped, true, 'a send after stop() carries stopped so the core drops it')
+  }
+  assert.equal(fake.calls.some(entry => entry.path.startsWith('/open-apis/im/v1/messages')), false, 'nothing reached the wire after stop()')
+})
+
+test('an HTTP 2xx message answer whose body stalls or breaks is unknown, because delivery cannot be told', async (t) => {
+  for (const [variant, answer] of [
+    ['stalled', (res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.write('{"code":0,"data":{"message_id":"om_x')
+      res.flushHeaders()
+    }],
+    ['invalid', (res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{broken json')
+    }],
+  ]) {
+    const fake = await scriptableFeishu(({ req, res, canned }) => {
+      if (canned()) return
+      if (req.url.startsWith('/open-apis/im/v1/messages?')) { answer(res); return }
+      res.writeHead(404)
+      res.end()
+    })
+    t.after(() => fake.close())
+    const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+    const error = await outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+    assert.equal(error.unknown, true, `[${variant}] a 2xx without a readable verdict is unknown — the message may be posted`)
+    assert.notEqual(error.permanent, true)
+    assert.notEqual(error.stopped, true)
+    handle.stop()
+  }
+})
+
+test('a non-2xx message answer whose body stalls keeps its definite rejection and Retry-After hint', async (t) => {
+  for (const [status, headers, permanent] of [
+    [429, { 'retry-after': '2' }, false],
+    [502, {}, false],
+    [403, {}, true],
+  ]) {
+    const fake = await scriptableFeishu(({ req, res, canned }) => {
+      if (canned()) return
+      if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+        res.writeHead(status, { 'content-type': 'application/json', ...headers })
+        res.write('{"msg":"truncated')
+        res.flushHeaders()
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    t.after(() => fake.close())
+    const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+    const error = await outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+    assert.equal(error.resolved, undefined)
+    assert.notEqual(error.unknown, true, `[${status}] a definite refusal is never unknown, even when its body cannot be read`)
+    assert.equal(error.status, status)
+    assert.equal(error.permanent, permanent)
+    if (status === 429) assert.equal(error.retryAfter, 2, 'the parsed Retry-After hint survives the stalled body')
+    handle.stop()
+  }
+})
+
+test('Retry-After is numeric seconds or a future HTTP-date — absent, zero, malformed or past is no hint', async (t) => {
+  let retryAfterHeader
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+      json({ msg: 'rate limited' }, { status: 429, headers: retryAfterHeader === undefined ? {} : { 'retry-after': retryAfterHeader } })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  const send = async () => outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  retryAfterHeader = '3'
+  assert.equal((await send()).retryAfter, 3, 'numeric seconds parse')
+  retryAfterHeader = undefined
+  assert.equal((await send()).retryAfter, undefined, 'a missing header is no hint, not the zero Number(null) used to produce')
+  retryAfterHeader = '0'
+  assert.equal((await send()).retryAfter, undefined, 'zero is no positive hint')
+  retryAfterHeader = 'not-a-date'
+  assert.equal((await send()).retryAfter, undefined, 'a malformed header is no hint, not NaN')
+  retryAfterHeader = new Date(Date.now() - 30_000).toUTCString()
+  assert.equal((await send()).retryAfter, undefined, 'a date in the past is no hint')
+  retryAfterHeader = new Date(Date.now() + 3_000).toUTCString()
+  const hinted = (await send()).retryAfter
+  assert.ok(hinted > 0 && hinted <= 3.5, `an HTTP-date becomes a positive delta in seconds, got ${hinted}`)
+  for (const error of [await send()]) {
+    assert.equal(error.status, 429)
+    assert.equal(error.permanent, false, 'a 429 stays retryable')
+  }
+})
+
+test('a permanent refusal carries no Retry-After steering hint', async (t) => {
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+      json({ msg: 'forbidden' }, { status: 403, headers: { 'retry-after': '2' } })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  const error = await outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  assert.equal(error.permanent, true)
+  assert.equal(error.retryAfter, undefined, 'a permanent error is not retried, so the hint would only mislead')
+})
+
+// The image upload posts nothing into any chat: a timeout there is plainly
+// retryable. Only the message POST behind a successful upload can duplicate.
+test('an image upload timeout is retryable, while a hung final image send is unknown', async (t) => {
+  let hangUpload = true
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url === '/open-apis/im/v1/images') {
+      if (hangUpload) return // accepted, never answered
+      json({ code: 0, data: { image_key: 'img_v3_hung' } })
+      return
+    }
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+  const png = { data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]), mediaType: 'image/png', name: 'x.png' }
+  const uploadTimeout = await outcomeOf(handle.sendImage({ key: 'oc_1', kind: 'direct' }, png))
+  assert.equal(uploadTimeout.unknown, undefined, 'the upload itself cannot duplicate a message, so its timeout stays retryable')
+  assert.equal(uploadTimeout.name, 'TimeoutError')
+  assert.notEqual(uploadTimeout.permanent, true)
+  hangUpload = false
+  const sendTimeout = await outcomeOf(handle.sendImage({ key: 'oc_1', kind: 'direct' }, png))
+  assert.equal(sendTimeout.unknown, true, 'the image message POST behind the upload is a delivery: its timeout is unknown')
+})
+
+test('an image upload 429 carries the parsed Retry-After hint and never a NaN or zero one', async (t) => {
+  let retryAfterHeader
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (canned()) return
+    if (req.url === '/open-apis/im/v1/images') {
+      json({ msg: 'rate limited' }, { status: 429, headers: retryAfterHeader === undefined ? {} : { 'retry-after': retryAfterHeader } })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  const png = { data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]), mediaType: 'image/png', name: 'x.png' }
+  retryAfterHeader = undefined
+  const missing = await outcomeOf(handle.sendImage({ key: 'oc_1', kind: 'direct' }, png))
+  assert.equal(missing.status, 429)
+  assert.equal(missing.retryAfter, undefined, 'no header is no hint — Number(null) used to turn this into a zero wait')
+  retryAfterHeader = 'junk'
+  const malformed = await outcomeOf(handle.sendImage({ key: 'oc_1', kind: 'direct' }, png))
+  assert.equal(malformed.retryAfter, undefined, 'a malformed header is no hint — Number() used to turn this into NaN')
+  retryAfterHeader = '4'
+  const hinted = await outcomeOf(handle.sendImage({ key: 'oc_1', kind: 'direct' }, png))
+  assert.equal(hinted.retryAfter, 4)
+})
+
+test('an edit PATCH timeout stays retryable because overwriting one message is idempotent', async (t) => {
+  const fake = await scriptableFeishu(({ req, res, canned }) => {
+    if (canned()) return
+    if (req.method === 'PATCH' && req.url.startsWith('/open-apis/im/v1/messages/')) return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 150 })
+  const error = await outcomeOf(handle.edit({ key: 'oc_1', kind: 'direct' }, 'om_1', { text: 'hi' }))
+  assert.equal(error.name, 'TimeoutError')
+  assert.notEqual(error.unknown, true, 'a PATCH repeats the same content, so retrying it can never duplicate')
+  assert.notEqual(error.permanent, true)
+})
+
+// The token endpoint got the same bounding as the sends: a stalled socket used
+// to pin the single-flight refresh forever, blocking every outbound send and
+// inbound download behind it, and stop() could not abort it.
+test('check() on a stalled tenant token endpoint times out instead of hanging forever', async (t) => {
+  const fake = await scriptableFeishu(({ req, res }) => {
+    if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') return // accepted, never answered
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const started = Date.now()
+  const error = await outcomeOf(feishu.check(FIELDS, scriptableEnv(fake, { fetchTimeoutMs: 150 })))
+  assert.ok(Date.now() - started < 5_000, 'the token lookup died with its deadline, not with the OS')
+  assert.equal(error.name, 'TimeoutError')
+  assert.notEqual(error.permanent, true, 'a token timeout is the service, not the credentials')
+})
+
+test('stop() aborts an in-flight tenant token refresh and the send behind it rejects retryably', async (t) => {
+  const state = { tokens: 0, closed: 0 }
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+      state.tokens += 1
+      if (state.tokens === 1) { json({ code: 0, tenant_access_token: 'fs-tok-1', expire: 7200 }); return }
+      res.on('close', () => { state.closed += 1 })
+      return // the refresh is accepted and never answered
+    }
+    if (canned()) return
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake, { fetchTimeoutMs: 60_000 })
+  // Two hours later the cached token is dead: the send has to refresh it first,
+  // and that refresh hangs on the wire.
+  const realNow = Date.now
+  Date.now = () => realNow() + 7_300_000
+  t.after(() => { Date.now = realNow })
+  const pending = outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  assert.equal(await until(() => state.tokens >= 2, 60), true, 'the token refresh is in flight')
+  handle.stop()
+  const error = await pending
+  assert.equal(error.resolved, undefined)
+  assert.match(error.message, /stopped before delivery/)
+  assert.notEqual(error.stopped, true)
+  assert.notEqual(error.unknown, true, 'the refresh hangs before any message POST, so nothing is unknown')
+  assert.equal(await until(() => state.closed >= 1, 60), true, 'stop() aborted the hanging refresh instead of leaving it pinned')
+})
+
+test('a malformed expire string does not pin the tenant token forever', async (t) => {
+  const state = { tokens: 0 }
+  const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+    if (req.url === '/open-apis/auth/v3/tenant_access_token/internal') {
+      state.tokens += 1
+      json({ code: 0, tenant_access_token: `fs-tok-${state.tokens}`, expire: 'abc' })
+      return
+    }
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+      json({ code: 0, data: { message_id: 'om_x' } })
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const { handle } = await boot(t, fake)
+  await handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'first' })
+  assert.equal(state.tokens, 1)
+  // Two hours later the token must count as expired even though its expire
+  // field never parsed: Math.max(60, NaN) is NaN, and NaN never goes stale.
+  const realNow = Date.now
+  Date.now = () => realNow() + 7_300_000
+  t.after(() => { Date.now = realNow })
+  await handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'second' })
+  assert.equal(state.tokens, 2, 'the malformed-expiry token is refreshed instead of trusted forever')
+})
+
+test('stop() racing a stalled HTTP 200 delivery body keeps unknown: true for send and sendImage', async (t) => {
+  const runCase = async (kind) => {
+    const fake = await scriptableFeishu(({ req, res, json, canned }) => {
+      if (canned()) return
+      if (req.url === '/open-apis/im/v1/images') {
+        json({ code: 0, data: { image_key: 'img_stalled_200' } })
+        return
+      }
+      if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"code":0,"data":{"message_id":"om_maybe"')
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    t.after(() => fake.close())
+    let headersArrived
+    const sawHeaders = new Promise(resolve => { headersArrived = resolve })
+    const base = scriptableEnv(fake, { fetchTimeoutMs: 60_000 })
+    const observingFetch = async (url, init) => {
+      const response = await base.fetch(url, init)
+      if (String(url).includes('/open-apis/im/v1/messages?')) headersArrived()
+      return response
+    }
+    const statuses = []
+    const handle = feishu.connect(FIELDS, { ...base, fetch: observingFetch }, {
+      onMessage() {}, onAction() {}, onStatus: status => statuses.push(status),
+    })
+    t.after(() => handle.stop())
+    assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true)
+    const png = { data: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1]), mediaType: 'image/png', name: 'x.png' }
+    const started = Date.now()
+    const pending = outcomeOf(kind === 'image'
+      ? handle.sendImage({ key: 'oc_1', kind: 'direct' }, png)
+      : handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+    await sawHeaders
+    handle.stop()
+    const error = await pending
+    assert.ok(Date.now() - started < 5_000, `[${kind}] resolved via stop() abort rather than the 60 s deadline`)
+    assert.equal(error.unknown, true, `[${kind}] 2xx headers already arrived, so stop() cannot turn delivery back into a retryable replay`)
+    assert.notEqual(error.stopped, true)
+    assert.notEqual(error.permanent, true)
+    assert.ok(error.cause !== undefined)
+  }
+  await runCase('text')
+  await runCase('image')
+})
+
+test('a mid-body socket reset on an HTTP 200 delivery reply is classified unknown: true', async (t) => {
+  let activeRes
+  let headersArrived
+  const sawHeaders = new Promise(resolve => { headersArrived = resolve })
+  const fake = await scriptableFeishu(({ req, res, canned }) => {
+    if (canned()) return
+    if (req.url.startsWith('/open-apis/im/v1/messages?')) {
+      activeRes = res
+      res.writeHead(200, { 'content-type': 'application/json', 'content-length': '64' })
+      res.write('{"code":0,"data":')
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  t.after(() => fake.close())
+  const base = scriptableEnv(fake, { fetchTimeoutMs: 60_000 })
+  const observingFetch = async (url, init) => {
+    const response = await base.fetch(url, init)
+    if (String(url).includes('/open-apis/im/v1/messages?')) headersArrived()
+    return response
+  }
+  const statuses = []
+  const handle = feishu.connect(FIELDS, { ...base, fetch: observingFetch }, {
+    onMessage() {}, onAction() {}, onStatus: status => statuses.push(status),
+  })
+  t.after(() => handle.stop())
+  assert.equal(await until(() => statuses.some(status => status.state === 'ready'), 120), true)
+  const pending = outcomeOf(handle.send({ key: 'oc_1', kind: 'direct' }, { text: 'hi' }))
+  await sawHeaders
+  activeRes.socket.destroy()
+  const error = await pending
+  assert.equal(error.unknown, true, 'a TCP reset mid-2xx-body leaves delivery outcome unknown instead of double-posting')
+  assert.notEqual(error.permanent, true)
+  assert.ok(error.cause instanceof Error)
 })

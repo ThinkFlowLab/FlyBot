@@ -722,7 +722,7 @@ async function bootRealDshBot(t, { contextWindow = 100_000, defaultMaxTokens = 4
     }
     async *stream(req) {
       const sys = req.system ?? ''
-      if (req.purpose === 'compaction') {
+      if (['compaction', 'handoff', 'steward'].includes(req.purpose)) {
         const isSteward = sys.includes('context steward')
         const kind = isSteward ? 'steward' : 'checkpoint'
         calls.push({ kind, reasoningEffort: req.reasoningEffort, messages: req.messages })

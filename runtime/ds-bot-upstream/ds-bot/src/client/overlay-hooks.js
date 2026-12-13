@@ -33,6 +33,15 @@ export function releaseInert(element) {
   }
 }
 
+export function useInert(ref, active) {
+  useSafeLayoutEffect(() => {
+    const element = ref.current
+    if (!active || !element) return undefined
+    acquireInert(element)
+    return () => releaseInert(element)
+  }, [ref, active])
+}
+
 const FOCUSABLE_SELECTOR = 'button,input,select,textarea,a[href],[tabindex],[contenteditable],summary,audio[controls],video[controls]'
 
 function isElementFocusable(element, doc, requireRects) {
@@ -91,29 +100,55 @@ function hasHigherModalThan(container, doc) {
 
 // Traps Tab / Shift+Tab and isolates background siblings with ref-counted `inert`
 // while a foreground modal (such as ShortcutsDialog or PresetConfigModal) is open.
-export function useModalFocusTrap(containerRef, active = true, { initialFocusRef } = {}) {
+export function useModalFocusTrap(containerRef, active = true, { initialFocusRef, isolateRootRef } = {}) {
+  const trapActiveRef = useRef(false)
   useSafeLayoutEffect(() => {
     if (!active) return undefined
     const container = containerRef?.current ?? null
     const doc = container?.ownerDocument ?? (typeof document === 'undefined' ? null : document)
     if (!doc) return undefined
 
+    trapActiveRef.current = true
     const returnFocus = doc.activeElement
     const restorePreviousFocus = () => {
       const activeEl = doc.activeElement
       const insideClosing = Boolean(container && typeof container.contains === 'function' && container.contains(activeEl))
       const shouldRestore = !activeEl || activeEl === doc.body || activeEl === doc.documentElement || insideClosing
-      if (!shouldRestore || !returnFocus || returnFocus.isConnected === false || typeof returnFocus.focus !== 'function') return
-      if (returnFocus.closest?.('[inert]')) return
+      if (!shouldRestore) return
       const remainingModals = activeModalsIn(doc).filter(m => m !== container && !(container && typeof container.contains === 'function' && container.contains(m)))
-      if (remainingModals.length === 0 || remainingModals.some(m => typeof m.contains === 'function' && m.contains(returnFocus))) {
-        returnFocus.focus({ preventScroll: true })
+      if (returnFocus && returnFocus.isConnected !== false && typeof returnFocus.focus === 'function' && !returnFocus.closest?.('[inert]')) {
+        if (remainingModals.length === 0 || remainingModals.some(m => typeof m.contains === 'function' && m.contains(returnFocus))) {
+          returnFocus.focus({ preventScroll: true })
+          return
+        }
+      }
+      const fallbackModal = remainingModals.at(-1)
+      if (fallbackModal && !fallbackModal.closest?.('[inert]')) {
+        const controls = collectFocusableControls([fallbackModal], doc)
+        ;(controls[0] ?? fallbackModal).focus?.({ preventScroll: true })
+      }
+    }
+    const restoreAfterCommit = () => {
+      restorePreviousFocus()
+      // React runs useLayoutEffect cleanups inside flushMutationEffects before
+      // resetAfterCommit restores the pre-commit activeElement. While a closing
+      // modal lingers in the DOM (e.g. exit animation), React can pull focus back
+      // onto the still-connected leaving node right after cleanup; re-apply once
+      // commit finishes so focus does not drop to document.body on unmount.
+      if (container?.isConnected) {
+        queueMicrotask(() => {
+          if (trapActiveRef.current || doc.defaultView === null) return
+          restorePreviousFocus()
+        })
       }
     }
 
     if (!container || !doc.body || typeof doc.addEventListener !== 'function') {
       initialFocusRef?.current?.focus?.({ preventScroll: true })
-      return restorePreviousFocus
+      return () => {
+        trapActiveRef.current = false
+        restoreAfterCommit()
+      }
     }
 
     const held = new Set()
@@ -169,8 +204,13 @@ export function useModalFocusTrap(containerRef, active = true, { initialFocusRef
         allowedRoots = [container]
         return
       }
-      allowedRoots = [container, ...ownedPopups([container])]
-      isolateBody(allowedRoots)
+      const popups = ownedPopups([container])
+      allowedRoots = [container, ...popups]
+      const isolationRoot = isolateRootRef?.current
+      const isolationRoots = isolationRoot && typeof isolationRoot.contains === 'function' && isolationRoot.contains(container)
+        ? [isolationRoot, ...popups]
+        : allowedRoots
+      isolateBody(isolationRoots)
       if (!isAllowed(doc.activeElement)) focusInside()
     }
 
@@ -202,18 +242,25 @@ export function useModalFocusTrap(containerRef, active = true, { initialFocusRef
       observer = new MutationObserver(sync)
       observer.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-leaving', 'aria-modal', 'role'] })
     }
+    const win = doc.defaultView && doc.defaultView !== doc && typeof doc.defaultView.addEventListener === 'function' ? doc.defaultView : null
+    const onWinKeyDown = (event) => {
+      if (event.target === win) onKeyDown(event)
+    }
     doc.addEventListener('focusin', onFocusIn, true)
     doc.addEventListener('keydown', onKeyDown, true)
+    win?.addEventListener('keydown', onWinKeyDown, true)
 
     return () => {
       disposed = true
+      trapActiveRef.current = false
       observer?.disconnect()
       doc.removeEventListener('focusin', onFocusIn, true)
       doc.removeEventListener('keydown', onKeyDown, true)
+      win?.removeEventListener('keydown', onWinKeyDown, true)
       releaseAll()
-      restorePreviousFocus()
+      restoreAfterCommit()
     }
-  }, [active, containerRef, initialFocusRef])
+  }, [active, containerRef, initialFocusRef, isolateRootRef])
 }
 
 // -------------------------------------------------------------------------
@@ -225,6 +272,7 @@ export const ESCAPE_PRIORITY = {
   PANEL: -1,
   DRAWER: 0,
   DIALOG: 0,
+  ISLAND: 2,
   TOUR: 5,
   PALETTE: 10,
   INLINE_ACTION: 12,
@@ -321,6 +369,36 @@ export function useEscape(onClose, active = true, { priority = 0 } = {}) {
       const index = escapeLayers.indexOf(layer)
       if (index !== -1) escapeLayers.splice(index, 1)
       if (escapeLayers.length === 0) detachEscapeListeners()
+    }
+  }, [active, priority])
+}
+
+// Separate close-surface stack for Cmd/Ctrl+W (lightboxes, modals, drawers) so transient
+// menus, popovers, inline editors, and the blanket right-panel Escape handler never hijack
+// granular tab/overlay closing.
+const closeLayers = []
+export function hasCloseLayer() {
+  return closeLayers.length > 0
+}
+export function closeTopCloseLayer() {
+  let top = null
+  for (const layer of closeLayers) {
+    if (top === null || layer.priority >= top.priority) top = layer
+  }
+  if (!top) return false
+  top.ref.current?.()
+  return true
+}
+export function useCloseLayer(onClose, active = true, { priority = 0 } = {}) {
+  const ref = useRef(onClose)
+  ref.current = onClose
+  useEffect(() => {
+    if (!active) return undefined
+    const layer = { ref, priority }
+    closeLayers.push(layer)
+    return () => {
+      const index = closeLayers.indexOf(layer)
+      if (index !== -1) closeLayers.splice(index, 1)
     }
   }, [active, priority])
 }

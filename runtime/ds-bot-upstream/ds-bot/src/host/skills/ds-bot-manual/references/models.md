@@ -10,7 +10,7 @@ Each Bot's profile is its own saved configuration, not a separate DSH installati
 2. Open **Settings → Bots**, select the Bot, then **Model** to choose its model and supported thinking level.
 3. Use **Settings → Bot models** to review model choices across the team. **Settings → Usage** shows usage information.
 
-In the standalone desktop app, the user can open **OpenAI** (or select it under **Add a provider**) and choose **Sign in with ChatGPT** to use their ChatGPT plan without an OpenAI API key. This requires OS-backed secure storage. If prompted, choose **Enable plan usage**, then select a model from **ChatGPT (plan)** for the Bot. The user can refresh models or sign out on that provider's page.
+In the standalone desktop app, the user can choose **Add a provider → ChatGPT Plan** (or open **ChatGPT Plan** once connected) and choose **Sign in with ChatGPT** to use their ChatGPT plan without an OpenAI API key. This requires OS-backed secure storage. If prompted, choose **Enable plan usage**, then select a model from **ChatGPT Plan** for the Bot. The user can refresh models or sign out on that provider's page.
 
 Call `list_bot_models` for exact provider/model refs and supported thinking levels for models in use. Call `list_bots` to see the current assignment. Use `update_bot` with model or effort only for the user's requested choice. An empty effort returns to the model's default. Every Bot can change itself; a Main Bot can change another Bot.
 

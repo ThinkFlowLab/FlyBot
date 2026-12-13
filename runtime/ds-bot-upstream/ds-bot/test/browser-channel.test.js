@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createBrowserChannel, pageText, partEnd } from '../src/host/browser.js'
+import { createBrowserChannel, pageText, partEnd, safeOpenBrowserUrl } from '../src/host/browser.js'
 
 const ids = items => items.map(item => item.id)
 
@@ -173,4 +173,66 @@ test('disconnecting a browser poll frees it without disturbing other windows', a
   assert.equal(request.botId, 'b')
   assert.equal(channel.result({ id: request.id, ok: true, page: { title: 'Other window' } }), true)
   assert.deepEqual(await reading, { page: { title: 'Other window' } })
+})
+
+test('safeOpenBrowserUrl allows credential-free http(s) and refuses dangerous addresses', () => {
+  assert.equal(safeOpenBrowserUrl('http://localhost:5173/demo'), 'http://localhost:5173/demo')
+  assert.equal(safeOpenBrowserUrl('https://example.com/a?x=1'), 'https://example.com/a?x=1')
+  assert.equal(safeOpenBrowserUrl('  http://127.0.0.1:8080/path  '), 'http://127.0.0.1:8080/path')
+  assert.equal(safeOpenBrowserUrl('http://[::1]:5173/'), 'http://[::1]:5173/')
+  for (const bad of [
+    'file:///etc/passwd',
+    'javascript:alert(1)',
+    'data:text/html,<h1>hi</h1>',
+    'http://user:pass@localhost:5173/',
+    'https://user@example.com/',
+    'http://169.254.169.254/latest/meta-data/',
+    // IPv4-mapped IPv6 spellings of the metadata address: new URL() normalizes
+    // them to hex form (::ffff:a9fe:a9fe), which must still be refused.
+    'http://[::ffff:169.254.169.254]/latest/meta-data/',
+    'http://[0:0:0:0:0:ffff:169.254.169.254]/',
+    'http://[::ffff:a9fe:a9fe]/',
+    'http://[::ffff:169.254.1.1]/',
+    'http://[fd00:ec2::254]/',
+    'http://metadata.google.internal/',
+    'ftp://example.com/file',
+    '',
+    'not a url',
+    42,
+    null,
+  ]) {
+    assert.equal(safeOpenBrowserUrl(bad), null, `expected refusal: ${String(bad)}`)
+  }
+})
+
+test('channel.open wakes any present window even when no page is open yet', async () => {
+  const channel = createBrowserChannel({ waitMs: 5000 })
+  // No window at all: absent at once, never queued.
+  assert.deepEqual(await channel.open('bot-a', 'http://localhost:5173/'), { absent: true })
+  const polled = channel.wait('window-1', {})
+  const opened = channel.open('bot-a', 'http://localhost:5173/demo')
+  const [request] = await polled
+  assert.equal(request.botId, 'bot-a')
+  assert.equal(request.url, 'http://localhost:5173/demo')
+  assert.equal(request.open, true)
+  assert.equal(channel.result({ id: request.id, ok: true, opened: true }), true)
+  const openedResult = await opened
+  assert.equal(openedResult.opened, true)
+  assert.equal(openedResult.error, undefined)
+  channel.dispose()
+})
+
+test('channel.open reaches only the newest window and ignores repeat answers', async () => {
+  const channel = createBrowserChannel({ waitMs: 5000 })
+  const oldPoll = channel.wait('window-old', { 'bot-a': { url: 'https://example.com/' } })
+  await new Promise(resolve => setTimeout(resolve, 5))
+  const newPoll = channel.wait('window-new', {})
+  const opened = channel.open('bot-a', 'http://localhost:3000/')
+  const [request] = await newPoll
+  assert.equal(request.botId, 'bot-a')
+  channel.result({ id: request.id, ok: false, error: 'nope' })
+  assert.deepEqual(await opened, { error: 'nope' })
+  assert.equal(channel.result({ id: request.id, ok: true, opened: true }), false)
+  channel.dispose()
+  await oldPoll
 })

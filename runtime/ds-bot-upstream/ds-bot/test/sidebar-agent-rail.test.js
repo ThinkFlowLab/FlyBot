@@ -40,15 +40,16 @@ const walk = (node, match, out = []) => {
 const classes = node => String(node.props?.className ?? '').split(' ')
 
 // The DSH Agent row as the sidebar draws it, run one level down into its own elements.
-function agentRow(wide) {
-  const agent = { id: 'agent', sessions: ['session'], createdAt: 3 }
+function agentRow(wide, byId = { session: {} }) {
+  const ids = Object.keys(byId)
+  const agent = { id: 'agent', sessions: ids, createdAt: 3 }
   const roster = { bots: [], rooms: [], agents: [agent], byId: {}, roomsById: {}, ready: true }
   const actions = Object.fromEntries(['openSession', 'openAgent', 'openAgentSession', 'newAgentSession', 'openMenu', 'toggleSidebar'].map(name => [name, () => {}]))
   // The column's own preference decides rail or open; the viewport stays at 1280.
   const tree = TeamSidebar({
     actions, useSidebarPref: () => (wide ? 'open' : 'rail'),
     useRoster: pick => pick(roster), useUi: pick => pick({ unread: {} }), useRegistry: pick => pick({}),
-    useSessions: pick => pick({ ids: [], byId: {} }), useUpdate: () => ({}),
+    useSessions: pick => pick({ ids, byId }), useUpdate: () => ({}),
     useSessionStatus: pick => pick(new Map()),
   })
   const [row] = walk(tree, node => node.type?.name === 'AgentRow')
@@ -75,4 +76,15 @@ test('in the open column the DSH Agent row keeps its Session list under the row'
   assert.ok(newSession !== undefined)
   // Closed until the Agent is the open conversation.
   assert.equal(sub.props['data-open'], undefined)
+})
+
+test('the Agent row sorts valid activity before untimed sessions', () => {
+  const root = agentRow(true, {
+    older: { updatedAt: 10 },
+    invalid: { updatedAt: Number.NaN },
+    negative: { updatedAt: -1 },
+    newer: { updatedAt: 30 },
+  })
+  const rows = walk(root, node => node.type?.name === 'AgentSessionRow')
+  assert.deepEqual(rows.map(row => row.props.session.id), ['newer', 'older', 'invalid', 'negative'])
 })

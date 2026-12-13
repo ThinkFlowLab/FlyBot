@@ -6,6 +6,8 @@ import { test } from 'node:test'
 import { TokenMeter } from '@deepseek-ai/dsh-token-meter'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
+import { stableCacheKey } from '../src/host/cache-key.js'
+import { isPrefixReusableCompaction } from '../src/host/cache-prefix.js'
 
 // DSH asks for an explicit range before a request that would not fit, and a model switch
 // is one of those. A Bot conversation is condensed by DS Bot itself, so the range goes
@@ -26,6 +28,26 @@ const TEAM = {
   exchanges: [],
   exchangeTurns: {},
   questions: {},
+}
+
+
+function waterfallStream(ctx, terminal) {
+  return options => {
+    const chain = ctx.listeners.get('llm/stream') ?? []
+    const run = index => index >= chain.length
+      ? terminal(options)
+      : chain[index](options, () => run(index + 1))
+    return run(0)
+  }
+}
+
+function summaryChunks(text = '- Compacted progress.') {
+  return async function* () {
+    yield { type: 'block-start', index: 0, blockType: 'text' }
+    yield { type: 'text-delta', index: 0, text }
+    yield { type: 'block-end', index: 0, block: { type: 'text', text } }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  }
 }
 
 const meter = { estimateMessage: message => TokenMeter.prototype.estimateMessage(message) }
@@ -200,6 +222,74 @@ for (const type of ['image', 'file']) {
     })
   }
 }
+
+
+test('a sameRoute false switch fallback keeps toolHistory on the isolated compact key', async (t) => {
+  const prefix = [
+    { role: 'system', content: [{ type: 'text', text: 'sys' }] },
+    { role: 'user', content: [{ type: 'text', text: 'History '.repeat(200) }] },
+  ]
+  const tail = [{ role: 'assistant', content: [{ type: 'text', text: 'working' }] }]
+  const all = [...prefix, ...tail]
+  const { ctx, compaction, adoptFor, agentOf, stop, rt } = start({ outlet: true, messages: prefix, stream: () => { throw new Error('placeholder') } })
+  t.after(stop)
+  // start() writes TEAM before this point; rewrite the model fixture in place for desiredModel.
+  rt.state.bots.b2.model = 'small/mini'
+  ctx.llm.listProviders = () => [{ id: 'old', name: 'Old' }, { id: 'small', name: 'Small' }]
+  ctx.llm.listModels = async () => [{ id: 'mini' }]
+  ctx.llm.resolveModelInfo = async provider => (provider === 'small'
+    ? { context: { contextWindow: 32_000 }, defaultMaxTokens: 4_096 }
+    : { context: { contextWindow: 200_000 }, defaultMaxTokens: 64_000 })
+  rt.selfOf = () => 'b2'
+  rt.botOf = id => (id === 'b2' ? { id, model: 'small/mini' } : undefined)
+  rt.desiredModel = async () => 'small/mini'
+  const seen = []
+  ctx.llm.stream = waterfallStream(ctx, options => {
+    seen.push({ provider: options.provider, sessionId: options.sessionId, hasTools: options.toolHistory !== undefined, marked: isPrefixReusableCompaction(options) })
+    if (options.provider === 'old') return (async function* () { yield { type: 'finish', reason: { kind: 'error', failure: { code: 'QUOTA', message: 'quota exhausted' } } } })()
+    return summaryChunks()()
+  })
+  const agent = agentOf('b2')
+  agent.session.requestHeader = () => ({ config: { provider: 'old', model: 'big', maxTokens: 64_000 } })
+  agent.session.deriveMessages = () => all
+  adoptFor('b2')
+  await compaction.compactRegion(1, 2, agent, new AbortController().signal)
+
+  assert.equal(seen.length, 2)
+  assert.equal(seen[0].provider, 'old')
+  assert.equal(seen[0].marked, true, 'the same-route full-prefix attempt is the only reusable one')
+  assert.equal(seen[0].sessionId, stableCacheKey('session', 'b2'))
+  assert.equal(seen[1].provider, 'small')
+  assert.equal(seen[1].hasTools, true, 'the fallback still carries toolHistory')
+  assert.equal(seen[1].marked, false)
+  assert.equal(seen[1].sessionId, stableCacheKey('compact', 'b2'), 'sameRoute false must not reuse the live session cache key')
+})
+
+test('a mid-conversation DSH range compaction with toolHistory stays on the isolated compact key', async (t) => {
+  const middle = [{ role: 'user', content: [{ type: 'text', text: 'middle range '.repeat(200) }] }]
+  const all = [
+    { role: 'system', content: [{ type: 'text', text: 'sys' }] },
+    { role: 'user', content: [{ type: 'text', text: 'the real prefix' }] },
+    ...middle,
+    { role: 'assistant', content: [{ type: 'text', text: 'later' }] },
+  ]
+  const { ctx, compaction, adoptFor, agentOf, stop } = start({ outlet: true, messages: middle, stream: () => { throw new Error('placeholder') } })
+  t.after(stop)
+  const seen = []
+  ctx.llm.stream = waterfallStream(ctx, options => {
+    seen.push({ sessionId: options.sessionId, hasTools: options.toolHistory !== undefined, marked: isPrefixReusableCompaction(options) })
+    return summaryChunks()()
+  })
+  const agent = agentOf('b2')
+  agent.session.deriveMessages = () => all
+  adoptFor('b2')
+  await compaction.compactRegion(3, 9, agent, new AbortController().signal)
+
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].hasTools, true, 'DSH range compaction carries toolHistory')
+  assert.equal(seen[0].marked, false, 'a middle range is not a preserved full prefix')
+  assert.equal(seen[0].sessionId, stableCacheKey('compact', 'b2'))
+})
 
 test('a Session outside the team keeps the backend compaction', async (t) => {
   const { bench, compaction, adoptFor, agentOf, stop } = start()

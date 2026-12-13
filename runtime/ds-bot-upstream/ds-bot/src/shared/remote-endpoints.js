@@ -21,11 +21,11 @@ export const TEAM_ENDPOINTS = new Set([
   'connector-remove', 'connector-request-cancel', 'connector-retry', 'connector-set',
   'connector-sign-in-code', 'create-bot', 'create-room', 'deepseek-services',
   'deepseek-services-config', 'deepseek-synthesize', 'delete-bot', 'delete-room',
-  'diagnostics', 'diagnostics-clear', 'diagnostics-log', 'dismiss-question',
-  'dismiss-view', 'dsh-update-install', 'duplicate-bot', 'earlier',
+  'diagnostics', 'diagnostics-clear', 'diagnostics-log', 'dismiss-blocked',
+  'dismiss-question', 'dismiss-view', 'dsh-update-install', 'duplicate-bot', 'earlier',
   'efforts', 'exchange', 'exchange-text', 'file-download',
-  'file-text', 'folder-list', 'folders', 'goal-control',
-  'goal-draft', 'group-relay-replies', 'group-rows', 'group-search',
+  'file-text', 'folder-list', 'folder-mkdir', 'folders', 'goal-control',
+  'goal-draft', 'group-new-part', 'group-relay-replies', 'group-rows', 'group-search',
   'hello', 'im-add', 'im-chat', 'im-login-start',
   'im-login-wait', 'im-pair', 'im-remove', 'im-retry',
   'im-unpair', 'im-update', 'image', 'learning-answer',
@@ -37,21 +37,23 @@ export const TEAM_ENDPOINTS = new Set([
   'memory-layer', 'memory-move', 'memory-pin', 'memory-restore',
   'memory-tidy-undo', 'memory-view', 'models', 'new-part',
   'notices', 'presets', 'private-release', 'provider-add',
-  'provider-detail', 'provider-key', 'provider-models', 'provider-remove', 'provider-save',
+  'pin-order', 'provider-detail', 'provider-key', 'provider-models', 'provider-remove', 'provider-save', 'provider-test',
   'providers', 'push-register', 'push-unregister', 'remove-agent',
   'repo-stars', 'recover-session', 'resume', 'resume-room-pause', 'resume-work',
   'room-chat', 'room-progress', 'room-todo', 'run-stats',
-  'schedule-create', 'schedule-delete', 'schedule-pause', 'schedules',
+  'schedule-create', 'schedule-delete', 'schedule-pause', 'schedule-run', 'schedules',
   'secret-allow', 'secret-cancel', 'secret-decrypt', 'secret-delete',
   'secret-encrypt', 'secret-refresh-external', 'secret-set', 'secret-store',
   'secret-unlock', 'secret-update', 'section-delete', 'section-order',
   'section-save', 'send', 'set-chat-background', 'set-flags',
   'set-main', 'set-prefs', 'side-ask', 'side-cancel',
   'side-close', 'side-new', 'stage-file', 'stage-image',
+  'stage-upload-abort', 'stage-upload-chunk', 'stage-upload-finish', 'stage-upload-start',
   'state', 'stop-agent', 'stop-chat', 'stop-member-work',
-  'stop-room-work', 'task-cancel', 'task-note', 'team-workspace',
+  'stop-room-work', 'stop-subagent', 'task-cancel', 'task-note', 'team-workspace',
   'thinking', 'update-bot', 'update-check', 'update-install',
   'update-room', 'usage', 'usage-summary', 'view-reply',
+  'xai-plan', 'xai-plan-cancel', 'xai-plan-models', 'xai-plan-sign-out',
 ])
 
 // Exact endpoints that belong to the computer even though their names carry no prefix.
@@ -60,6 +62,9 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   'folder-pick',
   // Opens the computer's external browser for the ChatGPT sign-in flow.
   'chatgpt-sign-in',
+  // Starts xAI subscription OAuth sign-in or completes a pasted loopback callback code on this computer.
+  'xai-plan-sign-in',
+  'xai-plan-code',
   // The desktop window's side of the Bot browser bridge: a remote client must not
   // impersonate the computer that serves browser reads.
   'browser-wait',
@@ -69,8 +74,31 @@ export const COMPUTER_ONLY_ENDPOINTS = new Set([
   'connector-import',
   // Claims the computer's own post-upgrade release notes notice; phones track their own app version locally.
   'release-notes-claim',
+  // Side Apps act on this computer alone: `open` moves a window on it, and
+  // read/diff/preview/opened/bytes all read files out of the computer's own working
+  // folders. No phone authorization surface exists for them yet, so a paired phone
+  // stays refused rather than widening by default.
+  'side-app-open',
+  'side-app-read',
+  'side-app-diff',
+  'side-app-preview',
+  'side-app-opened',
+  'side-app-bytes',
   // Enables the host's DSH schedule plugin via pluginManager; engine plugin changes stay on this computer.
   'schedule-enable',
+  // Dry-runs an arbitrary unsaved draft check script; stays on this computer.
+  'schedule-test',
+  // The CLI account center exposes this computer's config directories and runs
+  // the official CLIs' login flows; neither may leak to a paired device.
+  'local-agent-accounts',
+  'local-agent-login-begin',
+  'local-agent-login-status',
+  'local-agent-login-submit',
+  'local-agent-login-cancel',
+  'local-agent-logout',
+  // Quota probing runs the CLI on this computer against its local credentials.
+  'local-agent-quota',
+  'local-agent-quotas',
 ])
 
 // The only computer-prefixed endpoints a paired phone may use. Every other computer-*
@@ -85,6 +113,7 @@ export const TEAM_COMPUTER_PREFIX_EXCEPTIONS = new Set(['computer-stop', 'comput
 // itself stays in charge of that control.
 export const COMPUTER_ONLY_PREFIXES = Object.freeze([
   'phone-',
+  'cloud-auth-',
   'session-',
   'job-',
   'api-',
@@ -115,6 +144,7 @@ export function isClassifiedEndpoint(endpoint) {
 export function computerOnlyError(endpoint) {
   if (!isComputerOnlyEndpoint(endpoint)) return undefined
   if (endpoint.startsWith('phone-')) return { code: 'bot/refused', message: 'Phones are paired and removed on the computer', details: {} }
+  if (endpoint.startsWith('cloud-auth-')) return { code: 'bot/refused', message: 'DS Bot account is managed on the computer', details: {} }
   if (endpoint.startsWith('session-')) return { code: 'bot/refused', message: 'Session logs are read on the computer', details: {} }
   if (endpoint.startsWith('job-')) return { code: 'bot/refused', message: 'Background jobs are available on the computer', details: {} }
   if (endpoint.startsWith('api-')) return { code: 'bot/refused', message: 'External API settings and tokens are managed on the computer', details: {} }
@@ -125,6 +155,7 @@ export function computerOnlyError(endpoint) {
   if (endpoint.startsWith('speech-')) return { code: 'bot/refused', message: 'Voice input settings and transcription are available on the computer', details: {} }
   if (endpoint.startsWith('telemetry-')) return { code: 'bot/refused', message: 'Privacy and telemetry settings are managed on the computer', details: {} }
   if (endpoint === 'folder-pick') return { code: 'bot/refused', message: 'Folders are chosen in a window on the computer', details: {} }
+  if (endpoint === 'local-agent-accounts' || endpoint.startsWith('local-agent-login-') || endpoint === 'local-agent-logout') return { code: 'bot/refused', message: 'Local agent accounts and sign-in are managed on the computer', details: {} }
   if (endpoint.startsWith('computer-')) return { code: 'bot/refused', message: 'Computer use is controlled on the computer', details: {} }
   if (endpoint === 'connector-import-scan' || endpoint === 'connector-import') return { code: 'bot/refused', message: 'Connector imports read apps on this computer', details: {} }
   return { code: 'bot/refused', message: 'This action is available in the window on the computer', details: {} }

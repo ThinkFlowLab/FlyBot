@@ -7,6 +7,7 @@ import { afterRound, loopTurn } from './relay-rows.js'
 import { createRuntime } from '../index.js'
 import { fakeContext } from './fake-ctx.js'
 import { ROOM_WORK_GRACE_MS } from '../src/host/constants.js'
+import { goalProvider } from '../src/host/goal-skills.js'
 
 // Chief, the admin of group 'r1', speaks there from 'ga'; Writer from 'gb'; Tester from 'gc'.
 const seed = (room = {}, extraRooms = {}) => ({
@@ -161,7 +162,9 @@ test('group_goal start validates the goal with the contract refusals', async (t)
 
 test('a goal starts, passes its stages, and completes', async (t) => {
   const host = await start(t)
-  assert.match(await startGoal(host), /Started\. Hand out the tasks of stage 1 now/)
+  const startedReply = await startGoal(host)
+  assert.match(startedReply, /Started\. Hand out the tasks of stage 1 now\. Use delegate_work/)
+  assert.doesNotMatch(startedReply, /@Name/)
   const started = goal(host)
   assert.deepEqual([started.status, started.current, started.stages.map(stage => stage.status)], ['active', 0, ['active', 'pending']])
   assert.deepEqual(started.stages[0].tasks.map(task => task.status), ['pending'])
@@ -170,7 +173,9 @@ test('a goal starts, passes its stages, and completes', async (t) => {
   assert.equal(await host.tool('group_goal', { action: 'pass' }, 'ga'), 'evidence is required for pass.')
   assert.equal(await host.tool('group_goal', { action: 'complete', evidence: 'e', summary: 's' }, 'ga'), 'Stage 1 "Draft" has not passed yet. Pass every stage before complete.')
 
-  assert.match(await host.tool('group_goal', { action: 'pass', evidence: 'reviewed' }, 'ga'), /Stage 1 passed\. Stage 2 "Check" is current/)
+  const passedReply = await host.tool('group_goal', { action: 'pass', evidence: 'reviewed' }, 'ga')
+  assert.match(passedReply, /Stage 1 passed\. Stage 2 "Check" is current\. Use delegate_work/)
+  assert.match(passedReply, /completed delegation.*reference as follow_up_to/)
   const second = goal(host)
   assert.deepEqual([second.current, second.stages.map(stage => stage.status)], [1, ['passed', 'active']])
   assert.equal(second.stages[0].tasks[0].status, 'done')
@@ -190,7 +195,9 @@ test('rework sends the current stage back; revise keeps passed stages and a matc
   await host.tool('group_goal', { action: 'task', bot: 'Writer', status: 'working' }, 'ga')
   assert.equal(goal(host).stages[0].tasks[0].status, 'working')
   assert.equal(await host.tool('group_goal', { action: 'rework' }, 'ga'), 'reason is required for rework.')
-  await host.tool('group_goal', { action: 'rework', reason: 'missing tests' }, 'ga')
+  const reworked = await host.tool('group_goal', { action: 'rework', reason: 'missing tests' }, 'ga')
+  assert.match(reworked, /Sent back\. Include what is missing when you reassign the tasks\. Use delegate_work/)
+  assert.match(reworked, /completed delegation.*reference as follow_up_to/)
   const back = goal(host)
   assert.equal(back.stages[0].tasks[0].status, 'pending')
   assert.deepEqual([back.stages[0].reworks, back.stages[0].feedback], [1, 'missing tests'])
@@ -246,6 +253,58 @@ test('only the admin or a Main Bot changes a goal; any member can show it', asyn
     'Only a Main Bot changes the goal of "Lab".')
 })
 
+test('group_goal guides a caller in a private chat to post named requests into the goal group', async (t) => {
+  const host = await start(t)
+  const run = args => host.tool('group_goal', { group: 'Ops', ...args }, 'a')
+  const startReply = await run({ action: 'start', objective: 'Ship it', acceptance: 'shipped', stages: STAGES })
+  const reworkReply = await run({ action: 'rework', reason: 'missing tests' })
+  const passReply = await run({ action: 'pass', evidence: 'reviewed' })
+  for (const reply of [startReply, reworkReply, passReply]) {
+    assert.match(reply, /Use post_to_group with intent "request" to send the tasks to "Ops"/)
+    assert.match(reply, /Include @Name in that tool's message/)
+    assert.doesNotMatch(reply, /delegate_work|follow_up_to/)
+  }
+})
+
+test('the next goal stage can use the result reference to delegate a new task', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const round = host.round('c1', host.say('@Chief start'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  await host.tool('delegate_work', { to: 'Writer', goal: 'write the draft' }, 'ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gb').calls.length === 1)
+  host.begin('gb')
+  host.finish('gb', 'Draft ready.')
+  await settle(() => host.agentOf('ga').calls.length === 2)
+  const result = host.begin('ga')
+  const reference = result.source.resultRef
+  assert.match(reference, /^G\d+$/)
+  assert.match(await host.tool('group_goal', { action: 'pass', evidence: 'draft reviewed' }, 'ga'), /completed delegation.*reference as follow_up_to/)
+  const task = { to: 'Tester', goal: 'run the checks' }
+  await assert.rejects(host.tool('delegate_work', task, 'ga'), /cite .* in follow_up_to/)
+  assert.match(await host.tool('delegate_work', { ...task, follow_up_to: reference }, 'ga'), /^Called Tester in "Ops"/)
+  host.finish('ga', '[PASS]')
+  await settle(() => host.agentOf('gc').calls.length === 1)
+  assert.match(text(host.begin('gc')), /Your task in it: run the checks \(working\)/)
+  host.finish('gc', 'Checks passed.')
+  await settle(() => host.agentOf('ga').calls.length === 3)
+  host.begin('ga')
+  host.finish('ga', '[PASS]')
+  await settle(() => round() !== undefined)
+})
+
+test('the bundled goal-grill skill describes both dispatch paths and result follow-up', async () => {
+  const provider = goalProvider()
+  const entry = (await provider.list()).find(skill => skill.name === 'goal-grill')
+  const { content } = await provider.get(entry)
+  assert.match(content, /In the goal group, (?:use|call) `delegate_work`/)
+  assert.match(content, /From another chat, use `post_to_group` with `intent: "request"`/)
+  assert.match(content, /Mentions in your group reply are for display only/)
+  assert.match(content, /completed delegation.*work reference as `follow_up_to`/)
+})
+
 test('events keep the newest 50 and pastGoals keep 5', async (t) => {
   const host = await start(t)
   await startGoal(host)
@@ -275,6 +334,8 @@ test('the admin and member prompts carry the goal block', async (t) => {
   assert.match(admin, /- Writer: write the draft \[not started\]/)
   assert.match(admin, /\[next\] 2\. Check: Tester/)
   assert.match(admin, /You run this goal\./)
+  assert.match(admin, /Assign pending tasks in the current stage to their members with delegate_work/)
+  assert.match(admin, /completed delegation.*reference as follow_up_to/)
   await host.tool('delegate_work', { to: 'Writer', goal: 'write the draft' }, 'ga')
   host.finish('ga', '[PASS]')
   await settle(() => host.agentOf('gb').calls.length === 1)
@@ -309,6 +370,7 @@ test('a goal draft opens as the user\'s line and calls only the admin', async (t
   assert.match(prompt, /the user wants to set a goal for this group/)
   assert.match(prompt, /<group_goal status="drafting">/)
   assert.match(prompt, /goal-grill/)
+  assert.match(prompt, /use delegate_work for a specific question/)
   host.finish('ga', 'Aligned, starting it.')
   await settle(() => result() !== undefined)
   assert.deepEqual(host.agentOf('gb').calls.filter(call => call.source?.role !== 'post'), [])
@@ -1210,4 +1272,132 @@ test('group_goal pass clears room progress stagnation so calling the same member
   const fresh = host.rt.checkRoomProgressStagnation(r1, callWorkId, { callerId: 'a', calleeId: 'b', text: 'same output' })
   assert.equal(fresh.paused, false)
   assert.equal(fresh.count, 1)
+})
+
+test('a goal that parks itself tells the Main Bot instead of going quiet', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const first = host.round('c1', host.say('@Chief go'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', 'on it')
+  await settle(() => first() !== undefined)
+  // No progress on either check: the goal parks. Nobody else in the room is told that
+  // the stage is now waiting on an admin who may not have seen it.
+  const one = host.round('c2', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 2)
+  host.begin('ga')
+  host.finish('ga', 'waiting')
+  await settle(() => one() !== undefined)
+  const two = host.round('c3', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 3)
+  host.begin('ga')
+  host.finish('ga', 'still waiting')
+  await settle(() => two() !== undefined)
+  assert.equal(goal(host).idle, true, 'the goal parked')
+  // The Main Bot owns the user-facing outcome; a parked goal is exactly the state that
+  // needs a second pair of eyes, so it must be told.
+  await settle(() => host.agentOf('a').calls.some(call => String(call.content?.[0]?.text ?? '').includes('parked') || String(call.content?.[0]?.text ?? '').includes('waiting on')))
+  const told = host.agentOf('a').calls.filter(call => String(call.content?.[0]?.text ?? '').includes('Ship it'))
+  assert.ok(told.length > 0, 'the Main Bot hears that the goal parked')
+})
+
+test('a parked goal is reported to the Main Bot exactly once', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const first = host.round('c1', host.say('@Chief go'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', 'on it')
+  await settle(() => first() !== undefined)
+  const one = host.round('c2', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 2)
+  host.begin('ga')
+  host.finish('ga', 'waiting')
+  await settle(() => one() !== undefined)
+  const two = host.round('c3', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 3)
+  host.begin('ga')
+  host.finish('ga', 'still waiting')
+  await settle(() => two() !== undefined)
+  assert.equal(goal(host).idle, true)
+  const reported = () => host.agentOf('a').calls.filter(call => String(call.content?.[0]?.text ?? '').includes('is parked, not finished')).length
+  await settle(() => reported() === 1)
+  assert.equal(reported(), 1, 'the park is reported once')
+  // The idle guard is what makes this idempotent: a second drive on a parked goal returns
+  // before it reaches the budget branch again.
+  await host.rt.goalSettled(host.rt.roomOf('r1'))
+  await host.rt.goalSettled(host.rt.roomOf('r1'))
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(reported(), 1, 'driving a parked goal again does not report it twice')
+})
+
+test('a goal parked after every stage passed tells the Main Bot to complete it, not to pass', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  // Both stages pass, so goal.current is now stages.length and there is no stage to name.
+  // Parking here means the admin never finished the final acceptance.
+  await host.tool('group_goal', { action: 'pass', evidence: 'stage 1 ok' }, 'ga')
+  await host.tool('group_goal', { action: 'pass', evidence: 'stage 2 ok' }, 'ga')
+  assert.equal(goal(host).current, 2)
+  const first = host.round('c1', host.say('@Chief go'))
+  await settle(() => host.agentOf('ga').calls.length === 1)
+  host.begin('ga')
+  host.finish('ga', 'on it')
+  await settle(() => first() !== undefined)
+  const one = host.round('c2', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 2)
+  host.begin('ga')
+  host.finish('ga', 'waiting')
+  await settle(() => one() !== undefined)
+  const two = host.round('c3', host.takeGoal())
+  await settle(() => host.agentOf('ga').calls.length === 3)
+  host.begin('ga')
+  host.finish('ga', 'still waiting')
+  await settle(() => two() !== undefined)
+  assert.equal(goal(host).idle, true, 'the goal parked')
+  const parked = () => host.agentOf('a').calls
+    .map(call => String(call.content?.[0]?.text ?? ''))
+    .filter(text => text.includes('is parked, not finished'))
+  await settle(() => parked().length > 0)
+  const text = parked()[0] ?? ''
+  assert.ok(text.length > 0, 'the Main Bot hears about the park')
+  // No stage is current, so naming "stage 3" with an empty title would point the Main Bot
+  // at a stage that does not exist, and 'pass' would be refused by passGoal.
+  assert.doesNotMatch(text, /stage 3/, 'no out-of-range stage number')
+  assert.doesNotMatch(text, /pass it with the evidence/, 'does not tell the Main Bot to pass')
+  assert.match(text, /every stage passed/i, 'says that every stage has passed')
+  assert.match(text, /complete/, 'points at the complete action')
+})
+
+
+
+
+test('a park resumed while its save is in flight is not reported as parked', async (t) => {
+  const host = await start(t)
+  await startGoal(host)
+  const room = host.rt.roomOf('r1')
+  // Drive the goal to the budget without going through rounds: park it once, then call
+  // goalDrive directly with the budget already spent.
+  room.goal.nudges = 2
+  let released
+  const held = new Promise(resolve => { released = resolve })
+  const realSave = host.rt.save
+  let heldOnce = false
+  host.rt.save = async (...args) => {
+    if (!heldOnce) { heldOnce = true; await held }
+    return realSave.apply(host.rt, args)
+  }
+  const drive = host.rt.goalDrive(room, { stoppedOnly: false, slots: [{ id: '', worked: false }] })
+  // While the park's save is held, the user speaks: goalUserMessage is what clears idle in
+  // the real host. The report must not go out describing a park that no longer holds.
+  host.rt.goalUserMessage('r1')
+  released()
+  await drive
+  host.rt.save = realSave
+  await new Promise(resolve => setTimeout(resolve, 150))
+  const parks = host.agentOf('a').calls
+    .map(call => String(call.content?.[0]?.text ?? ''))
+    .filter(text => text.includes('is parked, not finished'))
+  assert.equal(parks.length, 0, 'a resumed goal must not be reported as parked')
 })

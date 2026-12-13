@@ -14,8 +14,10 @@ export const LAYOUTS = new Set(['bubble', 'flat'])
 export const PROVIDERS = new Set([
   'deepseek-official', 'deepseek-account', 'openai', 'anthropic', 'google',
   'openrouter', 'xai', 'mistral', 'groq', 'ollama', 'lmstudio', 'chatgpt',
-  'azure', 'bedrock', 'vertex', 'custom',
+  'azure', 'bedrock', 'vertex', 'local-agent', 'custom',
 ])
+export const MAX_MODEL_USAGE_UNITS = 100_000
+export const MAX_MODEL_USAGE_CALLS = 100_000
 export const LOCAL_AGENTS = new Set([
   'claude-code', 'codex', 'gemini', 'antigravity', 'opencode', 'cursor', 'devin', 'qoder', 'custom',
 ])
@@ -74,7 +76,11 @@ const DAILY_KEYS = new Set([
   'surface', 'os', 'arch', 'locale', 'is_first_day',
   'bot_count_bucket', 'group_count_bucket', 'turns_bucket', 'connectors_count_bucket',
   'theme', 'layout', 'providers_used', 'local_agents_used', 'features_active', 'im_platforms',
+  'prev_day',
 ])
+
+const PREV_DAY_KEYS = new Set(['day', 'turns_bucket', 'model_usage'])
+const MODEL_USAGE_KEYS = new Set(['provider', 'in_10k', 'cr_10k', 'cw_10k', 'out_10k', 'calls'])
 
 const ERROR_KEYS = new Set([
   'schema_v', 'type', 'anon_id', 'day', 'app_version', 'dsh_version',
@@ -114,6 +120,75 @@ function validDay(day, nowMs) {
   return Math.abs(parsed - serverDay) <= 86_400_000
 }
 
+function previousUtcDay(day) {
+  const ms = Date.parse(`${day}T00:00:00Z`)
+  if (!Number.isFinite(ms)) return null
+  return new Date(ms - 86_400_000).toISOString().slice(0, 10)
+}
+
+function isBoundedInt(value, max) {
+  return Number.isInteger(value) && value >= 0 && value <= max
+}
+
+function validatePrevDay(rawPrev, currentDay) {
+  if (!isPlainObject(rawPrev)) return { ok: false, error: 'invalid prev_day' }
+  const extra = unknownKeys(rawPrev, PREV_DAY_KEYS)
+  if (extra.length > 0) return { ok: false, error: `unexpected prev_day fields: ${extra.join(', ')}` }
+
+  const expectedPrev = previousUtcDay(currentDay)
+  // Strictly require the immediately preceding UTC day in the same UTC month so
+  // monthly rotating anon_id values are never linked across month boundaries.
+  if (typeof rawPrev.day !== 'string' || rawPrev.day !== expectedPrev || rawPrev.day.slice(0, 7) !== currentDay.slice(0, 7)) {
+    return { ok: false, error: 'invalid prev_day.day' }
+  }
+  if (typeof rawPrev.turns_bucket !== 'string' || !TURN_BUCKETS.has(rawPrev.turns_bucket)) {
+    return { ok: false, error: 'invalid prev_day.turns_bucket' }
+  }
+  if (!Array.isArray(rawPrev.model_usage) || rawPrev.model_usage.length > PROVIDERS.size) {
+    return { ok: false, error: 'invalid prev_day.model_usage' }
+  }
+
+  const seenProviders = new Set()
+  const modelUsage = []
+  for (const item of rawPrev.model_usage) {
+    if (!isPlainObject(item)) return { ok: false, error: 'invalid prev_day.model_usage item' }
+    const itemExtra = unknownKeys(item, MODEL_USAGE_KEYS)
+    if (itemExtra.length > 0) return { ok: false, error: `unexpected model_usage fields: ${itemExtra.join(', ')}` }
+    if (typeof item.provider !== 'string' || !PROVIDERS.has(item.provider) || seenProviders.has(item.provider)) {
+      return { ok: false, error: 'invalid prev_day.model_usage provider' }
+    }
+    if (!isBoundedInt(item.in_10k, MAX_MODEL_USAGE_UNITS)
+      || !isBoundedInt(item.cr_10k, MAX_MODEL_USAGE_UNITS)
+      || !isBoundedInt(item.cw_10k, MAX_MODEL_USAGE_UNITS)
+      || !isBoundedInt(item.out_10k, MAX_MODEL_USAGE_UNITS)
+      || !isBoundedInt(item.calls, MAX_MODEL_USAGE_CALLS)) {
+      return { ok: false, error: 'invalid prev_day.model_usage counters' }
+    }
+    if (item.in_10k + item.cr_10k + item.cw_10k + item.out_10k + item.calls <= 0) {
+      return { ok: false, error: 'empty prev_day.model_usage item' }
+    }
+    seenProviders.add(item.provider)
+    modelUsage.push({
+      provider: item.provider,
+      in_10k: item.in_10k,
+      cr_10k: item.cr_10k,
+      cw_10k: item.cw_10k,
+      out_10k: item.out_10k,
+      calls: item.calls,
+    })
+  }
+  modelUsage.sort((a, b) => a.provider.localeCompare(b.provider))
+
+  return {
+    ok: true,
+    value: {
+      day: rawPrev.day,
+      turns_bucket: rawPrev.turns_bucket,
+      model_usage: modelUsage,
+    },
+  }
+}
+
 export function validatePayload(raw, nowMs = Date.now()) {
   if (!isPlainObject(raw)) return { ok: false, error: 'body must be a JSON object' }
   if (raw.schema_v !== 1) return { ok: false, error: 'unsupported schema_v' }
@@ -140,11 +215,18 @@ export function validatePayload(raw, nowMs = Date.now()) {
     if (typeof raw.theme !== 'string' || !THEMES.has(raw.theme)) return { ok: false, error: 'invalid theme' }
     if (typeof raw.layout !== 'string' || !LAYOUTS.has(raw.layout)) return { ok: false, error: 'invalid layout' }
 
-    const providers = enumList(raw.providers_used, PROVIDERS, 16)
+    const providers = enumList(raw.providers_used, PROVIDERS, PROVIDERS.size)
     const localAgents = enumList(raw.local_agents_used, LOCAL_AGENTS, 10)
     const features = enumList(raw.features_active, FEATURES, 20)
     const imPlatforms = enumList(raw.im_platforms, IM_PLATFORMS, 10)
     if (!providers || !localAgents || !features || !imPlatforms) return { ok: false, error: 'invalid enum array' }
+
+    let prevDay
+    if (raw.prev_day !== undefined) {
+      const prevRes = validatePrevDay(raw.prev_day, raw.day)
+      if (!prevRes.ok) return prevRes
+      prevDay = prevRes.value
+    }
 
     return {
       ok: true,
@@ -170,6 +252,7 @@ export function validatePayload(raw, nowMs = Date.now()) {
         local_agents_used: localAgents,
         features_active: features,
         im_platforms: imPlatforms,
+        ...(prevDay ? { prev_day: prevDay } : {}),
       },
     }
   }

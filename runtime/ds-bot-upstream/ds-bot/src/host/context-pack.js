@@ -9,12 +9,26 @@
 //   - buildCompactDigest: deterministic fallback compaction digest for local CLIs
 //   - buildFallbackContext: non-forked background task recent-context summary
 //   - formatOwnChatBrief: private-chat brief injected into a fresh group session
-import { REPLY_KIND } from './constants.js'
+import { REPLY_KIND, VAULT_SHELL_TOOL } from './constants.js'
+import { isContextOnlyMessage } from './context-messages.js'
 import { utf8Bytes } from './handoff-budget.js'
 import { clip as clipText, estimateTokens as defaultEstimateTokens, textOf } from './text.js'
 
-const DEFAULT_TOOL_SKIP = new Set(['ask_user', 'show_view', 'request_secret', 'group_relay'])
+const DEFAULT_TOOL_SKIP = new Set(['ask_user', 'show_view', 'request_secret', 'group_relay', VAULT_SHELL_TOOL])
 const DEFAULT_TOOL_ARG_KEYS = ['path', 'file_path', 'file', 'target', 'command', 'cmd', 'query', 'pattern', 'url', 'to', 'task', 'topic', 'dir', 'cwd', 'title']
+
+// Preserves both the start (context/request) and end (final conclusions/user corrections)
+// of long messages so handoff and checkpoint packs never chop off critical tail instructions.
+export function clipHeadTail(text, max, note) {
+  const s = String(text ?? '')
+  if (s.length <= max) return s
+  if (max <= 120) return clipText(s, max, note)
+  const marker = note ? `\n[… middle omitted; ${note} …]\n` : '\n[… middle omitted …]\n'
+  const keep = Math.max(40, max - marker.length)
+  const head = Math.ceil(keep * 0.65)
+  const tail = keep - head
+  return `${s.slice(0, head)}${marker}${s.slice(s.length - tail)}`
+}
 
 export function normalizeSingleLine(text, maxChars = 1_000) {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim()
@@ -105,7 +119,7 @@ export async function buildHandoffPack({
   group = false,
   number = 1,
   clock = () => '',
-  clip = clipText,
+  clip = clipHeadTail,
   estimateTokens = defaultEstimateTokens,
 }) {
   const recent = []
@@ -152,7 +166,7 @@ export async function buildCheckpointPack({
   includeRecent = false,
   tailText = '',
   clock = () => '',
-  clip = clipText,
+  clip = clipHeadTail,
   estimateTokens = defaultEstimateTokens,
   read,
   onKept,
@@ -242,6 +256,15 @@ export async function buildReplayPack({
   let memoryUpdates = 0
   let memoryUpdateBytes = 0
   const body = (messages ?? []).filter(message => message.role !== 'system')
+  const lastAnswer = body.findLastIndex((message, index) => message.role === 'assistant'
+    && body[index + 1]?.role !== 'tool'
+    && !message.content?.some(block => block?.type === 'tool-call'))
+  const currentTurn = body.slice(lastAnswer + 1)
+  const unanswered = currentTurn
+    .filter(message => message.role === 'user' && !isContextOnlyMessage(message) && message.source?.handoff !== true)
+  const currentInputs = new Set(unanswered)
+  const currentInstructions = new Set(currentTurn
+    .filter(message => message.role === 'user' && (message.source?.form === 'instructions' || message.source?.kind === 'agent-instructions')))
   const latest = body.at(-1)
   const latestNonClock = [...body].reverse().find(message => !isClockSource(message.source))
   const injectFreshOwn = freshMemory?.own !== undefined && !system.includes(ownHeading)
@@ -253,8 +276,9 @@ export async function buildReplayPack({
   const entryTextBytes = blocks => blocks.reduce((sum, block) => sum + (block?.type === 'text' ? utf8Bytes(block.text) : 0), 0)
   for (const message of [...body].reverse()) {
     const sourceKind = message.source?.kind
-    const isCurrentInput = message === latest || message === latestNonClock || preserveSet.has(message)
-    if (!isCurrentInput && isClockSource(message.source)) continue
+    const isCurrentInput = currentInputs.has(message)
+    const keepWhole = isCurrentInput || currentInstructions.has(message) || message === latest || message === latestNonClock || preserveSet.has(message)
+    if (!keepWhole && isClockSource(message.source)) continue
     if (sourceKind === ownMemorySource && message !== latestOwnMem) continue
     if (sourceKind === groupMemorySource && message !== latestGroupMem) continue
     const prefix = `${message.role === 'assistant' ? 'You' : message.role === 'tool' ? `Tool result (${message.toolCallId ?? 'call'})` : 'User'}:`
@@ -274,7 +298,7 @@ export async function buildReplayPack({
       memoryUpdateBytes += entryBytes
       continue
     }
-    const whole = isCurrentInput || message === latestHandoff || message === latestOwnMem || message === latestGroupMem
+    const whole = keepWhole || message === latestHandoff || message === latestOwnMem || message === latestGroupMem
     if (!whole) {
       full ||= conversationCount >= replayMessages || picked.length >= replayTotalMax || used + utf8Bytes(prefix) + 1 > replayBytes
       if (full) continue
@@ -287,6 +311,7 @@ export async function buildReplayPack({
       : blocks.length > 0
         ? [{ type: 'text', text: prefix }, ...blocks]
         : [{ type: 'text', text: `${prefix} ` }]
+    if (isCurrentInput) entry.push({ type: 'text', text: '[Current input]' })
     const entryBytes = entryTextBytes(entry)
     if (!whole && used + entryBytes > replayBytes) {
       full = true
@@ -305,7 +330,14 @@ export async function buildReplayPack({
   if (injectFreshOwn) headerParts.push(freshMemory.own)
   if (freshMemory?.group !== undefined) headerParts.push(freshMemory.group)
   headerParts.push('The conversation so far (oldest first):')
-  return mergeTextBlocks([{ type: 'text', text: headerParts.join('\n\n') }, ...picked.flat()])
+  const continuation = unanswered.length > 0
+    ? 'Answer user messages followed by [Current input] and continue any explicitly pending work described by a handoff or a new tool result.'
+    : 'Continue any explicitly pending work described by a handoff or a new tool result.'
+  return mergeTextBlocks([
+    { type: 'text', text: headerParts.join('\n\n') },
+    ...picked.flat(),
+    { type: 'text', text: `Earlier messages and tool actions are reference only. Do not rerun completed work. ${continuation}` },
+  ])
 }
 
 // Deterministic condensation digest for non-model local CLI compaction requests.

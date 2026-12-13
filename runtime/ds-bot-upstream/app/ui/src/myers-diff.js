@@ -278,6 +278,30 @@ function stepDiffTask(task, a, b, out, showNoNewline, stack, budget) {
   return prefixCount * 2
 }
 
+// Within each run of changed lines, removed lines come before added ones (as in
+// git and unified diffs); the search itself may emit inserts first.
+function delBeforeAdd(rows) {
+  const out = []
+  let dels = []
+  let adds = []
+  const flush = () => {
+    if (dels.length > 0) out.push(...dels)
+    if (adds.length > 0) out.push(...adds)
+    dels = []
+    adds = []
+  }
+  for (const row of rows) {
+    if (row.kind === 'del') dels.push(row)
+    else if (row.kind === 'add') adds.push(row)
+    else {
+      flush()
+      out.push(row)
+    }
+  }
+  flush()
+  return out
+}
+
 function finalizeRows(rows) {
   let added = 0
   let removed = 0
@@ -285,7 +309,7 @@ function finalizeRows(rows) {
     if (row.kind === 'add') added += 1
     else if (row.kind === 'del') removed += 1
   }
-  return { rows, added, removed }
+  return { rows: delBeforeAdd(rows), added, removed }
 }
 
 function makeAbortError() {

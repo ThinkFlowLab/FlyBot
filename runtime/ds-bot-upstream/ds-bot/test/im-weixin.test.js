@@ -643,3 +643,574 @@ test('a chunk never ends on half an emoji', async (t) => {
     assert.ok(!/^[\uDC00-\uDFFF]/.test(part.text), 'a chunk must not start on a lone low surrogate')
   }
 })
+
+// Audit S8-C Finding C1: a stalled, truncated, or unbounded control-plane body
+// must never hang the poll loop forever, silently look like an empty `{}`
+// success, or exhaust host memory.
+test('mid-body stall after HTTP 200 headers triggers deadline and poll recovers cleanly', async (t) => {
+  let pollCalls = 0
+  const stalledSockets = new Set()
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      if (req.url === '/ilink/bot/msg/notifystart') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0 }))
+        return
+      }
+      if (req.url === '/ilink/bot/getupdates') {
+        pollCalls += 1
+        if (pollCalls === 1) {
+          // Probe: check() hits a stalled 200 body directly.
+          stalledSockets.add(req.socket)
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.flushHeaders?.()
+          res.write('{"ret":0,"msgs":[')
+          return
+        }
+        if (pollCalls === 2) {
+          // Connect poll #1: reach ready so we prove a subsequent stall drops
+          // out of ready into connecting instead of wedging silently as ready.
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'c1' }))
+          return
+        }
+        if (pollCalls === 3) {
+          // Connect poll #2: send HTTP 200 headers and trickle partial body, then stall forever.
+          stalledSockets.add(req.socket)
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.flushHeaders?.()
+          res.write('{"ret":0,"msgs":[')
+          return
+        }
+        if (pollCalls === 4) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            ret: 0,
+            get_updates_buf: 'c2',
+            msgs: [{
+              from_user_id: 'u1',
+              client_id: 'm-recovered',
+              context_token: 'tok-u1',
+              item_list: [{ type: 1, text_item: { text: 'recovered after stall' } }],
+            }],
+          }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'c2' }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ret: 0 }))
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/`
+  t.after(() => {
+    for (const sock of stalledSockets) { try { sock.destroy() } catch {} }
+    server.closeAllConnections?.()
+    server.close()
+  })
+
+  // 1) Direct check() on a stalled 200 body rejects promptly with timeout + afterHeaders.
+  const checkStarted = Date.now()
+  await assert.rejects(
+    () => weixin.check(FIELDS, {
+      fetch: globalThis.fetch,
+      config: { api: base, fetchTimeoutMs: 150 },
+      runtime: { get: () => ({}), set: () => {} },
+      log: { warn: () => {} },
+    }),
+    error => error?.timeout === true && error?.afterHeaders === true,
+  )
+  assert.ok(Date.now() - checkStarted < 2_000, 'check() must time out promptly on a stalled body')
+
+  // 2) Connected poll loop transitions ready -> connecting on mid-body stall,
+  //    then retries and recovers to deliver subsequent messages.
+  const runtime = {}
+  const statuses = []
+  const warns = []
+  const messages = []
+  const handle = weixin.connect(
+    FIELDS,
+    {
+      fetch: globalThis.fetch,
+      WebSocket: globalThis.WebSocket,
+      config: { api: base, qr: base, cdn: `${base}cdn`, startRetryDelaysMs: [5], pollRetryMs: 20, fetchTimeoutMs: 150 },
+      runtime: { get: () => runtime, set: patch => Object.assign(runtime, patch) },
+      log: { warn: (...args) => warns.push(args.join(' ')) },
+    },
+    {
+      onMessage: async msg => { messages.push(msg) },
+      onAction: () => {},
+      onStatus: next => { statuses.push(next) },
+    },
+  )
+  t.after(() => handle.stop())
+  await until(() => messages.length === 1, 100)
+  assert.equal(messages.length, 1, 'poll recovered after mid-body stall and delivered the next message')
+  assert.equal(messages[0].text, 'recovered after stall')
+  assert.equal(runtime.cursor, 'c2')
+  const firstReady = statuses.findIndex(s => s.state === 'ready')
+  const connectingAfterReady = statuses.findIndex((s, i) => i > firstReady && s.state === 'connecting')
+  const recoveredReady = statuses.findIndex((s, i) => i > connectingAfterReady && s.state === 'ready')
+  assert.ok(firstReady >= 0 && connectingAfterReady > firstReady && recoveredReady > connectingAfterReady,
+    `expected ready -> connecting -> ready transition, got ${JSON.stringify(statuses)}`)
+  assert.ok(warns.some(line => /weixin poll failed: timeout/.test(line)), `expected stall warning: ${JSON.stringify(warns)}`)
+})
+
+test('oversized streaming and declared-length control-plane responses abort cleanly without OOM and poll recovers', async (t) => {
+  const CHUNK = Buffer.alloc(64 * 1024, 0x61) // 64 KiB of 'a'
+  const TARGET_BYTES = 20 * 1024 * 1024 // 20 MiB attempt (well above 4 MiB cap)
+  let mode = 'stream-oversize'
+  let bytesWritten = 0
+  let pollCalls = 0
+  const openSockets = new Set()
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      if (req.url === '/ilink/bot/msg/notifystart') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0 }))
+        return
+      }
+      if (req.url === '/ilink/bot/getupdates') {
+        pollCalls += 1
+        if (mode === 'stream-oversize' || (mode === 'poll-recover' && pollCalls === 1)) {
+          openSockets.add(req.socket)
+          res.writeHead(200, { 'content-type': 'application/json' })
+          let sent = 0
+          let closed = false
+          const stop = () => { closed = true }
+          res.on('close', stop)
+          res.on('error', stop)
+          const pump = () => {
+            while (!closed && sent < TARGET_BYTES) {
+              const ok = res.write(CHUNK)
+              sent += CHUNK.length
+              bytesWritten += CHUNK.length
+              if (!ok) { res.once('drain', pump); return }
+            }
+            if (!closed) res.end()
+          }
+          pump()
+          return
+        }
+        if (mode === 'declared-oversize') {
+          openSockets.add(req.socket)
+          res.writeHead(200, {
+            'content-type': 'application/json',
+            'content-length': String(TARGET_BYTES),
+          })
+          res.flushHeaders?.()
+          // Never send body: declared Content-Length must reject immediately.
+          return
+        }
+        if (mode === 'poll-recover' && pollCalls === 2) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({
+            ret: 0,
+            get_updates_buf: 'c-after-oversize',
+            msgs: [{
+              from_user_id: 'u1',
+              client_id: 'm-after-oversize',
+              context_token: 'tok-u1',
+              item_list: [{ type: 1, text_item: { text: 'recovered after oversize' } }],
+            }],
+          }))
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'c-after-oversize' }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ret: 0 }))
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/`
+  t.after(() => {
+    for (const sock of openSockets) { try { sock.destroy() } catch {} }
+    server.closeAllConnections?.()
+    server.close()
+  })
+
+  const baseEnv = {
+    fetch: globalThis.fetch,
+    WebSocket: globalThis.WebSocket,
+    config: { api: base, qr: base, cdn: `${base}cdn`, startRetryDelaysMs: [5], pollRetryMs: 20, fetchTimeoutMs: 5_000 },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn: () => {} },
+  }
+
+  // 1) Chunked stream exceeding the cap rejects with overLimit and cancels before reading the full 20 MiB.
+  mode = 'stream-oversize'
+  bytesWritten = 0
+  await assert.rejects(
+    () => weixin.check(FIELDS, baseEnv),
+    error => error?.overLimit === true && /exceeded/i.test(error?.message ?? ''),
+  )
+  assert.ok(bytesWritten < TARGET_BYTES, `expected stream to cancel well below ${TARGET_BYTES} bytes, wrote ${bytesWritten}`)
+
+  // 2) Declared Content-Length exceeding the cap rejects immediately without waiting for body or timeout.
+  mode = 'declared-oversize'
+  const declaredStart = Date.now()
+  await assert.rejects(
+    () => weixin.check(FIELDS, baseEnv),
+    error => error?.overLimit === true && /exceeded/i.test(error?.message ?? ''),
+  )
+  assert.ok(Date.now() - declaredStart < 1_000, 'declared Content-Length over cap must reject immediately')
+
+  // 3) Poll loop recovers after an oversized response and delivers the next valid batch.
+  mode = 'poll-recover'
+  pollCalls = 0
+  const runtime = {}
+  const statuses = []
+  const warns = []
+  const messages = []
+  const handle = weixin.connect(
+    FIELDS,
+    {
+      ...baseEnv,
+      runtime: { get: () => runtime, set: patch => Object.assign(runtime, patch) },
+      log: { warn: (...args) => warns.push(args.join(' ')) },
+    },
+    {
+      onMessage: async msg => { messages.push(msg) },
+      onAction: () => {},
+      onStatus: next => { statuses.push(next) },
+    },
+  )
+  t.after(() => handle.stop())
+  await until(() => messages.length === 1, 100)
+  assert.equal(messages.length, 1)
+  assert.equal(messages[0].text, 'recovered after oversize')
+  assert.equal(runtime.cursor, 'c-after-oversize')
+  assert.ok(warns.some(line => /exceeded/i.test(line)), `expected oversize warning: ${JSON.stringify(warns)}`)
+  assert.ok(statuses.some(s => s.state === 'ready'))
+})
+
+test('mid-body connection reset propagates as an error instead of being swallowed into empty success', async (t) => {
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      if (req.url === '/ilink/bot/msg/notifystart') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0 }))
+        return
+      }
+      if (req.url === '/ilink/bot/sendmessage') {
+        res.writeHead(200, { 'content-type': 'application/json', 'transfer-encoding': 'chunked' })
+        res.write('{"ret":')
+        // Abruptly destroy the TCP connection mid-chunked-body without terminating chunk.
+        setTimeout(() => req.socket.destroy(), 10)
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'c1' }))
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/`
+  t.after(() => { server.closeAllConnections?.(); server.close() })
+
+  const runtime = { cursor: 'c1', contextTokens: { u1: 'tok-u1' } }
+  const handle = weixin.connect(
+    FIELDS,
+    {
+      fetch: globalThis.fetch,
+      WebSocket: globalThis.WebSocket,
+      config: { api: base, qr: base, cdn: `${base}cdn`, startRetryDelaysMs: [5] },
+      runtime: { get: () => runtime, set: patch => Object.assign(runtime, patch) },
+      log: { warn: () => {} },
+    },
+    { onMessage: () => {}, onAction: () => {}, onStatus: () => {} },
+  )
+  t.after(() => handle.stop())
+  await until(() => runtime.cursor === 'c1')
+  await assert.rejects(
+    () => handle.send({ key: 'u1', kind: 'direct' }, { text: 'must not silently succeed' }),
+    error => error?.afterHeaders === true && error?.timeout === false,
+  )
+})
+
+test('QR loginStart and loginWait enforce deadline and body cap on stalled and oversized responses', async (t) => {
+  const CHUNK = Buffer.alloc(64 * 1024, 0x62)
+  let qrMode = 'ok'
+  let waitMode = 'ok'
+  const openSockets = new Set()
+  const server = createServer((req, res) => {
+    req.resume()
+    req.on('end', () => {
+      if (req.url.startsWith('/ilink/bot/get_bot_qrcode')) {
+        if (qrMode === 'stall') {
+          openSockets.add(req.socket)
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.flushHeaders?.()
+          res.write('{"qrcode":')
+          return
+        }
+        if (qrMode === 'oversize') {
+          openSockets.add(req.socket)
+          res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(10 * 1024 * 1024) })
+          res.flushHeaders?.()
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ qrcode: 'qr-cap-1', qrcode_img_content: 'weixin://qr/cap' }))
+        return
+      }
+      if (req.url.startsWith('/ilink/bot/get_qrcode_status')) {
+        if (waitMode === 'hold-headers') {
+          openSockets.add(req.socket)
+          return
+        }
+        if (waitMode === 'stall-body') {
+          openSockets.add(req.socket)
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.flushHeaders?.()
+          res.write('{"status":')
+          return
+        }
+        if (waitMode === 'oversize-stream') {
+          openSockets.add(req.socket)
+          res.writeHead(200, { 'content-type': 'application/json' })
+          let sent = 0
+          let closed = false
+          res.on('close', () => { closed = true })
+          res.on('error', () => { closed = true })
+          const pump = () => {
+            while (!closed && sent < 10 * 1024 * 1024) {
+              const ok = res.write(CHUNK)
+              sent += CHUNK.length
+              if (!ok) { res.once('drain', pump); return }
+            }
+            if (!closed) res.end()
+          }
+          pump()
+          return
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ status: 'wait' }))
+      }
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/`
+  t.after(() => {
+    for (const sock of openSockets) { try { sock.destroy() } catch {} }
+    server.closeAllConnections?.()
+    server.close()
+  })
+
+  const qrEnv = {
+    fetch: globalThis.fetch,
+    config: { qr: base, api: base, fetchTimeoutMs: 150 },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn: () => {} },
+  }
+  const qrOversizeEnv = {
+    ...qrEnv,
+    config: { ...qrEnv.config, fetchTimeoutMs: 5_000 },
+  }
+
+  // loginStart: stalled body times out cleanly instead of hanging or swallowing into {}.
+  qrMode = 'stall'
+  const startStallAt = Date.now()
+  await assert.rejects(() => weixin.loginStart(qrEnv), error => error?.name === 'TimeoutError')
+  assert.ok(Date.now() - startStallAt < 2_000)
+
+  // loginStart: oversized response rejects cleanly with overLimit.
+  qrMode = 'oversize'
+  await assert.rejects(() => weixin.loginStart(qrOversizeEnv), error => error?.overLimit === true)
+
+  // Create a valid loginId for loginWait checks.
+  qrMode = 'ok'
+  const { loginId } = await weixin.loginStart(qrEnv)
+
+  // loginWait: pre-header idle long-poll timeout still returns { status: 'waiting' }.
+  waitMode = 'hold-headers'
+  const idle = await weixin.loginWait(loginId, qrEnv)
+  assert.equal(idle.status, 'waiting')
+
+  // loginWait: mid-body stall rejects promptly with TimeoutError (never hangs or loops silently).
+  waitMode = 'stall-body'
+  const waitStallAt = Date.now()
+  await assert.rejects(() => weixin.loginWait(loginId, qrEnv), error => error?.name === 'TimeoutError')
+  assert.ok(Date.now() - waitStallAt < 2_000)
+
+  // loginWait: oversized stream rejects with overLimit (never OOMs or loops silently).
+  waitMode = 'oversize-stream'
+  await assert.rejects(() => weixin.loginWait(loginId, qrOversizeEnv), error => error?.overLimit === true)
+})
+
+test('minimal text()-only Response stubs stay compatible and still enforce the byte cap', async () => {
+  const okEnv = {
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'c1' }),
+    }),
+    config: { api: 'https://ilink.invalid/' },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn: () => {} },
+  }
+  const ok = await weixin.check(FIELDS, okEnv)
+  assert.equal(ok.account.name, 'WeChat')
+
+  const hugeEnv = {
+    ...okEnv,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      text: async () => 'x'.repeat(4 * 1024 * 1024 + 1),
+    }),
+  }
+  await assert.rejects(() => weixin.check(FIELDS, hugeEnv), error => error?.overLimit === true)
+})
+
+test('BOM-prefixed JSON relay responses parse cleanly via TextDecoder', async () => {
+  const bomPayload = Buffer.concat([
+    Buffer.from([0xef, 0xbb, 0xbf]),
+    Buffer.from(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'c-bom' }), 'utf8'),
+  ])
+  const bomEnv = {
+    fetch: async () => new Response(bomPayload, { status: 200, headers: { 'content-type': 'application/json' } }),
+    config: { api: 'https://ilink.invalid/' },
+    runtime: { get: () => ({}), set: () => {} },
+    log: { warn: () => {} },
+  }
+  const res = await weixin.check(FIELDS, bomEnv)
+  assert.equal(res.account.name, 'WeChat')
+})
+
+test('broken HTTP 200 acknowledgement on sendmessage marks unknown:true and preserves earlier parts to prevent duplicate retries', async (t) => {
+  let sendAttempts = 0
+  const server = createServer((req, res) => {
+    const url = req.url ?? '/'
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      if (url.includes('notifystart')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0 }))
+        return
+      }
+      if (url.includes('getupdates')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'b1' }))
+        return
+      }
+      if (url.includes('sendmessage')) {
+        sendAttempts += 1
+        if (sendAttempts === 1) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ret: 0, msg_id: 'srv-chunk-1' }))
+          return
+        }
+        // Chunk 2: HTTP 200 accepted by WeChat, then TCP connection resets mid-body.
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': '200' })
+        res.write('{"ret":0')
+        setTimeout(() => { res.socket?.destroy() }, 15)
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/`
+  t.after(() => {
+    server.closeAllConnections?.()
+    server.close()
+  })
+
+  const conn = await weixin.connect(
+    { ...FIELDS, baseUrl: base },
+    {
+      fetch: globalThis.fetch,
+      config: { api: base, fetchTimeoutMs: 2_000 },
+      runtime: { get: () => ({ contextTokens: { 'u1@im.wechat': 'ctx-1' } }), set: () => {} },
+      log: { warn: () => {} },
+    },
+    { onMessage: async () => {}, onAction: () => {}, onStatus: () => {} },
+  )
+  t.after(() => conn.stop())
+
+  // Two-chunk reply: chunk 1 succeeds, chunk 2 resets mid-body after HTTP 200 -> unknown:true with chunk 1 in parts.
+  const longText = `${'a'.repeat(3500)}\n${'b'.repeat(1000)}`
+  let caught
+  try {
+    await conn.send({ key: 'u1@im.wechat', kind: 'dm' }, { text: longText })
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught, 'expected broken ack to reject')
+  assert.equal(caught.unknown, true, 'broken HTTP 200 sendmessage ack must be marked unknown to prevent duplicate send retries')
+  assert.equal(caught.afterHeaders, true)
+  assert.equal(Array.isArray(caught.parts), true)
+  assert.equal(caught.parts.length, 1, 'earlier acknowledged chunk must be preserved in error.parts')
+  assert.ok(caught.parts[0].ids.includes('srv-chunk-1'))
+})
+
+test('oversized HTTP 200 acknowledgement on sendmessage marks unknown:true to prevent duplicate retries', async (t) => {
+  const server = createServer((req, res) => {
+    const url = req.url ?? '/'
+    req.resume()
+    req.on('end', () => {
+      if (url.includes('notifystart')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0 }))
+        return
+      }
+      if (url.includes('getupdates')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ret: 0, msgs: [], get_updates_buf: 'b1' }))
+        return
+      }
+      if (url.includes('sendmessage')) {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'content-length': String(5 * 1024 * 1024),
+        })
+        res.end()
+        return
+      }
+      res.writeHead(404)
+      res.end()
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  const base = `http://127.0.0.1:${server.address().port}/`
+  t.after(() => {
+    server.closeAllConnections?.()
+    server.close()
+  })
+
+  const conn = await weixin.connect(
+    { ...FIELDS, baseUrl: base },
+    {
+      fetch: globalThis.fetch,
+      config: { api: base, fetchTimeoutMs: 2_000 },
+      runtime: { get: () => ({ contextTokens: { 'u1@im.wechat': 'ctx-1' } }), set: () => {} },
+      log: { warn: () => {} },
+    },
+    { onMessage: async () => {}, onAction: () => {}, onStatus: () => {} },
+  )
+  t.after(() => conn.stop())
+
+  let caught
+  try {
+    await conn.send({ key: 'u1@im.wechat', kind: 'dm' }, { text: 'hello' })
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught, 'expected oversized ack to reject')
+  assert.equal(caught.overLimit, true)
+  assert.equal(caught.afterHeaders, true)
+  assert.equal(caught.unknown, true, 'oversized HTTP 200 sendmessage ack must be marked unknown to prevent duplicate send retries')
+})

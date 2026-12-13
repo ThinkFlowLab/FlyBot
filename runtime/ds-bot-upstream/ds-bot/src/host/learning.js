@@ -6,11 +6,15 @@
 // declined changes are remembered so the same idea does not come back.
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFileSync, existsSync, readFileSync } from 'node:fs'
-import { access, mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
+import { access, mkdir, open, readFile, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { replaceFile } from './files.js'
+import { replaceFile, writeFileFlushed } from './files.js'
 import { looksLikeKey, looksSecret, writtenIn } from './memory.js'
-import { validateCapabilityName } from './capabilities.js'
+import { splitRef } from './text.js'
+import { isLocalAgentRoute } from './local-agents/engines.js'
+import { canBotEditCapability, validateCapabilityName } from './capabilities.js'
+import { BUILTIN_CAPABILITIES } from './catalog-skills.js'
+import { fenceQuotedText } from '../shared/quoted-text-fence.js'
 
 export const LEARNING = {
   minTurnMs: 3 * 60_000,
@@ -30,6 +34,8 @@ export const LEARNING = {
   settledArchiveMax: 50,
   agentsFileMax: 16_000,
   agentsEditMax: 400,
+  skillAgentsContextMax: 4_000,
+  skillMemoryContextMax: 3_000,
 }
 
 const clip = (text, max) => (text.length > max ? `${text.slice(0, max)} […]` : text)
@@ -60,15 +66,16 @@ export function parseJson(text) {
 export function skillSystem() {
   return [
     'You review a stretch of finished work by an AI Bot and decide whether it taught a skill worth keeping.',
-    'A skill is a short document that a future Bot loads when a task of the same class comes up. Strong models already do most tasks well without one, so a weak or narrow skill only adds noise. Most work teaches nothing new: answer "none" unless every test below passes.',
+    'A skill is a short document that a future Bot loads when a task of the same class comes up. Strong models already do most tasks well without one, so a weak, narrow, or redundant skill only adds noise. Default to "none": most work — even long, multi-step engineering or writing sessions — teaches nothing worth a skill. Answer "none" unless EVERY test below clearly passes.',
     '',
     'Tests:',
-    '1. Reusable: tasks of this class will come up again in later, different work. A rule that only fits this task, file, bug, or pull request fails.',
+    '1. Reusable workflow: tasks of this class will come up again in later, different work, and the lesson is a concrete multi-step procedure, checklist, or strict output format — NOT a general communication style, personality preference, or single-feature spec.',
     '2. Missing knowledge: it gives constraints or context that a capable model does not have or gets wrong: requirements and corrections the user stated, project or tool conventions found by trial and error, pitfalls that cost time, how this user wants the result checked or delivered. General know-how fails, and so does anything that reading the code or the docs shows at once.',
-    '3. Earned: the work shows it. The user asked for it or corrected the Bot, or a non-obvious way was found after one that failed. Never invent rules the work did not show.',
-    '4. Not covered: no listed skill already says it. When a learned skill of this Bot covers the class, update that skill instead of making a new one. Also update a learned skill that the work showed to be wrong, outdated, or missing a step.',
+    '3. Earned: the work clearly shows it through explicit user correction or instruction for future tasks, or a non-obvious workaround proved after one that failed. Never invent rules the work did not show.',
+    '4. Not already covered: no listed skill, project AGENTS.md, or saved memory entry already says it. If AGENTS.md or memory already holds the rule, or it is a general preference/fact better kept in memory or AGENTS.md, answer "none".',
+    '5. High bar for updates: when a learned skill of this Bot covers the class, ONLY propose "update" if this work clearly proved that skill is factually wrong, outdated, or missing a mandatory step that caused a real user correction for future tasks of that class. Never propose an update for cosmetic rewording, minor polish, or a one-off tweak asked only for this task ("this time also check X").',
     '',
-    'Never put in a skill: one-off facts, task progress, file lists, dates, version, pull request or issue numbers, pasted errors or logs, facts about the user that are not about how to work (memory keeps those), or keys, passwords, and tokens.',
+    'Never put in a skill: one-off facts, task progress, feature/UI specs for one screen, file lists, dates, version, pull request or issue numbers, pasted errors or logs, facts or general style preferences about the user (memory keeps those), project-wide rules already in AGENTS.md, or keys, passwords, and tokens.',
     'Write rules that stand alone, not the story of this work: a reason says why the rule matters, never when or how it was broken ("the user corrected this before", "version 1.2 missed it"). Examples must be general: do not name the files, functions, values, or fixes that this work happened to touch, not even as an example, and write a placeholder such as `<file>:<line>` instead; name something only when the rule is about it, such as a check the user wants run.',
     '',
     'Form:',
@@ -83,24 +90,35 @@ export function skillSystem() {
   ].join('\n')
 }
 
-// `learned`: this Bot's learned skills, in full. `library`: every other skill on the
-// team, by name and description. `declined`: proposals the user turned down.
-export function skillRequest({ bot, lines, learned = [], library = [], declined = [], language, limit = LEARNING.learnedMax }) {
+// `learned`: this Bot's editable learned skills, in full. `learnedCount`: total learned
+// skills counting toward `limit` (including shared ones that cannot be updated directly).
+// `library`: every other skill on the team, by name and description. `declined`: proposals the user turned down.
+// `agentsMd` and `memoryLines`: already-loaded rules that a skill must not duplicate.
+export function skillRequest({ bot, lines, learned = [], learnedCount = learned.length, library = [], declined = [], agentsMd, memoryLines = [], language, limit = LEARNING.learnedMax }) {
   const parts = [`The Bot: ${bot.name}${bot.role ? `, ${bot.role}` : ''}.`]
   parts.push(learned.length === 0
-    ? 'This Bot has no learned skills yet.'
-    : `This Bot's learned skills (${learned.length} of ${limit}${learned.length >= limit ? '; at the limit, only update one' : ''}):\n${learned.map(skill => `<skill name="${skill.name}">\ndescription: ${skill.description}\n${skill.content}\n</skill>`).join('\n')}`)
+    ? (learnedCount === 0
+      ? 'This Bot has no learned skills yet.'
+      : `This Bot has ${learnedCount} of ${limit} learned skills${learnedCount >= limit ? ' (at the limit)' : ''}, none of which this Bot can edit directly.`)
+    : `This Bot's learned skills (${learnedCount} of ${limit}${learnedCount >= limit ? '; at the limit, only update one' : ''}):\n${learned.map(skill => `<skill name="${skill.name}">\ndescription: ${skill.description}\n${skill.content}\n</skill>`).join('\n')}`)
   if (library.length > 0) parts.push(`Other skills on the team:\n${library.map(skill => `- ${skill.name}: ${skill.description}`).join('\n')}`)
+  if (typeof agentsMd === 'string' && agentsMd.trim() !== '') {
+    parts.push(`Project AGENTS.md (already read on every task; do not duplicate its rules in a skill):\n${fenceQuotedText(clip(agentsMd.trim(), LEARNING.skillAgentsContextMax), 'agents-md')}`)
+  }
+  if (Array.isArray(memoryLines) && memoryLines.length > 0) {
+    const joined = memoryLines.map(entry => `- ${entry}`).join('\n')
+    parts.push(`Already saved in this Bot's memory (do not duplicate into a skill):\n${fenceQuotedText(clip(joined, LEARNING.skillMemoryContextMax), 'saved-memory')}`)
+  }
   if (declined.length > 0) parts.push(`Proposals the user declined. Do not propose them again unless this work shows something new:\n${declined.map(entry => `- ${entry.name}: ${entry.description}`).join('\n')}`)
   if (language) parts.push(`Write the description and the content in ${language}.`)
-  parts.push(`The work, oldest first ("User:" lines are the user's own words):\n<work>\n${lines.join('\n')}\n</work>`)
+  parts.push(`The work, oldest first (column-0 "User:" lines are the user's own words):\n${fenceQuotedText(lines.join('\n'), 'work')}`)
   return parts.join('\n\n')
 }
 
 export function agentsSystem() {
   return [
     'You review a stretch of finished work that AI Bots did in one project folder, and decide whether the project\'s AGENTS.md should change.',
-    'Every agent that works in this folder reads AGENTS.md at the start of every task. So each line costs attention on every task: a file that is short and current helps; a long or stale one hurts. Most work should change nothing: answer "none" unless a change passes every test below.',
+    'Every agent that works in this folder reads AGENTS.md at the start of every task. So each line costs attention on every task: a file that is short and current helps; a long or stale one hurts. Default to "none": most work should change nothing. Answer "none" unless a change clearly passes every test below.',
     '',
     'What belongs in AGENTS.md:',
     '- How the user wants agents to work here: requirements, rules, and corrections the user stated, especially ones the user had to repeat.',
@@ -109,11 +127,11 @@ export function agentsSystem() {
     '- Project facts an agent needs on almost every task and cannot see at once from the code: the command that checks the work, a folder that must not be touched, a step that must come before a commit or a push.',
     '',
     'Tests for each change:',
-    '1. Almost every task: the rule matters to most future work in this folder, not to one kind of task. A procedure for one kind of task belongs in a skill, not here.',
+    '1. Almost every task: the rule matters to most future work in this folder, not to one kind of task or one feature/screen. A procedure for one kind of task belongs in a skill, and a feature/UI design choice belongs in code or docs, not here.',
     '2. Earned: the work shows it. The user said it, or repeated it, or corrected an agent, or the same problem came back. Never invent rules the work did not show.',
     '3. Not obvious: a capable agent would not do it anyway, and reading the code or the docs does not show it at once.',
-    '4. Lasting: still true next month. Never add task progress, plans, dates, versions, pull request or issue numbers, file lists, pasted errors or logs, or keys, passwords, and tokens.',
-    '5. Not already said: if the file already says it, change nothing; if the file says it unclearly or partly, replace that line instead of adding one.',
+    '4. Lasting: still true next month. Never add task progress, feature specs, plans, sprint/release instructions, debugging incidents, dates, versions, pull request or issue numbers, file lists, pasted errors or logs, or keys, passwords, and tokens.',
+    '5. Not already said: if the file already says it in substance, change nothing — never rewrite lines for minor phrasing tweaks; if the file says it unclearly or partly, replace that line instead of adding one.',
     '',
     'Also remove or fix lines the work shows to be wrong or outdated, such as a rule the user reversed, and merge lines that say the same thing. Do not remove a line only because this work did not use it. Keep the user\'s own words and the file\'s language and style; do not rewrite lines that are fine.',
     '',
@@ -137,7 +155,7 @@ export function agentsRequest({ folder, current, lines, declined = [], language 
     .map(edit => `- ${edit.op}: ${clip(edit.text || edit.old || '', 200)}`)
   if (turnedDown.length > 0) parts.push(`Changes the user turned down before; do not propose them again:\n${turnedDown.join('\n')}`)
   if (language) parts.push(`The user writes in ${language}.`)
-  parts.push(`The work, oldest first:\n${lines.join('\n')}`)
+  parts.push(`The work, oldest first (column-0 "User:" lines are the user's own words):\n${fenceQuotedText(lines.join('\n'), 'work')}`)
   return parts.join('\n\n')
 }
 
@@ -265,7 +283,7 @@ export function agentsProblem(proposal, current) {
   return undefined
 }
 
-export function skillProblem(proposal, { skills, learned, limit = LEARNING.learnedMax }) {
+export function skillProblem(proposal, { skills, learned, editable, limit = LEARNING.learnedMax }) {
   if (proposal === undefined) return 'the answer is not a JSON object'
   const { action } = proposal
   if (action === 'none') return undefined
@@ -285,9 +303,13 @@ export function skillProblem(proposal, { skills, learned, limit = LEARNING.learn
   const existing = Object.hasOwn(skills, name) ? skills[name] : undefined
   if (action === 'create') {
     if (existing !== undefined) return `${name} already exists`
+    if (Object.hasOwn(BUILTIN_CAPABILITIES, name)) return `${name} is a built-in DS Bot capability`
     if (learned.length >= limit) return `the Bot already keeps ${limit} learned skills`
   } else {
     if (existing === undefined || existing.kind !== 'skill' || !learned.includes(name)) return `${name} is not a learned skill of this Bot`
+    // Re-validated against live team state at review time: a skill another Bot came to
+    // use cannot be written by this Bot, so its update card could never be approved (#3294).
+    if (editable !== undefined && !editable(name)) return `this Bot is not allowed to change ${name}`
     if (existing.content.trim() === content && existing.description.trim() === description) return 'the update changes nothing'
   }
   return undefined
@@ -298,10 +320,16 @@ export function skillProblem(proposal, { skills, learned, limit = LEARNING.learn
 export function install(rt) {
   const { ctx, config, home, state } = rt
   const settings = { ...LEARNING, ...(config.learningTimes ?? {}) }
-  const on = config.learning !== false && config.memory !== false
+  const available = config.learning !== false && config.memory !== false
+  const enabled = () => available && state.prefs?.learning !== false
   const view = () => ({})
-  if (!on) {
-    Object.assign(rt, { learningView: view, learningSettledView: view, learningEndpoint: async () => { throw new Error('Learning is turned off on this host') }, learningRun: async () => 0 })
+  if (!available) {
+    Object.assign(rt, {
+      learningView: view, learningSettledView: view,
+      learningEnabled: () => false, learningAvailable: () => false, learningChanged: () => {},
+      learningEndpoint: async () => { throw new Error('Learning is turned off on this host') },
+      learningRun: async () => 0, learningDue: () => false,
+    })
     return
   }
 
@@ -392,8 +420,13 @@ export function install(rt) {
     writing = writing.then(async () => {
       await mkdir(dirname(path), { recursive: true })
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temp, text, 'utf8')
-      await replaceFile(temp, path)
+      try {
+        await writeFileFlushed(temp, text, 'utf8')
+        await replaceFile(temp, path)
+      } catch (error) {
+        await unlink(temp).catch(() => {})
+        throw error
+      }
     }).catch(error => rt.warn('ds-bot: saving the learning state failed: %s', error?.message ?? error))
     return writing
   }
@@ -404,7 +437,7 @@ export function install(rt) {
   const noted = new Map()
   let lastActivity = Date.now()
   ctx.on('agent/status', ({ agent, status }) => {
-    if (stopped || stuck !== undefined) return
+    if (!enabled() || stopped || stuck !== undefined) return
     const id = agent?.id
     if (id === undefined || !rt.isBotSession(id)) return
     lastActivity = Date.now()
@@ -423,55 +456,98 @@ export function install(rt) {
     void persist()
   })
 
+  // Neutralize embedded line breaks and leading `User:` inside non-owner lines so no
+  // Bot reply, relay, or echoed external text can impersonate a column-0 owner line.
+  const indentContinuations = text => String(text ?? '').replace(/\r\n?|\n|\u2028|\u2029/g, '\n  ')
+  const formatLine = (line) => {
+    const owner = line.who === 'user'
+    if (owner) return { owner: true, text: clip(String(line.text ?? ''), settings.userLineMax) }
+    const raw = String(line.text ?? '')
+    const prefixed = /^\s*user\s*:/i.test(raw) ? `[Bot] ${raw}` : raw
+    return { owner: false, text: indentContinuations(clip(prefixed, settings.botLineMax)) }
+  }
+  const isOwnerRecord = item => (typeof item?.owner === 'boolean' ? item.owner : String(item?.text ?? '').startsWith('User: '))
+  const hasOwnerRecord = records => records.some(isOwnerRecord)
+  const ownerBodies = records => records.filter(isOwnerRecord).map(item => String(item.text ?? '').replace(/^User:\s*/i, ''))
+
   // After the text budget, keep scanning to the cursor for user corrections.
-  async function linesSince(sessionId) {
+  // Untrusted external channel lines (`im:`, `api:`, cross-Bot `imOrigin` relays) are
+  // skipped so they cannot launder instructions into skills or AGENTS.md while still
+  // advancing the cursor.
+  async function linesSince(sessionId, signal) {
     const cursor = data().cursors[sessionId]
-    const kept = []
-    const userLines = []
     const keptRecords = []
     const userRecords = []
     let used = 0
     let userUsed = 0
     let overBudget = false
     let through
-    for await (const line of rt.partLines(sessionId, AbortSignal.timeout(settings.readMs), { pages: Infinity })) {
-      through ??= line.seq
-      if (cursor !== undefined && line.seq <= cursor) break
-      const text = clip(line.text, line.who === 'user' ? settings.userLineMax : settings.botLineMax)
-      if (!overBudget && used + text.length <= settings.textMax) {
-        kept.push(text)
-        keptRecords.push({ text, time: line.time })
-        used += text.length
+    const timeout = AbortSignal.timeout(settings.readMs)
+    const readSignal = signal === undefined ? timeout : AbortSignal.any([signal, timeout])
+    const pages = cursor === undefined ? 20 : Infinity
+    for await (const line of rt.partLines(sessionId, readSignal, { pages, trackExternal: true, sinceSeq: cursor })) {
+      if (Number.isInteger(line.seq)) through = through === undefined ? line.seq : Math.max(through, line.seq)
+      if (cursor !== undefined && line.seq <= cursor) continue
+      if (line.external === true) continue
+      const formatted = formatLine(line)
+      if (!overBudget && used + formatted.text.length <= settings.textMax) {
+        keptRecords.push({ text: formatted.text, owner: formatted.owner, time: line.time })
+        used += formatted.text.length
         continue
       }
       overBudget = true
-      if (text.startsWith('User: ') && userUsed + text.length <= settings.userTextMax) {
-        userLines.push(text)
-        userRecords.push({ text, time: line.time })
-        userUsed += text.length
+      if (formatted.owner && userUsed + formatted.text.length <= settings.userTextMax) {
+        userRecords.push({ text: formatted.text, owner: true, time: line.time })
+        userUsed += formatted.text.length
       }
     }
-    return { lines: [...kept, ...userLines].reverse(), work: [...keptRecords, ...userRecords].reverse(), through }
+    const work = [...keptRecords, ...userRecords].reverse()
+    return { work, through }
+  }
+
+  // Local-agent Bots strip DSH's skill-catalog and never expose DSH's runtime skill
+  // loader, so proposing or updating DS Bot runtime skills for them has zero effect.
+  function isLocalAgentBot(bot) {
+    if (rt.localAgentOf?.(bot) !== undefined) return true
+    const ref = bot?.model || bot?.appliedModel
+    const provider = splitRef(ref)?.provider
+    return provider !== undefined && (rt.isLocalAgentRoute?.(provider) === true || isLocalAgentRoute(provider))
   }
 
   const skillsOf = () => Object.fromEntries(Object.entries(state.capabilities?.items ?? {}).filter(([, item]) => item.kind === 'skill'))
   const learnedOf = bot => (data().learned[bot.id] ?? []).filter(name => skillsOf()[name] !== undefined && (bot.capabilities ?? []).includes(name))
   const waitingFor = botId => Object.values(data().proposals).filter(entry => entry.botId === botId)
 
-  async function reviewSkill(bot, lines) {
+  async function reviewSkill(bot, records, { agentsMd, memoryLines = [], signal } = {}) {
     const skills = skillsOf()
     const learned = learnedOf(bot)
-    const library = Object.values(skills).filter(item => !learned.includes(item.name)).map(item => ({ name: item.name, description: item.description }))
+    const editable = name => canBotEditCapability({
+      isMain: id => rt.isMain?.(id) === true,
+      bots: state.bots,
+      savedItems: state.capabilities?.items,
+    }, name, bot.id)
+    // A learned skill this Bot cannot write (another Bot uses it directly or through a
+    // pack, or it is no longer this Bot's own) never leaves the learned list: it still
+    // belongs to the Bot and counts toward its limit. But it is not an update candidate,
+    // because approving its card would throw at write time and stall every later pass
+    // (#3294). The request lists it among the team's other skills instead, so the review
+    // still knows the class is covered; validation below re-checks permission against
+    // live state in case the model proposes an update anyway.
+    const updatable = learned.filter(editable)
+    const library = Object.values(skills).filter(item => !updatable.includes(item.name)).map(item => ({ name: item.name, description: item.description }))
     const text = skillRequest({
       bot,
-      lines,
-      learned: learned.map(name => skills[name]),
+      lines: records.map(item => item.text),
+      learned: updatable.map(name => skills[name]),
+      learnedCount: learned.length,
       library,
       declined: data().declined.filter(entry => entry.kind !== 'agents'),
-      language: writtenIn(lines.filter(line => line.startsWith('User: ')).map(line => line.slice(6)), rt.uiLanguage?.()),
+      agentsMd,
+      memoryLines,
+      language: writtenIn(ownerBodies(records), rt.uiLanguage?.()),
       limit: settings.learnedMax,
     })
-    const reply = await rt.botShot(bot, skillSystem(), text, { sessionId: rt.chatOf(bot.id), kind: 'memory', cacheKey: `mem-learn-skill:${bot.id}` })
+    const reply = await rt.botShot(bot, skillSystem(), text, { sessionId: rt.chatOf(bot.id), kind: 'memory', cacheKey: `mem-learn-skill:${bot.id}` }, { signal })
     const proposal = parseJson(reply)
     if (['description', 'content', 'why'].some(key => {
       const value = proposal?.[key]
@@ -480,7 +556,7 @@ export function install(rt) {
       rt.warn('ds-bot: the skill review of %s proposed content containing a saved secret', bot.name)
       return undefined
     }
-    const problem = skillProblem(proposal, { skills, learned, limit: settings.learnedMax })
+    const problem = skillProblem(proposal, { skills, learned, editable, limit: settings.learnedMax })
     if (problem !== undefined) {
       rt.warn('ds-bot: the skill review of %s proposed nothing usable: %s', bot.name, problem)
       return undefined
@@ -505,10 +581,10 @@ export function install(rt) {
     }
   }
 
-  async function reviewAgents(bot, folder, current, lines) {
-    const language = writtenIn(lines.filter(line => line.startsWith('User: ')).map(line => line.slice(6)), rt.uiLanguage?.())
-    const request = agentsRequest({ folder, current, lines, declined: data().declined, language })
-    const reply = await rt.botShot(bot, agentsSystem(), request, { sessionId: rt.chatOf(bot.id), kind: 'memory', cacheKey: `mem-learn-agents:${bot.id}` })
+  async function reviewAgents(bot, folder, current, records, { signal } = {}) {
+    const language = writtenIn(ownerBodies(records), rt.uiLanguage?.())
+    const request = agentsRequest({ folder, current, lines: records.map(item => item.text), declined: data().declined, language })
+    const reply = await rt.botShot(bot, agentsSystem(), request, { sessionId: rt.chatOf(bot.id), kind: 'memory', cacheKey: `mem-learn-agents:${bot.id}` }, { signal })
     const answer = agentsAnswer(reply, current)
     if (answer === undefined || answer === null || typeof answer !== 'object') throw new Error('the answer is not a JSON object')
     if (Array.isArray(answer.edits) && answer.edits.some(edit => [edit?.text, edit?.why].some(value => typeof value === 'string' && rt.redactSecrets(value) !== value))) {
@@ -550,26 +626,45 @@ export function install(rt) {
     }
   }
 
+  // Read-only bounded preview of AGENTS.md for skill deduplication so projects with
+  // large (>16 KB) AGENTS.md files still prevent duplicate skill proposals.
+  // Allocates up to 4 bytes per UTF-8 code unit so CJK files retain full context budget.
+  async function agentsPreview(folder) {
+    const path = join(folder, 'AGENTS.md')
+    let fh
+    try {
+      fh = await open(path, 'r')
+      const buf = Buffer.alloc(LEARNING.skillAgentsContextMax * 4)
+      const { bytesRead } = await fh.read(buf, 0, buf.length, 0)
+      if (bytesRead <= 0) return undefined
+      return buf.subarray(0, bytesRead).toString('utf8')
+    } catch {
+      return undefined
+    } finally {
+      await fh?.close().catch(() => {})
+    }
+  }
+
   function queueAgentsWork(folder, bot, records) {
     if (records.length === 0) return
     const queue = data().agentsPending[folder] ??= { botId: bot.id, records: [] }
     if (rt.botOf(queue.botId) === undefined) queue.botId = bot.id
     queue.records ??= []
     let order = queue.records.reduce((max, item) => Math.max(max, item.order ?? 0), -1) + 1
-    for (const item of records) queue.records.push({ botId: bot.id, text: item.text, time: item.time, order: order++ })
+    for (const item of records) queue.records.push({ botId: bot.id, text: item.text, owner: item.owner === true, time: item.time, order: order++ })
     const max = settings.textMax + settings.userTextMax
     let size = queue.records.reduce((sum, item) => sum + item.text.length, 0)
     const removed = new Set()
     const oldest = [...queue.records].sort((a, b) => (a.time ?? 0) - (b.time ?? 0) || a.order - b.order)
     for (const item of oldest) {
       if (size <= max) break
-      if (item.text.startsWith('User: ')) continue
+      if (isOwnerRecord(item)) continue
       removed.add(item)
       size -= item.text.length
     }
     for (const item of oldest) {
       if (size <= max) break
-      if (!item.text.startsWith('User: ')) continue
+      if (!isOwnerRecord(item)) continue
       removed.add(item)
       size -= item.text.length
     }
@@ -577,21 +672,37 @@ export function install(rt) {
     if (queue.records.length === 0) delete data().agentsPending[folder]
   }
 
+  async function resolveProjectFolder(sessionId) {
+    const reported = rt.readSessionFolder !== undefined
+      ? await rt.readSessionFolder(sessionId)
+      : rt.sessionFolder((await rt.resolveAgent(sessionId)).session)
+    if (!reported) return undefined
+    const folder = await rt.real(reported)
+    try { await rt.workFolder(folder) } catch { return undefined }
+    if (!await exists(join(folder, '.git')) && !await exists(join(folder, 'AGENTS.md'))) return undefined
+    return folder
+  }
+
   // One pass over every Bot with a long turn since the last one. A Bot with a
   // proposal still waiting is skipped: its chat is read again in the next pass.
   let running
   let failedRunUntil = 0
+  let passController = new AbortController()
+  let generation = 0
   async function run() {
-    if (stopped || stuck !== undefined) return 0
+    if (!enabled() || stopped || stuck !== undefined) return 0
     if (running) return running
+    const passGen = generation
+    const signal = passController.signal
+    const active = () => !stopped && enabled() && passGen === generation && !signal.aborted
     running = (async () => {
       const store = data()
-      if (stuck !== undefined) return 0
+      if (!active() || stuck !== undefined) return 0
       let made = 0
       let succeeded = 0
       let failed = 0
       for (const [botId, pendingSessions] of Object.entries(store.pending)) {
-        if (stopped) break
+        if (!active()) break
         const bot = rt.botOf(botId)
         if (bot === undefined) {
           delete store.pending[botId]
@@ -602,12 +713,46 @@ export function install(rt) {
         const notedAtStart = new Map(sessions.map(sessionId => [sessionId, noted.get(sessionId)]))
         try {
           const read = []
-          for (const sessionId of sessions) read.push({ sessionId, ...await linesSince(sessionId) })
+          for (const sessionId of sessions) read.push({ sessionId, ...await linesSince(sessionId, signal) })
           if (stopped) return made
-          const lines = read.flatMap(entry => entry.lines)
-          const proposal = lines.length === 0 ? undefined : await reviewSkill(bot, lines)
+          if (!active()) break
+          const records = read.flatMap(entry => entry.work)
+          const ownerSpoke = hasOwnerRecord(records)
+          const skipSkill = !ownerSpoke || isLocalAgentBot(bot)
+          // Best-effort project folder lookup shared by skill deduplication (AGENTS.md)
+          // and AGENTS.md queuing; a folder lookup failure must never block skill review.
+          const resolvedFolders = new Map()
+          if (ownerSpoke && (!skipSkill || config.agentsMd !== false)) {
+            for (const entry of read) {
+              try {
+                const folder = await resolveProjectFolder(entry.sessionId)
+                if (folder !== undefined) resolvedFolders.set(entry.sessionId, folder)
+              } catch (error) {
+                if (config.agentsMd !== false) {
+                  rt.warn('ds-bot: the AGENTS.md folder lookup for %s failed: %s', entry.sessionId, error?.message ?? error)
+                }
+              }
+            }
+          }
           if (stopped) return made
-          if (lines.length > 0) succeeded += 1
+          if (!active()) break
+          let proposal
+          if (!skipSkill) {
+            let agentsMd
+            for (const folder of new Set(resolvedFolders.values())) {
+              agentsMd = await agentsPreview(folder)
+              if (agentsMd !== undefined) break
+            }
+            const memoryLines = typeof rt.learningMemoryLines === 'function'
+              ? await rt.learningMemoryLines(bot.id, settings.skillMemoryContextMax).catch(() => [])
+              : []
+            if (stopped) return made
+            if (!active()) break
+            proposal = await reviewSkill(bot, records, { agentsMd, memoryLines, signal })
+            if (stopped) return made
+            if (!active()) break
+            succeeded += 1
+          }
           if (proposal !== undefined) {
             store.proposals[proposal.id] = proposal
             rt.inboxChanged?.()
@@ -615,17 +760,10 @@ export function install(rt) {
           }
           if (config.agentsMd !== false) {
             for (const entry of read) {
-              try {
-                const agent = await rt.resolveAgent(entry.sessionId)
-                const reported = rt.sessionFolder(agent.session)
-                if (!reported) continue
-                const folder = await rt.real(reported)
-                try { await rt.workFolder(folder) } catch { continue }
-                if (!await exists(join(folder, '.git')) && !await exists(join(folder, 'AGENTS.md'))) continue
-                queueAgentsWork(folder, bot, entry.work ?? [])
-              } catch (error) {
-                rt.warn('ds-bot: the AGENTS.md folder lookup for %s failed: %s', entry.sessionId, error?.message ?? error)
-              }
+              const folder = resolvedFolders.get(entry.sessionId)
+              if (folder === undefined) continue
+              if (!hasOwnerRecord(entry.work ?? [])) continue
+              queueAgentsWork(folder, bot, entry.work ?? [])
             }
           }
           for (const entry of read) if (entry.through !== undefined) store.cursors[entry.sessionId] = entry.through
@@ -634,14 +772,15 @@ export function install(rt) {
           if (remaining.length === 0) delete store.pending[botId]
           else store.pending[botId] = remaining
         } catch (error) {
+          if (!active()) break
           failed += 1
           rt.warn('ds-bot: the learning review of %s failed: %s', bot.name, error?.message ?? error)
           continue
         }
       }
-      if (config.agentsMd !== false) {
+      if (config.agentsMd !== false && active()) {
         for (const [folder, group] of Object.entries(store.agentsPending)) {
-          if (stopped) break
+          if (!active()) break
           let bot = rt.botOf(group.botId)
           if (bot === undefined) {
             const contributor = group.records.find(item => rt.botOf(item.botId) !== undefined)
@@ -658,26 +797,35 @@ export function install(rt) {
             const reviewedOrders = reviewRecords.map(item => item.order)
             const current = await agentsFile(folder)
             if (stopped) return made
+            if (!active()) break
             if (current === undefined && await exists(join(folder, 'AGENTS.md'))) continue
-            const lines = []
+            const selected = []
             let used = 0
             let userUsed = 0
             let overBudget = false
             for (const item of reviewRecords.sort((a, b) => (a.time ?? 0) - (b.time ?? 0) || a.order - b.order)) {
               if (!overBudget && used + item.text.length <= settings.textMax) {
-                lines.push(item.text)
+                selected.push(item)
                 used += item.text.length
                 continue
               }
               overBudget = true
-              if (item.text.startsWith('User: ') && userUsed + item.text.length <= settings.userTextMax) {
-                lines.push(item.text)
+              if (isOwnerRecord(item) && userUsed + item.text.length <= settings.userTextMax) {
+                selected.push(item)
                 userUsed += item.text.length
               }
             }
-            if (lines.length === 0) continue
-            const proposal = await reviewAgents(bot, folder, current, lines)
+            if (!hasOwnerRecord(selected)) {
+              const queue = store.agentsPending[folder]
+              if (queue) {
+                queue.records = withoutReviewedAgentsRecords(queue.records ?? [], reviewedOrders)
+                if (queue.records.length === 0) delete store.agentsPending[folder]
+              }
+              continue
+            }
+            const proposal = await reviewAgents(bot, folder, current, selected, { signal })
             if (stopped) return made
+            if (!active()) break
             succeeded += 1
             if (proposal !== undefined) {
               store.proposals[proposal.id] = proposal
@@ -690,13 +838,14 @@ export function install(rt) {
               if (queue.records.length === 0) delete store.agentsPending[folder]
             }
           } catch (error) {
+            if (!active()) break
             failed += 1
             rt.warn('ds-bot: the AGENTS.md review of %s failed: %s', folder, error?.message ?? error)
           }
         }
       }
-      const allFailed = !stopped && succeeded === 0 && failed > 0
-      if (!stopped && !allFailed) {
+      const allFailed = !stopped && active() && succeeded === 0 && failed > 0
+      if (!stopped && active() && !allFailed) {
         store.lastRun = Date.now()
         failedRunUntil = 0
       }
@@ -709,7 +858,7 @@ export function install(rt) {
   }
 
   const due = () => {
-    if (stopped || stuck !== undefined) return false
+    if (!enabled() || stopped || stuck !== undefined) return false
     if (Date.now() < failedRunUntil) return false
     const store = data()
     if (stuck !== undefined) return false
@@ -719,6 +868,17 @@ export function install(rt) {
     if (Object.keys(rt.workView()).length > 0 || Date.now() - lastActivity < settings.idleMs) return false
     return store.lastRun === undefined || Date.now() - store.lastRun >= settings.intervalMs
   }
+  const learningChanged = () => {
+    if (enabled()) {
+      lastActivity = Date.now()
+      return
+    }
+    generation += 1
+    passController.abort()
+    passController = new AbortController()
+    started.clear()
+    noted.clear()
+  }
   ctx.effect(() => {
     const timer = setInterval(() => {
       if (due()) void run().catch(error => rt.warn('ds-bot: learning pass failed: %s', error?.message ?? error))
@@ -726,6 +886,8 @@ export function install(rt) {
     timer.unref?.()
     return () => {
       stopped = true
+      generation += 1
+      passController.abort()
       clearInterval(timer)
       started.clear()
       noted.clear()
@@ -736,6 +898,15 @@ export function install(rt) {
   ctx.on?.('agent/disposed', ({ agent }) => {
     const id = agent?.id
     if (id === undefined) return
+    started.delete(id)
+    if (rt.isIdleUnloading?.(id) !== true) noted.delete(id)
+  })
+  ctx.on?.('workspace/session-archived', ({ sessionId }) => {
+    if (typeof sessionId !== 'string') return
+    started.delete(sessionId)
+    noted.delete(sessionId)
+  })
+  rt.onSessionReleased?.((id) => {
     started.delete(id)
     noted.delete(id)
   })
@@ -810,7 +981,7 @@ export function install(rt) {
       checkCurrent(await readCurrent())
       const temp = `${path}.${process.pid}.${randomUUID()}.tmp`
       try {
-        await writeFile(temp, proposal.content, 'utf8')
+        await writeFileFlushed(temp, proposal.content, 'utf8')
         checkCurrent(await readCurrent())
         await replaceFile(temp, path)
       } finally {
@@ -944,5 +1115,5 @@ export function install(rt) {
     return result
   }
 
-  Object.assign(rt, { learningView, learningSettledView, learningEndpoint, learningRun: run, learningDue: due })
+  Object.assign(rt, { learningView, learningSettledView, learningEnabled: enabled, learningAvailable: () => available, learningChanged, learningEndpoint, learningRun: run, learningDue: due })
 }

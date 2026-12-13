@@ -21,19 +21,34 @@ const { outputFiles } = await build({
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })
-const slots = []
-let idx = 0
+const slotMap = new Map()
+const slots = { set length(n) { if (n === 0) slotMap.clear() } }
+let curPath = 'root'
+let hookIdx = 0
 let concrete = null
 let props = {}
-const expand = (node) => {
+const expand = (node, path = 'root') => {
   if (node === null || node === undefined || node === false || node === true) return node
-  if (Array.isArray(node)) return node.map(expand)
+  if (Array.isArray(node)) return node.map((child, i) => expand(child, `${path}[${i}]`))
   if (typeof node !== 'object') return node
-  if (typeof node.type === 'function') return expand(node.type(node.props))
-  return { ...node, props: { ...(node.props ?? {}), children: expand(node.props?.children) } }
+  if (typeof node.type === 'function') {
+    const prevPath = curPath
+    const prevIdx = hookIdx
+    const nextPath = `${path}/${node.type.name || 'fn'}${node.props?.key !== undefined ? `:${node.props.key}` : ''}`
+    curPath = nextPath
+    hookIdx = 0
+    try {
+      const rendered = node.type(node.props)
+      return expand(rendered, nextPath)
+    } finally {
+      curPath = prevPath
+      hookIdx = prevIdx
+    }
+  }
+  return { ...node, props: { ...(node.props ?? {}), children: expand(node.props?.children, `${path}/${String(node.type)}`) } }
 }
-let active = () => expand(MailCatalogRow(props))
-const rerender = () => { idx = 0; concrete = active() }
+let active = () => expand({ type: MailCatalogRow, props })
+const rerender = () => { curPath = 'root'; hookIdx = 0; concrete = active() }
 const react = {
   createContext: (initial) => { const ctx = { value: initial }; ctx.Provider = ({ value, children }) => { ctx.value = value; return children }; return ctx },
   useContext: ctx => ctx.value,
@@ -43,15 +58,15 @@ const react = {
   Fragment: 'fragment',
   useEffect() {}, useLayoutEffect() {},
   useState: (init) => {
-    const i = idx++
-    if (!(i in slots)) slots[i] = typeof init === 'function' ? init() : init
-    return [slots[i], (value) => { slots[i] = typeof value === 'function' ? value(slots[i]) : value; rerender() }]
+    const k = `${curPath}#${hookIdx++}`
+    if (!slotMap.has(k)) slotMap.set(k, typeof init === 'function' ? init() : init)
+    return [slotMap.get(k), (value) => { slotMap.set(k, typeof value === 'function' ? value(slotMap.get(k)) : value); rerender() }]
   },
   useMemo: make => make(),
   useRef: (current) => {
-    const i = idx++
-    if (!(i in slots)) slots[i] = { current }
-    return slots[i]
+    const k = `${curPath}#${hookIdx++}`
+    if (!slotMap.has(k)) slotMap.set(k, { current })
+    return slotMap.get(k)
   },
   useId: () => 'id',
 }
@@ -68,10 +83,10 @@ runInNewContext(outputFiles[0].text, {
 })
 const { AddMenu, BotConnectors, ConnectorRow, MailCatalogRow, MailToolCell, ConnectorsPage } = module.exports
 // The mail tests below draw MailCatalogRow; the connector tests name their own component.
-const render = (component = MailCatalogRow) => { active = () => expand(component(props)); rerender() }
-const renderCell = (cellProps) => { slots.length = 0; active = () => expand(MailToolCell(cellProps)); rerender() }
+const render = (component = MailCatalogRow) => { active = () => expand({ type: component, props }); rerender() }
+const renderCell = (cellProps) => { slots.length = 0; active = () => expand({ type: MailToolCell, props: cellProps }); rerender() }
 
-const renderPage = (pageProps) => { active = () => expand(ConnectorsPage(pageProps)); rerender() }
+const renderPage = (pageProps) => { active = () => expand({ type: ConnectorsPage, props: pageProps }); rerender() }
 
 const flatten = (node, out = []) => {
   if (node === null || node === undefined || node === false || node === true) return out
@@ -195,25 +210,25 @@ test('the mail send card is an editable show_view form card with the approval ru
       openConnectors: () => { opened = true },
     },
   })
-  const card = collect(n => String(n.props?.className ?? '').split(' ').includes('dv-view'))[0]
-  assert.ok(card, 'view card root')
-  assert.ok(card.props.className.split(' ').includes('dv-q'), 'framed like the show_view answer cards')
-  assert.equal( flatten(collect(n => n.props?.className === 'dv-view-title')[0]).join(''), 'Mail')
-  assert.ok(collect(n => n.props?.className === 'dv-view-icon')[0], 'mail icon in header')
+  const card = collect(n => String(n.props?.className ?? '').split(' ').includes('bt-mail-card'))[0]
+  assert.ok(card, 'mail card root')
+  assert.ok(card.props.className.split(' ').includes('bt-q'), 'framed like every other request card')
+  assert.equal(flatten(collect(n => n.props?.className === 'bt-q-title')[0]).join(''), 'Mail')
+  assert.ok(collect(n => n.props?.className === 'bt-card-icon')[0], 'mail icon in header')
   // Prefilled fields: subject, readOnly from, editable to, editable cc, multiline body.
   const subjectInput = collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Subject')[0]
   const fromInput = collect(n => n.type === 'input' && n.props?.['aria-label'] === 'From')[0]
   const toInput = collect(n => n.type === 'input' && n.props?.['aria-label'] === 'To')[0]
   const ccInput = collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Cc')[0]
-  const bodyArea = collect(n => n.type === 'textarea' && n.props?.['aria-label'] === 'Write a message…')[0]
+  const bodyArea = collect(n => n.type === 'textarea' && n.props?.['aria-label'] === 'Message')[0]
   assert.equal(subjectInput.props.value, 'Weekly_1')
   assert.equal(fromInput.props.value, sender)
   assert.equal(fromInput.props.readOnly, true)
   assert.equal(toInput.props.value, 'team@corp.dev')
   assert.equal(ccInput.props.value, '')
   assert.equal(bodyArea.props.value, body, 'body stays literal in textarea')
-  const texts = collect(n => typeof n.props?.text === 'string' && n.props?.variant === 'compact').map(n => n.props.text)
-  assert.ok(texts.some(text => text.includes('report\\.pdf \\(2 KB\\)')), 'attachments')
+  const attachmentsNode = collect(n => n.props?.className === 'bt-mail-attachments')[0]
+  assert.ok(attachmentsNode && flatten(attachmentsNode).join('').includes('report.pdf (2 KB)'), 'attachments')
   // Approval menu defaults to Needs approval.
   const ruleBtn = collect(n => n.type === 'button' && n.props?.className === 'bt-mail-rule-btn')[0]
   assert.equal(flatten(ruleBtn).join(''), 'Needs approval')
@@ -229,12 +244,11 @@ test('the mail send card is an editable show_view form card with the approval ru
   assert.equal(opened, true)
   // Edit recipient and body in the card, then press Send.
   toInput.props.onChange({ target: { value: 'edited@corp.dev' } })
-  collect(n => n.type === 'textarea' && n.props?.['aria-label'] === 'Write a message…')[0].props.onChange({ target: { value: 'Edited body' } })
-  const send = collect(n => n.type === 'button' && n.props?.className === 'dv-q-submit')[0]
+  collect(n => n.type === 'textarea' && n.props?.['aria-label'] === 'Message')[0].props.onChange({ target: { value: 'Edited body' } })
+  const send = collect(n => n.type === 'button' && n.props?.className === 'bt-q-submit')[0]
   assert.equal(flatten(send).join(''), 'Send')
-  assert.equal(flatten(collect(n => n.type === 'button' && n.props?.className === 'dv-q-btn')[0]).join(''), 'Discard')
-  const formNode = collect(n => n.type === 'form' && n.props?.className === 'dv-widget-form')[0]
-  formNode.props.onSubmit({ preventDefault() {} })
+  assert.equal(flatten(collect(n => n.type === 'button' && n.props?.className === 'bt-q-btn')[0]).join(''), 'Discard')
+  send.props.onClick()
   await flush()
   assert.equal(answers.length, 1)
   assert.equal(answers[0][0], 'r1')
@@ -641,4 +655,213 @@ test('ConnectorsPage disables ConnectorRow actions in detail and connected views
   const roSwitch = collect(n => n.props?.role === 'switch')[0]
   assert.equal(disconnectBtn?.props.disabled, true, 'Disconnect disabled in read-only mode')
   assert.equal(roSwitch?.props.disabled, true, 'Read-only switch disabled in read-only mode')
+})
+
+test('BotConnectors drawer hides inapplicable MCP connectors without a note for local CLI routes while keeping Mailbox interactive', () => {
+  const calls = []
+  const actions = { connectorSet: (id, patch) => { calls.push({ id, patch }); return Promise.resolve() } }
+  const run = promise => promise
+  const connectors = {
+    connectors: [{ id: 'github', name: 'GitHub', state: 'ready', offFor: [] }],
+    mail: { accounts: [{ id: 'a1', address: 'me@example.com' }], offFor: [] },
+  }
+  const draw = (bot, data = connectors) => {
+    slots.length = 0
+    active = () => expand(BotConnectors({ bot, roster: { connectors: data }, actions, run }))
+    rerender()
+  }
+
+  // Local CLI route in DetailsDrawer (no Card): only bridged Mailbox is shown; no GitHub toggle and no .bt-note.
+  draw({ id: 'b1', model: 'local-codex-cli/default', engine: 'local-codex-cli' })
+  const switches = collect(node => node.props?.role === 'switch')
+  assert.deepEqual(
+    switches.map(node => [node.props['aria-label'], node.props['aria-checked'], node.props.disabled]),
+    [['Mailbox', true, false]],
+  )
+  assert.equal(collect(node => node.props?.className === 'bt-note').length, 0)
+  switches[0].props.onClick()
+  assert.deepEqual(structuredClone(calls), [{ id: 'mail', patch: { offFor: ['b1'] } }])
+
+  // Custom ACP route without Mailbox or bridged connectors omits the Connectors section entirely (no empty shell).
+  calls.length = 0
+  draw({ id: 'b2', model: 'local-acp-agent-1/default' }, { connectors: connectors.connectors, mail: { accounts: [] } })
+  assert.equal(collect(node => node.props?.role === 'switch').length, 0)
+  assert.equal(collect(node => node.props?.className === 'bt-drawer-model').length, 0)
+  assert.equal(collect(node => node.props?.className === 'bt-note').length, 0)
+
+  // Non-local model route (including explicit engine: 'dsh') keeps MCP switches interactive with no note.
+  draw({ id: 'b1', model: 'deepseek/deepseek-chat', engine: 'dsh' })
+  const dshSwitches = collect(node => node.props?.role === 'switch')
+  assert.deepEqual(
+    dshSwitches.map(node => [node.props['aria-label'], node.props['aria-checked'], node.props.disabled]),
+    [['GitHub', true, false], ['Mailbox', true, false]],
+  )
+  assert.equal(collect(node => node.props?.className === 'bt-note').length, 0)
+  dshSwitches[0].props.onClick()
+  assert.deepEqual(structuredClone(calls), [{ id: 'github', patch: { offFor: ['b1'] } }])
+})
+
+test('BotConnectors keeps native X connector interactive on local CLI routes while hiding unbridged MCP connectors', () => {
+  const calls = []
+  const actions = { connectorSet: (id, patch) => { calls.push({ id, patch }); return Promise.resolve() } }
+  const run = promise => promise
+  const connectors = {
+    connectors: [
+      { id: 'x', name: 'X', state: 'ready', offFor: [] },
+      { id: 'github', name: 'GitHub', state: 'ready', offFor: [] },
+    ],
+    mail: { accounts: [] },
+  }
+  slots.length = 0
+  active = () => expand(BotConnectors({ bot: { id: 'b1', model: 'local-codex-cli/default', engine: 'local-codex-cli' }, roster: { connectors }, actions, run }))
+  rerender()
+  const switches = collect(node => node.props?.role === 'switch')
+  assert.deepEqual(
+    switches.map(node => [node.props['aria-label'], node.props['aria-checked'], node.props.disabled]),
+    [['X', true, false]],
+  )
+  assert.equal(collect(node => node.props?.className === 'bt-note').length, 0)
+  switches[0].props.onClick()
+  assert.deepEqual(structuredClone(calls), [{ id: 'x', patch: { offFor: ['b1'] } }])
+})
+
+test('X connector row shows live download progress with Cancel, Sign in again without terminal command, and custom CLI path on demand', async () => {
+  const saved = []
+  const canceled = []
+  const connected = []
+  const actions = {
+    connectorConnect: (id, body) => { connected.push({ id, body }); return Promise.resolve({ connectors: [] }) },
+    connectorCancel: (id) => { canceled.push(id); return Promise.resolve() },
+    connectorRetry: () => Promise.resolve(),
+    connectorDisconnect: () => Promise.resolve(),
+    connectorSet: (id, patch) => { saved.push({ id, patch }); return Promise.resolve() },
+  }
+  const downloading = {
+    id: 'x',
+    name: 'X',
+    category: 'search',
+    about: 'Search public X posts, profiles, and threads',
+    auth: { kind: 'cli', cli: 'grok' },
+    mode: 'cli',
+    state: 'connecting',
+    offFor: [],
+    tools: 0,
+    cli: { installed: false, version: null, signedIn: false, model: '', command: '', setup: { phase: 'downloading', version: '1.0.106', progress: 42 } },
+  }
+  slots.length = 0
+  active = () => expand(ConnectorRow({ connector: downloading, actions }))
+  rerender()
+  assert.ok(flatten(concrete).join(' ').includes('Downloading Grok CLI… 42%'))
+  assert.equal(collect(n => n.type === 'code' && flatten(n).join('') === 'grok login').length, 0)
+  click('Cancel')
+  await flush()
+  assert.deepEqual(canceled, ['x'])
+
+  const needsSignIn = {
+    id: 'x',
+    name: 'X',
+    category: 'search',
+    about: 'Search public X posts, profiles, and threads',
+    auth: { kind: 'cli', cli: 'grok' },
+    mode: 'cli',
+    state: 'needs-sign-in',
+    error: 'Grok CLI is not signed in.',
+    offFor: [],
+    tools: 0,
+    cli: { installed: true, version: '1.0.106', signedIn: false, model: '', command: '' },
+  }
+  slots.length = 0
+  active = () => expand(ConnectorRow({ connector: needsSignIn, actions }))
+  rerender()
+  assert.equal(collect(n => n.type === 'code' && flatten(n).join('') === 'grok login').length, 0, 'X connector must not tell users to run grok login in a terminal')
+  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Model').length, 0, 'X connector must not show a model input')
+  assert.equal(collect(n => n.type === 'input' && n.props?.['aria-label'] === 'Grok CLI path').length, 0, 'CLI path input stays hidden until toggled')
+  click('Sign in again')
+  await flush()
+  assert.deepEqual(structuredClone(connected), [{ id: 'x', body: { mode: 'cli' } }])
+  click('Custom CLI path')
+  fill('Grok CLI path', '/usr/local/bin/grok')
+  click('Save')
+  await flush()
+  assert.deepEqual(structuredClone(saved), [{ id: 'x', patch: { command: '/usr/local/bin/grok' } }])
+})
+
+test('X connector tile opens dual-mode detail view supporting both Grok CLI managed install and X Platform API Bearer Token', async () => {
+  const connectCalls = []
+  const xApp = {
+    id: 'x',
+    name: 'X',
+    category: 'search',
+    about: 'Search public X posts, profiles, and threads',
+    auth: { kind: 'cli', cli: 'grok' },
+    mode: 'cli',
+    consoleUrl: 'https://console.x.com',
+    bridged: true,
+    state: 'off',
+    offFor: [],
+    tools: 0,
+    cli: { installed: false, version: null, signedIn: false, model: '', command: '/bad/grok' },
+  }
+  const pageProps = {
+    roster: { connectors: { connectors: [xApp], mail: { accounts: [], google: false } } },
+    actions: {
+      connectorConnect: (id, body) => {
+        connectCalls.push({ id, body })
+        if (body?.mode === 'api') return Promise.resolve({ connectors: [{ ...xApp, state: 'ready', mode: 'api', account: 'X Platform API', tools: 3 }] })
+        if (body?.install === true) return Promise.resolve({ connectors: [{ ...xApp, state: 'connecting', cli: { ...xApp.cli, command: '', setup: { phase: 'downloading', progress: 0 } } }] })
+        return Promise.reject(new Error('Grok CLI (/bad/grok) was not found on PATH.'))
+      },
+      connectorCancel: () => Promise.resolve(),
+      connectorRetry: () => Promise.resolve(),
+      connectorDisconnect: () => Promise.resolve(),
+      connectorSet: () => Promise.resolve(),
+    },
+  }
+  slots.length = 0
+  renderPage(pageProps)
+  const xTile = collect(n => n.props?.className === 'bt-app' && flatten(n).includes('X'))[0]
+  assert.ok(xTile, 'X app tile rendered')
+  const xConnectBtn = (() => {
+    let found = null
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return
+      if (Array.isArray(node)) { node.forEach(walk); return }
+      if (node.type === 'button' && flatten(node).join('') === 'Connect') found = node
+      walk(node.props?.children)
+    }
+    walk(xTile)
+    return found
+  })()
+  assert.ok(xConnectBtn, 'X tile Connect button')
+  // Clicking Connect on the tile opens the X detail view so user can choose Grok CLI or X Platform API.
+  xConnectBtn.props.onClick()
+  await flush()
+  assert.ok(collect(n => n.type === 'button' && flatten(n).join('') === 'Grok CLI').length === 1)
+  assert.ok(collect(n => n.type === 'button' && flatten(n).join('') === 'X Platform API').length === 1)
+  assert.ok(collect(n => n.type === 'button' && flatten(n).join('') === 'Install Grok CLI').length === 1)
+  opened.length = 0
+  click('Install Grok CLI')
+  await flush()
+  assert.deepEqual(opened, [], 'Install Grok CLI must install in DS Bot instead of opening grok.com')
+  assert.deepEqual(structuredClone(connectCalls.at(-1)), { id: 'x', body: { mode: 'cli', install: true } })
+
+  // Switch to X Platform API mode -> defaults to full OAuth 2.0 (Client ID, secret, DM toggle, Sign in with X).
+  click('X Platform API')
+  click('Open X Developer Console')
+  assert.deepEqual(opened, ['https://console.x.com'])
+  fill('Client ID', 'x-oauth-client-1')
+  fill('Client secret (optional)', 'x-oauth-secret-1')
+  click('Sign in with X')
+  await flush()
+  assert.deepEqual(structuredClone(connectCalls.at(-1)), {
+    id: 'x',
+    body: { mode: 'oauth', clientId: 'x-oauth-client-1', includeDms: false, clientSecret: 'x-oauth-secret-1' },
+  })
+
+  // Can also switch cleanly to App-Only Bearer Token quick read-only mode.
+  click('Use Bearer Token instead')
+  fill('X API Bearer Token', 'AAAA-DEMO-TOKEN')
+  click('Connect')
+  await flush()
+  assert.deepEqual(structuredClone(connectCalls.at(-1)), { id: 'x', body: { mode: 'api', bearerToken: 'AAAA-DEMO-TOKEN' } })
 })

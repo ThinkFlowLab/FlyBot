@@ -46,6 +46,8 @@ function createHarness() {
   const react = {
     createElement: (type, props, ...children) => ({ type, props: { ...props, children } }),
     createContext: () => ({}),
+    useCallback: fn => fn,
+    useSyncExternalStore: (subscribe, getSnapshot) => getSnapshot(),
     useState(initial) {
       const inst = currentInst
       const i = hookIdx++
