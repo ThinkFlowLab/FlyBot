@@ -1,23 +1,24 @@
-import { createElement as h, Fragment, useEffect, useRef, useState } from 'react'
+import { createElement as h, Fragment, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { isMainOf } from './sources.js'
 import { currentPart, runStatsOf, usageOf } from './text.js'
 import { PlusIcon, CloseIcon, ChevronLeftIcon, GearIcon } from './icons.js'
 import { botPendingOf, dmMarkState, lastTurnFailed, latestTurnOf, useBotApprovals, useBotHandoff, BotMark, BotAvatar } from './mark.js'
-import { GlobeIcon, Favicon, PanelMenu, menuItemFor } from './browser-pane.js'
+import { GlobeIcon, Favicon, PanelMenu, menuItemFor, sideAppMenuItems } from './browser-menu.js'
+import { sideAppsVersion, subscribeSideApps } from './side-apps.js'
 import { browserPaneMode } from './browser-plugin-mode.js'
 import { drawerMenuKeys } from './side-model.js'
 import { BotSettingsForm, InlineText } from './bot-settings.js'
 import { GroupSettingsForm, GroupTodos, ROOM_MODES, roomSubtitle, shownMode } from './group-settings.js'
 import { ModelMenu, modelOf } from './model-menu.js'
-import { FolderMenu } from './folder-menu.js'
+import { WorkingFolders } from './folder-menu.js'
 import { MemoryRow } from './memory-panel.js'
 import { ScheduleSummary } from './schedules.js'
 import { useGlide, useMorph } from './motion.js'
 import { MemberApprovals, MemberState, StopMemberWork, StopRoomWork, useMemberWork, workState } from './member-status.js'
-import { canSetGoal, goalView, hasGoalAdmin } from './goal.js'
+import { canSetGoal, goalView, hasGoalAdmin } from './goal-model.js'
 import { PermissionPicker, presetDanger, presetName } from './permission-picker.js'
 import { TaskBoard } from './task-board.js'
-import { DetailsTaskList, isActiveTask, taskCountsOf, tasksForChat } from './bot-tasks.js'
+import { GroupDelegations } from './group-delegations.js'
 import { BotConnectors } from './connectors.js'
 import { ComputerView } from './computer.js'
 import { useEscape } from './overlay-hooks.js'
@@ -166,12 +167,16 @@ function MemberPile({ room, roster }) {
 
 const markOf = entry => (entry?.state === 'ask' ? 'alert' : entry?.state === 'work' ? workState(entry.doing) : 'idle')
 
-// One member: its mark, name and what it is doing on one surface that opens its chat;
-// Stop beside it while it works here, and the approvals it waits on below.
 function MemberRow({ member, entry, room, roster, actions }) {
+  const activeHere = entry?.here === true || entry?.approvals.some(item => item.roomId === room.id) || entry?.computerAsks.length > 0
+  const activity = activeHere && actions.openGroupActivity
+  const label = activity ? t('View {name}’s group activity', { name: member.name }) : t("Open {name}'s chat", { name: member.name })
   return h('div', { role: 'listitem', className: 'bt-member' },
     h('div', { className: 'bt-member-row' },
-      h('button', { type: 'button', className: 'bt-member-open', title: t("Open {name}'s chat", { name: member.name }), onClick: () => actions.openSession(member.id) },
+      h('button', { type: 'button', className: 'bt-member-open', title: label, onClick: () => {
+        if (activity) activity(room.id, member.id, entry.doing?.since, entry.doing?.switching === true)
+        else actions.openSession(member.id)
+      } },
         h(BotMark, { bot: member, size: 32, state: markOf(entry) }),
         h('span', { className: 'bt-member-text' },
           h('span', { className: 'bt-member-line' },
@@ -199,6 +204,7 @@ function GroupOverview({ room, roster, actions, usage, useWork, useComputer, ope
       h('div', { className: 'bt-members', role: 'list' }, members.map(member => h(MemberRow, {
         key: member.id, member, entry: entries.find(item => item.id === member.id), room, roster, actions,
       })))),
+    h(GroupDelegations, { key: 'delegations', room, roster, actions, useWork }),
     h('div', { key: 'tasks' }, h(TaskBoard, { room, roster, actions })),
     h('div', { key: 'goal' }, h('div', { className: 'bt-section-title' }, t('Goal')),
       h('div', { className: 'bt-kv' },
@@ -227,13 +233,13 @@ function GroupOverview({ room, roster, actions, usage, useWork, useComputer, ope
   ]
 }
 
-export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer }) {
+export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, extraMenuItems = [], onSelectSideApp = null, roster, actions, useSessions, useSessionStatus, useActivity, useWork, useBrowserTabs, useBrowserPages, useBrowserHolds, useComputer }) {
+  useSyncExternalStore(subscribeSideApps, sideAppsVersion, sideAppsVersion)
   const owner = roster.byId[sessionId]
   const part = owner ? currentPart(owner) : sessionId
   const isMainBot = isMainOf(roster, owner?.id)
   const [tab, setTab] = useState(
-    startTab === 'tasks' ? 'tasks'
-      : startTab === 'computer' && owner && roster.computer?.enabled === true ? 'computer'
+    startTab === 'computer' && owner && roster.computer?.enabled === true ? 'computer'
       : startTab === 'browser' && owner ? 'browser'
       : 'details',
   )
@@ -247,17 +253,13 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
   useEscape(cancelRename, editing)
   const [error, setError] = useState('')
   const bot = owner
-  const chatTasks = bot || room ? tasksForChat({ bot, room, roster }) : []
-  const activeTaskCount = chatTasks.filter(isActiveTask).length
-  // Tab sets: Tasks appears as its own clean tab only when this chat has background tasks.
   const tabs = [
     'details',
-    ...(chatTasks.length > 0 ? ['tasks'] : []),
     ...(bot ? ['browser'] : []),
     ...(bot && roster.computer?.enabled === true ? ['computer'] : []),
   ]
   const activeTab = tabs.includes(tab) ? tab : 'details'
-  const glide = useGlide(`${activeTab}:${tabs.join(',')}`, { axis: 'both', syncKey: `${tabs.map(key => t(TAB_LABELS[key])).join(',')}:${activeTaskCount}` })
+  const glide = useGlide(`${activeTab}:${tabs.join(',')}`, { axis: 'both', syncKey: tabs.map(key => t(TAB_LABELS[key])).join(',') })
   // The settings view comes in from the right and the overview back from the left; a
   // new tab clears from a blur. The first view arrives with the panel.
   const last = useRef({ view, tab: activeTab, move: undefined })
@@ -271,13 +273,12 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
   const doing = useActivity(map => map[bot?.id ?? sessionId])
   const { fgApproval, bgApproval } = useBotApprovals(bot?.id, useWork, useComputer)
   const handoff = useBotHandoff(bot?.id, useBrowserHolds, useComputer)
-  const botTaskCounts = bot ? taskCountsOf({ bot }) : { active: 0, waitingApproval: 0 }
   const botMarkState = bot ? dmMarkState({
     running,
     doing,
     failed,
-    background: botTaskCounts.active > 0,
-    waitingApproval: botTaskCounts.waitingApproval > 0,
+    background: false,
+    waitingApproval: false,
     fgApproval,
     bgApproval,
     handoff,
@@ -295,18 +296,24 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
         h('span', { className: 'bt-subhead-title' }, bot ? t('Settings') : t('Group settings')),
         hasStrip ? null : h('button', { type: 'button', className: 'bt-icon-btn', 'aria-label': t('Close details'), onClick: close }, h(CloseIcon))),
       h('div', { key: 'set-body', className: 'bt-drawer-body bt-set-body', 'data-move': move }, errorLine,
-        bot ? h(BotSettingsForm, { bot, roster, actions, run }) : h(GroupSettingsForm, { room, roster, actions, run, onDeleted: close })),
+        bot ? h(BotSettingsForm, { key: bot.id, bot, roster, actions, run, drawer: true }) : h(GroupSettingsForm, { room, roster, actions, run, onDeleted: close })),
     ]
   }
   // The `+` button opens Browser, a new side chat, and workspace tabs; it hides
   // when none of them applies.
-  const more = drawerMenuKeys({
+  const baseMore = drawerMenuKeys({
     bot: bot !== undefined,
     room: room !== undefined,
     canBrowse: bot !== undefined && roster.browser === true && actions.openBrowser !== undefined,
     canTerminal: actions.canOpenTerminal?.() === true,
     canFiles: actions.canOpenFiles?.() === true,
   }).map(key => menuItemFor(key, actions, sessionId))
+  const pluginMore = (bot !== undefined || room !== undefined)
+    ? sideAppMenuItems(sessionId, actions, id => (onSelectSideApp ? onSelectSideApp(id) : actions.setPanelView?.(id)), extraMenuItems)
+    : []
+  const more = pluginMore.length > 0
+    ? (baseMore.length > 0 ? [...baseMore, { sep: true }, ...pluginMore] : pluginMore)
+    : baseMore
   const top = h('div', { className: 'bt-drawer-top', 'data-move': side, 'data-window-drag': !hasStrip || undefined },
     bot || room ? h('button', { type: 'button', className: 'bt-round', 'aria-label': bot ? t('Edit Bot') : t('Group settings'), title: bot ? t('Edit Bot') : t('Group settings'), 'data-info-row': 'settings', onClick: () => setView('settings') }, h(GearIcon)) : null,
     more.length > 0 ? h('span', { 'data-info-row': 'more' }, h(PanelMenu, { items: more, className: 'bt-round', 'aria-label': t('New tab') })) : null,
@@ -354,25 +361,33 @@ export function DetailsDrawer({ sessionId, startRenaming, startTab, hasStrip, ro
     tabs.length > 1 ? h('div', { key: 'tabs', ref: glide.box, className: 'bt-tabs', role: 'tablist', 'data-move': side },
       h('span', { ref: glide.thumb, className: 'bt-thumb', 'aria-hidden': true }),
       tabs.map(key => h('button', { key, type: 'button', role: 'tab', className: 'bt-tab', 'aria-selected': activeTab === key, onClick: () => setTab(key) },
-        t(TAB_LABELS[key]),
-        key === 'tasks' && activeTaskCount > 0 ? h('span', { className: 'bt-tab-badge' }, activeTaskCount) : null))) : null,
+        t(TAB_LABELS[key])))) : null,
     h('div', { key: `body:${activeTab}`, className: 'bt-drawer-body', 'data-move': move },
       errorLine,
-      activeTab === 'tasks' ? h(DetailsTaskList, { tasks: chatTasks, sessionId, showBot: room !== undefined, actions, run }) : null,
       room && activeTab === 'details' ? h(GroupOverview, { room, roster, actions, usage, useWork, useComputer, openSettings: () => setView('settings') }) : null,
       bot && activeTab === 'computer' ? h(ComputerView, { bot, actions, hooks: { useComputer } }) : null,
       bot && activeTab === 'details' ? [
         h(RunStats, { key: 'stats', bot, part, running, actions }),
         h('div', { key: 'model', className: 'bt-drawer-model' },
           h('div', { className: 'bt-section-title' }, t('Model')),
-          h(ModelMenu, { bot, roster, actions, run, wide: true, inline: true }),
+          h(ModelMenu, { bot, roster, actions, run, wide: true, inline: true, allowEngineSwitch: true, disabled: Boolean(roster.readOnly) }),
           modelOf(bot, roster) ? null : h('div', { className: 'bt-note' }, t('Pick a model and {name} can start.', { name: bot.name })),
         ),
         h(PermissionRow, { key: 'permission', bot, roster, actions, run }),
-        h(BotConnectors, { key: 'connectors', bot, roster, actions, run }),
+        h(BotConnectors, { key: 'connectors', bot, roster, actions, run, disabled: Boolean(roster?.readOnly) }),
         h('div', { key: 'folder', className: 'bt-drawer-model' },
           h('div', { className: 'bt-section-title' }, t('Working folder')),
-          h(FolderMenu, { value: bot.workDir, actions, run, wide: true, onPick: workDir => run(actions.updateBot(bot.id, { workDir })) })),
+          h(WorkingFolders, {
+            workDir: bot.workDir,
+            extraDirs: bot.extraDirs ?? [],
+            multiple: bot.private !== true,
+            compact: true,
+            wide: true,
+            actions,
+            run,
+            disabled: roster.readOnly === true,
+            onChange: patch => run(actions.updateBot(bot.id, patch)),
+          })),
         roster.readOnly
           ? (bot.instructions ? h(About, { key: `about:${bot.id}`, text: bot.instructions }) : null)
           : h(About, {

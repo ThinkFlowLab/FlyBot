@@ -32,8 +32,21 @@ let rt
 function start(team = TEAM) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-update-'))
   if (!existsSync(join(home, 'state.json'))) writeFileSync(join(home, 'state.json'), JSON.stringify(team))
-  const ctx = fakeContext()
   const sent = []
+  const notes = []
+  const agents = new Map()
+  const agentFor = (sessionId) => {
+    if (!agents.has(sessionId)) {
+      agents.set(sessionId, {
+        session: { id: sessionId, seq: 1 },
+        followup: message => sent.push({ sessionId, message }),
+        appendNote: message => notes.push({ sessionId, message }),
+      })
+    }
+    return agents.get(sessionId)
+  }
+  for (const bot of Object.values(team.bots)) agentFor(bot.sessionId)
+  const ctx = fakeContext({ services: { agents } })
   Object.assign(ctx, {
     llm: {
       listProviders: () => [{ id: 'deepseek', name: 'DeepSeek' }],
@@ -41,7 +54,7 @@ function start(team = TEAM) {
       resolveModelInfo: async () => ({}),
     },
     sessionController: {
-      resolveAgent: async sessionId => ({ agent: { session: { id: sessionId, seq: 1 }, followup: message => sent.push({ sessionId, message }) } }),
+      resolveAgent: async sessionId => ({ agent: agentFor(sessionId) }),
       selectModel: async () => {},
     },
     sessionTitle: { rename: async () => {} },
@@ -59,7 +72,7 @@ function start(team = TEAM) {
     await ctx.dispose()
     rmSync(home, { recursive: true, force: true, maxRetries: 5 })
   }
-  return { ctx, tool, call, state, sent, stop }
+  return { ctx, tool, call, state, sent, notes, stop }
 }
 
 test('a Bot changes itself by leaving out bot, or by naming itself', async (t) => {
@@ -102,41 +115,62 @@ test('every Bot sees the update_bot rule in its team rules section', async (t) =
   assert.match(ctx.sections.get('bot-team-rules').text({ agent: { id: 'm1' } }), /update_bot changes your own settings/)
 })
 
-test('an instructions change lands as a message in the Bot chat', async (t) => {
-  const { call, tool, sent, stop } = start()
+test('an instructions change lands as a non-waking note in the Bot chat', async (t) => {
+  const { call, tool, sent, notes, stop } = start()
   t.after(stop)
   assert.equal((await call('update-bot', { id: 'b2', instructions: 'Ship the fix' })).ok, true)
-  // The notice goes out as a follow-up; let the queued delivery run.
+  // Let the asynchronous note delivery run.
   await new Promise(resolve => setTimeout(resolve, 0))
-  assert.equal(sent.length, 1)
-  assert.equal(sent[0].sessionId, 'b2')
-  const text = sent[0].message.content[0].text
+  assert.equal(notes.length, 1)
+  assert.equal(notes[0].sessionId, 'b2')
+  const text = notes[0].message.content[0].text
   assert.match(text, /profile was updated/)
   assert.match(text, /Ship the fix/)
   // A patch that changes nothing sends no message.
   await call('update-bot', { id: 'b2', instructions: 'Ship the fix' })
   await call('update-bot', { id: 'b2', color: 'red' })
   await new Promise(resolve => setTimeout(resolve, 0))
-  assert.equal(sent.length, 1)
+  assert.equal(notes.length, 1)
 
   // A Bot editing itself in its own chat just got the tool result; no second
   // turn queues for it. The same edit from a group Session still reaches it.
   assert.equal(await tool('update_bot', { instructions: 'Own fix' }, 'b2'), 'Updated Writer.')
   await new Promise(resolve => setTimeout(resolve, 0))
-  assert.equal(sent.length, 1)
+  assert.equal(notes.length, 1)
   assert.equal(await tool('update_bot', { instructions: 'From the group' }, 'g3'), 'Updated Coder.')
   await new Promise(resolve => setTimeout(resolve, 0))
-  assert.equal(sent.length, 2)
-  assert.equal(sent[1].sessionId, 'b3')
+  assert.equal(notes.length, 2)
+  assert.equal(notes[1].sessionId, 'b3')
+  assert.ok(notes.every(({ message }) => message.source.silent === true && message.source.role === 'update'))
+  assert.equal(sent.length, 0)
 })
 
 test('a Bot whose greeting is still held gets no notice before its model pick', async (t) => {
   const team = JSON.parse(JSON.stringify(TEAM))
   delete team.bots.b3.model
   team.bots.b3.kickoff = { text: 'Greet the user.', from: null }
-  const { call, sent, stop } = start(team)
+  const { call, sent, notes, stop } = start(team)
   t.after(stop)
   assert.equal((await call('update-bot', { id: 'b3', instructions: 'Ship the fix' })).ok, true)
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.equal(sent.length, 0)
+  assert.equal(notes.length, 0)
+})
+
+test('a role label over 24 characters is refused with its limit, and nothing changes', async (t) => {
+  const { tool, state, stop } = start()
+  t.after(stop)
+  const tools = rt.teamTools
+  for (const name of ['create_bot', 'update_bot']) {
+    assert.match(tools.find(d => d.name === name).parameters.properties.role.description, /at most 24 characters/)
+    assert.doesNotMatch(tools.find(d => d.name === name).parameters.properties.role.description, /two-to-four/i)
+  }
+  const long = 'Independent Code Reviewer & QA'
+  assert.equal(await tool('update_bot', { bot: 'Writer', role: long, instructions: 'Review every PR' }, 'm1'), `Could not update the Bot: the role label "${long}" is 30 characters long; a role label is at most 24. Nothing was changed.`)
+  assert.equal(state().bots.b2.role, '写作')
+  assert.equal(state().bots.b2.instructions, '')
+  assert.equal(await tool('create_bot', { name: 'Reviewer', role: long, instructions: 'Review every PR' }, 'm1'), `Could not create the Bot: the role label "${long}" is 30 characters long; a role label is at most 24.`)
+  assert.equal(Object.values(state().bots).some(bot => bot.name === 'Reviewer'), false)
+  assert.equal(await tool('update_bot', { bot: 'Writer', role: `  ${'x'.repeat(24)}  ` }, 'm1'), 'Updated Writer.')
+  assert.equal(state().bots.b2.role, 'x'.repeat(24))
 })

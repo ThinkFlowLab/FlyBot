@@ -22,19 +22,24 @@ runInNewContext(bundle.outputFiles[0].text, {
     return platform[name]
   },
 })
-const { busyMembers, summaryText, MemberDock, MemberState, StopMemberWork, StopRoomWork, memberWork, roomApprovals } = module.exports
+const { busyMembers, summaryText, MemberWorkIslandPod, memberWorkIslandModel, memberWorkCount, MemberState, StopMemberWork, StopRoomWork, memberWork, roomApprovals } = module.exports
 // Values from the bundle's realm compare by content only.
 const plain = value => JSON.parse(JSON.stringify(value))
-// The dock's capsule in an element tree.
-const capsuleOf = (node) => {
-  if (node === null || typeof node !== 'object') return null
-  if (node.props.className === 'bt-mw-pill') return node
-  for (const child of node.children) {
-    const found = capsuleOf(child)
-    if (found) return found
-  }
-  return null
+const expand = (node) => {
+  if (node === null || node === undefined || typeof node !== 'object') return node
+  if (Array.isArray(node)) return node.map(expand)
+  if (typeof node.type === 'function') return expand(node.type({ ...(node.props ?? {}), children: node.children }))
+  return { ...node, children: (node.children ?? []).map(expand) }
 }
+const findAll = (node, pred, out = []) => {
+  if (node === null || node === undefined || typeof node !== 'object') return out
+  if (Array.isArray(node)) { for (const child of node) findAll(child, pred, out); return out }
+  if (pred(node)) out.push(node)
+  for (const child of node.children ?? []) findAll(child, pred, out)
+  return out
+}
+// The island pod bar in an expanded element tree.
+const podBarOf = (node) => findAll(expand(node), item => String(item.props?.className ?? '').includes('bt-mw-island-bar'))[0] ?? null
 
 test('the members line names who waits for an approval first, then who is at work', () => {
   const names = { a: 'Anvil', b: 'Flint', c: 'Prism', d: 'Quill', e: 'King', f: 'Comet' }
@@ -123,42 +128,145 @@ test('a failed stop of a group\'s work is reported', async () => {
   await new Promise(resolve => setImmediate(resolve))
   assert.deepEqual(reported, [['connection lost', 'stop']])
 })
-// The capsule's label and what a click on it asks for.
-const dock = (sessionId, work) => {
+// The island pod bar's label and what a click on it asks for.
+const pod = (sessionId, work, { computer, open = false, onToggle, onClose, extraActions = {} } = {}) => {
   const calls = []
-  const actions = { showDetails: id => calls.push(['details', id]), openSession: id => calls.push(['session', id]) }
-  const capsule = capsuleOf(MemberDock({ sessionId, useRoster: pick => pick(team), useWork: pick => pick(work), actions }))
-  if (!capsule) return null
-  capsule.props.onClick()
-  return { label: capsule.props['aria-label'], calls }
+  const actions = {
+    showDetails: id => calls.push(['details', id]),
+    openSession: id => calls.push(['session', id]),
+    openGroupActivity: (...args) => calls.push(['activity', ...args]),
+    stopMemberWork: (...args) => calls.push(['stop', ...args]),
+    ...extraActions,
+  }
+  const tree = expand(MemberWorkIslandPod({
+    sessionId,
+    roster: team,
+    work,
+    computer,
+    open,
+    onToggle: onToggle ?? (() => calls.push(['toggle'])),
+    onClose: onClose ?? (() => calls.push(['close'])),
+    actions,
+  }))
+  const bar = podBarOf(tree)
+  if (!bar) return null
+  bar.props.onClick()
+  return { label: bar.props['aria-label'], expandable: bar.props['aria-expanded'] !== undefined, calls, tree }
 }
 
-test('one capsule names who waits and who works, without the round\'s speaker, and opens the details', () => {
-  const work = {
-    // Anvil runs in its own chat too; its work here wins. Coral's work in r2 shows
-    // there and on its own chat, not here (#473).
+test('the group member pod excludes the round speaker and deduplicates approvals already shown by ApprovalIslandPod', () => {
+  // Single non-speaking worker opens group activity directly (no expand toggle needed).
+  const single = pod('r1', {
     bots: { a: { since: 1, tool: 'pwsh' }, b: { since: 1, roomId: 'r2', tool: 'edit' } },
     rooms: { r1: [{ botId: 'a', since: 1, tool: 'write' }, { botId: 'd', since: 1, speaking: true }], r2: [{ botId: 'b', since: 1, tool: 'edit' }] },
-    approvals: [{ botId: 'c', roomId: 'r1' }],
+    approvals: [{ id: 'ap1', botId: 'c', roomId: 'r1', answerable: true }],
+  })
+  assert.deepEqual(plain({ label: single.label, expandable: single.expandable, calls: single.calls }), {
+    label: 'Anvil · Writing changes…',
+    expandable: false,
+    calls: [['activity', 'r1', 'a', 1, false]],
+  })
+  // Falls back to group details when openGroupActivity is absent.
+  const fallback = pod('r1', {
+    bots: {},
+    rooms: { r1: [{ botId: 'a', since: 1, tool: 'write' }] },
+    approvals: [],
+  }, { extraActions: { openGroupActivity: undefined } })
+  assert.deepEqual(plain(fallback.calls), [['details', 'r1']])
+  // Speaking member alone renders nothing.
+  assert.equal(pod('r1', { bots: {}, rooms: { r1: [{ botId: 'd', since: 1, speaking: true }] }, approvals: [] }), null)
+  // Answerable room approval alone is already owned by ApprovalIslandPod -> no duplicate pod.
+  assert.equal(pod('r1', { bots: {}, rooms: {}, approvals: [{ id: 'ap1', botId: 'c', roomId: 'r1', answerable: true }] }), null)
+  // Non-answerable approval (not in ApprovalIslandPod) still surfaces with working members.
+  const mixed = pod('r1', {
+    bots: {},
+    rooms: { r1: [{ botId: 'a', since: 1, tool: 'write' }] },
+    approvals: [{ id: 'ap2', botId: 'c', roomId: 'r1', answerable: false }],
+  })
+  assert.deepEqual(plain({ label: mixed.label, expandable: mixed.expandable, calls: mixed.calls }), {
+    label: 'Prism is waiting for your approval · Anvil · Writing changes…',
+    expandable: true,
+    calls: [['toggle']],
+  })
+})
+
+test('multiple working members in a group expand an island panel with direct activity and stop controls', () => {
+  const work = {
+    bots: {},
+    rooms: { r1: [{ botId: 'a', since: 10, tool: 'write' }, { botId: 'b', since: 20, tool: 'pwsh' }] },
+    approvals: [],
   }
-  assert.deepEqual(plain(dock('r1', work)), { label: 'Prism is waiting for your approval · Anvil · Writing changes…', calls: [['details', 'r1']] })
-  assert.equal(dock('r1', { bots: {}, rooms: { r1: [{ botId: 'd', since: 1, speaking: true }] }, approvals: [] }), null)
+  const rendered = pod('r1', work, { open: true })
+  assert.equal(rendered.expandable, true)
+  assert.equal(rendered.label, 'Anvil · Writing changes… +1')
+  const rows = findAll(rendered.tree, node => node.props?.className === 'bt-mw-island-btn')
+  assert.equal(rows.length, 2)
+  rows[1].props.onClick()
+  assert.deepEqual(plain(rendered.calls.slice(1)), [['close'], ['activity', 'r1', 'b', 20, false]])
+  const stops = findAll(rendered.tree, node => node.props?.className === 'bt-member-stop')
+  assert.equal(stops.length, 2)
+  stops[0].props.onClick()
+  assert.deepEqual(plain(rendered.calls.at(-1)), ['stop', 'r1', 'a'])
 })
 
 test('a Bot\'s own chat shows the groups it is at work in, unless its own chat runs', () => {
-  const away = { bots: { a: { since: 1, roomId: 'r1', tool: 'pwsh' } }, rooms: { r1: [{ botId: 'a', since: 1, tool: 'pwsh' }], r2: [{ botId: 'a', since: 1 }] }, approvals: [] }
-  assert.deepEqual(plain(dock('a', away)), { label: 'in Ops · Running shell commands… +1', calls: [['session', 'r1']] })
-  assert.equal(dock('a', { ...away, bots: { a: { since: 1 } } }), null)
-  assert.equal(dock('b', away), null)
+  const singleAway = { bots: { a: { since: 1, roomId: 'r1', tool: 'pwsh' } }, rooms: { r1: [{ botId: 'a', since: 1, tool: 'pwsh' }] }, approvals: [] }
+  const single = pod('a', singleAway)
+  assert.deepEqual(plain({ label: single.label, expandable: single.expandable, calls: single.calls }), {
+    label: 'in Ops · Running shell commands…',
+    expandable: false,
+    calls: [['session', 'r1']],
+  })
+  const multiAway = { bots: { a: { since: 1, roomId: 'r1', tool: 'pwsh' } }, rooms: { r1: [{ botId: 'a', since: 1, tool: 'pwsh' }], r2: [{ botId: 'a', since: 2 }] }, approvals: [] }
+  const multi = pod('a', multiAway, { open: true })
+  assert.deepEqual(plain({ label: multi.label, expandable: multi.expandable, calls: multi.calls }), {
+    label: 'in Ops · Running shell commands… +1',
+    expandable: true,
+    calls: [['toggle']],
+  })
+  const groupBtns = findAll(multi.tree, node => node.props?.className === 'bt-mw-island-btn')
+  assert.equal(groupBtns.length, 2)
+  groupBtns[1].props.onClick()
+  assert.deepEqual(plain(multi.calls.slice(1)), [['close'], ['session', 'r2']])
+  assert.equal(pod('a', { ...multiAway, bots: { a: { since: 1 } } }), null)
+  assert.equal(pod('b', multiAway), null)
 })
 
-test('the capsule says what a member does in its call\'s own words, and that it moves to a fresh conversation', () => {
-  const label = doing => dock('r1', { bots: {}, rooms: { r1: [{ botId: 'a', since: 1, ...doing }] }, approvals: [] }).label
+test('the island pod says what a member does in its call\'s own words, and that it moves to a fresh conversation', () => {
+  const label = doing => pod('r1', { bots: {}, rooms: { r1: [{ botId: 'a', since: 1, ...doing }] }, approvals: [] }).label
   assert.equal(label({ tool: 'pwsh', note: 'Download Ghidra 12.1.4 and check its hash.' }), 'Anvil · Download Ghidra 12.1.4 and check its hash…')
   assert.equal(label({ tool: 'read', target: 'dump.py' }), 'Anvil · Opening a file · dump.py…')
   assert.equal(label({ switching: true }), 'Anvil · Moving to a fresh conversation…')
   assert.equal(label({ switching: true, folder: true }), 'Anvil · Switching working folder…')
   assert.equal(label({ tool: 'pwsh', said: '解压 Ghidra，顺便写脚本。', note: 'Expand-Archive' }), 'Anvil · 解压 Ghidra，顺便写脚本…')
+})
+
+test('memberWorkCount matches memberWorkIslandModel across room work, approvals, computer asks, and DM away work', () => {
+  const room = team.roomsById.r1
+  const cases = [
+    { room, roomWork: [], roomApprovalsRaw: [], roomComputerAsksRaw: [] },
+    { room, roomWork: [{ botId: 'd', since: 1, speaking: true }], roomApprovalsRaw: [], roomComputerAsksRaw: [] },
+    { room, roomWork: [{ botId: 'a', since: 1, tool: 'write' }], roomApprovalsRaw: [], roomComputerAsksRaw: [] },
+    { room, roomWork: [{ botId: 'a', since: 1, tool: 'write' }], roomApprovalsRaw: [{ id: 't1', botId: 'a', roomId: 'r1', answerable: true }], roomComputerAsksRaw: [] },
+    { room, roomWork: [{ botId: 'a', since: 1, tool: 'write' }], roomApprovalsRaw: [], roomComputerAsksRaw: [{ id: 'c1', botId: 'a', roomId: 'r1' }] },
+    { room, roomWork: [{ botId: 'a', since: 1, tool: 'write' }, { botId: 'b', since: 2, tool: 'pwsh' }], roomApprovalsRaw: [{ id: 't2', botId: 'c', roomId: 'r1', answerable: false }], roomComputerAsksRaw: [] },
+  ]
+  for (const input of cases) {
+    const count = memberWorkCount({ ...input, roster: team })
+    const model = memberWorkIslandModel({ sessionId: room.id, roster: team, ...input })
+    assert.equal(count, model ? model.items.length : 0)
+  }
+  assert.equal(memberWorkCount({ bot: team.byId.a, botAwayWork: [{ room, doing: { tool: 'pwsh' }, since: 1 }], roster: team }), 1)
+  assert.equal(memberWorkCount({ bot: team.byId.a, botAwayWork: [], roster: team }), 0)
+
+  // Duplicate member IDs in room.members must deduplicate identically in count and model.
+  const dupRoom = { id: 'r1', name: 'Ops', members: ['a', 'a', 'b'] }
+  const dupRoster = { ...team, roomsById: { r1: dupRoom } }
+  const dupInput = { room: dupRoom, roomWork: [{ botId: 'a', since: 1, tool: 'write' }], roomApprovalsRaw: [], roomComputerAsksRaw: [] }
+  assert.equal(memberWorkCount({ ...dupInput, roster: dupRoster }), 1)
+  const dupModel = memberWorkIslandModel({ sessionId: 'r1', roster: dupRoster, ...dupInput })
+  assert.equal(dupModel.items.length, 1)
+  assert.equal(dupModel.expandable, false)
 })
 
 test('a member\'s line runs a clock from its turn\'s start or its approval\'s', () => {
@@ -169,6 +277,40 @@ test('a member\'s line runs a clock from its turn\'s start or its approval\'s', 
   assert.equal(stateText({ state: 'work', doing: { roomId: 'r1', tool: 'pwsh', since: 1_000 } }), 'Running shell commands…{1000}')
   assert.equal(stateText({ state: 'ask', approvals: [{ at: 2_000 }] }), 'Waiting for your approval{2000}')
   assert.equal(flat(MemberState({ entry: { state: 'idle' }, bot: { id: 'a', name: 'Anvil', role: 'Writer' }, room: { id: 'r1' }, roster: team })), 'Writer')
+})
+
+// The board's open tasks of an idle member, the most urgent first; never another
+// member's, another group's or a finished one.
+test('an idle member\'s line shows its most urgent open task in this group, or else its role', () => {
+  const flat = node => (node === null || node === '' ? '' : typeof node === 'string' ? node
+    : node.props.at !== undefined ? `{${node.props.at}}` : node.children.map(flat).join(''))
+  const writer = { id: 'a', name: 'Anvil', role: 'Writer' }
+  const line = (tasks, entry = { state: 'idle' }) => MemberState({ entry, bot: writer, room: { id: 'r1', tasks }, roster: team })
+  const tasks = {
+    t1: { id: 't1', botId: 'a', status: 'active', goal: 'Draft the intro', startedAt: 100, updatedAt: 5_000 },
+    t2: { id: 't2', botId: 'a', status: 'blocked', goal: 'Fix the build', startedAt: 200, updatedAt: 5_000, blocked: { at: 900, cause: 'stopped' } },
+    t3: { id: 't3', botId: 'a', status: 'review', goal: 'Check the links', startedAt: 300, updatedAt: 5_000 },
+  }
+  const blocked = line(tasks)
+  assert.equal(flat(blocked), 'Blocked · Fix the build+2{900}')
+  assert.equal(blocked.props.className, 'bt-member-state bt-mw-ask')
+  const { t2: _blocked, ...rest } = tasks
+  assert.equal(flat(line(rest)), 'Awaiting review · Check the links+1{300}')
+  assert.equal(line(rest).props.className, 'bt-member-state')
+  // The count sits outside the cut text, so a long goal never hides it.
+  assert.deepEqual(plain(line(rest).children[1]), plain({ type: 'span', props: { className: 'bt-member-more' }, children: ['+1'] }))
+  // A block the Bot reported itself runs its clock from the task's start.
+  assert.equal(flat(line({ t4: { id: 't4', botId: 'a', status: 'blocked', goal: 'Wait for keys', startedAt: 400, updatedAt: 5_000 } })), 'Blocked · Wait for keys{400}')
+  const elsewhere = {
+    t5: { id: 't5', botId: 'b', status: 'active', goal: 'Not mine', startedAt: 100 },
+    t6: { id: 't6', botId: 'a', status: 'done', goal: 'Finished', startedAt: 100 },
+    t7: { id: 't7', botId: 'a', status: 'cancelled', goal: 'Dropped', startedAt: 100 },
+  }
+  assert.equal(flat(line(elsewhere)), 'Writer')
+  assert.equal(MemberState({ entry: { state: 'idle' }, bot: { id: 'a', name: 'Anvil' }, room: { id: 'r1', tasks: elsewhere } }), null)
+  // Work and approvals here still say what the member does now.
+  assert.equal(flat(line(tasks, { state: 'work', doing: { roomId: 'r1', tool: 'pwsh', since: 1_000 } })), 'Running shell commands…{1000}')
+  assert.equal(flat(line(tasks, { state: 'ask', approvals: [{ at: 2_000 }] })), 'Waiting for your approval{2000}')
 })
 
 test('roomApprovals combines this group\'s tool approvals and computer app asks in order without cross-room leakage (#1623)', () => {
@@ -192,16 +334,17 @@ test('roomApprovals combines this group\'s tool approvals and computer app asks 
     ['computer-app', 'c1', 'Flint'],
     ['tool', 't1', 'Anvil'],
   ])
-  // Clicking the dock capsule when an approval waits opens the header approval island directly.
-  const calls = []
-  const capsule = capsuleOf(MemberDock({
-    sessionId: 'r1',
-    useRoster: pick => pick(team),
-    useWork: pick => pick({ bots: {}, rooms: {}, ...work }),
-    useComputer: pick => pick(computer),
-    actions: { openApproval: id => calls.push(['approval', id]), showDetails: id => calls.push(['details', id]) },
-  }))
-  assert.ok(capsule)
-  capsule.props.onClick()
-  assert.deepEqual(calls, [['approval', 'r1']])
+  // Approvals already surfaced by roomApprovals/ApprovalIslandPod are not duplicated in MemberWorkIslandPod.
+  assert.equal(pod('r1', { bots: {}, rooms: {}, ...work }, { computer }), null)
+})
+
+test('an idle member\'s open tasks of one status show the oldest first, as on the board', () => {
+  const flat = node => (node === null || node === '' ? '' : typeof node === 'string' ? node
+    : node.props.at !== undefined ? `{${node.props.at}}` : node.children.map(flat).join(''))
+  const tasks = {
+    t1: { id: 't1', botId: 'a', status: 'active', goal: 'Newer', startedAt: 700, updatedAt: 100 },
+    t2: { id: 't2', botId: 'a', status: 'active', goal: 'Older', startedAt: 300, updatedAt: 9_000 },
+  }
+  const line = MemberState({ entry: { state: 'idle' }, bot: { id: 'a', name: 'Anvil' }, room: { id: 'r1', tasks }, roster: team })
+  assert.equal(flat(line), 'In progress · Older+1{300}')
 })

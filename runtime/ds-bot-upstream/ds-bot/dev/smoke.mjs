@@ -280,7 +280,7 @@ await step('group request returns once; mentions in the goal, result and receipt
 await step('a private completion rejects a fresh acknowledgement delegation without waking the worker',
   () => send(chief().id, '转告 Writer: route-contract: check backup'), async (_value, calls) => {
     const messages = await api('exchange', { a: chief().id, b: botNamed('Writer').id })
-    const marked = messages.filter(entry => entry.text?.includes('route-contract:'))
+    const marked = messages.filter(entry => entry.roomId === undefined && entry.text?.includes('route-contract:'))
     return expect(calls.some(call => call.out?.some(block => block.name === 'delegate_work' && block.input?.goal === 'route-contract: acknowledgement')), 'the model never attempted the bounce')
       ?? expect(marked.map(entry => entry.role).join(',') === 'request,reply', `unexpected private deliveries: ${marked.map(entry => entry.role)}`)
   })
@@ -475,142 +475,48 @@ await step('detached capabilities disappear from Chief', () => send(chief().id, 
   return expect(report?.endsWith(seesNothing), `Chief reported ${report}`)
 })
 
-await step('Chief runs a background task forked from its own chat and receives the report', async () => {
-  await send(chief().id, '调用 task_start {"title":"后台冒烟","brief":"检查上下文并回报"}')
-  const deadline = Date.now() + 25_000
-  let task
-  while (Date.now() < deadline) {
-    const view = await api('state')
-    const chiefView = view.bots?.find(item => item.id === chief().id)
-    task = (chiefView?.tasks ?? []).find(item => item.title === '后台冒烟')
-    if (task?.status === 'completed') break
-    await sleep(300)
-  }
-  await settle()
-  const page = task === undefined ? null : await api('bot-task-read', { botId: chief().id, taskId: task.id })
-  const swapBlocked = task === undefined ? false : await api('bot-open-part', { botId: chief().id, sessionId: task.sessionId }).then(() => false, () => true)
-  return { task, page, swapBlocked }
-}, ({ task, page, swapBlocked }, calls) => {
-  const outputs = calls.flatMap(call => call.out ?? []).filter(block => block.type === 'text').map(block => block.text)
-  const taskLine = outputs.find(line => line.includes('后台任务已完成，共继承'))
-  const inherited = Number(/共继承 (\d+) 条消息/.exec(taskLine ?? '')?.[1] ?? 0)
-  const fgReport = outputs.find(line => line.includes('已收到后台任务汇报'))
-  return expect(
-    task?.status === 'completed'
-      && inherited > 5
-      && fgReport !== undefined
-      && page?.sessionId === task.sessionId
-      && swapBlocked === true,
-    `task=${JSON.stringify(task)} inherited=${inherited} fgReport=${fgReport} page=${page?.sessionId} swapBlocked=${swapBlocked}`,
-  )
-})
+const peerGoal = '并行核对接口'
+const peerDelivery = call => call.last?.startsWith('[Work #') && call.last.endsWith(`\n${peerGoal}`)
+await step('peer delegation waits for busy Chief, then runs in the same chat', async () => {
+  const chiefId = chief().id
+  const coderId = botNamed('Coder').id
+  const chat = chief().sessionId ?? chiefId
+  const mark = mockLog().length
+  await send(chiefId, '慢活 10')
 
-await step('explicit move-to-background moves busy foreground into a task and reports back', async () => {
-  const oldSid = chief().sessionId ?? chief().id
-  const callsBefore = mockLog().length
-  await send(chief().id, '慢活 4')
-  // Wait until list_bots tool call has been issued (toolCount >= 1) and second model call is in flight.
-  const busyDeadline = Date.now() + 10_000
-  while (Date.now() < busyDeadline) {
-    if (mockLog().length > callsBefore) break
-    await sleep(100)
+  const pendingReply = call => call.out?.some(block => block.type === 'text' && block.text.startsWith('慢活已完成'))
+  let slowCall
+  for (const deadline = Date.now() + 5_000; Date.now() < deadline; await sleep(100)) {
+    slowCall = mockLog().slice(mark).find(pendingReply)
+    if (slowCall) break
   }
-  await sleep(300)
-  // User explicitly moves Chief's busy turn to background, then chats freely on the new foreground.
-  const moved = await api('bot-move-to-background', { botId: chief().id, sessionId: oldSid })
-  await send(chief().id, '前台新问题')
-  const newSid = moved?.sessionId ?? (chief().sessionId ?? chief().id)
-  const deadline = Date.now() + 25_000
-  let movedTask
-  while (Date.now() < deadline) {
-    const view = await api('state')
-    const chiefView = view.bots?.find(item => item.id === chief().id)
-    movedTask = (chiefView?.tasks ?? []).find(item => item.sessionId === oldSid)
-    if (movedTask?.status === 'completed') break
-    await sleep(300)
-  }
-  await settle()
-  return { oldSid, newSid, moved, movedTask }
-}, ({ oldSid, newSid, moved, movedTask }, calls) => {
-  const outputs = calls.flatMap(call => call.out ?? []).filter(block => block.type === 'text').map(block => block.text)
-  const slowDone = outputs.find(line => line.includes('慢活已完成'))
-  const fgReport = outputs.find(line => line.includes('已收到后台任务汇报') && line.includes('慢活已完成'))
-  return expect(
-    moved?.moved === true
-      && newSid !== oldSid
-      && movedTask?.origin === 'fg-handoff'
-      && movedTask?.status === 'completed'
-      && slowDone !== undefined
-      && fgReport !== undefined,
-    `oldSid=${oldSid} newSid=${newSid} moved=${JSON.stringify(moved)} movedTask=${JSON.stringify(movedTask)} slowDone=${slowDone} fgReport=${fgReport}`,
-  )
-})
+  if (!slowCall?.session) throw new Error('Chief did not start the slow reply in its chat')
 
-await step('peer Bot messaging a busy Bot spawns a bot-handoff task without switching foreground', async () => {
-  const fgBefore = chief().sessionId ?? chief().id
-  const beforeCount = (chief().tasks ?? []).length
-  const callsBefore = mockLog().length
-  await send(chief().id, '慢活 6')
-  const busyDeadline = Date.now() + 10_000
-  while (Date.now() < busyDeadline) {
-    if (mockLog().length > callsBefore) break
-    await sleep(100)
-  }
-  await sleep(300)
-  await send(botNamed('Coder').id, '转告 Chief：并行核对接口')
-  const deadline = Date.now() + 25_000
-  let peerTask
-  while (Date.now() < deadline) {
-    const view = await api('state')
-    const chiefView = view.bots?.find(item => item.id === chief().id)
-    peerTask = (chiefView?.tasks ?? []).slice(beforeCount).find(item => item.origin === 'bot-handoff')
-    if (peerTask?.status === 'completed') break
-    await sleep(300)
-  }
-  await settle()
-  const fgAfter = chief().sessionId ?? chief().id
-  return { fgBefore, fgAfter, peerTask }
-}, ({ fgBefore, fgAfter, peerTask }, calls) => {
-  const outputs = calls.flatMap(call => call.out ?? []).filter(block => block.type === 'text').map(block => block.text)
-  const peerReplied = outputs.some(line => line.includes('给 Coder 的回复'))
-  return expect(
-    fgBefore === fgAfter
-      && peerTask?.origin === 'bot-handoff'
-      && peerTask?.status === 'completed'
-      && peerReplied,
-    `fgBefore=${fgBefore} fgAfter=${fgAfter} peerTask=${JSON.stringify(peerTask)} peerReplied=${peerReplied}`,
-  )
-})
+  const busySince = (await api('state')).work?.turns?.[chat]
+  if (busySince === undefined) throw new Error('Chief was not busy before delegation')
+  await send(coderId, `转告 Chief: ${peerGoal}`)
 
-await step('group member runs a background task in a group chat and reports back to the group', async () => {
-  await send(capabilityRoom.id, '@Coder 调用 task_start {"title":"群后台冒烟","brief":"检查群上下文并回报"}')
-  const deadline = Date.now() + 25_000
-  let task
-  while (Date.now() < deadline) {
-    const view = await api('state')
-    const coderView = view.bots?.find(item => item.id === botNamed('Coder').id)
-    task = (coderView?.tasks ?? []).find(item => item.title === '群后台冒烟')
-    if (task?.status === 'completed') break
-    await sleep(300)
+  let queued = false
+  for (const deadline = Date.now() + 5_000; Date.now() < deadline; await sleep(100)) {
+    const { work } = await api('state')
+    const calls = mockLog().slice(mark)
+    if (work?.turns?.[chat] !== busySince || calls.some(peerDelivery)) break
+    const sender = calls.find(call => call.out?.some(block => block.name === 'delegate_work' && block.input?.goal === peerGoal))
+    if (sender && calls.some(call => call.id > sender.id && call.session === sender.session)) {
+      queued = true
+      break
+    }
   }
-  await settle()
-  const finalState = await api('state')
-  const roomView = finalState.rooms?.find(item => item.id === capabilityRoom.id)
-  const page = task === undefined ? null : await api('bot-task-read', { botId: botNamed('Coder').id, taskId: task.id })
-  return { task, preview: roomView?.preview ?? '', page }
-}, ({ task, preview, page }, calls) => {
-  const outputs = calls.flatMap(call => call.out ?? []).filter(block => block.type === 'text').map(block => block.text)
-  const taskLine = outputs.find(line => line.includes('后台任务已完成，共继承'))
-  const groupReport = outputs.find(line => line.includes('已收到后台任务汇报'))
-  return expect(
-    task?.status === 'completed'
-      && task?.roomId === capabilityRoom.id
-      && taskLine !== undefined
-      && groupReport !== undefined
-      && preview.includes('已收到后台任务汇报')
-      && page?.sessionId === task.sessionId,
-    `task=${JSON.stringify(task)} taskLine=${taskLine} groupReport=${groupReport} preview=${preview} page=${page?.sessionId}`,
-  )
+  return { chiefId, coderId, chat, queued, slowSession: slowCall.session }
+}, async ({ chiefId, coderId, chat, queued, slowSession }, calls) => {
+  const deliveries = calls.filter(peerDelivery)
+  const entries = await api('exchange', { a: chiefId, b: coderId })
+  const request = entries.find(entry => entry.role === 'request' && entry.from === coderId && entry.text === peerGoal)
+  return expect(queued, 'Chief did not keep its busy turn while Coder delegated')
+    ?? expect(deliveries.length === 1, `expected one delegation delivery, got ${deliveries.length}`)
+    ?? expect((chief().sessionId ?? chiefId) === chat && deliveries[0].session === slowSession, "delegated work did not run in Chief's unchanged chat")
+    ?? expect(request !== undefined && entries.some(entry => entry.role === 'reply' && entry.from === chiefId
+      && entry.replyTo === request.id && entry.text.startsWith('给 Coder 的回复：')), 'Coder did not receive the result')
 })
 
 if (outFile) writeFileSync(outFile, `${JSON.stringify(transcript, null, 2)}\n`)

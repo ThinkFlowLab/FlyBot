@@ -40,37 +40,39 @@ export function install(rt) {
     if (decision.kind === 'reject' || signal.aborted) return decision
     await rt.load()
     if (!rt.isBotSession(agent.id) || signal.aborted) return decision
+    const appended = rt.appendImChannelContext?.(decision.messages)
+    const base = appended && appended !== decision.messages ? { ...decision, messages: appended } : decision
     // A loaded DSH clock covers every step itself. Its listener may run before or
     // after this one (a reload reorders them), so its presence is read from its
     // projection, not from the messages added so far.
-    if (ctx.get?.('sessionProjections')?.stateOf(agent.session, 'timeContext') !== undefined) return decision
+    if (ctx.get?.('sessionProjections')?.stateOf(agent.session, 'timeContext') !== undefined) return base
     const now = Date.now()
-    if (decision.messages.some(message => isClock(message.source))) {
+    if (base.messages.some(message => isClock(message.source))) {
       rememberClock(agent.id, now)
-      return decision
+      return base
     }
     const cached = lastClockAt.get(agent.id)
     if (cached !== undefined) {
       if (now >= cached && now - cached < interval) {
         rememberClock(agent.id, cached)
-        return decision
+        return base
       }
     } else {
       for await (const event of rt.eventsBackwards(agent.id, signal, Infinity)) {
         if (event.type === 'user/message' && isClock(event.data.source)) {
           rememberClock(agent.id, event.time)
-          if (now >= event.time && now - event.time < interval) return decision
+          if (now >= event.time && now - event.time < interval) return base
           break
         }
         if (event.time <= now - interval) break
       }
     }
-    if (signal.aborted) return decision
+    if (signal.aborted) return base
     rememberClock(agent.id, now)
     const text = `Current time: ${formatter.format(now)} (${zone}).`
     return {
-      ...decision,
-      messages: [...decision.messages, createUserMessage({
+      ...base,
+      messages: [...base.messages, createUserMessage({
         content: [{ type: 'text', text }],
         source: { kind: SOURCE, form: 'snapshot', sections: [{ name: SOURCE, text }] },
       })],

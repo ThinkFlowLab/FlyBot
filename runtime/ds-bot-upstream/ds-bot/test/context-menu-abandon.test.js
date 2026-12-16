@@ -109,3 +109,24 @@ test('ContextMenu copies conversation transcript as Markdown without overwriting
   copyBtn.props.onClick()
   assert.deepEqual(copied, ['**You:** Hello\n\n**Writer:** Hi there'])
 })
+
+const labelsFor = (entry) => {
+  const privateRoster = { ...roster, bots: [entry], byId: { b: entry } }
+  const actions = { closeMenu() {}, reportError() {}, setFlags() {}, markUnread() {} }
+  const useWork = selector => selector({ waiting: {} })
+  return menuitems(ContextMenu({ menu: { kind: 'bot', id: 'b', x: 10, y: 10 }, roster: privateRoster, actions, useWork })).map(labelOf)
+}
+
+test('a private Bot cannot be duplicated or made Main from its menu', () => {
+  const labels = labelsFor({ ...bot, private: true })
+  assert.equal(labels.includes('Duplicate'), false)
+  assert.equal(labels.includes('Make Main Bot'), false)
+  assert.ok(labels.includes('Rename Bot'))
+  assert.ok(labels.includes('Edit Bot'))
+})
+
+test('a Bot that is not private can be duplicated and made Main', () => {
+  const labels = labelsFor(bot)
+  assert.ok(labels.includes('Duplicate'))
+  assert.ok(labels.includes('Make Main Bot'))
+})

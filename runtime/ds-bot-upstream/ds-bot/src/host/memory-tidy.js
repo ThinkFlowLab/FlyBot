@@ -4,10 +4,10 @@
 // the entries, what a pass did is one batch the user can undo, a pinned entry is never
 // offered, and one pass changes at most a fifth of the entries.
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs'
-import { unlink } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
+import { open as openFile, readdir, readFile, stat, unlink } from 'node:fs/promises'
 import { join } from 'node:path'
-import { HEADING, MAIN, MEMORY_LIMITS, addLink, cleanEntry, cleanTopic, entryId, formatEntry, insertEntry, isExpired, isPinned, joinLines, parseMemory, removeLink } from './memory-entries.js'
+import { HEADING, MAIN, MEMORY_LIMITS, addLink, cleanEntry, cleanTopic, entryId, extractJsonCandidates, formatEntry, insertEntry, isExpired, isPinned, joinLines, parseMemory, removeLink, topicAbout } from './memory-entries.js'
 import { tidyRequest, tidySystem } from './memory-copy.js'
 import { inlineUntrusted } from '../shared/quoted-text-fence.js'
 
@@ -29,9 +29,9 @@ const FAILURE_BACKOFF_MS = [15 * 60_000, 60 * 60_000, 4 * 60 * 60_000, 12 * 60 *
 const sha256 = data => createHash('sha256').update(data).digest('hex')
 const isEmptyTopicLines = lines => lines.every(line => line.trim() === '' || HEADING.test(line) || /^>\s/.test(line))
 
-function fileSizeOf(path) {
+async function fileSizeOfAsync(path) {
   try {
-    return statSync(path, { throwIfNoEntry: false })?.size ?? 0
+    return (await stat(path)).size
   } catch {
     return 0
   }
@@ -39,28 +39,28 @@ function fileSizeOf(path) {
 
 // Reads bytes [offset, size] from `path`. Returns undefined if the file shrank below `offset`
 // or is missing when `offset > 0`.
-function readTailBytes(path, offset) {
-  let fd
+async function readTailBytesAsync(path, offset) {
+  let fh
   try {
-    fd = openSync(path, 'r')
+    fh = await openFile(path, 'r')
   } catch (error) {
     if (error?.code === 'ENOENT') return offset === 0 ? Buffer.alloc(0) : undefined
     throw error
   }
   try {
-    const size = fstatSync(fd).size
+    const { size } = await fh.stat()
     if (size < offset) return undefined
     const length = size - offset
     const buf = Buffer.alloc(length)
     let at = 0
     while (at < length) {
-      const read = readSync(fd, buf, at, length - at, offset + at)
-      if (read === 0) break
-      at += read
+      const { bytesRead } = await fh.read(buf, at, length - at, offset + at)
+      if (bytesRead === 0) break
+      at += bytesRead
     }
     return buf.subarray(0, at)
   } finally {
-    closeSync(fd)
+    await fh.close().catch(() => {})
   }
 }
 
@@ -125,21 +125,23 @@ function roomInDraftTopic(draft, scope, topic, lineLength) {
   }
 }
 
-function parseTidy(text) {
-  const start = text.indexOf('{')
-  const end = text.lastIndexOf('}')
-  if (start === -1 || end <= start) return undefined
-  try {
-    const value = JSON.parse(text.slice(start, end + 1))
-    return Array.isArray(value?.changes) ? value.changes : undefined
-  } catch {
-    return undefined
+export function parseTidy(text) {
+  for (const candidate of extractJsonCandidates(text)) {
+    if (!candidate.includes('"changes"')) continue
+    try {
+      const value = JSON.parse(candidate)
+      if (value && typeof value === 'object' && Array.isArray(value.changes)) return value.changes
+    } catch { /* try next candidate */ }
   }
+  return undefined
 }
 
 export function installTidy(rt, memory) {
   const { ctx, config, state } = rt
-  const { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, searchEntries, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, changedSince, noteWindow, windowUsable, USER, readdGuarded } = memory
+  const { TEAM, ownScope, groupScope, keeperOf, scopeKey, dirOf, today, queued, recoverPending, writable, settled, loadScope, loadScopeAsync, searchEntries, searchEntriesAsync, publish, writeStep, removeStep, appendStep, truncateStep, writeText, botShot, languageNow, allEntries, entryProblem, changedSince, changedSinceAsync, noteWindow, windowUsable, USER, readdGuarded } = memory
+  const readScope = loadScopeAsync ?? (async scope => loadScope(scope))
+  const readSearchEntries = searchEntriesAsync ?? (async scope => searchEntries(scope))
+  const hasChangedSince = changedSinceAsync ?? (async (key, time) => changedSince(key, time))
   // All of it sits in the memory's own folder: a private Bot's words stay in its own,
   // and an archive of a deleted Bot or group takes them along.
   const statePath = scope => join(dirOf(scope), 'tidied.json')
@@ -152,10 +154,17 @@ export function installTidy(rt, memory) {
       return undefined
     }
   }
-  const staleBatchFiles = (scope, keepBatch) => {
+  const doneOfAsync = async (scope) => {
+    try {
+      return JSON.parse(await readFile(statePath(scope), 'utf8'))
+    } catch {
+      return undefined
+    }
+  }
+  const staleBatchFilesAsync = async (scope, keepBatch) => {
     const dir = tidyDir(scope)
     try {
-      return readdirSync(dir)
+      return (await readdir(dir))
         .filter(name => name.endsWith('.json') && name !== `${keepBatch}.json`)
         .map(name => join(dir, name))
     } catch {
@@ -185,10 +194,10 @@ export function installTidy(rt, memory) {
 
   async function tidy(job, { expiredOnly = false } = {}) {
     const key = scopeKey(job.scope)
-    const prior = doneOf(job.scope)
+    const prior = await doneOfAsync(job.scope)
     const day = today()
     if (!expiredOnly) await noteWindow?.(job.keeper)?.catch?.(() => {})
-    const files = await settled(() => loadScope(job.scope))
+    const files = await settled(() => readScope(job.scope))
     const offered = offeredOf(job, files)
     const pinned = pinnedOf(job, files, day)
     const ended = offered.filter(entry => isExpired(entry, day))
@@ -202,10 +211,23 @@ export function installTidy(rt, memory) {
         : job.scope.kind === 'team'
           ? 'mem-tidy:team'
           : `mem-tidy:${job.keeper.id}`
-      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max }), tidyRequest({ entries: selected, pinned: selectPinnedContext(pinned), omitted, language: languageNow() }), { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey })
+      const existingTopics = files.slice(1)
+        .filter(file => file.topic !== undefined && !isEmptyTopicLines(file.lines))
+        .map(file => ({ name: file.topic, about: topicAbout(file) }))
+      const request = tidyRequest({ entries: selected, pinned: selectPinnedContext(pinned), topics: existingTopics, omitted, today: day, language: languageNow() })
+      if (job.scope.kind === 'group') await rt.loadSecrets?.()
+      if (job.scope.kind === 'group' && rt.groupVaultUnavailable?.()) return
+      const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
+      const reply = await botShot(job.keeper, tidySystem({ who: job.who, max }), mask?.(request) ?? request, { sessionId: job.scope.kind === 'bot' ? rt.chatOf(job.keeper.id) : job.scope.kind === 'group' ? job.scope.roomId : rt.chatOf(job.keeper.id), kind: 'memory', cacheKey: tidyCacheKey })
       const parsed = parseTidy(reply)
-      if (parsed === undefined) rt.warn('ds-bot: the memory tidy of %s got no list of changes from the model', key)
-      else changes = parsed
+      if (parsed === undefined) {
+        rt.warn('ds-bot: the memory tidy of %s got no list of changes from the model', key)
+        // Do not stamp tidied.json for the rest of the day on an unparseable response
+        // when no expired entries need retiring: let tick() back off and retry later.
+        if (ended.length === 0) throw new Error('the memory tidy got no list of changes from the model')
+      } else {
+        changes = parsed
+      }
     }
     await queued(async () => {
       await recoverPending()
@@ -216,7 +238,7 @@ export function installTidy(rt, memory) {
   }
 
   async function applyTidy(job, key, day, changes, numbered, ended, prior) {
-    const files = loadScope(job.scope)
+    const files = await readScope(job.scope)
     const offered = offeredOf(job, files)
     const byId = new Map(offered.map(entry => [entryId(entry), entry]))
     const draft = new Map(files.map(file => [file.file, [...file.lines]]))
@@ -263,17 +285,28 @@ export function installTidy(rt, memory) {
         continue
       }
       if (op === 'merge') {
-        const entries = [...new Set((Array.isArray(change.entries) ? change.entries : []).map(pick))]
-        if (entries.some(entry => entry === undefined || used.has(entry))) continue
+        const rawEntries = [...new Set((Array.isArray(change.entries) ? change.entries : []).map(pick))]
+        if (rawEntries.some(entry => entry === undefined || used.has(entry))) continue
         const text = cleanEntry(change.text)
         // A merge writes new text too: it may not silently re-add what memory
         // dropped within the guard window, or a removed entry would come back
         // laundered through the tidy itself.
-        if (entries.length < 2 || entries.length > budget.left || entryProblem(text) !== undefined) continue
-        if (readdGuarded?.(job.scope, text, { liveInputs: entries.map(entry => ({ id: entryId(entry), text: entry.text })) }) !== undefined) continue
-        budget.left -= entries.length
+        if (rawEntries.length < 2 || rawEntries.length > budget.left || entryProblem(text) !== undefined) continue
+        if (await readdGuarded?.(job.scope, text, { liveInputs: rawEntries.map(entry => ({ id: entryId(entry), text: entry.text })) }) !== undefined) continue
+        budget.left -= rawEntries.length
+        // Keep the merged survivor in MEMORY.md when merging across MEMORY.md and a topic
+        // (unless the merged line would push MEMORY.md past its limit), so resident entries
+        // are not accidentally demoted by list order; within the same layer preserve caller order.
+        const mainLimit = MEMORY_LIMITS[job.scope.kind] ?? MEMORY_LIMITS.bot
+        const mainCandidate = rawEntries.find(e => e.file.topic === undefined)
+        const keepMain = mainCandidate !== undefined && (
+          joinLines(draft.get(MAIN)).length - mainCandidate.file.lines[mainCandidate.line].length + text.length + 64 <= mainLimit
+        )
+        const entries = keepMain
+          ? rawEntries.toSorted((a, b) => (a.file.topic === undefined ? 0 : 1) - (b.file.topic === undefined ? 0 : 1))
+          : rawEntries
         const [first, ...rest] = entries
-        const line = formatEntry(text, { ...first.meta, id: entryId(first), merged: entries.map(entryId).join(' ') })
+        const line = formatEntry(text, { ...first.meta, id: entryId(first), updated: day, merged: entries.map(entryId).join(' ') })
         draft.set(first.file.file, draft.get(first.file.file).map(item => (item === first.file.lines[first.line] ? line : item)))
         rest.forEach(take)
         entries.forEach(entry => { retire(entry, 'merged', { into: entryId(first) }); used.add(entry) })
@@ -286,7 +319,9 @@ export function installTidy(rt, memory) {
       if (op === 'retire') {
         budget.left -= 1
         take(entry)
-        retire(entry, String(change.why ?? '').slice(0, NOTE_MAX) || 'retired')
+        const reason = String(change.why ?? '')
+        const mask = job.scope.kind === 'group' ? memory.groupMemoryMask(job.scope.roomId) : undefined
+        retire(entry, (mask?.(reason) ?? reason).slice(0, NOTE_MAX) || 'retired')
         used.add(entry)
         counts.retired += 1
         items.push({ op: 'retired', text: entry.text })
@@ -332,18 +367,18 @@ export function installTidy(rt, memory) {
     if (touched.length === 0) {
       if (rt.readOnly() === undefined) {
         await writeText(statePath(job.scope), JSON.stringify(stamp))
-        for (const oldPath of staleBatchFiles(job.scope, '')) await unlink(oldPath).catch(() => {})
+        for (const oldPath of await staleBatchFilesAsync(job.scope, '')) await unlink(oldPath).catch(() => {})
       }
       return
     }
     for (const item of touched) steps.push(item.after === null ? removeStep(join(dir, item.file)) : writeStep(join(dir, item.file), item.after))
     const retiredPath = join(dir, RETIRED)
-    const retiredOffset = fileSizeOf(retiredPath)
+    const retiredOffset = await fileSizeOfAsync(retiredPath)
     const retiredDelta = retired.length > 0 ? `${retired.map(row => JSON.stringify(row)).join('\n')}\n` : ''
     const retiredHash = retired.length > 0 ? sha256(retiredDelta) : ''
     if (retired.length > 0) steps.push(appendStep(retiredPath, retiredDelta, retiredOffset))
     steps.push(writeStep(batchPath(job.scope, batch), JSON.stringify({ batch, scope: key, files: touched, retiredOffset, retiredLines: retired.length, retiredHash })))
-    for (const oldPath of staleBatchFiles(job.scope, batch)) steps.push(removeStep(oldPath))
+    for (const oldPath of await staleBatchFilesAsync(job.scope, batch)) steps.push(removeStep(oldPath))
     steps.push(writeStep(statePath(job.scope), JSON.stringify(stamp)))
     await publish({ op: 'tidy', scope: key, steps, row: { op: 'tidy', scope: key, batch, ...counts, actor: job.keeper.id, actorName: job.keeper.name, auto: true } })
   }
@@ -354,16 +389,17 @@ export function installTidy(rt, memory) {
     await queued(async () => {
       await recoverPending()
       writable(scope, USER)
-      const last = doneOf(scope)
+      const last = await doneOfAsync(scope)
       if (batch === '' || last?.batch !== batch) throw new Error('That tidy is not the latest one of this memory.')
-      const saved = JSON.parse(readFileSync(batchPath(scope, batch), 'utf8'))
+      const saved = JSON.parse(await readFile(batchPath(scope, batch), 'utf8'))
       const dir = dirOf(scope)
-      const read = (file) => { try { return readFileSync(join(dir, file), 'utf8') } catch { return null } }
-      if (saved.files.some(item => read(item.file) !== item.after)) throw new Error('This memory has changed since that tidy, so it cannot be undone as a whole.')
+      const read = async (file) => { try { return await readFile(join(dir, file), 'utf8') } catch { return null } }
+      const currentFiles = await Promise.all(saved.files.map(item => read(item.file)))
+      if (saved.files.some((item, idx) => currentFiles[idx] !== item.after)) throw new Error('This memory has changed since that tidy, so it cannot be undone as a whole.')
       const steps = saved.files.map(item => (item.before === null ? removeStep(join(dir, item.file)) : writeStep(join(dir, item.file), item.before)))
       const retiredPath = join(dir, RETIRED)
       if (typeof saved.retiredOffset === 'number') {
-        const tail = readTailBytes(retiredPath, saved.retiredOffset)
+        const tail = await readTailBytesAsync(retiredPath, saved.retiredOffset)
         if (tail === undefined) throw new Error('This memory has changed since that tidy, so it cannot be undone as a whole.')
         if ((saved.retiredLines ?? 0) === 0) {
           if (tail.length !== 0) throw new Error('This memory has changed since that tidy, so it cannot be undone as a whole.')
@@ -385,10 +421,15 @@ export function installTidy(rt, memory) {
     const latest = Object.entries(scopes).map(([tag, scope]) => ({ tag, ...doneOf(scope) })).filter(item => item.batch !== undefined).sort((a, b) => String(b.time).localeCompare(String(a.time)))[0]
     return latest === undefined ? null : { scope: latest.tag, batch: latest.batch, at: latest.time, merged: latest.merged, moved: latest.moved, retired: latest.retired, items: latest.items ?? [] }
   }
+  const tidyViewAsync = async (scopes) => {
+    const items = await Promise.all(Object.entries(scopes).map(async ([tag, scope]) => ({ tag, ...(await doneOfAsync(scope)) })))
+    const latest = items.filter(item => item.batch !== undefined).sort((a, b) => String(b.time).localeCompare(String(a.time)))[0]
+    return latest === undefined ? null : { scope: latest.tag, batch: latest.batch, at: latest.time, merged: latest.merged, moved: latest.moved, retired: latest.retired, items: latest.items ?? [] }
+  }
 
-  const hasExpired = (job, day) => {
+  const hasExpiredAsync = async (job, day) => {
     try {
-      return searchEntries(job.scope).some(entry => (job.scope.kind !== 'team' || entry.file.topic !== undefined) && !isPinned(entry) && isExpired(entry, day))
+      return (await readSearchEntries(job.scope)).some(entry => (job.scope.kind !== 'team' || entry.file.topic !== undefined) && !isPinned(entry) && isExpired(entry, day))
     } catch {
       return false
     }
@@ -396,12 +437,12 @@ export function installTidy(rt, memory) {
 
   // One memory at a time, and only one that changed since its last tidy (or holds expired
   // entries waiting to retire), on a new day.
-  const dueReason = (job) => {
-    const last = doneOf(job.scope)
+  const dueReasonAsync = async (job) => {
+    const last = await doneOfAsync(job.scope)
     const day = today()
     if (last?.day === day) return undefined
-    if (changedSince(scopeKey(job.scope), last?.time)) return 'changed'
-    return hasExpired(job, day) ? 'expired' : undefined
+    if (await hasChangedSince(scopeKey(job.scope), last?.time)) return 'changed'
+    return (await hasExpiredAsync(job, day)) ? 'expired' : undefined
   }
   /** @type {Map<string, {count: number, until: number}>} */
   const failures = new Map()
@@ -427,7 +468,7 @@ export function installTidy(rt, memory) {
         const key = scopeKey(job.scope)
         const priorFailure = failures.get(key)
         if (priorFailure !== undefined && now < priorFailure.until) continue
-        const reason = dueReason(job)
+        const reason = await dueReasonAsync(job)
         if (reason === undefined) continue
         picked = { job, key, reason, idx }
         break
@@ -460,7 +501,7 @@ export function installTidy(rt, memory) {
   const tidyNow = async (key) => {
     await rt.load()
     const job = jobs().find(item => scopeKey(item.scope) === key)
-    if (job !== undefined && doneOf(job.scope)?.day !== today()) {
+    if (job !== undefined && (await doneOfAsync(job.scope))?.day !== today()) {
       await tidy(job)
       failures.delete(key)
     }
@@ -468,5 +509,5 @@ export function installTidy(rt, memory) {
   const forgetScope = (key) => {
     if (typeof key === 'string') failures.delete(key)
   }
-  return { tidyView, undoTidy, tidyNow, tidyTick: tick, forgetScope }
+  return { tidyView, tidyViewAsync, undoTidy, tidyNow, tidyTick: tick, forgetScope }
 }

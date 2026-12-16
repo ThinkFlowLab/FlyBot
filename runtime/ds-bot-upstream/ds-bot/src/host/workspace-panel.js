@@ -1,6 +1,6 @@
 // Workspace right-panel backend for the desktop app: read-only workspace file tree,
-// multi-format file preview (Markdown, code, text, CSV/TSV tables, images, PDF, HTML,
-// and Office via libreoffice-kit), turn change diffs (`workspace-changes` via
+// multi-format file preview (Markdown, code, text, CSV/TSV tables, images, audio/video,
+// PDF, HTML, and Office via libreoffice-kit), turn change diffs (`workspace-changes` via
 // `ctx.workspaceChanges`), and interactive local terminals (`ctx.subprocess.spawnTerminal`
 // with process-group stdio fallback).
 // Computer-local only: phone and remote links refuse `workspace-*` and `terminal-*`
@@ -25,6 +25,9 @@ const MAX_BINARY_BYTES = 16 * 1024 * 1024
 const MAX_OFFICE_INPUT_BYTES = 32 * 1024 * 1024
 const MAX_OFFICE_OUTPUT_BYTES = 24 * 1024 * 1024
 const MAX_OFFICE_CONVERSIONS = 2
+const MAX_MEDIA_TOKENS = 64
+const MEDIA_TOKEN_TTL_MS = 30 * 60_000
+const MEDIA_STREAM_CHUNK = 64 * 1024
 const MAX_TERMINALS = 8
 const MAX_WATCHES = 16
 const MAX_WATCH_ROOTS = 8
@@ -60,6 +63,25 @@ const IMAGE_MIMES = new Map([
   ['.svg', 'image/svg+xml'],
 ])
 
+const VIDEO_MIMES = new Map([
+  ['.mp4', 'video/mp4'],
+  ['.m4v', 'video/mp4'],
+  ['.webm', 'video/webm'],
+  ['.mov', 'video/quicktime'],
+  ['.ogv', 'video/ogg'],
+])
+
+const AUDIO_MIMES = new Map([
+  ['.mp3', 'audio/mpeg'],
+  ['.wav', 'audio/wav'],
+  ['.m4a', 'audio/mp4'],
+  ['.aac', 'audio/aac'],
+  ['.ogg', 'audio/ogg'],
+  ['.opus', 'audio/opus'],
+  ['.flac', 'audio/flac'],
+  ['.weba', 'audio/webm'],
+])
+
 const OFFICE_EXTS = new Set(['.docx', '.doc', '.xlsx', '.xls', '.pptx', '.ppt', '.odt', '.ods', '.odp', '.rtf'])
 const MARKDOWN_EXTS = new Set(['.md', '.mdx', '.markdown'])
 const HTML_EXTS = new Set(['.html', '.htm'])
@@ -92,13 +114,134 @@ const toPosixRel = (root, target) => {
   return sep === '/' ? rel : rel.split(sep).join('/')
 }
 
-async function readBoundedBytes(filePath, maxBytes) {
+/**
+ * Parses a single RFC 9110 `Range: bytes=...` header against a known file size.
+ * Returns `null` when the header should be ignored (serve full 200), `{ unsatisfiable: true }`
+ * for a valid byte range outside `[0, size - 1]` (serve 416), or `{ start, end }` (serve 206).
+ */
+export function parseByteRange(header, size) {
+  if (typeof header !== 'string' || !Number.isSafeInteger(size) || size < 0) return null
+  const trimmed = header.trim()
+  if (!/^bytes=/i.test(trimmed)) return null
+  const spec = trimmed.slice(6).trim()
+  if (spec === '' || spec.includes(',')) return null
+  const match = /^(\d*)-(\d*)$/.exec(spec)
+  if (!match) return null
+  const [, startStr, endStr] = match
+  if (startStr === '' && endStr === '') return null
+  if (size === 0) return { unsatisfiable: true }
+  const bigSize = BigInt(size)
+  if (startStr === '') {
+    const suffix = BigInt(endStr)
+    if (suffix <= 0n) return { unsatisfiable: true }
+    const start = suffix >= bigSize ? 0 : Number(bigSize - suffix)
+    return { start, end: size - 1 }
+  }
+  const startBig = BigInt(startStr)
+  if (startBig >= bigSize) return { unsatisfiable: true }
+  const start = Number(startBig)
+  if (endStr === '') return { start, end: size - 1 }
+  const endBig = BigInt(endStr)
+  if (endBig < startBig) return { unsatisfiable: true }
+  const end = endBig >= bigSize ? size - 1 : Number(endBig)
+  return { start, end }
+}
+
+function buildInlineContentDisposition(name) {
+  const cleaned = String(name ?? 'media')
+    .replace(/[\r\n\0/\\]+/g, '_')
+    .trim() || 'media'
+  const ascii = cleaned
+    .replace(/[^\x20-\x7E]/g, '_')
+    .replace(/["\\;]/g, '_')
+    .trim() || 'media'
+  const encoded = encodeURIComponent(cleaned)
+    .replace(/['()*]/g, ch => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`)
+  return `inline; filename="${ascii}"; filename*=UTF-8''${encoded}`
+}
+
+function createFileBodyStream(fh, { start = 0, end } = {}, signal) {
+  let pos = start
+  const limit = end !== undefined ? end + 1 : Number.POSITIVE_INFINITY
+  let closed = false
+  let aborted = Boolean(signal?.aborted)
+  let reading = false
+  const finishClose = () => {
+    if (closed || reading) return
+    closed = true
+    signal?.removeEventListener?.('abort', onAbort)
+    void fh.close().catch(() => {})
+  }
+  const onAbort = () => {
+    aborted = true
+    finishClose()
+  }
+  if (aborted) {
+    finishClose()
+  } else if (signal) {
+    signal.addEventListener('abort', onAbort, { once: true })
+  }
+  return new ReadableStream({
+    async pull(controller) {
+      if (aborted || closed || pos >= limit) {
+        finishClose()
+        controller.close()
+        return
+      }
+      const remaining = Number.isFinite(limit) ? limit - pos : MEDIA_STREAM_CHUNK
+      const toRead = Math.min(MEDIA_STREAM_CHUNK, remaining)
+      if (toRead <= 0) {
+        finishClose()
+        controller.close()
+        return
+      }
+      const buf = Buffer.allocUnsafe(toRead)
+      reading = true
+      let bytesRead = 0
+      try {
+        ({ bytesRead } = await fh.read(buf, 0, toRead, pos))
+      } catch (err) {
+        reading = false
+        finishClose()
+        if (aborted) {
+          controller.close()
+        } else {
+          controller.error(err)
+        }
+        return
+      }
+      reading = false
+      if (aborted) {
+        finishClose()
+        controller.close()
+        return
+      }
+      if (bytesRead <= 0) {
+        finishClose()
+        controller.close()
+        return
+      }
+      pos += bytesRead
+      controller.enqueue(bytesRead === toRead ? buf : buf.subarray(0, bytesRead))
+      if (pos >= limit) {
+        finishClose()
+        controller.close()
+      }
+    },
+    cancel() {
+      aborted = true
+      finishClose()
+    },
+  })
+}
+
+async function readBoundedBytes(filePath, maxBytes, offset = 0) {
   const handle = await open(filePath, 'r')
   try {
     const buf = Buffer.allocUnsafe(maxBytes + 1)
     let total = 0
     while (total < buf.length) {
-      const { bytesRead } = await handle.read(buf, total, buf.length - total, total)
+      const { bytesRead } = await handle.read(buf, total, buf.length - total, offset + total)
       if (bytesRead <= 0) break
       total += bytesRead
     }
@@ -107,6 +250,28 @@ async function readBoundedBytes(filePath, maxBytes) {
   } finally {
     await handle.close()
   }
+}
+
+// Trim an incomplete trailing multi-byte UTF-8 sequence when slicing a file mid-stream
+// so chunked reads decode cleanly without replacement characters (U+FFFD) across boundaries.
+function trimIncompleteUtf8Tail(bytes) {
+  const len = bytes.length
+  if (len === 0) return bytes
+  let back = 0
+  while (back < 3 && back < len && (bytes[len - 1 - back] & 0xc0) === 0x80) {
+    back += 1
+  }
+  if (back >= len) return bytes
+  const leadIndex = len - 1 - back
+  const lead = bytes[leadIndex]
+  let expected = 1
+  if ((lead & 0x80) === 0x00) expected = 1
+  else if ((lead & 0xe0) === 0xc0) expected = 2
+  else if ((lead & 0xf0) === 0xe0) expected = 3
+  else if ((lead & 0xf8) === 0xf0) expected = 4
+  else return bytes
+  const actual = back + 1
+  return actual < expected && leadIndex > 0 ? bytes.subarray(0, leadIndex) : bytes
 }
 
 function hasNullByte(bytes) {
@@ -560,6 +725,7 @@ export function install(rt) {
   const terminals = new Map()
   const rootWatches = new Map()
   const watchSessions = new Map()
+  const mediaTokens = new Map()
   const inFlightWatchOps = new Set()
   /** @type {Set<Promise<void>>} */
   const inFlightSpawns = new Set()
@@ -666,31 +832,84 @@ export function install(rt) {
   }
   const searcher = createWorkspaceSearcher({ withinRoot, isProtectedData })
 
-  const resolveWorkspaceRoot = async (sessionId) => {
+  const sameRootPath = (a, b) => (process.platform === 'win32'
+    ? String(a).toLowerCase() === String(b).toLowerCase()
+    : a === b)
+
+  const resolveSessionScope = (sessionId, botIdHint = '') => {
+    if (typeof sessionId !== 'string' || sessionId === '') return { botId: undefined, roomId: undefined, isGroupRelay: false }
+    const cleanBotHint = typeof botIdHint === 'string' && botIdHint.trim() !== '' ? botIdHint.trim() : ''
+    const room = rt.roomOf(sessionId)
+    if (room !== undefined) {
+      const memberBotId = cleanBotHint !== '' && Array.isArray(room.members) && room.members.includes(cleanBotHint)
+        ? cleanBotHint
+        : undefined
+      return { botId: memberBotId, roomId: room.id, isGroupRelay: true }
+    }
+    // Check room-scoped owners before `selfOf` so non-live group/task sessions keep `roomId`.
+    const owner = rt.groupOwners?.get(sessionId) ?? rt.taskOwners?.get(sessionId) ?? rt.pastOwners?.get(sessionId)
+    if (owner?.roomId !== undefined || owner?.botId !== undefined) {
+      const resolvedBotId = owner.botId ?? rt.selfOf?.(sessionId)
+      if (resolvedBotId === undefined && owner.roomId !== undefined) {
+        const pastRoom = rt.roomOf(owner.roomId)
+        const memberBotId = cleanBotHint !== '' && Array.isArray(pastRoom?.members) && pastRoom.members.includes(cleanBotHint)
+          ? cleanBotHint
+          : undefined
+        return { botId: memberBotId, roomId: owner.roomId, isGroupRelay: true }
+      }
+      return { botId: resolvedBotId, roomId: owner.roomId, isGroupRelay: false }
+    }
+    const selfBotId = rt.selfOf?.(sessionId)
+    if (selfBotId !== undefined) return { botId: selfBotId, roomId: undefined, isGroupRelay: false }
+    const bot = rt.botOf(sessionId)
+    if (bot !== undefined) return { botId: bot.id, roomId: undefined, isGroupRelay: false }
+    return { botId: undefined, roomId: undefined, isGroupRelay: false }
+  }
+
+  const resolveWorkspaceRoot = async (sessionId, botIdHint = '') => {
     await rt.load()
     let raw
     if (typeof sessionId === 'string' && sessionId !== '') {
-      // Prefer the live session's active working directory (honors `working_directory` subfolder moves).
-      const live = ctx.sessions?.get?.(sessionId)
-      if (live !== undefined) raw = rt.sessionFolder?.(live)
-      if (raw === undefined) {
-        const room = rt.roomOf(sessionId)
-        if (room !== undefined) {
-          raw = rt.workDirOf({ roomId: room.id }) ?? rt.teamFolder()
-        } else {
-          // Check room-scoped owners before `selfOf` so non-live group/task sessions keep `roomId`.
-          const owner = rt.groupOwners?.get(sessionId) ?? rt.taskOwners?.get(sessionId) ?? rt.pastOwners?.get(sessionId)
-          if (owner?.roomId !== undefined || owner?.botId !== undefined) {
-            raw = rt.workDirOf({ roomId: owner.roomId, botId: owner.botId ?? rt.selfOf?.(sessionId) }) ?? rt.teamFolder()
+      const scope = resolveSessionScope(sessionId, botIdHint)
+      const taskEntry = rt.taskBySession?.(sessionId)?.task
+      const hasConfiguredScope = scope.roomId !== undefined || scope.botId !== undefined || taskEntry?.workDir !== undefined
+      const fallbackConfigured = rt.teamFolder() ?? resolve(rt.defaultTeamFolder())
+      const configuredRaw = taskEntry?.workDir !== undefined
+        ? (taskEntry.workDir ?? fallbackConfigured)
+        : hasConfiguredScope
+          ? (rt.workDirOf({ roomId: scope.roomId, botId: scope.botId }) ?? fallbackConfigured)
+          : undefined
+      if (scope.isGroupRelay) {
+        // A group's own relay session never runs `working_directory` tools; always honor
+        // the configured group/member folder instead of a stale creation-time `header.cwd`.
+        raw = configuredRaw
+      } else {
+        // Prefer a live session's active working directory when it is unowned/classic, or
+        // when it moved within the configured workspace or extra folders via `working_directory`.
+        const live = ctx.sessions?.get?.(sessionId)
+        const liveRaw = live !== undefined ? rt.sessionFolder?.(live) : undefined
+        if (liveRaw !== undefined) {
+          if (!hasConfiguredScope) {
+            raw = liveRaw
           } else {
-            const selfBotId = rt.selfOf?.(sessionId)
-            if (selfBotId !== undefined) {
-              raw = rt.workDirOf({ botId: selfBotId }) ?? rt.teamFolder()
-            } else {
-              const bot = rt.botOf(sessionId)
-              if (bot !== undefined) raw = rt.workDirOf({ botId: bot.id }) ?? rt.teamFolder()
+            const realLive = await rt.real(liveRaw)
+            if (await isProtectedData(realLive)) throw refused('Workspace folder is inside protected data')
+            const realConfigured = configuredRaw !== undefined ? await rt.real(configuredRaw) : null
+            let withinScope = realConfigured !== null && withinRoot(realLive, realConfigured)
+            if (!withinScope && typeof rt.extraDirsOf === 'function' && (scope.botId !== undefined || scope.roomId !== undefined)) {
+              for (const dir of rt.extraDirsOf({ botId: scope.botId, roomId: scope.roomId })) {
+                if (typeof dir !== 'string' || dir.trim() === '') continue
+                const realExtra = await rt.real(dir)
+                if (withinRoot(realLive, realExtra)) {
+                  withinScope = true
+                  break
+                }
+              }
             }
+            raw = withinScope ? liveRaw : configuredRaw
           }
+        } else if (hasConfiguredScope) {
+          raw = configuredRaw
         }
       }
     }
@@ -701,29 +920,123 @@ export function install(rt) {
     return realRoot
   }
 
-  const resolveSafeTarget = async (realRoot, inputPath = '') => {
+  const resolveExtraWorkspaceRoots = async (sessionId, seen = new Set(), botIdHint = '') => {
+    await rt.load()
+    const extras = []
+    const { botId, roomId } = resolveSessionScope(sessionId, botIdHint)
+    const rawExtras = typeof rt.extraDirsOf === 'function' && (botId !== undefined || roomId !== undefined)
+      ? rt.extraDirsOf({ botId, roomId })
+      : []
+    for (const dir of rawExtras) {
+      if (typeof dir !== 'string' || dir.trim() === '') continue
+      const realDir = await rt.real(dir)
+      const key = rootKeyOf(realDir)
+      if (seen.has(key)) continue
+      if (await isProtectedData(realDir)) continue
+      if (!(await rt.isFolder(realDir))) continue
+      seen.add(key)
+      extras.push({ path: realDir, name: basename(realDir) || realDir, primary: false })
+    }
+    return extras
+  }
+
+  // All valid workspace roots for a session: primary working folder first, followed by
+  // each existing, non-protected extra folder configured on the Bot or group.
+  // When `allowMissingPrimary` is true, a moved/deleted primary folder does not hide
+  // surviving extra folders.
+  const resolveWorkspaceRoots = async (sessionId, { allowMissingPrimary = false, botId = '' } = {}) => {
+    let primaryRoot = null
+    try {
+      primaryRoot = await resolveWorkspaceRoot(sessionId, botId)
+    } catch (error) {
+      if (!allowMissingPrimary || error?.code !== 'bot/not-found') throw error
+    }
+    const roots = primaryRoot !== null
+      ? [{ path: primaryRoot, name: basename(primaryRoot) || primaryRoot, primary: true }]
+      : []
+    const seen = new Set(primaryRoot !== null ? [rootKeyOf(primaryRoot)] : [])
+    const extras = await resolveExtraWorkspaceRoots(sessionId, seen, botId)
+    return [...roots, ...extras]
+  }
+
+  // Resolves the active root for a workspace request: honors an explicit `requestedRoot`
+  // only when it belongs to this session's allowed roots, and falls back to the deepest
+  // matching root when `targetPath` is an absolute path inside an extra folder.
+  // Surviving extra folders remain reachable by explicit root or absolute path even if
+  // the primary folder was moved or deleted, while unqualified relative requests stay
+  // tied to the primary folder.
+  const resolveSelectedRoot = async (sessionId, requestedRoot = '', targetPath = '', botIdHint = '') => {
+    let primaryRoot = null
+    let primaryError = null
+    try {
+      primaryRoot = await resolveWorkspaceRoot(sessionId, botIdHint)
+    } catch (error) {
+      if (error?.code !== 'bot/not-found') throw error
+      primaryError = error
+    }
+    const seen = new Set(primaryRoot !== null ? [rootKeyOf(primaryRoot)] : [])
+    const extraRoots = await resolveExtraWorkspaceRoots(sessionId, seen, botIdHint)
+    const roots = primaryRoot !== null
+      ? [{ path: primaryRoot, name: basename(primaryRoot) || primaryRoot, primary: true }, ...extraRoots]
+      : extraRoots
+
+    const wanted = typeof requestedRoot === 'string' ? requestedRoot.trim() : ''
+    if (wanted !== '') {
+      const realWanted = await rt.real(wanted)
+      const matched = roots.find(entry => sameRootPath(entry.path, realWanted))
+      if (!matched) throw refused('Workspace folder is not allowed for this session')
+      return { root: matched.path, roots }
+    }
+    const rawTarget = typeof targetPath === 'string' ? targetPath : ''
+    if (rawTarget !== '' && !rawTarget.includes('\0') && isAbsolute(rawTarget)) {
+      const candidate = resolve(rawTarget)
+      let realTarget
+      try {
+        realTarget = await realpath(candidate)
+      } catch {
+        realTarget = await (rt.realBeyond ? rt.realBeyond(candidate) : rt.real(candidate))
+      }
+      const byDepth = [...roots].sort((a, b) => b.path.length - a.path.length)
+      const containing = byDepth.find(entry => withinRoot(realTarget, entry.path))
+      if (containing) return { root: containing.path, roots }
+    }
+    if (primaryRoot === null) {
+      primaryError.extraRoots = extraRoots
+      throw primaryError
+    }
+    return { root: primaryRoot, roots }
+  }
+
+  const withinAllowedRoots = (target, allowedRoots) => allowedRoots.some(root => withinRoot(target, root))
+
+  const resolveSafeTarget = async (realRoot, inputPath = '', allowedRoots = [realRoot]) => {
     const raw = typeof inputPath === 'string' ? inputPath : ''
     if (raw.includes('\0')) throw invalid('Invalid file path')
-    const candidate = raw === '' ? realRoot : (isAbsolute(raw) ? resolve(raw) : resolve(realRoot, raw))
+    const absInput = isAbsolute(raw)
+    const candidate = raw === '' ? realRoot : (absInput ? resolve(raw) : resolve(realRoot, raw))
+    if (!absInput && !withinRoot(candidate, realRoot)) {
+      throw refused('Path is outside the active workspace')
+    }
     let realTarget
     try {
       realTarget = await realpath(candidate)
     } catch {
       const beyond = await (rt.realBeyond ? rt.realBeyond(candidate) : rt.real(candidate))
-      if (!withinRoot(beyond, realRoot) || await isProtectedData(beyond)) {
+      if (!withinAllowedRoots(beyond, allowedRoots) || await isProtectedData(beyond)) {
         throw refused('Path is outside the active workspace')
       }
       throw notFound('File or folder not found')
     }
-    if (!withinRoot(realTarget, realRoot) || await isProtectedData(realTarget)) {
+    if (!withinAllowedRoots(realTarget, allowedRoots) || await isProtectedData(realTarget)) {
       throw refused('Path is outside the active workspace')
     }
     return realTarget
   }
 
-  // One listing row for a folder entry, or undefined when the entry is gone, escapes the
-  // workspace, is protected data, is neither a file nor a folder, or is a folder symlink.
-  const listEntry = async (realRoot, dirPath, entry) => {
+  // One listing row for a folder entry, or undefined when the entry is gone, escapes all
+  // allowed workspace roots, is protected data, is neither a file nor a folder, or is a
+  // folder symlink.
+  const listEntry = async (realRoot, dirPath, entry, allowedRoots = [realRoot]) => {
     const full = join(dirPath, entry.name)
     let realEntry
     try {
@@ -731,7 +1044,7 @@ export function install(rt) {
     } catch {
       return undefined
     }
-    if (!withinRoot(realEntry, realRoot) || await isProtectedData(realEntry)) return undefined
+    if (!withinAllowedRoots(realEntry, allowedRoots) || await isProtectedData(realEntry)) return undefined
     let info
     try {
       info = await stat(realEntry)
@@ -906,6 +1219,10 @@ export function install(rt) {
         }
       }
       const initialPoll = trackWatchOp(pollOnce())
+      // The baseline scan must settle before `watchWorkspace` resolves: a file written by
+      // a client right after `watch` returns must land AFTER the baseline snapshot, or the
+      // first interval poll would treat it as pre-existing and never emit a change for it.
+      rootWatch.pollBaseline = initialPoll
       rootWatch.pollTimer = setInterval(() => {
         void trackWatchOp(pollOnce())
       }, pollMs)
@@ -984,6 +1301,12 @@ export function install(rt) {
         if (rootWatch.mode === 'dirs') {
           await trackWatchOp(syncDirsForRoot(rootWatch))
         }
+        // Same baseline guarantee as the fresh-session path: a mid-setup downgrade to
+        // polling (subdir watch limit, async ENOSPC) must finish its baseline scan before
+        // this watch resolves, or client writes land inside the snapshot and are lost.
+        if (!rootWatch.closed && !existingSession.closed && !disposed && rootWatch.mode === 'poll' && rootWatch.pollBaseline !== null) {
+          await rootWatch.pollBaseline
+        }
         if (disposed || rootWatch.closed || existingSession.closed) {
           if (rootWatch.sessions.size === 0) closeRootWatch(rootWatch)
           return { watchId: null, root: realRoot, recursive: false, mode: 'closed' }
@@ -1020,6 +1343,7 @@ export function install(rt) {
         watchers: new Map(),
         pollTimer: null,
         pollSnapshot: new Map(),
+        pollBaseline: null,
         sessions: new Set(),
         dirtyPaths: new Set(),
         overflow: false,
@@ -1042,7 +1366,6 @@ export function install(rt) {
     watchSessions.set(id, session)
     rootWatch.sessions.add(session)
 
-    let initialPoll = null
     if (createdRoot) {
       let attached = false
       if (allowRecursive) {
@@ -1058,14 +1381,21 @@ export function install(rt) {
           attached = attachDirWatcher(rootWatch, realRoot, '', false)
           if (attached) rootWatch.mode = 'dirs'
         } catch {
-          initialPoll = switchToPoll(rootWatch)
+          switchToPoll(rootWatch)
         }
       }
     }
 
-    if (initialPoll) await initialPoll
     if (!rootWatch.closed && !session.closed && !disposed && rootWatch.mode === 'dirs') {
+      // A subdir hitting the watch limit, or an async ENOSPC delivered through the
+      // watcher's 'error' event while this await is in flight, downgrades the root to
+      // polling mid-setup; the baseline await below covers those paths too.
       await trackWatchOp(syncDirsForRoot(rootWatch))
+    }
+    // Whatever way polling was entered (sync throw, async 'error', mid-sync downgrade),
+    // resolve only once the initial baseline scan finished capturing the folder.
+    if (!rootWatch.closed && !session.closed && !disposed && rootWatch.mode === 'poll' && rootWatch.pollBaseline !== null) {
+      await rootWatch.pollBaseline
     }
 
     if (disposed || rootWatch.closed || session.closed) {
@@ -1112,37 +1442,221 @@ export function install(rt) {
     return { ok: true, removed: true }
   }
 
+  const pruneExpiredMediaTokens = (now = Date.now()) => {
+    for (const [token, entry] of mediaTokens.entries()) {
+      if (entry.expiresAt <= now) mediaTokens.delete(token)
+    }
+  }
+
+  const mintMediaToken = ({ target, root, sessionId, botId, mime, kind, name, size, mtimeMs }) => {
+    const now = Date.now()
+    pruneExpiredMediaTokens(now)
+    for (const [existingToken, entry] of mediaTokens.entries()) {
+      if (
+        entry.target === target
+        && entry.root === root
+        && entry.sessionId === sessionId
+        && entry.botId === botId
+        && entry.mime === mime
+        && entry.size === size
+        && entry.mtimeMs === mtimeMs
+      ) {
+        mediaTokens.delete(existingToken)
+        entry.expiresAt = now + MEDIA_TOKEN_TTL_MS
+        mediaTokens.set(existingToken, entry)
+        return existingToken
+      }
+    }
+    while (mediaTokens.size >= MAX_MEDIA_TOKENS) {
+      const oldest = mediaTokens.keys().next().value
+      if (oldest === undefined) break
+      mediaTokens.delete(oldest)
+    }
+    const token = randomUUID()
+    mediaTokens.set(token, {
+      target,
+      root,
+      sessionId,
+      botId,
+      mime,
+      kind,
+      name,
+      size,
+      mtimeMs,
+      expiresAt: now + MEDIA_TOKEN_TTL_MS,
+    })
+    return token
+  }
+
+  async function handleWorkspaceMedia(request) {
+    if (disposed) return new Response('Host is shutting down', { status: 503, headers: { 'cache-control': 'no-store' } })
+    const method = String(request?.method ?? 'GET').toUpperCase()
+    if (method !== 'GET' && method !== 'HEAD') {
+      return new Response('Method not allowed', { status: 405, headers: { allow: 'GET, HEAD', 'cache-control': 'no-store' } })
+    }
+    let token = ''
+    try {
+      token = new URL(request.url, 'http://localhost').searchParams.get('token') ?? ''
+    } catch {
+      token = ''
+    }
+    if (token === '') {
+      return new Response('Not found', { status: 404, headers: { 'cache-control': 'no-store' } })
+    }
+    const now = Date.now()
+    const entry = mediaTokens.get(token)
+    if (!entry || entry.expiresAt <= now) {
+      if (entry) mediaTokens.delete(token)
+      return new Response('Not found', { status: 404, headers: { 'cache-control': 'no-store' } })
+    }
+    if (request?.signal?.aborted) {
+      return new Response(null, { status: 499, headers: { 'cache-control': 'no-store' } })
+    }
+    let currentRoots
+    try {
+      currentRoots = await resolveWorkspaceRoots(entry.sessionId, { allowMissingPrimary: true, botId: entry.botId })
+    } catch {
+      mediaTokens.delete(token)
+      return new Response('Forbidden', { status: 403, headers: { 'cache-control': 'no-store' } })
+    }
+    if (disposed) {
+      return new Response('Host is shutting down', { status: 503, headers: { 'cache-control': 'no-store' } })
+    }
+    if (!currentRoots.some(r => sameRootPath(r.path, entry.root))) {
+      mediaTokens.delete(token)
+      return new Response('Forbidden', { status: 403, headers: { 'cache-control': 'no-store' } })
+    }
+    let realTarget
+    try {
+      realTarget = await realpath(entry.target)
+    } catch {
+      mediaTokens.delete(token)
+      return new Response('Not found', { status: 404, headers: { 'cache-control': 'no-store' } })
+    }
+    if (disposed) {
+      return new Response('Host is shutting down', { status: 503, headers: { 'cache-control': 'no-store' } })
+    }
+    if (!withinRoot(realTarget, entry.root) || await isProtectedData(realTarget)) {
+      mediaTokens.delete(token)
+      return new Response('Forbidden', { status: 403, headers: { 'cache-control': 'no-store' } })
+    }
+    let fh = null
+    try {
+      const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0)
+      fh = await open(realTarget, openFlags)
+      const info = await fh.stat()
+      if (disposed) {
+        await fh.close().catch(() => {})
+        return new Response('Host is shutting down', { status: 503, headers: { 'cache-control': 'no-store' } })
+      }
+      if (!info.isFile()) {
+        await fh.close().catch(() => {})
+        return new Response('Not found', { status: 404, headers: { 'cache-control': 'no-store' } })
+      }
+      if (request?.signal?.aborted) {
+        await fh.close().catch(() => {})
+        return new Response(null, { status: 499, headers: { 'cache-control': 'no-store' } })
+      }
+      // Refresh sliding TTL and LRU position only if the token has not been revoked or cleared.
+      if (mediaTokens.get(token) === entry) {
+        mediaTokens.delete(token)
+        entry.expiresAt = now + MEDIA_TOKEN_TTL_MS
+        mediaTokens.set(token, entry)
+      }
+
+      const size = info.size
+      const baseHeaders = {
+        'content-type': entry.mime,
+        'content-disposition': buildInlineContentDisposition(entry.name),
+        'accept-ranges': 'bytes',
+        'cache-control': 'private, no-store',
+        'x-content-type-options': 'nosniff',
+      }
+      const rangeHeader = request?.headers?.get?.('range') ?? null
+      const range = rangeHeader ? parseByteRange(rangeHeader, size) : null
+      if (range?.unsatisfiable) {
+        await fh.close().catch(() => {})
+        return new Response(null, {
+          status: 416,
+          headers: {
+            'content-range': `bytes */${size}`,
+            'cache-control': 'private, no-store',
+          },
+        })
+      }
+      if (range) {
+        const length = range.end - range.start + 1
+        const headers = {
+          ...baseHeaders,
+          'content-range': `bytes ${range.start}-${range.end}/${size}`,
+          'content-length': String(length),
+        }
+        if (method === 'HEAD') {
+          await fh.close().catch(() => {})
+          return new Response(null, { status: 206, headers })
+        }
+        const body = createFileBodyStream(fh, { start: range.start, end: range.end }, request?.signal)
+        fh = null
+        return new Response(body, { status: 206, headers })
+      }
+      const headers = {
+        ...baseHeaders,
+        'content-length': String(size),
+      }
+      if (method === 'HEAD' || size === 0) {
+        await fh.close().catch(() => {})
+        return new Response(null, { status: 200, headers })
+      }
+      const body = createFileBodyStream(fh, { start: 0, end: size - 1 }, request?.signal)
+      fh = null
+      return new Response(body, { status: 200, headers })
+    } catch {
+      if (fh !== null) await fh.close().catch(() => {})
+      return new Response('Not found', { status: 404, headers: { 'cache-control': 'no-store' } })
+    }
+  }
+
   async function workspaceEndpoint(name, body = {}, signal) {
     if (name === 'changes') return changesDetail(body, signal)
     if (name === 'unwatch') return unwatchWorkspace(body)
     if (name === 'search' && body.cancel === true) return searcher.cancel(body.searchId)
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
+    const botIdHint = typeof body.botId === 'string' ? body.botId.trim() : ''
+    const requestedRoot = typeof body.root === 'string' ? body.root.trim() : ''
+    const targetHint = (name === 'read' || name === 'open') && typeof body.path === 'string' ? body.path : ''
     let realRoot
+    let roots
     try {
-      realRoot = await resolveWorkspaceRoot(sessionId)
+      ({ root: realRoot, roots } = await resolveSelectedRoot(sessionId, requestedRoot, targetHint, botIdHint))
     } catch (error) {
-      if (name === 'list' && (body.path ?? '') === '' && error?.code === 'bot/not-found') {
+      if (name === 'list' && (body.path ?? '') === '' && requestedRoot === '' && error?.code === 'bot/not-found') {
         const fallback = rt.teamFolder() ?? resolve(rt.defaultTeamFolder())
-        return { root: fallback, rootName: basename(fallback) || fallback, path: '', entries: [], truncated: false, missing: true }
+        const fallbackName = basename(fallback) || fallback
+        const extraRoots = Array.isArray(error.extraRoots) ? error.extraRoots : []
+        return { root: fallback, rootName: fallbackName, roots: [{ path: fallback, name: fallbackName, primary: true }, ...extraRoots], path: '', entries: [], truncated: false, missing: true }
       }
       throw error
     }
 
     if (typeof body.expectedRoot === 'string' && body.expectedRoot !== '') {
       const expected = await rt.real(body.expectedRoot)
-      const sameRoot = process.platform === 'win32'
-        ? expected.toLowerCase() === realRoot.toLowerCase()
-        : expected === realRoot
-      if (!sameRoot) {
+      if (!sameRootPath(expected, realRoot)) {
         throw Object.assign(new Error('Workspace folder changed'), { code: 'bot/stale' })
       }
     }
 
+    const allowedRoots = roots.map(entry => entry.path)
+
     if (name === 'list') {
-      const dirPath = await resolveSafeTarget(realRoot, body.path ?? '')
+      const dirPath = await resolveSafeTarget(realRoot, body.path ?? '', [realRoot])
       const dirInfo = await stat(dirPath)
       if (!dirInfo.isDirectory()) throw invalid('Path is not a folder')
       const includeHidden = body.includeHidden === true
+      const rawOffset = body.offset === undefined ? 0 : Number(body.offset)
+      if (!Number.isInteger(rawOffset) || rawOffset < 0) throw invalid('offset must be a non-negative integer')
+      const rawLimit = body.limit === undefined ? MAX_LIST_ENTRIES : Number(body.limit)
+      if (!Number.isInteger(rawLimit) || rawLimit < 1) throw invalid('limit must be a positive integer')
+      const pageLimit = Math.min(rawLimit, MAX_LIST_ENTRIES)
       const rawEntries = await readdir(dirPath, { withFileTypes: true })
       const visible = includeHidden
         ? rawEntries
@@ -1153,25 +1667,26 @@ export function install(rt) {
       const inspector = async () => {
         while (next < visible.length) {
           const at = next++
-          inspected[at] = await listEntry(realRoot, dirPath, visible[at])
+          inspected[at] = await listEntry(realRoot, dirPath, visible[at], allowedRoots)
         }
       }
       await Promise.all(Array.from({ length: Math.min(PARALLEL_LIST_INSPECTS, visible.length) }, inspector))
       const items = inspected.filter(item => item !== undefined)
-      let truncated = false
       items.sort((a, b) => {
         if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1
         return a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
       })
-      if (items.length > MAX_LIST_ENTRIES) {
-        items.length = MAX_LIST_ENTRIES
-        truncated = true
-      }
+      const total = items.length
+      const page = items.slice(rawOffset, rawOffset + pageLimit)
+      const truncated = rawOffset + page.length < total
       return {
         root: realRoot,
         rootName: basename(realRoot) || realRoot,
+        roots,
         path: toPosixRel(realRoot, dirPath),
-        entries: items,
+        entries: page,
+        offset: rawOffset,
+        total,
         truncated,
       }
     }
@@ -1198,63 +1713,88 @@ export function install(rt) {
         throw invalid(`Unsupported workspace open action: ${String(body.action)}`)
       }
       const action = body.action === 'open' ? 'open' : 'reveal'
-      const target = await resolveSafeTarget(realRoot, body.path ?? '')
+      const target = await resolveSafeTarget(realRoot, body.path ?? '', allowedRoots)
+      const targetRoot = withinRoot(target, realRoot)
+        ? realRoot
+        : (allowedRoots.find(r => withinRoot(target, r)) ?? realRoot)
       const info = await stat(target)
       const isDirectory = info.isDirectory()
       if (!isDirectory && !info.isFile()) throw invalid('Path is neither a file nor a folder')
       if (typeof rt.openWorkspacePath === 'function') {
-        await rt.openWorkspacePath({ target, root: realRoot, action, isDirectory })
+        await rt.openWorkspacePath({ target, root: targetRoot, action, isDirectory })
       } else {
         await openOsPath(target, action, isDirectory)
       }
-      return { ok: true, action, path: toPosixRel(realRoot, target) }
+      return { ok: true, action, path: toPosixRel(targetRoot, target) }
     }
 
     if (name === 'read') {
       if (typeof body.path !== 'string' || body.path === '') throw invalid('A file path is required')
-      const target = await resolveSafeTarget(realRoot, body.path)
+      const target = await resolveSafeTarget(realRoot, body.path, allowedRoots)
+      const targetRoot = withinRoot(target, realRoot)
+        ? realRoot
+        : (allowedRoots.find(r => withinRoot(target, r)) ?? realRoot)
       const info = await stat(target)
-      const fileName = basename(target) || basename(realRoot) || realRoot
-      const relPath = toPosixRel(realRoot, target)
-      if (info.isDirectory()) return { kind: 'dir', name: fileName, path: relPath, root: realRoot }
+      const fileName = basename(target) || basename(targetRoot) || targetRoot
+      const relPath = toPosixRel(targetRoot, target)
+      const withRoot = payload => ({ ...payload, root: targetRoot })
+      if (info.isDirectory()) return withRoot({ kind: 'dir', name: fileName, path: relPath })
       if (!info.isFile()) throw invalid('Path is not a file')
       const ext = extname(fileName).toLowerCase()
 
       if (ext === '.pdf') {
         if (info.size > MAX_BINARY_BYTES) {
-          return { kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES }
+          return withRoot({ kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES })
         }
         const { bytes, truncated } = await readBoundedBytes(target, MAX_BINARY_BYTES)
-        if (truncated) return { kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES }
-        return { kind: 'pdf', name: fileName, path: relPath, size: bytes.length, mime: 'application/pdf', base64: bytes.toString('base64') }
+        if (truncated) return withRoot({ kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES })
+        return withRoot({ kind: 'pdf', name: fileName, path: relPath, size: bytes.length, mime: 'application/pdf', base64: bytes.toString('base64') })
       }
 
       if (IMAGE_MIMES.has(ext) && ext !== '.svg') {
         if (info.size > MAX_BINARY_BYTES) {
-          return { kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES }
+          return withRoot({ kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES })
         }
         const { bytes, truncated } = await readBoundedBytes(target, MAX_BINARY_BYTES)
-        if (truncated) return { kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES }
-        return { kind: 'image', name: fileName, path: relPath, size: bytes.length, mime: IMAGE_MIMES.get(ext), base64: bytes.toString('base64') }
+        if (truncated) return withRoot({ kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_BINARY_BYTES })
+        return withRoot({ kind: 'image', name: fileName, path: relPath, size: bytes.length, mime: IMAGE_MIMES.get(ext), base64: bytes.toString('base64') })
+      }
+
+      if (VIDEO_MIMES.has(ext) || AUDIO_MIMES.has(ext)) {
+        const isVideo = VIDEO_MIMES.has(ext)
+        const mime = isVideo ? VIDEO_MIMES.get(ext) : AUDIO_MIMES.get(ext)
+        const kind = isVideo ? 'video' : 'audio'
+        const mtimeMs = Math.round(info.mtimeMs)
+        const token = mintMediaToken({ target, root: targetRoot, sessionId, botId: botIdHint, mime, kind, name: fileName, size: info.size, mtimeMs })
+        return withRoot({
+          kind,
+          name: fileName,
+          path: relPath,
+          size: info.size,
+          mtimeMs,
+          mime,
+          ext,
+          mediaUrl: `api/bot/workspace-media?token=${encodeURIComponent(token)}`,
+        })
       }
 
       if (OFFICE_EXTS.has(ext)) {
         if (info.size > MAX_OFFICE_INPUT_BYTES) {
-          return { kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_OFFICE_INPUT_BYTES }
+          return withRoot({ kind: 'too-large', name: fileName, path: relPath, size: info.size, maxBytes: MAX_OFFICE_INPUT_BYTES })
         }
         if (XLSX_EXTS.has(ext) && body.format !== 'pdf') {
           try {
             const { bytes, truncated } = await readBoundedBytes(target, MAX_OFFICE_INPUT_BYTES)
             if (!truncated) {
               const parsed = await parseXlsxBuffer(bytes)
-              return {
+              return withRoot({
                 kind: 'spreadsheet',
                 ext,
                 name: fileName,
                 path: relPath,
                 size: info.size,
                 ...parsed,
-              }
+              })
             }
           } catch {
             // Fall through to LibreOffice PDF conversion for encrypted or non-standard workbooks.
@@ -1264,7 +1804,7 @@ export function install(rt) {
           const convertFn = typeof rt.convertOfficeToPdf === 'function' ? rt.convertOfficeToPdf : convertOfficeToPdf
           const converted = await convertFn(target, ext, signal)
           if (converted.status === 'ok') {
-            return {
+            return withRoot({
               kind: 'pdf',
               convertedFrom: ext,
               name: fileName,
@@ -1272,40 +1812,51 @@ export function install(rt) {
               size: info.size,
               mime: 'application/pdf',
               base64: converted.bytes.toString('base64'),
-            }
+            })
           }
           if (converted.status === 'too-large') {
-            return { kind: 'too-large', convertedFrom: ext, name: fileName, path: relPath, size: converted.size, maxBytes: converted.maxBytes }
+            return withRoot({ kind: 'too-large', convertedFrom: ext, name: fileName, path: relPath, size: converted.size, maxBytes: converted.maxBytes })
           }
           const reason = converted.reason ?? classifyOfficeError(converted.error)
-          return { kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, reason, ...(converted.error ? { error: converted.error } : {}) }
+          return withRoot({ kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, reason, ...(converted.error ? { error: converted.error } : {}) })
         } catch (error) {
           if (error?.code === 'bot/aborted') throw error
           const reason = classifyOfficeError(error)
-          return { kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, reason, error: error?.message ?? String(error) }
+          return withRoot({ kind: 'office-unavailable', ext, name: fileName, path: relPath, size: info.size, reason, error: error?.message ?? String(error) })
         }
       }
 
-      const { bytes, truncated } = await readBoundedBytes(target, MAX_TEXT_BYTES)
-      if (hasNullByte(bytes)) {
-        return { kind: 'binary', name: fileName, path: relPath, size: info.size, ext }
+      const rawOffset = body.offset === undefined ? 0 : Number(body.offset)
+      if (!Number.isSafeInteger(rawOffset) || rawOffset < 0) throw invalid('offset must be a non-negative integer')
+      const rawLimit = body.byteLimit === undefined ? MAX_TEXT_BYTES : Number(body.byteLimit)
+      if (!Number.isSafeInteger(rawLimit) || rawLimit < 1) throw invalid('byteLimit must be a positive integer')
+      const byteLimit = Math.min(rawLimit, MAX_TEXT_BYTES)
+
+      const { bytes: rawBytes, truncated: rawTruncated } = await readBoundedBytes(target, byteLimit, rawOffset)
+      if (rawOffset === 0 && hasNullByte(rawBytes)) {
+        return withRoot({ kind: 'binary', name: fileName, path: relPath, size: info.size, ext })
       }
+      const bytes = rawTruncated ? trimIncompleteUtf8Tail(rawBytes) : rawBytes
+      const nextOffset = rawOffset + bytes.length
+      const hasMore = rawTruncated || nextOffset < info.size
+      const truncated = hasMore
+      const paging = { offset: rawOffset, nextOffset, totalBytes: info.size, hasMore }
       const text = bytes.toString('utf8')
       if (ext === '.svg') {
-        const base64 = info.size <= MAX_BINARY_BYTES && !truncated ? bytes.toString('base64') : null
-        return { kind: 'svg', name: fileName, path: relPath, size: info.size, text, truncated, base64, mime: 'image/svg+xml' }
+        const base64 = rawOffset === 0 && info.size <= MAX_BINARY_BYTES && !truncated ? bytes.toString('base64') : null
+        return withRoot({ kind: 'svg', name: fileName, path: relPath, size: info.size, text, truncated, ...paging, base64, mime: 'image/svg+xml' })
       }
       if (MARKDOWN_EXTS.has(ext)) {
-        return { kind: 'markdown', name: fileName, path: relPath, size: info.size, text, truncated }
+        return withRoot({ kind: 'markdown', name: fileName, path: relPath, size: info.size, text, truncated, ...paging })
       }
       if (HTML_EXTS.has(ext)) {
-        return { kind: 'html', name: fileName, path: relPath, size: info.size, text, truncated }
+        return withRoot({ kind: 'html', name: fileName, path: relPath, size: info.size, text, truncated, ...paging })
       }
       if (TABLE_DELIMITERS.has(ext)) {
-        return { kind: 'table', name: fileName, path: relPath, size: info.size, delimiter: TABLE_DELIMITERS.get(ext), text, truncated }
+        return withRoot({ kind: 'table', name: fileName, path: relPath, size: info.size, delimiter: TABLE_DELIMITERS.get(ext), text, truncated, ...paging })
       }
       const language = CODE_LANGUAGES.get(ext) ?? (fileName.toLowerCase() === 'dockerfile' ? 'dockerfile' : fileName.toLowerCase() === 'makefile' ? 'makefile' : null)
-      return {
+      return withRoot({
         kind: language ? 'code' : 'text',
         language: language ?? 'text',
         name: fileName,
@@ -1313,37 +1864,53 @@ export function install(rt) {
         size: info.size,
         text,
         truncated,
-      }
+        ...paging,
+      })
     }
 
     throw notFound(`Unknown endpoint workspace-${name}`)
   }
 
   // Main-process-only canonical path resolver for desktop "Open in app" and native drag-out.
-  // Reuses `resolveWorkspaceRoot` (`sessionFolder` / `working_directory` moves / task & group dirs)
-  // + `resolveSafeTarget` + `isProtectedData` so the Host remains the single source of truth.
-  // Never registered on `/api/bot` (`channel.js`), phone links, remote relays, or HTTP API tokens.
+  // Reuses `resolveWorkspaceRoots` (`sessionFolder` / `working_directory` moves / task & group dirs
+  // / extra folders) + `resolveSafeTarget` + `isProtectedData` so the Host remains the single
+  // source of truth. Never registered on `/api/bot` (`channel.js`), phone links, remote relays,
+  // or HTTP API tokens.
   async function resolveWorkspaceTarget(body = {}) {
     if (disposed) throw refused('Host is shutting down')
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId : ''
-    const realRoot = await resolveWorkspaceRoot(sessionId)
+    const botIdHint = typeof body.botId === 'string' ? body.botId.trim() : ''
+    const rawPath = typeof body.path === 'string' ? body.path : ''
+    const requestedRoot = typeof body.root === 'string' ? body.root.trim() : ''
+    let realRoot
+    let roots
+    if (requestedRoot !== '') {
+      ({ root: realRoot, roots } = await resolveSelectedRoot(sessionId, requestedRoot, rawPath, botIdHint))
+    } else if (typeof body.expectedRoot === 'string' && body.expectedRoot.trim() !== '') {
+      roots = await resolveWorkspaceRoots(sessionId, { allowMissingPrimary: true, botId: botIdHint })
+      const expected = await rt.real(body.expectedRoot)
+      const matched = roots.find(entry => sameRootPath(entry.path, expected))
+      if (!matched) {
+        throw Object.assign(new Error('Workspace folder changed'), { code: 'bot/stale' })
+      }
+      realRoot = matched.path
+    } else {
+      ({ root: realRoot, roots } = await resolveSelectedRoot(sessionId, '', rawPath, botIdHint))
+    }
     if (typeof body.expectedRoot === 'string' && body.expectedRoot !== '') {
       const expected = await rt.real(body.expectedRoot)
-      const sameRoot = process.platform === 'win32'
-        ? expected.toLowerCase() === realRoot.toLowerCase()
-        : expected === realRoot
-      if (!sameRoot) {
+      if (!sameRootPath(expected, realRoot)) {
         throw Object.assign(new Error('Workspace folder changed'), { code: 'bot/stale' })
       }
     }
-    const rawPath = typeof body.path === 'string' ? body.path : ''
-    const target = await resolveSafeTarget(realRoot, rawPath)
+    const allowedRoots = roots.map(entry => entry.path)
+    const target = await resolveSafeTarget(realRoot, rawPath, allowedRoots)
     const info = await stat(target)
     const isDirectory = info.isDirectory()
     if (!isDirectory && !info.isFile()) throw invalid('Path is neither a file nor a folder')
     let dir
     if (typeof body.dirPath === 'string' && body.dirPath !== '') {
-      const dirTarget = await resolveSafeTarget(realRoot, body.dirPath)
+      const dirTarget = await resolveSafeTarget(realRoot, body.dirPath, allowedRoots)
       const dirInfo = await stat(dirTarget)
       if (!dirInfo.isDirectory()) throw invalid('Directory path is not a folder')
       dir = dirTarget
@@ -1452,6 +2019,7 @@ export function install(rt) {
   const terminalListEntry = (term, positions) => {
     const base = {
       id: term.id,
+      ...(term.sessionId ? { sessionId: term.sessionId } : {}),
       cwd: term.cwd,
       title: term.title,
       customTitle: term.customTitle === true,
@@ -1466,7 +2034,7 @@ export function install(rt) {
     if (positions === undefined) return { ...base, snapshot: term.buffer }
     const after = Object.hasOwn(positions, term.id) ? positions[term.id] : undefined
     const { chunk, ...catchup } = readScrollback(term, after ?? 0)
-    return { ...base, ...catchup, cwd: term.cwd, title: term.title, customTitle: term.customTitle === true, ...(term.shell ? { shell: term.shell } : {}), pty: term.pty }
+    return { ...base, ...catchup, ...(term.sessionId ? { sessionId: term.sessionId } : {}), cwd: term.cwd, title: term.title, customTitle: term.customTitle === true, ...(term.shell ? { shell: term.shell } : {}), pty: term.pty }
   }
 
   async function openTerminal(body = {}, signal) {
@@ -1480,7 +2048,9 @@ export function install(rt) {
     const spawnDone = new Promise((done) => { releaseSpawn = done })
     inFlightSpawns.add(spawnDone)
     try {
-      const cwd = await resolveWorkspaceRoot(body.sessionId)
+      const termSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : null
+      const requestedRoot = typeof body.root === 'string' ? body.root.trim() : ''
+      const { root: cwd } = await resolveSelectedRoot(body.sessionId, requestedRoot)
       if (disposed) throw refused('Host is shutting down')
       if (signal?.aborted) throw Object.assign(new Error('Terminal launch cancelled'), { code: 'bot/aborted' })
       const cols = clampDim(body.cols, 80, 20, 400)
@@ -1569,6 +2139,7 @@ export function install(rt) {
         const decoder = new StringDecoder('utf8')
         record = {
           id,
+          sessionId: termSessionId,
           cwd,
           title,
           customTitle: false,
@@ -1629,6 +2200,7 @@ export function install(rt) {
         }
         record = {
           id,
+          sessionId: termSessionId,
           cwd,
           title,
           customTitle: false,
@@ -1700,7 +2272,7 @@ export function install(rt) {
         })
       }
 
-      return { id, cwd, title, customTitle: false, ...(shellName ? { shell: shellName } : {}), cols, rows, pty: record.pty }
+      return { id, ...(termSessionId ? { sessionId: termSessionId } : {}), cwd, title, customTitle: false, ...(shellName ? { shell: shellName } : {}), cols, rows, pty: record.pty }
     } finally {
       reservedSlots = Math.max(0, reservedSlots - 1)
       inFlightSpawns.delete(spawnDone)
@@ -1719,7 +2291,10 @@ export function install(rt) {
           if (!Number.isSafeInteger(value) || value < 0) throw invalid('Terminal positions must be non-negative whole numbers')
         }
       }
-      return [...terminals.values()].map(term => terminalListEntry(term, positions))
+      const filterSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() !== '' ? body.sessionId.trim() : null
+      return [...terminals.values()]
+        .filter(term => filterSessionId === null || !term.sessionId || term.sessionId === filterSessionId)
+        .map(term => terminalListEntry(term, positions))
     }
     if (name === 'open') return openTerminal(body, signal)
     const id = typeof body.id === 'string' ? body.id : ''
@@ -1761,6 +2336,7 @@ export function install(rt) {
 
   async function terminalDispose() {
     disposed = true
+    mediaTokens.clear()
     searcher.dispose()
     hostIpc?.off?.('message', onHostIpc)
     offLocalClients?.()
@@ -1781,9 +2357,11 @@ export function install(rt) {
   }
 
   rt.workspaceEndpoint = workspaceEndpoint
+  rt.workspaceMediaRequest = handleWorkspaceMedia
   rt.resolveWorkspaceTarget = resolveWorkspaceTarget
   rt.terminalEndpoint = terminalEndpoint
   rt.terminalDispose = terminalDispose
   rt.resolveWorkspaceRoot = resolveWorkspaceRoot
+  rt.resolveWorkspaceRoots = resolveWorkspaceRoots
   rt.isProtectedData = isProtectedData
 }

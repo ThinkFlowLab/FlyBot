@@ -183,6 +183,97 @@ for (const outcome of [{ kind: 'committed', eventType: 'assistant/message', seq:
   })
 }
 
+for (const [dropped, event] of [
+  ['its agent goes idle', { name: 'agent/status', payload: { status: 'idle' } }],
+  ['its agent is disposed', { name: 'agent/disposed', payload: {} }],
+]) {
+  test(`an attempt dropped when ${dropped} tells the feed it ended`, async (t) => {
+    const { ctx, call, stop, routes } = start()
+    t.after(stop)
+    await call('state')
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const connect = async () => reader(await routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed')))
+    const onStream = ctx.listeners.get('agent/assistant-stream').at(-1)
+    const agent = { id: 'm1c' }
+    const emit = frame => onStream({ agent, frame: { attemptId: 'dropped', ...frame } })
+    const target = { botId: 'm1', sessionId: 'm1c', attemptId: 'dropped' }
+    const next = await connect()
+    assert.equal((await next()).event, 'hello')
+    emit({ type: 'start', turn: 8 })
+    emit({ type: 'chunk', chunk: { type: 'text-delta', text: 'Half a reply' } })
+    assert.deepEqual(await next(), { event: 'stream', data: { ...target, phase: 'start' } })
+    assert.deepEqual(await next(), { event: 'stream', data: { ...target, text: 'Half a reply' } })
+    // The turn ends without its own `end` frame, so the attempt goes away with the agent.
+    // Every module that listens to the event hears it, as a real emit does.
+    for (const listener of ctx.listeners.get(event.name) ?? []) {
+      try { listener({ agent, ...event.payload }) } catch { /* another module needs services this bench lacks */ }
+    }
+    assert.deepEqual(await next(), { event: 'stream', data: { ...target, phase: 'end' } })
+    // Nothing is left of it: a late frame is not streamed, and a new connection replays nothing.
+    emit({ type: 'chunk', chunk: { type: 'text-delta', text: 'Late' } })
+    emit({ type: 'end', outcome: { kind: 'abandoned' } })
+    const again = await connect()
+    assert.equal((await again()).event, 'hello')
+    await call('set-prefs', { motion: 'lively' })
+    assert.equal((await again()).event, 'revision')
+  })
+}
+
+test('a stalled attempt evicted by its deadline tells the feed it ended', async (t) => {
+  const { ctx, call, stop, routes } = start()
+  t.after(stop)
+  await call('state')
+  t.mock.timers.enable({ apis: ['Date'] })
+  const next = reader(await routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed')))
+  assert.equal((await next()).event, 'hello')
+  const onStream = ctx.listeners.get('agent/assistant-stream').at(-1)
+  const agent = { id: 'm1c' }
+  const target = { botId: 'm1', sessionId: 'm1c', attemptId: 'stalled' }
+  onStream({ agent, frame: { type: 'start', attemptId: 'stalled', turn: 8 } })
+  onStream({ agent, frame: { type: 'chunk', attemptId: 'stalled', chunk: { type: 'text-delta', text: 'Half' } } })
+  assert.deepEqual(await next(), { event: 'stream', data: { ...target, phase: 'start' } })
+  assert.deepEqual(await next(), { event: 'stream', data: { ...target, text: 'Half' } })
+  // Its `end` frame never comes; the next attempt's start evicts it once its deadline passes.
+  t.mock.timers.tick(5 * 60_000 + 1)
+  onStream({ agent, frame: { type: 'start', attemptId: 'fresh', turn: 9 } })
+  assert.deepEqual(await next(), { event: 'stream', data: { ...target, phase: 'end' } })
+  assert.deepEqual(await next(), { event: 'stream', data: { botId: 'm1', sessionId: 'm1c', attemptId: 'fresh', phase: 'start' } })
+})
+
+test('a fresh connection takes its cursor after the eviction it triggered, so a resume replays no stale end', async (t) => {
+  const { ctx, call, stop, routes } = start()
+  t.after(stop)
+  await call('state')
+  const connect = async (headers = {}) => reader(await routes['/api/bot/feed'].fetch(new Request('http://localhost/api/bot/feed', { headers })), { withId: true })
+  // A window is already watching, so what the feed publishes goes into its replay history.
+  const watcher = await connect()
+  assert.equal((await watcher()).event, 'hello')
+  t.mock.timers.enable({ apis: ['Date'] })
+  const onStream = ctx.listeners.get('agent/assistant-stream').at(-1)
+  const agent = { id: 'm1c' }
+  onStream({ agent, frame: { type: 'start', attemptId: 'stale', turn: 8 } })
+  onStream({ agent, frame: { type: 'chunk', attemptId: 'stale', chunk: { type: 'text-delta', text: 'Half' } } })
+  assert.equal((await watcher()).data.phase, 'start')
+  assert.equal((await watcher()).data.text, 'Half')
+  t.mock.timers.tick(6 * 60_000)
+  // A second connection evicts the stalled attempt while it opens: the watcher is told,
+  // and this connection's snapshot has no such attempt.
+  const second = await connect()
+  const hello = await second()
+  assert.equal(hello.event, 'hello')
+  assert.equal(hello.data.resumed, false)
+  const told = await watcher()
+  assert.equal(told.event, 'stream')
+  assert.deepEqual(told.data, { botId: 'm1', sessionId: 'm1c', attemptId: 'stale', phase: 'end' })
+  // Resuming from that hello must not replay the `end` frame the eviction published.
+  const resumed = await connect({ 'last-event-id': hello.id })
+  const again = await resumed()
+  assert.equal(again.event, 'hello')
+  assert.equal(again.data.resumed, true)
+  await call('set-prefs', { motion: 'lively' })
+  assert.equal((await resumed()).event, 'revision')
+})
+
 test('state and live feed keep question, view, roomReport and imReplyOrigin routing metadata private', async (t) => {
   const imOrigin = { connId: 'private-connection', chatKey: 'private-chat', binding: 'room:r1' }
   const question = { id: 'q1', question: 'Which?', options: [{ label: 'A' }] }

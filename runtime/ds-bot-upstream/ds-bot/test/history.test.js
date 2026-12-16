@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { termQuery } from '../src/host/chat-index.js'
 import { canonicalHeadings, cardText, historyEntry, normalizeNoteHeadings, questionReply, readReply, replyText, viewCardText } from '../src/host/parts.js'
-import { VIEW_BYTE_LIMIT, viewBytes } from 'deep-view/core'
+import { VIEW_BYTE_LIMIT, viewBytes } from '../src/deep-view/core.js'
 
 test('cardText shows a question card as the user saw it', () => {
   const card = { question: ' Start where? ', detail: 'pick one', options: [{ label: 'Plan' }, { label: ' ' }, { label: 'Draft' }] }
@@ -52,6 +52,7 @@ test('historyEntry keeps answers, user and Bot messages, and skips setup', () =>
   assert.equal(historyEntry(asked, true), undefined)
   assert.equal(historyEntry({ ...asked, type: 'tool/ptc-dispatch' }, false), undefined)
   assert.deepEqual(historyEntry(said('hello', { kind: 'user' }), false), { answer: false, who: 'user', text: 'hello', keepAnswers: true })
+  assert.deepEqual(historyEntry(said('hello', { kind: 'user', rpcId: 'im:telegram:opaque' }), false), { answer: false, who: 'user', text: 'hello', keepAnswers: true, via: 'Telegram' })
   assert.deepEqual(historyEntry(said('[Reply from W]\nok', { kind: 'bot', role: 'reply' }), false), { answer: false, who: 'bot', text: '[Reply from W]\nok', keepAnswers: true })
   assert.deepEqual(historyEntry(said('[Bot team setup]\nhi', { kind: 'bot', role: 'kickoff' }), false), { answer: false, who: 'bot', text: '', keepAnswers: false })
   assert.deepEqual(historyEntry(said('[Handoff · part 2]', { kind: 'bot', handoff: true }), false), { answer: false, who: 'bot', text: '', keepAnswers: false })
@@ -64,15 +65,15 @@ test('historyEntry keeps answers, user and Bot messages, and skips setup', () =>
 test('termQuery matches long words with FTS5 and short ones with LIKE', () => {
   const sessions = ['s1', 's2']
   assert.deepEqual(termQuery(['needle', 'a"b"c'], sessions, 20), {
-    sql: 'SELECT text, session, seq, time, who FROM lines WHERE lines MATCH ? AND session IN (SELECT value FROM json_each(?)) ORDER BY rank LIMIT 20',
+    sql: 'SELECT rowid AS id, text, session, seq, time, who, via FROM lines WHERE lines MATCH ? AND session IN (SELECT value FROM json_each(?)) ORDER BY rank LIMIT 20',
     args: ['"needle" "a""b""c"', '["s1","s2"]'],
   })
   assert.deepEqual(termQuery(['会议', '5%'], sessions, 5, { session: 's2', from: 40 }), {
-    sql: "SELECT text, session, seq, time, who FROM messages WHERE session IN (SELECT value FROM json_each(?)) AND NOT (session = ? AND seq >= ?) AND text LIKE ? ESCAPE '\\' AND text LIKE ? ESCAPE '\\' ORDER BY time DESC LIMIT 5",
-    args: ['["s1","s2"]', 's2', 40, '%会议%', '%5\\%%'],
+    sql: "SELECT id, text, session, seq, time, who, via FROM messages WHERE session IN (SELECT value FROM json_each(?)) AND NOT (session = ? AND seq >= ?) AND (text LIKE ? ESCAPE '\\' OR via LIKE ? ESCAPE '\\') AND (text LIKE ? ESCAPE '\\' OR via LIKE ? ESCAPE '\\') ORDER BY time DESC LIMIT 5",
+    args: ['["s1","s2"]', 's2', 40, '%会议%', '%会议%', '%5\\%%', '%5\\%%'],
   })
   assert.deepEqual(termQuery(['needle'], sessions, 10, undefined, [{ session: 's1', throughSeq: 7 }]), {
-    sql: 'SELECT text, session, seq, time, who FROM lines WHERE lines MATCH ? AND session IN (SELECT value FROM json_each(?)) AND NOT (session = ? AND seq > ?) ORDER BY rank LIMIT 10',
+    sql: 'SELECT rowid AS id, text, session, seq, time, who, via FROM lines WHERE lines MATCH ? AND session IN (SELECT value FROM json_each(?)) AND NOT (session = ? AND seq > ?) ORDER BY rank LIMIT 10',
     args: ['"needle"', '["s1","s2"]', 's1', 7],
   })
 })
@@ -87,6 +88,8 @@ test('a card answer carries its question, so it reads on its own', () => {
   assert.equal(replyText(reply.text), '[Answer to question card] Start where?\nAnswer: Draft')
   const event = { type: 'user/message', data: { source: reply.source, content: [{ type: 'text', text: reply.text }] } }
   assert.deepEqual(historyEntry(event, false), { answer: false, who: 'user', text: '[Answer to question card] Start where?\nAnswer: Draft', keepAnswers: true })
+  const imReplyEvent = { type: 'user/message', data: { source: { ...reply.source, rpcId: 'im:telegram:opaque-card-1' }, content: [{ type: 'text', text: reply.text }] } }
+  assert.deepEqual(historyEntry(imReplyEvent, false), { answer: false, who: 'user', text: '[Answer to question card] Start where?\nAnswer: Draft', keepAnswers: true, via: 'Telegram' })
   assert.deepEqual(readReply(reply.text).questions[0].options, question.options)
 })
 

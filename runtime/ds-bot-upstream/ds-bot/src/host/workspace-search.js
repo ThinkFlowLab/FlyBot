@@ -1,7 +1,7 @@
 // Full-workspace file search with `.gitignore` support, batched/incremental streaming
 // (no artificial match-count cap), cancellation, and explicit incomplete-result reporting.
 import { randomUUID } from 'node:crypto'
-import { readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { extname, join, relative, sep } from 'node:path'
 
 const MAX_SEARCH_SESSIONS = 8
@@ -147,11 +147,20 @@ function compileGlobNfa(glob) {
   return { ops, chars, classes, acceptState: ops.length - 1 }
 }
 
+let nfaScratchA = new Uint8Array(64)
+let nfaScratchB = new Uint8Array(64)
+const nameCollator = new Intl.Collator(undefined, { sensitivity: 'base' })
+
 function matchGlobNfa(nfa, str, anchored) {
   const { ops, chars, classes, acceptState } = nfa
   const stateCount = acceptState + 1
-  let cur = new Uint8Array(stateCount)
-  let next = new Uint8Array(stateCount)
+  if (nfaScratchA.length < stateCount) {
+    nfaScratchA = new Uint8Array(stateCount)
+    nfaScratchB = new Uint8Array(stateCount)
+  }
+  let cur = nfaScratchA
+  let next = nfaScratchB
+  cur.fill(0, 0, stateCount)
   cur[0] = 1
 
   const expandEpsilon = (arr) => {
@@ -170,7 +179,7 @@ function matchGlobNfa(nfa, str, anchored) {
   for (let i = 0; i < str.length; i += 1) {
     expandEpsilon(cur)
     const ch = str[i]
-    next.fill(0)
+    next.fill(0, 0, stateCount)
     let anyNext = false
     for (let s = 0; s < acceptState; s += 1) {
       if (!cur[s]) continue
@@ -201,7 +210,7 @@ function matchGlobNfa(nfa, str, anchored) {
       const nextSlash = str.indexOf('/', i + 1)
       if (nextSlash < 0) return false
       i = nextSlash
-      cur.fill(0)
+      cur.fill(0, 0, stateCount)
       cur[0] = 1
       continue
     }
@@ -253,21 +262,56 @@ export function parseGitignore(text, baseRel = '') {
     const leadingSlash = pattern.startsWith('/')
     if (leadingSlash) pattern = pattern.slice(1)
     const anchored = leadingSlash || pattern.includes('/')
-    const nfa = compileGlobNfa(pattern)
+    const hasMeta = /[*?[\\]/.test(pattern)
+    let fastKind = 0
+    let fastText = ''
+    if (!anchored && !hasMeta) {
+      // Plain basename literal (e.g. `dist`, `node_modules`, `Thumbs.db`).
+      fastKind = 1
+      fastText = pattern
+    } else if (!anchored && pattern.startsWith('*') && !pattern.startsWith('**') && !/[*?[\\]/.test(pattern.slice(1))) {
+      // Unanchored basename suffix (e.g. `*.log`, `*.map`).
+      fastKind = 2
+      fastText = pattern.slice(1)
+    } else if (anchored && !hasMeta) {
+      // Anchored exact relative path (e.g. `/build/out`).
+      fastKind = 3
+      fastText = pattern
+    }
+    const nfa = fastKind === 0 ? compileGlobNfa(pattern) : null
     rules.push({
       prefix,
       negated,
       dirOnly,
       anchored,
+      fastKind,
+      fastText,
       nfa,
     })
   }
   return rules
 }
 
+function matchRule(rule, scoped) {
+  if (rule.fastKind === 1) {
+    const slash = scoped.lastIndexOf('/')
+    return slash === -1 ? scoped === rule.fastText : scoped.slice(slash + 1) === rule.fastText
+  }
+  if (rule.fastKind === 2) {
+    const slash = scoped.lastIndexOf('/')
+    const baseLen = scoped.length - (slash + 1)
+    return baseLen >= rule.fastText.length && scoped.endsWith(rule.fastText)
+  }
+  if (rule.fastKind === 3) {
+    return scoped === rule.fastText
+  }
+  return matchGlobNfa(rule.nfa, scoped, rule.anchored)
+}
+
 function isDirectlyGitignored(rules, relPath, isDir) {
   let ignored = false
-  for (const rule of rules) {
+  for (let i = 0; i < rules.length; i += 1) {
+    const rule = rules[i]
     if (rule.dirOnly && !isDir) continue
     let scoped = relPath
     if (rule.prefix !== '') {
@@ -275,7 +319,7 @@ function isDirectlyGitignored(rules, relPath, isDir) {
       scoped = relPath.slice(rule.prefix.length)
       if (scoped === '') continue
     }
-    if (matchGlobNfa(rule.nfa, scoped, rule.anchored)) {
+    if (matchRule(rule, scoped)) {
       ignored = !rule.negated
     }
   }
@@ -468,12 +512,24 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
         try {
           rawEntries = await readdir(current.dirAbs, { withFileTypes: true })
         } catch (err) {
-          if (err?.code === 'EACCES' || err?.code === 'EPERM') session.incompleteReasons.add('permission')
-          else session.incompleteReasons.add('unreadable')
-          continue
+          // On Node 24+, `readdir({ withFileTypes: true })` internally calls `lstat` on
+          // `DT_UNKNOWN` entries (NFS/FUSE/overlayfs/etc.). If a single child entry vanishes
+          // (`ENOENT`) or denies access (`EACCES`/`EPERM`) mid-scan, the whole `readdir`
+          // rejects even though the directory itself is readable. Fall back to plain
+          // `readdir(dir)` (entry names only) and let per-entry `lstat` below skip only the
+          // affected entry without dropping healthy siblings.
+          try {
+            const names = await readdir(current.dirAbs)
+            rawEntries = names.map(name => ({ name, unknownType: true }))
+          } catch (fallbackErr) {
+            const code = fallbackErr?.code ?? err?.code
+            if (code === 'EACCES' || code === 'EPERM') session.incompleteReasons.add('permission')
+            else session.incompleteReasons.add('unreadable')
+            continue
+          }
         }
 
-        rawEntries.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }))
+        rawEntries.sort((a, b) => nameCollator.compare(a.name, b.name))
         session.activeDir = {
           dirAbs: current.dirAbs,
           relDir: current.relDir,
@@ -499,12 +555,45 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
         const full = join(active.dirAbs, name)
         const relPath = active.relDir ? `${active.relDir}/${name}` : name
 
-        const isSymlink = entry.isSymbolicLink()
-        if (!isSymlink && session.respectGitignore) {
-          const quickDir = entry.isDirectory()
-          if (quickDir || entry.isFile()) {
-            if (isGitignored(active.rules, relPath, quickDir)) continue
+        // Filesystems without `d_type` (NFS, SMB, FUSE, overlayfs, older XFS, some
+        // container mounts) report every dirent as DT_UNKNOWN: `isSymbolicLink()`,
+        // `isDirectory()` and `isFile()` are all false. Trusting that would skip the
+        // `.gitignore` check entirely and, worse, miss symlinked directories, so a
+        // symlink cycle would be descended until `maxDepth`. Resolve the real kind
+        // once via `lstat` (not `stat`: symlinks must stay symlinks); filesystems
+        // with known types never pay for this extra call.
+        let isSymlink = entry.unknownType === true ? false : entry.isSymbolicLink()
+        let direntIsDir = entry.unknownType === true ? false : entry.isDirectory()
+        let direntIsFile = entry.unknownType === true ? false : entry.isFile()
+        if (!isSymlink && !direntIsDir && !direntIsFile) {
+          let lst
+          try {
+            lst = await lstat(full)
+          } catch (err) {
+            if (err?.code === 'EACCES' || err?.code === 'EPERM') session.incompleteReasons.add('permission')
+            continue
           }
+          isSymlink = lst.isSymbolicLink()
+          direntIsDir = lst.isDirectory()
+          direntIsFile = lst.isFile()
+        }
+        // BFS only descends into non-ignored directories, so ancestors of `relPath` are
+        // already known not to be ignored; evaluating `isDirectlyGitignored` avoids
+        // re-testing every ancestor prefix on every child entry.
+        if (!isSymlink && session.respectGitignore && (direntIsDir || direntIsFile)) {
+          if (active.rules.length > 0 && isDirectlyGitignored(active.rules, relPath, direntIsDir)) continue
+        }
+
+        const matched = matchesQuery(name, relPath, session.tokens)
+        // Non-symlink regular files that do not match the query never enter the result set
+        // or the BFS queue. `isProtectedData` is directory-prefix based (every entered
+        // directory is verified via `realpath` + `withinRoot` + `isProtectedData`), so
+        // skipping per-file `realpath` + `stat` here preserves the security fence for every
+        // matched file, directory, and symlink. Note: `scannedFiles` may count unreadable
+        // unmatched files that previously failed `stat`.
+        if (!isSymlink && direntIsFile && !matched) {
+          session.scannedFiles += 1
+          continue
         }
 
         let realEntry
@@ -526,11 +615,11 @@ export function createWorkspaceSearcher({ withinRoot, isProtectedData }) {
         if (isSymlink && kind === 'dir') continue
 
         const isDir = kind === 'dir'
-        if (isSymlink && session.respectGitignore && isGitignored(active.rules, relPath, isDir)) continue
+        if (isSymlink && session.respectGitignore && active.rules.length > 0 && isDirectlyGitignored(active.rules, relPath, isDir)) continue
 
         if (!isDir) session.scannedFiles += 1
 
-        if (matchesQuery(name, relPath, session.tokens)) {
+        if (matched) {
           batch.push({
             name,
             path: toPosixRel(realRoot, full),

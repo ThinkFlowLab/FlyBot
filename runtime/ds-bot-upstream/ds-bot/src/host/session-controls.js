@@ -91,15 +91,31 @@ async function resolveSafeSessionRoot(rt, ctx, sessionId) {
   return realRoot
 }
 
-async function listSafeWorkspaceFiles(rt, realRoot, query, signal) {
+async function resolveSafeSessionRoots(rt, ctx, sessionId) {
+  if (typeof rt.resolveWorkspaceRoots === 'function') {
+    const roots = await rt.resolveWorkspaceRoots(sessionId)
+    return Array.isArray(roots) ? roots : []
+  }
+  const single = await resolveSafeSessionRoot(rt, ctx, sessionId)
+  return single === null ? [] : [{ path: single, name: '', primary: true }]
+}
+
+async function listSafeWorkspaceFiles(rt, realRoot, query, signal, {
+  maxResults = LIST_FILES_MAX_RESULTS,
+  maxWalked = LIST_FILES_MAX_WALKED,
+  absolutePrefix = '',
+  matchPrefix = '',
+} = {}) {
   const needle = query.trim().toLowerCase().replaceAll('\\', '/')
   const wantDot = needle.startsWith('.') || needle.includes('/.')
   const matches = []
   const visitedDirs = new Set([realRoot])
   const queue = [{ dir: realRoot, relPrefix: '' }]
   let walked = 0
+  const normAbs = absolutePrefix ? absolutePrefix.split(sep).join('/').replace(/\/+$/, '') : ''
+  const normMatchPrefix = matchPrefix ? `${matchPrefix.toLowerCase().replace(/\/+$/, '')}/` : ''
 
-  while (queue.length > 0 && walked < LIST_FILES_MAX_WALKED && matches.length < LIST_FILES_MAX_RESULTS) {
+  while (queue.length > 0 && walked < maxWalked && matches.length < maxResults) {
     if (signal?.aborted) break
     const { dir, relPrefix } = queue.shift()
     let entries
@@ -110,7 +126,7 @@ async function listSafeWorkspaceFiles(rt, realRoot, query, signal) {
     }
     entries.sort((a, b) => a.name.localeCompare(b.name))
     for (let offset = 0; offset < entries.length; offset += LIST_FILES_BATCH_SIZE) {
-      if (signal?.aborted || walked >= LIST_FILES_MAX_WALKED || matches.length >= LIST_FILES_MAX_RESULTS) break
+      if (signal?.aborted || walked >= maxWalked || matches.length >= maxResults) break
       const batch = entries.slice(offset, offset + LIST_FILES_BATCH_SIZE)
       const resolvedBatch = await Promise.all(batch.map(async (entry) => {
         const name = entry.name
@@ -139,9 +155,14 @@ async function listSafeWorkspaceFiles(rt, realRoot, query, signal) {
         if (!item) continue
         walked += 1
         const relLower = item.rel.toLowerCase()
-        if (needle === '' || relLower.includes(needle)) {
-          matches.push({ path: item.rel, kind: item.isDir ? 'directory' : 'file' })
-          if (matches.length >= LIST_FILES_MAX_RESULTS) break
+        const fullOut = normAbs ? `${normAbs}/${item.rel}` : item.rel
+        const matched = needle === ''
+          || relLower.includes(needle)
+          || (normMatchPrefix !== '' && `${normMatchPrefix}${relLower}`.includes(needle))
+          || (normAbs !== '' && fullOut.toLowerCase().includes(needle))
+        if (matched) {
+          matches.push({ path: fullOut, kind: item.isDir ? 'directory' : 'file', realPath: item.realEntry })
+          if (matches.length >= maxResults) break
         }
         if (item.isDir && !visitedDirs.has(item.realEntry)) {
           visitedDirs.add(item.realEntry)
@@ -160,7 +181,119 @@ const CONTROL_EVENTS = new Set([
   'command/done',
   'permission/preset',
   'model/select',
+  'todo/write',
+  'goal/change',
 ])
+
+// First-party DSH command identities & localized Chinese aliases (mirrors `@deepseek-ai/dsh-commands/builtin`).
+const BUILTIN_DEFINITION_NAMES = Object.freeze({
+  '@deepseek-ai/dsh-command-goal': 'goal',
+  '@deepseek-ai/dsh-plan-mode': 'plan',
+  '@deepseek-ai/dsh-command-feedback': 'feedback',
+  '@deepseek-ai/dsh-command-compact': 'compact',
+  '@deepseek-ai/dsh-permission-presets': 'permission',
+  '@deepseek-ai/dsh-session-log-export': 'export',
+})
+const BUILTIN_COMMAND_ALIASES = Object.freeze({
+  goal: Object.freeze(['目标']),
+  plan: Object.freeze(['计划']),
+  feedback: Object.freeze(['反馈']),
+  compact: Object.freeze(['压缩']),
+  permission: Object.freeze(['权限']),
+  export: Object.freeze(['导出']),
+})
+
+function aliasesOfDescriptor(item) {
+  if (!item || typeof item !== 'object') return []
+  const out = new Set()
+  if (Array.isArray(item.aliases)) {
+    for (const alias of item.aliases) {
+      if (typeof alias === 'string' && alias.trim() !== '') out.add(alias.trim())
+    }
+  }
+  const builtinName = (typeof item.definitionId === 'string' ? BUILTIN_DEFINITION_NAMES[item.definitionId] : undefined)
+    ?? (item.definitionId === undefined && typeof item.name === 'string' && Object.hasOwn(BUILTIN_COMMAND_ALIASES, item.name) ? item.name : undefined)
+  if (builtinName !== undefined) {
+    for (const alias of BUILTIN_COMMAND_ALIASES[builtinName] ?? []) out.add(alias)
+  }
+  return [...out]
+}
+
+function canonicalizeCommandLine(line, descriptors) {
+  const match = /^\/([^\s]+)/u.exec(line)
+  if (!match?.[1]) return line
+  const rawToken = match[1]
+  const list = Array.isArray(descriptors) ? descriptors : []
+  if (list.some(item => item?.name === rawToken)) return line
+  const lower = rawToken.toLowerCase()
+  const exactCi = list.find(item => typeof item?.name === 'string' && item.name.toLowerCase() === lower)
+  if (exactCi) return `/${exactCi.name}${line.slice(match[0].length)}`
+  const byAlias = list.find(item => aliasesOfDescriptor(item).some(alias => alias.toLowerCase() === lower))
+  if (byAlias?.name) return `/${byAlias.name}${line.slice(match[0].length)}`
+  return line
+}
+
+function normalizeTodos(raw) {
+  if (!Array.isArray(raw)) return null
+  const items = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || typeof item.content !== 'string') continue
+    const status = item.status === 'completed' || item.status === 'in_progress' ? item.status : 'pending'
+    items.push({ content: item.content, status })
+  }
+  return items
+}
+
+function normalizeGoalView(liveGoal, projGoal) {
+  const src = liveGoal && typeof liveGoal === 'object'
+    ? liveGoal
+    : (projGoal?.goal && typeof projGoal.goal === 'object'
+      ? {
+        ...projGoal.goal,
+        roundsStarted: projGoal.roundsStarted ?? 0,
+        createdAt: projGoal.createdAt ?? 0,
+        updatedAt: projGoal.updatedAt ?? 0,
+        activation: 'disarmed',
+      }
+      : null)
+  if (!src || typeof src.objective !== 'string' || typeof src.phase !== 'string') return null
+  return {
+    ...(typeof src.id === 'string' ? { id: src.id } : {}),
+    ...(Number.isSafeInteger(src.revision) ? { revision: src.revision } : {}),
+    objective: src.objective,
+    phase: src.phase,
+    ...(src.blockedReason && typeof src.blockedReason === 'object' ? { blockedReason: { ...src.blockedReason } } : {}),
+    ...(Number.isSafeInteger(src.roundsStarted) ? { roundsStarted: src.roundsStarted } : {}),
+    ...(Number.isSafeInteger(src.maxGoalRounds) ? { maxGoalRounds: src.maxGoalRounds } : {}),
+    ...(typeof src.activation === 'string' ? { activation: src.activation } : {}),
+  }
+}
+
+function normalizeContextPressure(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const contextWindow = Number.isSafeInteger(raw.contextWindow) && raw.contextWindow > 0 ? raw.contextWindow : undefined
+  const pressureTokens = Number.isSafeInteger(raw.pressureTokens) && raw.pressureTokens >= 0 ? raw.pressureTokens : undefined
+  const projectedTokens = Number.isSafeInteger(raw.projectedTokens) && raw.projectedTokens >= 0 ? raw.projectedTokens : undefined
+  if (contextWindow === undefined && pressureTokens === undefined && projectedTokens === undefined) return null
+  return {
+    ...(pressureTokens !== undefined ? { pressureTokens } : {}),
+    ...(projectedTokens !== undefined ? { projectedTokens } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+  }
+}
+
+function normalizeContextBreakdown(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const systemTokens = Number.isSafeInteger(raw.systemTokens) && raw.systemTokens >= 0 ? raw.systemTokens : undefined
+  const toolsTokens = Number.isSafeInteger(raw.toolsTokens) && raw.toolsTokens >= 0 ? raw.toolsTokens : undefined
+  const messageTokens = Number.isSafeInteger(raw.messageTokens) && raw.messageTokens >= 0 ? raw.messageTokens : undefined
+  if (systemTokens === undefined && toolsTokens === undefined && messageTokens === undefined) return null
+  return {
+    systemTokens: systemTokens ?? 0,
+    toolsTokens: toolsTokens ?? 0,
+    messageTokens: messageTokens ?? 0,
+  }
+}
 
 const invalid = message => Object.assign(new Error(message), { code: 'bot/invalid' })
 const notFound = message => Object.assign(new Error(message), { code: 'bot/not-found' })
@@ -197,12 +330,13 @@ function serializeSource(source) {
   }
 }
 
-function serializeQueueRows(nextTurn) {
+function serializeQueueRows(nextTurn, project = message => message) {
   if (!Array.isArray(nextTurn) || nextTurn.length === 0) return []
   const out = []
-  for (const message of nextTurn) {
-    if (!message || typeof message !== 'object' || typeof message.id !== 'string') continue
-    if (!OWN_QUEUE_KINDS.has(message.source?.kind)) continue
+  for (const queued of nextTurn) {
+    if (!queued || typeof queued !== 'object' || typeof queued.id !== 'string') continue
+    if (!OWN_QUEUE_KINDS.has(queued.source?.kind)) continue
+    const message = project(queued)
     out.push({
       id: message.id,
       content: serializeContent(message.content),
@@ -358,6 +492,43 @@ export function install(rt) {
       const onAbort = () => {
         finish(() => reject(userQuestionError('ask_user_question was aborted before the user answered', 'ASK_ABORTED')))
       }
+      const armTimer = (ms) => {
+        clearTimeout(waitTimer)
+        waitTimer = undefined
+        if (!Number.isFinite(ms) || ms < 0) return
+        entry.remainingMs = ms
+        if (entry.held) {
+          delete entry.deadlineAt
+          notify()
+          return
+        }
+        entry.deadlineAt = Date.now() + ms
+        notify()
+        waitTimer = setTimeout(() => {
+          finish(() => reject(userQuestionError('ask_user_question timed out before the user answered', 'ASK_TIMED_OUT')))
+        }, ms)
+        waitTimer.unref?.()
+      }
+      const setHeld = (nextHeld) => {
+        if (settled || !isTimed) return false
+        const held = nextHeld !== false
+        if (entry.held === held) return true
+        if (held) {
+          if (Number.isFinite(entry.deadlineAt)) {
+            entry.remainingMs = Math.max(0, entry.deadlineAt - Date.now())
+          }
+          clearTimeout(waitTimer)
+          waitTimer = undefined
+          delete entry.deadlineAt
+          entry.held = true
+          notify()
+          return true
+        }
+        entry.held = false
+        if (Number.isFinite(entry.remainingMs)) armTimer(entry.remainingMs)
+        else notify()
+        return true
+      }
       const userQuestions = serviceOf(ctx, 'userQuestions')
       const attachWindow = () => {
         if (settled || !isTimed || windowAttached || typeof userQuestions?.attachWait !== 'function') return
@@ -370,13 +541,7 @@ export function install(rt) {
               if (settled || localAbort.signal.aborted) break
               const remainingMs = Number(frame?.remainingMs)
               if (Number.isFinite(remainingMs) && remainingMs >= 0) {
-                entry.deadlineAt = Date.now() + remainingMs
-                notify()
-                clearTimeout(waitTimer)
-                waitTimer = setTimeout(() => {
-                  finish(() => reject(userQuestionError('ask_user_question timed out before the user answered', 'ASK_TIMED_OUT')))
-                }, remainingMs)
-                waitTimer.unref?.()
+                armTimer(remainingMs)
               }
             }
           } catch {
@@ -390,10 +555,12 @@ export function install(rt) {
         ...(typeof callId === 'string' && callId !== '' ? { callId } : {}),
         kind: kindOfQuestions(questions),
         timed: isTimed,
+        held: false,
         questions,
         at: Date.now(),
         resolve: value => finish(() => resolve(value)),
         reject: err => finish(() => reject(err)),
+        setHeld,
         attachWindow,
         releaseWindow: () => {
           // When the local desktop window disconnects, release the timed-wait claim so the Host
@@ -450,13 +617,26 @@ export function install(rt) {
     if (isOwnedSession(session.id)) notify()
   })
 
-  const PROJECTION_KEYS = new Set(['inbox', 'plan', 'permissions', 'modelSelection', 'userQuestions'])
+  ctx.on?.('goal/activation-changed', (payload) => {
+    if (payload?.sessionId && isOwnedSession(payload.sessionId)) notify()
+  })
+
+  const PROJECTION_KEYS = new Set([
+    'inbox',
+    'plan',
+    'permissions',
+    'modelSelection',
+    'userQuestions',
+    'todos',
+    'goal',
+    'contextPressure',
+    'contextBreakdown',
+  ])
   const offProjections = serviceOf(ctx, 'sessionProjections')?.onEventChanged?.((session, changes) => {
     if (!session?.id || !isOwnedSession(session.id) || !changes || typeof changes !== 'object') return
-    if ('userQuestions' in changes) observedColdQuestions.delete(session.id)
-    for (const key of Object.keys(changes)) {
-      if (PROJECTION_KEYS.has(key)) { notify(); break }
-    }
+    const keys = Array.isArray(changes) ? changes.map(entry => entry?.key) : Object.keys(changes)
+    if (keys.includes('userQuestions')) observedColdQuestions.delete(session.id)
+    if (keys.some(key => PROJECTION_KEYS.has(key))) notify()
   })
 
   function continuedQuestionsFromValues(sessionId, values, inboxOverride) {
@@ -517,6 +697,8 @@ export function install(rt) {
         kind: entry.kind,
         mode: 'blocking',
         ...(entry.timed ? { timed: true } : {}),
+        ...(entry.held ? { held: true } : {}),
+        ...(entry.held && Number.isFinite(entry.remainingMs) ? { remainingMs: entry.remainingMs } : {}),
         ...(entry.deadlineAt !== undefined ? { deadlineAt: entry.deadlineAt } : {}),
         questions: entry.questions,
         at: entry.at,
@@ -563,6 +745,8 @@ export function install(rt) {
     return list
   }
 
+  const queueView = (id, nextTurn) => serializeQueueRows(nextTurn, message => rt.projectPendingMessage(id, message))
+
   function sessionQueuesView() {
     const queues = {}
     const seen = new Set()
@@ -571,7 +755,7 @@ export function install(rt) {
       const id = agent?.session?.id ?? agent?.id
       if (!id || !isOwnedSession(id)) continue
       seen.add(id)
-      const rows = serializeQueueRows(agent.inbox?.nextTurn)
+      const rows = queueView(id, agent.inbox?.nextTurn)
       if (rows.length > 0) queues[id] = rows
     }
     // Check retained non-live sessions with pending durable inbox entries if projections are available.
@@ -582,7 +766,7 @@ export function install(rt) {
         if (!session?.id || seen.has(session.id) || !isOwnedSession(session.id)) continue
         try {
           const inbox = projections.snapshot(session, ['inbox']).values?.inbox
-          const rows = serializeQueueRows(inbox?.['next-turn'])
+          const rows = queueView(session.id, inbox?.['next-turn'])
           if (rows.length > 0) queues[session.id] = rows
         } catch { /* ignore unreadable projections */ }
       }
@@ -623,13 +807,24 @@ export function install(rt) {
     let projValues = {}
     if (liveAgent?.session !== undefined) {
       observedColdQuestions.delete(sessionId)
-      try {
-        projValues = serviceOf(ctx, 'sessionProjections')?.snapshot?.(
-          liveAgent.session,
-          ['modelSelection', 'permissions', 'plan', 'inbox', 'userQuestions', 'agentPreset'],
-        )?.values ?? {}
-      } catch {
-        projValues = {}
+      const projections = serviceOf(ctx, 'sessionProjections')
+      if (typeof projections?.snapshot === 'function') {
+        const requested = ['modelSelection', 'permissions', 'plan', 'inbox', 'userQuestions', 'agentPreset', 'todos', 'goal', 'contextPressure', 'contextBreakdown']
+        try {
+          projValues = projections.snapshot(liveAgent.session, requested)?.values ?? {}
+        } catch {
+          try {
+            projValues = projections.snapshot(liveAgent.session, ['modelSelection', 'permissions', 'plan', 'inbox', 'userQuestions', 'agentPreset'])?.values ?? {}
+          } catch {
+            projValues = {}
+          }
+          for (const extraKey of ['todos', 'goal', 'contextPressure', 'contextBreakdown']) {
+            try {
+              const single = projections.snapshot(liveAgent.session, [extraKey])?.values
+              if (single && extraKey in single) projValues = { ...projValues, [extraKey]: single[extraKey] }
+            } catch { /* projection unit not mounted on this host */ }
+          }
+        }
       }
     } else if (typeof serviceOf(ctx, 'sessionQuery')?.observeSession === 'function') {
       try {
@@ -652,7 +847,8 @@ export function install(rt) {
       ?? (projSel?.provider && projSel?.model ? { ...projSel, source: 'session' } : undefined)
       ?? (defaultSel?.provider && defaultSel?.model ? { ...defaultSel, source: 'default' } : undefined)
     const ref = picked ? `${picked.provider}/${picked.model}` : null
-    const reasoning = ref ? await rt.reasoningOf?.(ref).catch(() => undefined) : undefined
+    const modelScope = ref ? await rt.sessionModelScope?.(sessionId, {}, ref) : undefined
+    const reasoning = ref ? await rt.reasoningOf?.(ref, modelScope).catch(() => undefined) : undefined
     const effort = typeof picked?.reasoningEffort === 'string' && picked.reasoningEffort !== ''
       ? picked.reasoningEffort
       : null
@@ -687,9 +883,8 @@ export function install(rt) {
       available: isPlanAvailable(liveAgent, projValues),
     }
 
-    const queue = liveAgent !== undefined
-      ? serializeQueueRows(liveAgent.inbox?.nextTurn)
-      : serializeQueueRows(projValues?.inbox?.['next-turn'])
+    await rt.loadSecrets()
+    const queue = queueView(sessionId, liveAgent !== undefined ? liveAgent.inbox?.nextTurn : projValues?.inbox?.['next-turn'])
 
     // Surface persisted `continued` questions for cold sessions too, and remember them for `live()`
     // so `ClassicQuestionDock` sees them immediately without waking the cold Agent.
@@ -703,6 +898,39 @@ export function install(rt) {
     }
 
     const questions = userQuestionsView().filter(item => item.sessionId === sessionId)
+    const todos = normalizeTodos(projValues?.todos)
+    const liveGoal = liveAgent !== undefined ? (() => {
+      try { return serviceOf(ctx, 'goals')?.get?.(liveAgent) ?? null } catch { return null }
+    })() : null
+    const goal = isOwnedClassic(sessionId) ? normalizeGoalView(liveGoal, projValues?.goal) : null
+    let contextPressure = normalizeContextPressure(projValues?.contextPressure)
+    const contextSession = liveAgent?.session
+    const contextTarget = contextSession ?? sessionId
+    // The cold projection describes the route that produced this occupancy, even when the next model differs.
+    const contextSelection = contextSession === undefined
+      ? projValues?.modelSelection?.lastUsed ?? projValues?.modelSelection?.next
+      : undefined
+    const { provider, model } = contextSelection ?? {}
+    const contextOptions = typeof provider === 'string' && provider !== '' && typeof model === 'string' && model !== ''
+      ? { route: { provider, model } }
+      : undefined
+    const measured = rt.contextRuntime?.measure?.(contextTarget, contextOptions)
+    if (measured?.isLocal === true) {
+      // CLI usage in the DSH log is cumulative across tool steps. Only show a fresh occupancy report.
+      const used = measured.workingTokens
+      if (measured.stale === true || !Number.isSafeInteger(used) || used < 0) {
+        contextPressure = null
+      } else {
+        const resolved = await rt.contextRuntime.resolveWindow?.(contextTarget, contextOptions).catch(() => undefined)
+        const size = (resolved?.source !== 'default' && Number.isSafeInteger(resolved?.window) && resolved.window > 0
+          ? resolved.window
+          : undefined)
+          ?? (Number.isSafeInteger(measured.reportedWindow) && measured.reportedWindow > 0 ? measured.reportedWindow : undefined)
+          ?? contextPressure?.contextWindow
+        contextPressure = size !== undefined ? { pressureTokens: used, projectedTokens: used, contextWindow: size } : null
+      }
+    }
+    const contextBreakdown = normalizeContextBreakdown(projValues?.contextBreakdown)
 
     return {
       sessionId,
@@ -718,6 +946,10 @@ export function install(rt) {
       plan,
       queue,
       questions,
+      ...(todos !== null ? { todos } : {}),
+      ...(goal !== null ? { goal } : {}),
+      ...(contextPressure !== null ? { contextPressure } : {}),
+      ...(contextBreakdown !== null ? { contextBreakdown } : {}),
     }
   }
 
@@ -732,7 +964,8 @@ export function install(rt) {
     const currentControls = await readControls(sessionId, signal)
     const rawRef = body?.ref === undefined || body?.ref === null ? currentControls.model?.ref : String(body.ref).trim()
     if (!rawRef) throw invalid('Choose a model first')
-    const ref = await rt.resolveModel(rawRef)
+    const modelScope = await rt.sessionModelScope?.(sessionId, {}, rawRef)
+    const ref = await rt.resolveModel(rawRef, modelScope)
     const { provider, model } = splitRef(ref)
     if (!provider || !model) throw invalid('Invalid model reference')
 
@@ -741,19 +974,20 @@ export function install(rt) {
       if (body.effort === null || body.effort === '') {
         reasoningEffort = undefined
       } else {
-        reasoningEffort = await rt.resolveEffort(ref, String(body.effort))
+        reasoningEffort = await rt.resolveEffort(ref, String(body.effort), modelScope)
       }
     } else if (ref === currentControls.model?.ref && currentControls.model?.effort) {
-      reasoningEffort = await rt.resolveEffort(ref, currentControls.model.effort).catch(() => undefined)
+      reasoningEffort = await rt.resolveEffort(ref, currentControls.model.effort, modelScope).catch(() => undefined)
     }
 
     try {
-      await controller.selectModel({
+      const select = () => controller.selectModel({
         sessionId,
         provider,
         model,
         ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
       })
+      await (rt.withSessionModelScope === undefined ? select() : rt.withSessionModelScope(provider, model, modelScope, select))
     } catch (error) {
       throw windowError(error)
     }
@@ -809,12 +1043,16 @@ export function install(rt) {
     }
     const list = commands.list(agent) ?? []
     return {
-      commands: list.map(item => ({
-        name: item.name,
-        description: item.description ?? '',
-        ...(item.input !== undefined ? { input: item.input } : {}),
-        ...(item.definitionId !== undefined ? { definitionId: item.definitionId } : {}),
-      })),
+      commands: list.map((item) => {
+        const aliases = aliasesOfDescriptor(item)
+        return {
+          name: item.name,
+          description: item.description ?? '',
+          ...(aliases.length > 0 ? { aliases } : {}),
+          ...(item.input !== undefined ? { input: item.input } : {}),
+          ...(item.definitionId !== undefined ? { definitionId: item.definitionId } : {}),
+        }
+      }),
     }
   }
 
@@ -833,7 +1071,9 @@ export function install(rt) {
     let execution
     try {
       const agent = await rt.resolveAgent(sessionId)
-      execution = await commands.execute(agent, line, claimed.submittedAttachments, signal ?? AbortSignal.timeout(30_000))
+      const descriptors = typeof commands?.list === 'function' ? commands.list(agent) : []
+      const canonicalLine = canonicalizeCommandLine(line, descriptors)
+      execution = await commands.execute(agent, canonicalLine, claimed.submittedAttachments, signal ?? AbortSignal.timeout(30_000))
     } catch (error) {
       claimed.restore?.()
       throw error
@@ -847,6 +1087,37 @@ export function install(rt) {
       result: execution.result ?? null,
       controls: await readControls(sessionId, signal).catch(() => undefined),
     }
+  }
+
+  async function recordSessionFeedback(body, signal) {
+    writeCheck()
+    await rt.load()
+    const sessionId = requireSessionId(body?.sessionId)
+    if (!isOwnedClassic(sessionId)) throw refused('Session feedback applies to Classic sessions only')
+    const text = typeof body?.text === 'string' ? body.text.trim() : ''
+    const category = typeof body?.category === 'string' && body.category.trim() !== '' ? body.category.trim() : undefined
+    if (text === '' && category === undefined) throw invalid('Feedback text or category is required')
+    const agent = await rt.resolveAgent(sessionId)
+    const feedbackService = serviceOf(ctx, 'sessionFeedback')
+    if (typeof feedbackService?.record === 'function') {
+      const res = await feedbackService.record({
+        sessionId: agent?.session?.id ?? sessionId,
+        ...(text !== '' ? { text } : {}),
+        ...(category !== undefined ? { category } : {}),
+      })
+      if (res?.ok === false) throw refused(res?.error?.message || 'Could not record feedback')
+      notify()
+      return { recorded: true }
+    }
+    const commands = serviceOf(ctx, 'commands')
+    if (typeof commands?.execute === 'function') {
+      const payload = [category ? `[${category}]` : '', text].filter(Boolean).join(' ')
+      const exec = await commands.execute(agent, `/feedback ${payload}`, [], signal ?? AbortSignal.timeout(15_000))
+      if (exec?.result?.kind === 'error') throw refused(exec.result.text || 'Could not record feedback')
+      notify()
+      return { recorded: true, result: exec?.result ?? null }
+    }
+    throw refused('Session feedback is unavailable on this host')
   }
 
   async function listSkills(body, signal) {
@@ -876,12 +1147,18 @@ export function install(rt) {
     const liveAgent = classic ? serviceOf(ctx, 'agents')?.get?.(sessionId) : undefined
     const refs = liveAgent !== undefined ? serviceOf(ctx, 'fileReferences') : undefined
     let realRoot = null
+    let extraRoots = []
     try {
-      realRoot = classic
-        ? await resolveClassicSessionRoot(rt, ctx, sessionId, liveAgent, effectiveSignal)
-        : await resolveSafeSessionRoot(rt, ctx, sessionId)
+      if (classic) {
+        realRoot = await resolveClassicSessionRoot(rt, ctx, sessionId, liveAgent, effectiveSignal)
+      } else {
+        const roots = await resolveSafeSessionRoots(rt, ctx, sessionId)
+        realRoot = roots[0]?.path ?? null
+        extraRoots = roots.slice(1)
+      }
     } catch {
       realRoot = null
+      extraRoots = []
     }
 
     if (liveAgent !== undefined && typeof refs?.list === 'function') {
@@ -909,7 +1186,46 @@ export function install(rt) {
 
     if (realRoot === null) return { files: [] }
     try {
-      const files = await listSafeWorkspaceFiles(rt, realRoot, query, effectiveSignal)
+      const stripInternal = entry => ({ path: entry.path, kind: entry.kind })
+      if (extraRoots.length === 0) {
+        const files = await listSafeWorkspaceFiles(rt, realRoot, query, effectiveSignal)
+        return { files: files.map(stripInternal) }
+      }
+      const rootCount = 1 + extraRoots.length
+      const perRootWalked = Math.max(500, Math.floor(LIST_FILES_MAX_WALKED / rootCount))
+      const buckets = await Promise.all([
+        listSafeWorkspaceFiles(rt, realRoot, query, effectiveSignal, {
+          maxResults: LIST_FILES_MAX_RESULTS,
+          maxWalked: perRootWalked,
+        }),
+        ...extraRoots.map(extra => listSafeWorkspaceFiles(rt, extra.path, query, effectiveSignal, {
+          maxResults: LIST_FILES_MAX_RESULTS,
+          maxWalked: perRootWalked,
+          absolutePrefix: extra.path,
+          matchPrefix: extra.name,
+        })),
+      ])
+      // Interleave results round-robin across all roots so a large primary folder can never
+      // starve extra project folders, and deduplicate overlapping/nested roots by real path.
+      const files = []
+      const seenReal = new Set()
+      const cursors = buckets.map(() => 0)
+      while (files.length < LIST_FILES_MAX_RESULTS) {
+        let progressed = false
+        for (let i = 0; i < buckets.length && files.length < LIST_FILES_MAX_RESULTS; i += 1) {
+          const bucket = buckets[i]
+          while (cursors[i] < bucket.length) {
+            const candidate = bucket[cursors[i]++]
+            const key = process.platform === 'win32' ? candidate.realPath.toLowerCase() : candidate.realPath
+            if (seenReal.has(key)) continue
+            seenReal.add(key)
+            files.push(stripInternal(candidate))
+            progressed = true
+            break
+          }
+        }
+        if (!progressed) break
+      }
       return { files }
     } catch {
       return { files: [] }
@@ -963,6 +1279,19 @@ export function install(rt) {
     pendingQuestions.delete(requestId)
     entry.reject(userQuestionError('Cancelled by user', 'ASK_CANCELLED'))
     return { accepted: true }
+  }
+
+  async function holdUserQuestion(body) {
+    writeCheck()
+    await rt.load()
+    const sessionId = requireSessionId(body?.sessionId)
+    if (!isDrawableQuestionSession(sessionId)) throw notFound('Unknown session')
+    const requestId = typeof body?.requestId === 'string' ? body.requestId.trim() : ''
+    if (requestId === '') throw invalid('A question id is required')
+    const entry = pendingQuestions.get(requestId)
+    if (entry === undefined || entry.sessionId !== sessionId) throw stale('This question is no longer open')
+    const held = body?.held !== false
+    return { accepted: entry.setHeld?.(held) === true, held: entry.held === true }
   }
 
   async function updateQueue(body) {
@@ -1091,7 +1420,9 @@ export function install(rt) {
     'files',
     'question-answer',
     'question-dismiss',
+    'question-hold',
     'queue-update',
+    'feedback',
   ])
 
   const sessionControlsEndpoint = async (name, body = {}, signal) => {
@@ -1114,8 +1445,12 @@ export function install(rt) {
         return await answerUserQuestion(body)
       case 'question-dismiss':
         return await dismissUserQuestion(body)
+      case 'question-hold':
+        return await holdUserQuestion(body)
       case 'queue-update':
         return await updateQueue(body)
+      case 'feedback':
+        return await recordSessionFeedback(body, signal)
       default:
         throw notFound(`Unknown endpoint session-${name}`)
     }

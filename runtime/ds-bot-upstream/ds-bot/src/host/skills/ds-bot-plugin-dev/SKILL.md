@@ -18,9 +18,9 @@ Always pick the simplest extension layer that satisfies the user's requirement:
    - Best when integrating one of the built-in catalog services (OAuth, API key, or keyless) or a user-managed HTTP MCP server routed through DS Bot's loopback connector gateway (`readOnly` policy, OAuth token refresh, per-Bot `offFor`).
 3. **Custom Local Agent CLI (`local-acp-<id>`):**
    - Best when connecting an external ACP-compatible coding CLI (`Settings → Models → Local agents`, validated via `validateCustom`) that should receive DS Bot team tools over `LoopbackMcp` / `mcp-stdio.js`.
-4. **Standalone DSH Plugin (`profiles/<profile>`) or Core `ds-bot` Change — last resort:**
-   - Required only for new DSH kernel/Cordis services, client UI views, HTTP endpoints (`/api/bot`), or IM platform adapters.
-   - Always obtain explicit user confirmation first (requires host stop/restart, profile installs, or client rebuilds/tests in a source checkout).
+4. **DSH Plugins (`plugin_manager`) or Core `ds-bot` Change:**
+   - To list, install, remove (uninstall), or enable/disable DSH plugin bundles live, call DSH's `plugin_manager` (`action: 'list_bundles' | 'install_bundle' | 'remove_bundle' | 'set_bundle'`) — available on both Model Bots and Local-Agent Bots. DS Bot intercepts bundle mutations behind an inline human approval card, enforces kill-list/consent checks, and keeps team slots and state in sync without editing `profiles/` files directly.
+   - Authoring a new standalone DSH plugin or core `ds-bot` change is a last resort (only for new DSH kernel/Cordis services, client UI views, HTTP endpoints, or IM platform adapters) and requires explicit user confirmation.
 
 ## Non-Negotiable Self-Extension Guardrails
 
@@ -28,7 +28,7 @@ Always pick the simplest extension layer that satisfies the user's requirement:
 - **MCP approval gate:** Bot-saved `stdio` MCP servers ALWAYS start `approved: false` (`needs-approval`). Tell the user to approve the capability in `Settings → Tools → Capabilities` before attaching or testing it. HTTP/HTTPS `streamable-http` MCP servers start `approved: true`.
 - **Safe artifact location:** Store Bot-authored scripts, local MCP servers, and helper packages under `<workspace>/plugins/<name>` — NEVER inside `<DSH_HOME>` or `bot/`.
 - **Progressive disclosure in authored skills:** Keep every skill's `SKILL.md` concise (~40–85 lines covering safety, decision criteria, and routing) and put schemas, templates, and walkthroughs into on-demand `references/*.md` files.
-- **DSH plugin isolation & safety:** Standalone DSH plugins MUST declare `"@deepseek-ai/*": "*"` in `peerDependencies`, respect `sessionId !== botId` (do not conflate session IDs with Bot IDs), never claim `id: bot`, `local-*`, or `local-acp-*`, and never edit live `cordis.patch.yml`, `package.json`, or `bot/state.json`.
+- **DSH plugin isolation & safety:** Standalone DSH plugins MUST declare every `@deepseek-ai/*` package they use in `peerDependencies` (`"*"` by default; a lower-bounded range such as `">=0.2.2-rc.5"` when the plugin needs an API that only exists from that version; never an exact pin), respect `sessionId !== botId` (do not conflate session IDs with Bot IDs), never claim `id: bot`, `local-*`, or `local-acp-*`, and never edit live `cordis.patch.yml`, `package.json`, or `bot/state.json`.
 - **No hand-edited client bundles:** For core `ds-bot` UI edits, modify `ds-bot/src/client/` and run `npm run build`; never edit `ds-bot/client.js` or `ds-bot/link.js` by hand.
 
 ## On-Demand References

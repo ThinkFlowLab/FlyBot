@@ -104,7 +104,11 @@ function normalizePlugin(first, second) {
   const kind = typeof manifest.kind === 'string' && manifest.kind.trim() !== '' ? manifest.kind.trim() : (url ? 'esm' : 'builtin')
   const packageName = typeof manifest.packageName === 'string' && manifest.packageName.trim() !== '' ? manifest.packageName.trim() : null
   const dir = typeof manifest.dir === 'string' && manifest.dir.trim() !== '' ? manifest.dir.trim() : null
-  const external = manifest.external === true || source === 'local' || source === 'bundle'
+  const external = manifest.external === true || source === 'local' || source === 'bundle' || source === 'dsh-bundle' || source === 'dsh-plugin'
+  const gateStatus = typeof manifest.gateStatus === 'string' && manifest.gateStatus.trim() !== '' ? manifest.gateStatus.trim() : null
+  const consentRequired = manifest.consentRequired === true
+  const consentDrifted = manifest.consentDrifted === true
+  const killed = manifest.killed === true
   return {
     id,
     name,
@@ -119,6 +123,10 @@ function normalizePlugin(first, second) {
     packageName,
     dir,
     external,
+    gateStatus,
+    consentRequired,
+    consentDrifted,
+    killed,
     unloadOnLeave: manifest.unloadOnLeave === true,
   }
 }
@@ -153,6 +161,10 @@ export function createPluginRuntime({
         external: entry.external,
         ...(entry.packageName ? { packageName: entry.packageName } : {}),
         ...(entry.dir ? { dir: entry.dir } : {}),
+        ...(entry.gateStatus ? { gateStatus: entry.gateStatus } : {}),
+        ...(entry.consentRequired ? { consentRequired: true } : {}),
+        ...(entry.consentDrifted ? { consentDrifted: true } : {}),
+        ...(entry.killed ? { killed: true } : {}),
         inject: entry.inject,
         pages: entry.pages,
         status: entry.status,
@@ -214,7 +226,10 @@ export function createPluginRuntime({
       return safe
     }
 
-    const registerSlot = (spec, component) => track(slots.register({ ...spec, pluginId: entry.id, runtime: runtimeRef.api }, component))
+    const registerSlot = (specOrName, component) => {
+      const base = typeof specOrName === 'string' ? { name: specOrName } : (specOrName && typeof specOrName === 'object' ? specOrName : {})
+      return track(slots.register({ ...base, pluginId: entry.id, runtime: runtimeRef.api }, component))
+    }
     const pluginSlots = Object.freeze({
       ...slots,
       register: registerSlot,
@@ -465,7 +480,7 @@ export function createPluginRuntime({
   function use(first, second) {
     const {
       id, name, inject, pages, apply, load, url, initialError,
-      source, kind, packageName, dir, external, unloadOnLeave,
+      source, kind, packageName, dir, external, gateStatus, consentRequired, consentDrifted, killed, unloadOnLeave,
     } = normalizePlugin(first, second)
     const existing = plugins.get(id)
     if (existing !== undefined) {
@@ -481,6 +496,10 @@ export function createPluginRuntime({
       packageName,
       dir,
       external,
+      gateStatus,
+      consentRequired,
+      consentDrifted,
+      killed,
       inject: Object.freeze(inject),
       pages: Object.freeze(pages),
       apply,

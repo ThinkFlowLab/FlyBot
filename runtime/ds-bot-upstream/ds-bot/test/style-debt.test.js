@@ -37,6 +37,18 @@ test('springs come from motion.js', () => {
   check('springs', 'Use a spring that motion.js exports, or add the new one there.')
 })
 
+test('stylesheet curves stay frozen', () => {
+  check('curves', 'Use a SPRING_* constant from motion.js (or ease/ease-out) instead of raw cubic-bezier() in CSS.')
+})
+
+test('!important counts only ever go down', () => {
+  check('importants', 'Remove the !important instead of adding one; the counts in test/style-debt.json are a freeze, not a budget.')
+})
+
+test('z-index comes from the LAYER ladder', () => {
+  check('layerSpecks', 'Use a --bt-z-* token from ui/layers.js instead of a numeric z-index >= 45.')
+})
+
 test('the checks catch what they look for and pass what they allow', () => {
   assert.deepEqual(checks.colors('x.js', '.a{color:#12AB56;background:rgba(1, 2, 3, .5);box-shadow:0 1px 2px rgba(0,0,0,.1)}'), ['#12ab56', 'rgba(1,2,3,.5)'])
   assert.deepEqual(checks.colors('x.js', '.a{border:1px solid Red;fill:oklch(60% .2 20);stroke:currentColor;color:var(--bt-green)}'), ['oklch(60% .2 20)', 'red'])
@@ -54,6 +66,13 @@ test('the checks catch what they look for and pass what they allow', () => {
   assert.deepEqual(checks.radii('x.js', '.a{border-radius:var(--r, 3px) 50%}'), [])
   assert.deepEqual(checks.springs('x.js', 'const GLIDE = springEasing(\n  1000,\n  63,\n)'), ['springEasing(1000,63,)'])
   assert.deepEqual(checks.springs('motion.js', 'export const SPRING = springEasing(400, 31.2)'), [])
+  assert.deepEqual(checks.curves('app/ui/src/app.css', '.a{transition:transform .2s cubic-bezier(.2,0,0,1)}'), ['cubic-bezier(.2,0,0,1)'])
+  assert.deepEqual(checks.curves('x.js', 'const s = "cubic-bezier(.2,0,0,1)"'), [])
+  assert.deepEqual(checks.importants('x.js', '.a{color:red!important;top:0 !important}'), ['!important', '!important'])
+  assert.deepEqual(checks.layerSpecks('app/ui/src/app.css', '.a{z-index:90}'), ['z-index:90'])
+  assert.deepEqual(checks.layerSpecks('app/ui/src/app.css', '.a{z-index:var(--bt-z-lightbox)}'), [])
+  assert.deepEqual(checks.layerSpecks('x.js', 'const s = { zIndex: 1100 }'), ['zIndex:1100'])
+  assert.deepEqual(checks.layerSpecks('ui/layers.js', 'z-index:1000'), [])
 })
 
 test('--write only lowers the list', () => {

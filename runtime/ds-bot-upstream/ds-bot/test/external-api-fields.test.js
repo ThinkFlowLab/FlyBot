@@ -47,7 +47,8 @@ test('team management accepts only safe fields and always supplies a non-user ac
   await operations[1](profile)
   await operations[2]({ name: 'Renamed team', notice: 'Welcome', mode: 'everyone', members: ['b1'], add: [], remove: [] })
   assert.deepEqual(calls[0], [profile, API_ACTOR])
-  assert.deepEqual(calls[1], [bot.id, profile, API_ACTOR])
+  assert.deepEqual(calls[1].slice(0, 3), [bot.id, profile, API_ACTOR])
+  assert.equal(typeof calls[1][4], 'function')
   assert.equal(calls[2][2], API_ACTOR)
   for (const operation of operations) await operation({})
   for (const operation of operations.slice(0, 2)) {
@@ -61,7 +62,6 @@ test('team management accepts only safe fields and always supplies a non-user ac
 
 test('group membership edits authorize every supplied Bot against the token targets', async t => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-api-members-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
   const bots = {
     b1: { id: 'b1', name: 'Allowed' }, b2: { id: 'b2', name: 'Hidden public' },
     bp: { id: 'bp', name: 'Private', private: true },
@@ -83,7 +83,11 @@ test('group membership edits authorize every supplied Bot against the token targ
   })
   assert.ok(principal)
   const routes = createApiRoutes(rt, { auth, runs: {}, sseClients: new Set() })
-  t.after(() => routes.dispose())
+  t.after(async () => {
+    await routes.dispose()
+    await auth.dispose()
+    rmSync(home, { recursive: true, force: true })
+  })
   for (const field of ['members', 'add', 'remove']) {
     for (const id of ['b2', 'bp', 'Hidden public', 'Private']) {
       await assert.rejects(routes.service.updateGroup(principal, 'r1', { [field]: [id] }), error => [403, 404].includes(error.status))

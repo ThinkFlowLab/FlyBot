@@ -47,7 +47,7 @@ export function createBrowserChannel({ now = Date.now, waitMs = WAIT_MS, staleMs
         if (client.queue.length === 0) clients.delete(id)
         continue
       }
-      if (client.open[botId] !== undefined && (best === undefined || client.seen > best.seen)) best = client
+      if (client.open[botId] !== undefined && (best === undefined || client.seen >= best.seen)) best = client
     }
     return best
   }
@@ -111,7 +111,7 @@ export function createBrowserChannel({ now = Date.now, waitMs = WAIT_MS, staleMs
   /** What a window reports for one request: `{ id, ok, page }` or `{ id, ok: false, error }`. */
   function result(payload) {
     return settle(String(payload?.id ?? ''), payload?.ok === true
-      ? { page: payload.page }
+      ? { page: payload.page, ...(payload.opened === true ? { opened: true } : {}) }
       : { error: String(payload?.error ?? 'The page could not be read') })
   }
 
@@ -128,6 +128,30 @@ export function createBrowserChannel({ now = Date.now, waitMs = WAIT_MS, staleMs
       pending.set(id, { client, resolve, timer })
       client.queue.push({ ...request, id, botId })
       client.wake?.()
+    })
+  }
+
+  /**
+   * Ask a window that shows this Bot's browser panel (or could show it) to open a new
+   * tab at `url` and switch the right panel to the browser view. Any present window
+   * counts: the panel need not already be open, since opening it is the point.
+   */
+  function open(botId, url) {
+    let best
+    for (const [id, client] of clients) {
+      if (!present(client)) {
+        if (client.queue.length === 0) clients.delete(id)
+        continue
+      }
+      if (best === undefined || client.seen >= best.seen) best = client
+    }
+    if (best === undefined) return Promise.resolve({ absent: true })
+    const id = `open-${++nextId}`
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => settle(id, { error: 'The Desktop app did not answer in time. Its window may be closed or busy.' }), readTimeoutMs)
+      pending.set(id, { client: best, resolve, timer })
+      best.queue.push({ id, botId, url, open: true })
+      best.wake?.()
     })
   }
 
@@ -167,7 +191,7 @@ export function createBrowserChannel({ now = Date.now, waitMs = WAIT_MS, staleMs
     holdListeners.add(listener)
     return () => holdListeners.delete(listener)
   }
-  return { wait, result, read, openPages, setHold, holdOf, holdSnapshot, subscribeHolds, dispose }
+  return { wait, result, read, open, openPages, setHold, holdOf, holdSnapshot, subscribeHolds, dispose }
 }
 
 const clean = (value, max) => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
@@ -245,6 +269,29 @@ export function pageText(page, { from = 0, size = TEXT_PAGE, itemsMax = ITEMS_MA
 }
 
 export const NO_BROWSER = 'Your browser panel is not open. It exists only in the desktop apps (DSH Desktop and DS Bot): ask the user to click your name at the top of your chat, open the browser from there, and load the page.'
+
+/** The only addresses `open_browser` may open: credential-free http(s), never a metadata service. */
+export function safeOpenBrowserUrl(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (trimmed === '' || trimmed.length > 2000) return null
+  let parsed
+  try { parsed = new URL(trimmed) } catch { return null }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  if (parsed.username !== '' || parsed.password !== '') return null
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+  // WHATWG URL normalizes an IPv4-mapped IPv6 host to hex form (`::ffff:a9fe:a9fe`
+  // for 169.254.169.254), so restore the dotted IPv4 before the metadata check or
+  // the whole 169.254.0.0/16 range slips past in mapped spelling.
+  const mapped = host.match(/^(?:(?:0+:){5}|::)ffff:(?:(\d+)\.(\d+)\.(\d+)\.(\d+)|([0-9a-f]{1,4}):([0-9a-f]{1,4}))$/)
+  const ipv4Host = mapped && mapped[1] !== undefined ? `${mapped[1]}.${mapped[2]}.${mapped[3]}.${mapped[4]}`
+    : mapped ? [parseInt(mapped[5], 16) >> 8, parseInt(mapped[5], 16) & 0xff, parseInt(mapped[6], 16) >> 8, parseInt(mapped[6], 16) & 0xff].join('.')
+    : host
+  if (/^169\.254\.\d+\.\d+$/.test(ipv4Host) || host === 'fd00:ec2::254' || host === 'metadata.google.internal') return null
+  return parsed.href
+}
+
+export const OPEN_BROWSER_BAD_URL = 'That address cannot open in your browser panel. Give a credential-free http(s) URL (a local preview such as http://localhost:5173/ works).'
 export const NO_PAGE = 'Your browser panel has no page open yet. Ask the user to load the page there first.'
 
 const OPEN_MAX = 64
@@ -260,7 +307,7 @@ export function install(rt) {
   const enabled = typeof config.browser === 'boolean' ? config.browser
     : ctx.get?.('profileContext')?.name === 'desktop' || process.env.DS_BOT_APP === '1'
   if (!enabled) {
-    Object.assign(rt, { browserEnabled: false, browserChannel: undefined, browserOpen: () => ({}) })
+    Object.assign(rt, { browserEnabled: false, browserChannel: undefined, browserOpen: () => ({}), browserOpenUrl: () => null })
     return
   }
   const channel = createBrowserChannel()
@@ -288,6 +335,26 @@ export function install(rt) {
     },
   }))
 
+  rt.teamTools.push(defineTool({
+    name: 'open_browser',
+    description: 'Open a URL in the browser panel on the right of your own chat in the desktop app, as a new tab, and switch that panel to the browser view so the user sees the page. Use it to show the user a page — a local preview you started, a live site, a result you built — instead of only pasting its URL in text. Only credential-free http(s) URLs open; file:, javascript:, data:, and addresses with embedded credentials are refused. It only opens the page: use read_browser afterwards to read what loaded. The panel is yours alone: other Bots have their own.',
+    parameters: {
+      url: { type: 'string', required: true, description: 'Credential-free http(s) URL to open in your browser panel' },
+    },
+    output,
+    async execute(args, exec) {
+      await rt.load()
+      const botId = rt.selfOf(exec.agent?.id)
+      if (botId === undefined || rt.botOf(botId) === undefined) return 'Only Bots on the team have a browser.'
+      const url = safeOpenBrowserUrl(args?.url)
+      if (url === null) return OPEN_BROWSER_BAD_URL
+      const result = await channel.open(botId, url)
+      if (result.absent) return NO_BROWSER
+      if (result.error) return `Your browser panel could not open that page: ${result.error}`
+      return `Opened ${url} in your browser panel on the right.`
+    },
+  }))
+
   // What a window reports as open: Bot ids on the team, each with a short address and title.
   const openOf = (value) => {
     const open = {}
@@ -298,5 +365,5 @@ export function install(rt) {
     }
     return open
   }
-  Object.assign(rt, { browserEnabled: true, browserChannel: channel, browserOpen: openOf })
+  Object.assign(rt, { browserEnabled: true, browserChannel: channel, browserOpen: openOf, browserOpenUrl: safeOpenBrowserUrl })
 }

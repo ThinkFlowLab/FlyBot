@@ -82,3 +82,23 @@ test('in a browser that blocks the window, the page offers the link instead', as
   assert.ok(notes.includes('The browser blocked the new window.'))
   assert.ok(notes.some(note => note.startsWith(`${ISSUES}?template=bug.yml`)))
 })
+
+test('on the DS Bot desktop app (dsBotApp), "Report on GitHub" opens directly without reserving about:blank', async () => {
+  const opened = []
+  const window = { dsBotApp: {}, open: (url = '') => { opened.push(String(url)); return null } }
+  const { notes, report } = page(window)
+  await report()
+  assert.equal(opened.length, 1)
+  assert.ok(opened[0].startsWith(`${ISSUES}?template=bug.yml`))
+  assert.ok(notes.includes('Opened a new GitHub issue with the diagnostics filled in. Check it before you submit.'))
+})
+
+test('in an embedded host that denies about:blank on reserve, go() still calls window.open with the real URL', async () => {
+  const opened = []
+  const window = { open: (url = '') => { opened.push(String(url)); return null } }
+  const { report } = page(window)
+  await report()
+  assert.equal(opened.length, 2)
+  assert.equal(opened[0], '')
+  assert.ok(opened[1].startsWith(`${ISSUES}?template=bug.yml`))
+})

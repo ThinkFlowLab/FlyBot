@@ -57,10 +57,13 @@ test('an added server signs in with OAuth, and the ones added before do not chan
   assert.equal(rt.state.connectors[id].custom.oauth, true)
   const seen = []
   const real = globalThis.fetch
-  globalThis.fetch = async (url) => {
+  const local = url => String(url?.url ?? url).startsWith('http://127.0.0.1:')
+  globalThis.fetch = async (url, init) => {
+    if (local(url)) return real(url, init)
     url = String(url?.url ?? url)
     seen.push(url)
     if (url.includes('oauth-authorization-server')) return json(AS)
+    if (url === 'https://as.test/token') return json({ access_token: 'AT-SIMULAR', refresh_token: 'RT-SIMULAR', token_type: 'Bearer', expires_in: 3600 })
     return new Response('', { status: 401 })
   }
   t.after(() => { globalThis.fetch = real })
@@ -71,10 +74,24 @@ test('an added server signs in with OAuth, and the ones added before do not chan
   const pending = rt.connectorsInternals.pendings.get(id)
   assert.equal(pending.kind, 'browser')
   assert.equal(new URL(pending.row.url).searchParams.get('client_id'), oauth.CIMD_CLIENT_ID)
-  // The saved metadata is what a later refresh rediscovers the authorization server from.
-  assert.equal(rt.state.connectors[id].oauth.resource, 'https://mcp.box.simular.ai/mcp')
+  // The prospective pin stays on the pending attempt in memory until sign-in completes,
+  // so cancelling never writes unverified OAuth state to disk.
+  assert.equal(rt.state.connectors[id].oauth, undefined, 'pin is not persisted before authorization completes')
+  assert.equal(pending.pendingOauth.resource, 'https://mcp.box.simular.ai/mcp')
+  assert.equal(pending.pendingOauth.issuer, AS.issuer)
+  assert.equal(pending.pendingOauth.tokenEndpointOrigin, 'https://as.test')
   assert.equal((await rowOf(id)).readOnly, undefined, 'no read-only switch before the first token')
   await rt.connectorEndpoint('connector-cancel', { id })
+  assert.equal(rt.state.connectors[id].oauth, undefined, 'cancelled sign-in leaves no persisted pin behind')
+
+  // Completing the callback commits the tokens and the pin atomically.
+  await rt.connectorEndpoint('connector-connect', { id })
+  const active = rt.connectorsInternals.pendings.get(id)
+  await rt.connectorEndpoint('connector-sign-in-code', { id, input: `${active.redirectUri}?code=CODE-1&state=${active.expectedState}` })
+  assert.equal(rt.secretValue(`CONNECTOR_${id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}_TOKEN`), 'AT-SIMULAR')
+  assert.equal(rt.state.connectors[id].oauth.resource, 'https://mcp.box.simular.ai/mcp')
+  assert.equal(rt.state.connectors[id].oauth.issuer, AS.issuer)
+  assert.equal(rt.state.connectors[id].oauth.tokenEndpointOrigin, 'https://as.test')
 
   // Where there is no address to sign in to, the user sets a fixed header instead.
   await assert.rejects(rt.connectorEndpoint('connector-add', { name: 'Spawn', command: 'npx -y mcp', oauth: true }), /OAuth sign-in needs an address/)

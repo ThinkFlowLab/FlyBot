@@ -212,6 +212,14 @@ test('the tools toolbar keeps its own stacking context for the hover bridge', ()
   assert.match(css, /\.bt-tools::after\{[^}]*z-index:-1/)
 })
 
+test('message hover bridges stay within the active gutter and the flat gap', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  assert.match(css, /\.bt-msg:is\(:hover,:has\(\+\.bt-utime:hover\)\):not\(\.bt-exchange \*\)>\.bt-msg-line:has\(>\.bt-tools\)::after\{[^}]*inset:0 auto 0 100%;width:82px/)
+  assert.match(css, /\.bt-astack>\.bt-msg:has\(\+\.bt-utime:hover\)>\.bt-msg-line>\.bt-tools\{opacity:1;visibility:visible\}/)
+  assert.match(css, /\.bt-tools::after\{[^}]*inset:-2px 0 auto;height:2px;z-index:-1/)
+  assert.match(css, /@media \(hover:hover\)\{[^}]*body\[data-bt-layout=flat\] \.bt-tools::after\{content:""\}/)
+})
+
 test('the flat toolbar hangs below reactions instead of covering them', () => {
   const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
   assert.match(css, /body\[data-bt-layout=flat\] \.bt-msg\{position:relative\}/)
@@ -222,7 +230,7 @@ test('the flat toolbar hangs below reactions instead of covering them', () => {
 
 test('on touch, the message toolbar sits below the message and is shorter', () => {
   const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
-  const touch = css.slice(css.indexOf('@media (hover:none)'), css.indexOf('.bt-mic-note'))
+  const touch = css.slice(css.lastIndexOf('@media (hover:none)'), css.indexOf('.bt-rec-bar'))
   // A touch tap opens the toolbar, so it must not sit over the bubble it belongs to.
   assert.match(touch, /\.bt-msg\{position:relative\}/)
   assert.match(touch, /\.bt-msg-line\{position:static\}/)
@@ -274,6 +282,19 @@ test('the panel strip and strip-less drawer top rows carry the shell window drag
   assert.match(pane, /className: 'bt-ptabs'[^}]*'data-window-drag': true/)
   assert.match(drawer, /className: 'bt-drawer-top'[^}]*'data-window-drag': !hasStrip \|\| undefined/)
   assert.match(drawer, /className: 'bt-subhead'[^}]*'data-window-drag': !hasStrip \|\| undefined/)
+})
+
+test('DSH Go drawer reserves the host chrome around Settings, the sidebar and the chat header', async () => {
+  const { module } = bench([])
+  const { botOwnCss, SHELL_CSS } = module.exports
+  const { DSH_SHELL_CSS, DSH_CONVERSATION_CSS } = await import('../src/client/styles-dsh.js')
+  for (const css of [SHELL_CSS, botOwnCss(SHELL_CSS)]) {
+    assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-ui-dialog-mask\[data-variant="console"\]\{top:max\(var\(--bt-chrome-top,0px\),var\(--dsh-app-inset-top,0px\),env\(safe-area-inset-top,0px\)\);bottom:max\(var\(--dsh-app-inset-bottom,0px\),env\(safe-area-inset-bottom,0px\)\)\}/)
+    assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-settings\{width:100%;height:100%\}/)
+    assert.match(css, /:root\[data-dsh-app-layout="drawer"\] \.bt-ov-search\{flex-shrink:0\}/)
+  }
+  assert.match(DSH_SHELL_CSS, /:root\[data-dsh-app-layout="drawer"\] \.bt-leftcol\{--bt-lc-clear:max\(var\(--dsh-app-inset-top,0px\),env\(safe-area-inset-top,0px\)\)\}/)
+  assert.match(DSH_CONVERSATION_CSS, /:root\[data-dsh-app-layout="drawer"\] header\[class\*="_header"\]:has\(\.bt-head\)\{padding-left:max\(0px,calc\(var\(--dsh-app-lead,0px\) - var\(--bt-chat-left,0px\)\)\)!important\}/)
 })
 
 test('dsh-mobile conversation header is opaque and catches hits without altering desktop', async () => {
@@ -369,24 +390,38 @@ test('sidebar top stays a single clean row with New section moved to CommandPale
 
 test('full-window modal layers keep a top drag strip in frameless windows while dialogs stay no-drag', () => {
   const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
-  const strip = /(:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) :is\([^)]+\)>:is\(\.bt-scrim,\.bt-backdrop\)::before,:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-opening::before)\{([^}]*)\}/.exec(css)
-  assert.ok(strip, 'modal top drag strip rule exists on scrim/backdrop and opening cover')
-  assert.match(strip[2], /position:absolute/)
-  assert.match(strip[2], /inset:0 0 auto/)
-  assert.match(strip[2], /height:var\(--bt-modal-drag-h,0px\)/)
-  assert.match(strip[2], /z-index:1/)
-  assert.match(strip[2], /-webkit-app-region:drag/)
-  assert.match(strip[2], /app-region:drag/)
+  const dialogCss = readFileSync(new URL('../src/client/ui/dialog.js', import.meta.url), 'utf8')
+  const openingStrip = /(:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-opening::before)\{([^}]*)\}/.exec(css)
+  assert.ok(openingStrip, 'opening cover top drag strip rule exists')
+  assert.match(openingStrip[2], /position:absolute/)
+  assert.match(openingStrip[2], /inset:0 0 auto/)
+  assert.match(openingStrip[2], /height:var\(--bt-modal-drag-h,0px\)/)
+  assert.match(openingStrip[2], /z-index:1/)
+  assert.match(openingStrip[2], /-webkit-app-region:drag/)
+  assert.match(openingStrip[2], /app-region:drag/)
 
-  const leaving = /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) :is\([^)]+\)\[data-leaving\]>:is\(\.bt-scrim,\.bt-backdrop\)::before,:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-opening\[data-leaving\]::before\{([^}]*)\}/.exec(css)
-  assert.ok(leaving, 'leaving modal layers drop the drag strip')
-  assert.match(leaving[1], /-webkit-app-region:initial/)
+  const openingLeaving = /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-opening\[data-leaving\]::before\{([^}]*)\}/.exec(css)
+  assert.ok(openingLeaving, 'leaving opening cover drops the drag strip')
+  assert.match(openingLeaving[1], /-webkit-app-region:initial/)
 
-  const dialog = /(:is\(\.bt-settings-layer,\.bt-mem-layer,\.bt-palette-layer,\.bt-rn-layer,\.bt-priv-layer\)>:is\(\[role=dialog\],\[role=alertdialog\]\))\{([^}]*)\}/.exec(css)
-  assert.ok(dialog, 'dialog surfaces stay above the drag strip as no-drag')
-  assert.match(dialog[2], /z-index:2/)
-  assert.match(dialog[2], /-webkit-app-region:no-drag/)
-  assert.doesNotMatch(dialog[2], /position:relative/, 'keeps .bt-palette position:absolute intact')
+  // Masked Dialog carrier owns the drag strip for settings, memory, palette, release notes, privacy, lightbox, and modals.
+  const dialogStrip = /(:where\(:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask:not\(\[data-has-scrim\]\)\)::before,:where\(:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask\[data-has-scrim\]>\[data-bt-dialog-scrim\]\)::before)\{([^}]*)\}/.exec(dialogCss)
+  assert.ok(dialogStrip, 'DIALOG_CSS defines a top drag strip on masked dialogs and scrim children')
+  assert.match(dialogStrip[2], /position:absolute/)
+  assert.match(dialogStrip[2], /inset:0 0 auto/)
+  assert.match(dialogStrip[2], /height:var\(--bt-modal-drag-h,var\(--bt-titlebar-h,var\(--dsb-band,40px\)\)\)/)
+  assert.match(dialogStrip[2], /z-index:1/)
+  assert.match(dialogStrip[2], /-webkit-app-region:drag/)
+  assert.match(dialogStrip[2], /app-region:drag/)
+
+  const dialogLeaving = /:where\(:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask\[data-leaving\]:not\(\[data-has-scrim\]\)\)::before,:where\(:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask\[data-leaving\]\[data-has-scrim\]>\[data-bt-dialog-scrim\]\)::before\{([^}]*)\}/.exec(dialogCss)
+  assert.ok(dialogLeaving, 'leaving Dialog masks drop the drag strip')
+  assert.match(dialogLeaving[1], /-webkit-app-region:initial/)
+
+  const dialogSurface = /:where\(\.bt-ui-dialog\)\{([^}]*)\}/.exec(dialogCss)
+  assert.ok(dialogSurface, 'dialog surfaces stay above the drag strip as no-drag')
+  assert.match(dialogSurface[1], /z-index:2/)
+  assert.match(dialogSurface[1], /-webkit-app-region:no-drag/)
 
   const openingCard = /\.bt-opening>\.bt-opening-card\{([^}]*)\}/.exec(css)
   assert.ok(openingCard)
@@ -394,30 +429,25 @@ test('full-window modal layers keep a top drag strip in frameless windows while 
   assert.match(openingCard[1], /z-index:2/)
   assert.match(openingCard[1], /-webkit-app-region:no-drag/)
 
-  // Verify selectors match scrim/backdrop children and opening cover in frameless modes and skip fullscreen/Linux.
-  const hostSelector = strip[1].replace(/::before/g, '')
-  const scrimLayers = [
-    ['bt-settings-layer', 'bt-scrim'],
-    ['bt-mem-layer', 'bt-scrim'],
-    ['bt-palette-layer', 'bt-backdrop'],
-    ['bt-rn-layer', 'bt-scrim'],
-    ['bt-priv-layer', 'bt-scrim'],
-  ]
+  // Verify selectors match masked dialogs and opening cover in frameless modes and skip fullscreen/Linux.
+  const hostSelector = ':is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-ui-dialog-mask:not([data-has-scrim]), :is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-ui-dialog-mask[data-has-scrim]>[data-bt-dialog-scrim], :is(html[data-windows-titlebar],html[data-platform=darwin]):not([data-fullscreen]) .bt-opening'
+  const variants = ['console', 'palette', 'modal', 'lightbox']
   for (const attrs of ['data-windows-titlebar=""', 'data-platform="darwin"']) {
-    const html = `<!doctype html><html ${attrs}><body>${scrimLayers.map(([l, s]) => `<div class="${l}"><div class="${s}"></div><div role="dialog"></div></div>`).join('')}<div class="bt-opening"><div class="bt-opening-card"></div></div></body></html>`
+    const html = `<!doctype html><html ${attrs}><body>${variants.map(v => `<div class="bt-ui-dialog-mask" data-bt-dialog-mask="" data-variant="${v}"><div class="bt-ui-dialog" role="dialog"></div></div>`).join('')}<div class="bt-ui-dialog-mask" data-has-scrim=""><div data-bt-dialog-scrim=""></div><div class="bt-ui-dialog" role="dialog"></div></div><div class="bt-opening"><div class="bt-opening-card"></div></div></body></html>`
     const { window } = new JSDOM(html)
-    for (const [l, s] of scrimLayers) {
-      assert.equal(window.document.querySelector(`.${l} > .${s}`).matches(hostSelector), true, `${attrs} matches .${l} > .${s}`)
+    for (const v of variants) {
+      assert.equal(window.document.querySelector(`.bt-ui-dialog-mask[data-variant="${v}"]`).matches(hostSelector), true, `${attrs} matches variant ${v}`)
     }
+    assert.equal(window.document.querySelector('[data-bt-dialog-scrim]').matches(hostSelector), true, `${attrs} matches scrim child`)
     assert.equal(window.document.querySelector('.bt-opening').matches(hostSelector), true, `${attrs} matches .bt-opening`)
     window.document.documentElement.dataset.fullscreen = 'true'
-    for (const [l, s] of scrimLayers) {
-      assert.equal(window.document.querySelector(`.${l} > .${s}`).matches(hostSelector), false, `fullscreen skips .${l} > .${s}`)
+    for (const v of variants) {
+      assert.equal(window.document.querySelector(`.bt-ui-dialog-mask[data-variant="${v}"]`).matches(hostSelector), false, `fullscreen skips variant ${v}`)
     }
     assert.equal(window.document.querySelector('.bt-opening').matches(hostSelector), false, 'fullscreen skips .bt-opening')
   }
-  const { window: linuxWin } = new JSDOM('<!doctype html><html><body><div class="bt-settings-layer"><div class="bt-scrim"></div><div role="dialog"></div></div></body></html>')
-  assert.equal(linuxWin.document.querySelector('.bt-settings-layer > .bt-scrim').matches(hostSelector), false)
+  const { window: linuxWin } = new JSDOM('<!doctype html><html><body><div class="bt-ui-dialog-mask" data-variant="console"><div class="bt-ui-dialog" role="dialog"></div></div></body></html>')
+  assert.equal(linuxWin.document.querySelector('.bt-ui-dialog-mask').matches(hostSelector), false)
 
   // Narrow-viewport fullscreen settings and memory dialogs keep top drag strips, shift overlays, and clear drag on exit.
   assert.match(css, /--bt-modal-drag-h:max\(0px,calc\(var\(--bt-titlebar-h,0px\) - var\(--bt-chrome-top,0px\)\)\)/)
@@ -425,12 +455,219 @@ test('full-window modal layers keep a top drag strip in frameless windows while 
   assert.match(css, /\.bt-tour-layer\{-webkit-app-region:initial;app-region:initial\}/)
   assert.match(css, /:is\(\.bt-set-palette,\.bt-tour-card\)\{z-index:2;-webkit-app-region:no-drag;app-region:no-drag\}/)
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-settings::before\{[^}]*-webkit-app-region:drag/)
-  assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-settings-layer\[data-leaving\] \.bt-settings::before\{-webkit-app-region:initial;app-region:initial\}/)
+  assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask\[data-variant="console"\]\[data-leaving\] \.bt-settings::before\{-webkit-app-region:initial;app-region:initial\}/)
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-settings-close\{top:calc\(14px \+ var\(--bt-modal-drag-h,0px\)\)\}/)
-  assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-set-palette-layer\{padding-top:calc\(12px \+ var\(--bt-modal-drag-h,0px\)\)\}/)
-  assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-set-palette-scrim::before\{[^}]*-webkit-app-region:drag/)
-  assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-settings-layer\[data-leaving\] \.bt-set-palette-scrim::before\{-webkit-app-region:initial;app-region:initial\}/)
+  assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask\[data-variant="palette"\]\[data-local\]\{padding-top:calc\(12px \+ var\(--bt-modal-drag-h,0px\)\)\}/)
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-mem\{padding-top:var\(--bt-modal-drag-h,0px\);box-sizing:border-box\}/)
   assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-mem::before\{[^}]*-webkit-app-region:drag/)
-  assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-mem-layer\[data-leaving\] \.bt-mem::before\{-webkit-app-region:initial;app-region:initial\}/)
+  assert.match(css, /:is\(html\[data-windows-titlebar\],html\[data-platform=darwin\]\):not\(\[data-fullscreen\]\) \.bt-ui-dialog-mask\[data-variant="console"\]\[data-leaving\] \.bt-mem::before\{-webkit-app-region:initial;app-region:initial\}/)
+})
+
+test('main-Bot tile grows to fit its name and role chip without overflowing', () => {
+  const { window, module } = bench([])
+  const style = window.document.createElement('style')
+  style.textContent = module.exports.SHELL_CSS
+  window.document.head.appendChild(style)
+  const ruleOf = selector => [...style.sheet.cssRules].find(rule => rule.selectorText === selector)
+  const tile = ruleOf('.bt-tile')
+  const name = ruleOf('.bt-tile-name')
+  const chip = ruleOf('.bt-chip')
+  assert.ok(tile && name && chip)
+  assert.equal(tile.style.getPropertyValue('width'), '')
+  assert.equal(tile.style.getPropertyValue('min-width'), '95px')
+  assert.equal(tile.style.getPropertyValue('max-width'), '100%')
+  assert.equal(tile.style.getPropertyValue('box-sizing'), 'border-box')
+  assert.equal(name.style.getPropertyValue('max-width'), '100%')
+  assert.equal(name.style.getPropertyValue('box-sizing'), 'border-box')
+  assert.equal(chip.style.getPropertyValue('display'), 'inline-block')
+  assert.equal(chip.style.getPropertyValue('max-width'), '100%')
+  assert.equal(chip.style.getPropertyValue('box-sizing'), 'border-box')
+})
+
+test('plugin mode reserves the Windows DSH caption-menu band above the sidebar top row (#2901, #2896)', () => {
+  const sharedCss = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  const dshCss = readFileSync(new URL('../src/client/styles-dsh.js', import.meta.url), 'utf8')
+
+  // Standalone desktop app keeps the unified 52px caption band in shared SHELL_CSS.
+  assert.match(sharedCss, /html\[data-windows-titlebar\] \.bt-leftcol:not\(\[data-left=rail\]\)\{padding-top:0\}/)
+  assert.match(sharedCss, /html\[data-windows-titlebar\] \.bt-leftcol:not\(\[data-left=rail\]\) \.bt-side-top\{height:var\(--bt-titlebar-h,52px\);padding:0 2px 0 calc\(var\(--bt-caption-start,0px\) \+ 34px\);-webkit-app-region:drag;app-region:drag\}/)
+
+  // Plugin-only DSH_SHELL_CSS restores top clearance and clears drag on .bt-side-top so
+  // DSH Desktop's Windows caption menubar and the sidebar toggle stay uncovered and clickable.
+  assert.match(dshCss, /html\[data-windows-titlebar\] \.bt-leftcol:not\(\[data-left=rail\]\)\{padding-top:var\(--bt-lc-clear\)\}/)
+  assert.match(dshCss, /html\[data-windows-titlebar\] \.bt-leftcol:not\(\[data-left=rail\]\) \.bt-side-top\{height:52px;padding:0 2px 0 4px;-webkit-app-region:no-drag;app-region:no-drag\}/)
+
+  // Verify the selectors match open/drawer sidebars under html[data-windows-titlebar] and skip rail / non-Windows hosts.
+  const { window: win } = new JSDOM(`<!doctype html><html data-windows-titlebar=""><body>
+    <div class="bt-leftcol" data-left="open"><div class="bt-side-top"></div></div>
+    <div class="bt-leftcol" data-left="drawer"><div class="bt-side-top"></div></div>
+    <div class="bt-leftcol" data-left="rail"><div class="bt-rail-top"></div></div>
+  </body></html>`)
+  const colSel = 'html[data-windows-titlebar] .bt-leftcol:not([data-left=rail])'
+  const topSel = 'html[data-windows-titlebar] .bt-leftcol:not([data-left=rail]) .bt-side-top'
+  assert.equal(win.document.querySelector('[data-left="open"]').matches(colSel), true)
+  assert.equal(win.document.querySelector('[data-left="drawer"]').matches(colSel), true)
+  assert.equal(win.document.querySelector('[data-left="rail"]').matches(colSel), false)
+  assert.equal(win.document.querySelector('[data-left="open"] .bt-side-top').matches(topSel), true)
+  assert.equal(win.document.querySelector('[data-left="drawer"] .bt-side-top').matches(topSel), true)
+
+  const { window: mac } = new JSDOM('<!doctype html><html data-platform="darwin"><body><div class="bt-leftcol" data-left="open"><div class="bt-side-top"></div></div></body></html>')
+  assert.equal(mac.document.querySelector('.bt-leftcol').matches(colSel), false)
+  assert.equal(mac.document.querySelector('.bt-side-top').matches(topSel), false)
+})
+
+test('macOS DSH sidebar toolbar excludes its buttons from window dragging (#2980)', async () => {
+  const { DSH_SHELL_CSS } = await import('../src/client/styles-dsh.js')
+  const selector = 'html[data-platform=darwin] .bt-side-top button'
+  assert.ok(DSH_SHELL_CSS.includes(`${selector}{-webkit-app-region:no-drag}`))
+  const { window } = new JSDOM('<html data-platform="darwin"><div class="bt-side-top"><button></button><span></span></div><button></button></html>')
+  const { document } = window
+  const [toolbarButton, outsideButton] = document.querySelectorAll('button')
+  assert.equal(toolbarButton.matches(selector), true)
+  assert.equal(outsideButton.matches(selector), false)
+  assert.equal(document.querySelector('.bt-side-top span').matches(selector), false)
+  document.documentElement.dataset.platform = 'win32'
+  assert.equal(toolbarButton.matches(selector), false)
+})
+
+test('command and group search palettes use light/dark calibrated backdrop and opaque elevated card surface', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  assert.match(css, /\.bt-backdrop\{[^}]*background:rgba\(0,0,0,\.18\)/)
+  assert.match(css, /body\[data-ds-dark-theme\] \.bt-backdrop\{background:rgba\(0,0,0,\.38\)\}/)
+  assert.match(css, /\.bt-palette\{[^}]*background:var\(--bt-card\)[^}]*box-shadow:var\(--bt-dialog-shadow\)/)
+  assert.doesNotMatch(css, /\.bt-palette\{[^}]*background:var\(--bt-glass-bg\)/)
+  assert.match(css, /body\[data-ds-dark-theme\] \.bt-palette\{background:color-mix\(in srgb,var\(--bt-card\) 96%,var\(--bt-ink\) 4%\);border-color:var\(--bt-line-2\)\}/)
+})
+
+test('Windows frameless right panel compacts drawer top and subhead below the caption band', () => {
+  const { module } = bench([])
+  const evalPanelRow = (htmlAttrs, os) => {
+    const { window } = new JSDOM(`<!doctype html><html ${htmlAttrs}><head></head><body data-bt-os="${os}"><aside class="bt-panel"><div class="bt-panel-view"><div class="bt-drawer-top" data-window-drag=""></div><div class="bt-subhead" data-window-drag=""></div></div></aside></body></html>`)
+    const style = window.document.createElement('style')
+    style.textContent = module.exports.SHELL_CSS
+    window.document.head.appendChild(style)
+    const drawerTop = window.getComputedStyle(window.document.querySelector('.bt-drawer-top'))
+    const subhead = window.getComputedStyle(window.document.querySelector('.bt-subhead'))
+    return {
+      drawerTop: { minHeight: drawerTop.minHeight, paddingTop: drawerTop.paddingTop, paddingBottom: drawerTop.paddingBottom },
+      subhead: { minHeight: subhead.minHeight, paddingTop: subhead.paddingTop, paddingBottom: subhead.paddingBottom },
+    }
+  }
+
+  // Windows frameless: real CSS cascade overrides base 52px / [data-window-drag] 11px padding.
+  const win = evalPanelRow('data-windows-titlebar=""', 'windows')
+  assert.deepEqual(win.drawerTop, { minHeight: '40px', paddingTop: '6px', paddingBottom: '2px' })
+  assert.deepEqual(win.subhead, { minHeight: '40px', paddingTop: '6px', paddingBottom: '2px' })
+
+  // Windows fullscreen and macOS frameless keep the standard 52px / 11px top row.
+  const winFs = evalPanelRow('data-windows-titlebar="" data-fullscreen=""', 'windows')
+  assert.equal(winFs.drawerTop.minHeight, '52px')
+  assert.equal(winFs.drawerTop.paddingTop, '11px')
+
+  const mac = evalPanelRow('data-windows-titlebar=""', 'macos')
+  assert.equal(mac.drawerTop.minHeight, '52px')
+  assert.equal(mac.drawerTop.paddingTop, '11px')
+})
+
+test('sidebar list scrollbars auto-hide when idle and reveal on scroll or thumb hover', () => {
+  const css = readFileSync(new URL('../src/client/styles.js', import.meta.url), 'utf8')
+  const sidebar = readFileSync(new URL('../src/client/sidebar.js', import.meta.url), 'utf8')
+
+  assert.match(css, /@property --bt-sb-alpha\{syntax:'<number>';inherits:true;initial-value:0\}/)
+  assert.match(css, /\.bt-side:not\(\.bt-rail\)>\.bt-list\{[^}]*margin-right:-12px;scrollbar-gutter:stable;scrollbar-width:auto;scrollbar-color:auto;--bt-sb-alpha:0;transition:--bt-sb-alpha \.32s ease\}/)
+  assert.match(css, /\.bt-side:not\(\.bt-rail\)>\.bt-list\[data-scrolling\]\{--bt-sb-alpha:\.22;transition-duration:\.08s\}/)
+  assert.match(css, /\.bt-side:not\(\.bt-rail\)>\.bt-list::-webkit-scrollbar-thumb\{border:4px solid transparent;border-radius:6px;background:color-mix\(in srgb,var\(--bt-ink\) calc\(var\(--bt-sb-alpha\) \* 100%\),transparent\) padding-box\}/)
+  assert.match(css, /\.bt-side:not\(\.bt-rail\)>\.bt-list::-webkit-scrollbar-thumb:hover,\.bt-side:not\(\.bt-rail\)>\.bt-list::-webkit-scrollbar-thumb:active\{background:color-mix\(in srgb,var\(--bt-ink\) 32%,transparent\) padding-box\}/)
+  assert.match(css, /\.bt-rail \.bt-list\{[^}]*scrollbar-width:none\}/)
+  assert.match(css, /\.bt-rail \.bt-list::-webkit-scrollbar\{display:none\}/)
+  assert.match(css, /@media \(prefers-reduced-motion:reduce\)\{[^}]*\.bt-side:not\(\.bt-rail\)>\.bt-list[^}]*transition:none\}/)
+  assert.match(sidebar, /useAutoHideScrollbar/)
+  assert.match(sidebar, /onScroll:\s*onListScroll/)
+})
+
+test('lively alert question badge stays inside sidebar tile, row, and rail highlight bounds across standard and compact density', async () => {
+  const { appearanceCss } = await import('../src/client/appearance.js')
+  const { module } = bench([])
+  const css = module.exports.SHELL_CSS
+  const runCase = (extraCss = '') => {
+    const { window } = new JSDOM(`<!doctype html><html><head></head><body data-bt-motion="lively">
+      <div class="bt-tile"><span class="bt-mark" style="--bt-size:60px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="tile-whale-q">?</span></span></div>
+      <div class="bt-tile"><span class="bt-mark" style="--bt-size:60px"><span class="bt-mark" data-shape="kitty"></span><span class="bt-badge bt-badge-alert" id="tile-q">?</span></span></div>
+      <div class="bt-row"><span class="bt-mark" style="--bt-size:36px"><span class="bt-mark" data-shape="kitty"></span><span class="bt-badge bt-badge-alert" id="row-q">?</span></span></div>
+      <div class="bt-row"><span class="bt-mark" style="--bt-size:36px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="row-whale-q">?</span></span></div>
+      <div class="bt-side bt-rail"><div class="bt-row"><span class="bt-mark" style="--bt-size:44px"><span class="bt-mark" data-shape="whale"></span><span class="bt-badge bt-badge-alert" id="rail-q">?</span></span></div></div>
+    </body></html>`)
+    const style = window.document.createElement('style')
+    style.textContent = css
+    window.document.head.appendChild(style)
+    if (extraCss) {
+      const extra = window.document.createElement('style')
+      extra.textContent = extraCss
+      window.document.head.appendChild(extra)
+    }
+    return window
+  }
+
+  const hopMatch = /@keyframes bt-q-ride\{[^\n]*20%\{transform:translateY\(var\(--bt-q-hop,(-?\d+(?:\.\d+)?)px\)\)\}/.exec(css)
+  assert.ok(hopMatch, 'bt-q-ride defines a bounded pixel hop rather than an unbounded --bt-size fraction')
+  const baseHop = Number(hopMatch[1])
+  assert.ok(baseHop < 0 && baseHop >= -4, `bt-q-ride base hop (${baseHop}px) stays a subtle upward bounce`)
+
+  const baseTopMatch = /body\[data-bt-motion=lively\] \.bt-badge-alert\{[^}]*top:var\(--bt-q-top,(-?\d+(?:\.\d+)?)px\)/.exec(css)
+  assert.ok(baseTopMatch, 'lively .bt-badge-alert reads --bt-q-top with pixel fallback')
+  const baseTop = Number(baseTopMatch[1])
+
+  const ringPx = 1.5
+  const propPxOf = (window, id, prop, fallback) => {
+    const cs = window.getComputedStyle(window.document.getElementById(id))
+    const raw = cs.getPropertyValue(prop).trim()
+    return raw ? Number.parseFloat(raw) : fallback
+  }
+
+  // Standard density
+  const std = runCase()
+  const tileClearance = Number.parseFloat(std.getComputedStyle(std.document.querySelector('.bt-tile')).paddingTop)
+  const railClearance = (Number.parseFloat(std.getComputedStyle(std.document.querySelector('.bt-rail .bt-row')).height) - 44) / 2
+  const rowClearance = (Number.parseFloat(std.getComputedStyle(std.document.querySelector('body > .bt-row')).minHeight) - 36) / 2
+  assert.equal(tileClearance, 10)
+  assert.equal(railClearance, 6)
+  assert.equal(rowClearance, 9)
+
+  // Whale head crown sits right of center (tail on left) and whale tile seats snugly on crown.
+  assert.equal(std.getComputedStyle(std.document.getElementById('tile-whale-q')).getPropertyValue('--bt-q-x').trim(), '66%')
+  assert.equal(std.getComputedStyle(std.document.getElementById('tile-whale-q')).getPropertyValue('--bt-q-top').trim(), '2px')
+  assert.equal(std.getComputedStyle(std.document.getElementById('tile-whale-q')).getPropertyValue('--bt-q-hop').trim(), '-4px')
+  assert.equal(std.getComputedStyle(std.document.getElementById('row-whale-q')).getPropertyValue('--bt-q-x').trim(), '66%')
+  assert.equal(std.getComputedStyle(std.document.getElementById('rail-q')).getPropertyValue('--bt-q-x').trim(), '66%')
+  assert.equal(std.getComputedStyle(std.document.getElementById('tile-q')).getPropertyValue('--bt-q-x').trim(), '')
+  assert.equal(std.getComputedStyle(std.document.getElementById('row-q')).getPropertyValue('--bt-q-x').trim(), '')
+
+  for (const [id, clearance] of [
+    ['tile-whale-q', tileClearance],
+    ['tile-q', tileClearance],
+    ['rail-q', railClearance],
+    ['row-q', rowClearance],
+    ['row-whale-q', rowClearance],
+  ]) {
+    const restTop = propPxOf(std, id, '--bt-q-top', baseTop)
+    const hopPx = propPxOf(std, id, '--bt-q-hop', baseHop)
+    assert.ok(hopPx < 0 && hopPx >= -4, `standard ${id}: hop (${hopPx}px) stays bounded`)
+    const restClearance = clearance + restTop - ringPx
+    const peakClearance = clearance + restTop + hopPx - ringPx
+    assert.ok(restClearance >= 4, `standard ${id}: rest badge clears highlight top edge by ${restClearance.toFixed(1)}px`)
+    assert.ok(peakClearance >= 2, `standard ${id}: bounced badge stays inside highlight top edge by ${peakClearance.toFixed(1)}px`)
+  }
+
+  // Compact density tightens row/rail badge tokens via container inheritance so badges still stay inside highlights.
+  const compact = runCase(appearanceCss({ appearance: { density: 'compact' } }))
+  const cRailClearance = (Number.parseFloat(compact.getComputedStyle(compact.document.querySelector('.bt-rail .bt-row')).height) - 44) / 2
+  const cRowClearance = (Number.parseFloat(compact.getComputedStyle(compact.document.querySelector('body > .bt-row')).minHeight) - 36) / 2
+  assert.equal(cRailClearance, 2)
+  assert.equal(cRowClearance, 4)
+  for (const [id, clearance] of [['rail-q', cRailClearance], ['row-q', cRowClearance], ['row-whale-q', cRowClearance]]) {
+    const restTop = propPxOf(compact, id, '--bt-q-top', baseTop)
+    const hopPx = propPxOf(compact, id, '--bt-q-hop', baseHop)
+    const peakClearance = clearance + restTop + hopPx - ringPx
+    assert.ok(peakClearance >= 0.5, `compact ${id}: bounced badge stays inside highlight top edge by ${peakClearance.toFixed(1)}px`)
+  }
 })

@@ -21,7 +21,7 @@ MIT License, Copyright (c) 2026 DeepSeek
     fixture use a generic JSON schema; the captured parameter schemas and
     descriptions are from DeepSeek Harness.
   - mobile/src/ui/icons.tsx FishLogo, app/ui/src/primitives.js FishLogo, and
-    ds-bot/src/client/provider-logos.js DEEPSEEK_PATH draw DSH's official mark,
+    ds-bot/src/client/provider-logo-data.js DeepSeek mark draw DSH's official mark,
     the path of FishLogo in @deepseek-ai/dsh-client-ui-primitives (owner: DeepSeek),
     to name the DSH Agent and DeepSeek provider across the phone app, desktop
     window, and model provider cards.
@@ -100,7 +100,7 @@ Simple Icons (https://simpleicons.org)
 CC0 1.0 Universal, the Simple Icons contributors
 
   - ds-bot/src/client/connector-marks.js keeps the single-color brand path of
-    each connector service from Simple Icons 16.36.0 (the SI table), the
+    each connector service (including X) from Simple Icons 16.36.0 (the SI table), the
     Gmail, iCloud and QQ paths for the mailbox rows, and the Telegram, WeChat
     and Discord paths for the IM page.
 
@@ -228,7 +228,12 @@ No other third-party code is copied into this repository. At run time the
 plugin uses the @deepseek-ai/* packages of the DeepSeek Harness install it
 runs in; they are not bundled. The bundled ds-bot/office.js includes
 @xmldom/xmldom (https://github.com/xmldom/xmldom, MIT License, Copyright (c)
-jindw and contributors) from npm. esbuild is a build tool only. The plugin's
+jindw and contributors) from npm. At run time, DS Bot's Code Mode v2 uses
+quickjs-emscripten-core and @jitl/quickjs-ng-wasmfile-release-sync
+(https://github.com/justjake/quickjs-emscripten, MIT License, Copyright (c)
+Jake Teton-Landis; bundles QuickJS-ng, MIT License) and acorn
+(https://github.com/acornjs/acorn, MIT License, Copyright (c) Marijn Haverbeke
+and contributors) from npm. esbuild is a build tool only. The plugin's
 client.js bundles qrcode-generator from npm (MIT, Copyright (c) 2009 Kazuhiko
 Arase), and its link.js bundles the phone link from link/ with the packages
 it uses, listed below. The desktop app
@@ -280,6 +285,15 @@ their ideas; it does not contain their code.
     (packages/experimental/client-ui-voice-input), MIT: the voice chat
     records with the same steps (record, resample to 16 kHz mono, PCM16 WAV)
     before it calls the plugin's speech service.
+  - Factory Droid (https://factory.ai): architectural inspiration for Code Mode
+    v2's script-driven tool orchestration (isolated sandbox worker with warm
+    pooling, global memory accounting, and binary slot IPC, heredoc/directive
+    input blocks, zero-side-effect static preflight and taint-tracking dry-run
+    oracle, ergonomic tool return adapters, per-file write barrier, SHA-1
+    verbatim echo budgeting with persistent run logs, cross-mode history
+    projection, and foreground wait with approval pause and background
+    continuation). All code, prompts, and protocols in DS Bot are original
+    implementations.
 
 Agent logos (ds-bot/src/client/agent-logos.js)
 The logos name the agent CLI a Bot runs on. Each is a trademark of its owner:
@@ -289,6 +303,18 @@ GitHub Copilot (GitHub), Kimi (Moonshot AI), MiniMax (MiniMax), Mistral AI (Mist
 OpenAI (OpenAI). DS Bot is not affiliated with or endorsed by these owners.
 Vector marks from Simple Icons (https://simpleicons.org), CC0-1.0.
 Devin, OpenAI and Antigravity marks from the vendors' application icons.
+
+Provider and model logos (ds-bot/src/client/provider-logo-data.js)
+The marks identify third-party model providers and model families in Settings -> Providers
+and Usage views across desktop, Web, and mobile. Each is a trademark of its owner:
+DeepSeek, OpenAI, Anthropic / Claude, Google / Gemini, xAI / Grok, Alibaba / Qwen,
+Moonshot AI / Kimi, Zhipu / Z.ai, MiniMax, Mistral AI, Meta, OpenRouter, ModelGo, Ollama, Groq,
+Volcengine / BytePlus, Doubao, ByteDance Seed, SiliconFlow, Cohere, Together AI, Hugging Face,
+Xiaomi / MiMo, StepFun, Tencent / Hunyuan, 01.AI / Yi, Cerebras, LM Studio,
+Microsoft Azure, GitHub Copilot, Cloudflare, Vercel, Cognition / Devin, Cursor,
+Antigravity, OpenCode, Cline, and Windsurf. DS Bot is not affiliated with or endorsed by
+these owners. Marks reuse agent-logos.js, Simple Icons (CC0-1.0), and official vendor
+icons.
 
 Plugin logos (ds-bot/src/client/plugin-marks.js)
 The browser plugin marks identify their respective projects. Each is a trademark
@@ -311,3 +337,23 @@ License 1.1; the license texts ship next to the fonts.
     (https://github.com/adobe-fonts/source-serif).
   - Noto Serif SC (Source Han Serif), Copyright 2012 Google Inc.
 The subsets are renamed DS Bot Serif Latin and DS Bot Serif SC.
+
+Deep View (ds-bot/src/deep-view/)
+Adapted from @klarkxy/dsh-deep-view 0.4.0 (https://github.com/klarkxy/dsh-plugins),
+Apache License, Version 2.0, Copyright (c) 2026 klarkxy, building on deep-view 0.1.2
+(Apache-2.0) with DS Bot backward compatibility for confirm, form, and html nodes.
+
+Includes or depends on the following third-party components:
+  - OpenUI Lang parser design (@openuidev/lang-core), MIT License, Copyright (c) OpenUI
+  - morphdom (ds-bot/src/deep-view/react/canvas/vendor-morphdom.js), MIT License,
+    Copyright (c) Patrick Steele-Idem
+  - @xyflow/react (https://github.com/xyflow/xyflow), MIT License, Copyright (c) webkid GmbH
+  - @dagrejs/dagre (https://github.com/dagrejs/dagre), MIT License, Copyright (c) Chris Pettitt
+  - mafs (https://github.com/stevenpetryk/mafs), MIT License, Copyright (c) Steven Petryk
+  - maplibre-gl (https://github.com/maplibre/maplibre-gl-js), BSD-3-Clause License,
+    Copyright (c) MapLibre contributors
+  - jsonrepair (https://github.com/josdejong/jsonrepair), ISC License,
+    Copyright (c) Jos de Jong
+  - Inline HTML sandbox theme bridge & error capture adapted from
+    @deepseek-ai/dsh-client-ui-sidebar-documentpreview (MIT License, Copyright (c) 2026 DeepSeek)
+    and Agent Showcard 1.0 Specification (liliMozi/showcard).

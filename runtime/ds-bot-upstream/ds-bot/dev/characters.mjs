@@ -6,7 +6,7 @@
 // lean with the surface. The whale also keeps its shade and highlight layers for the
 // desktop app's start-window animation.
 //
-//   node dev/characters.mjs                   prints the CHARACTERS block for src/client/characters.js
+//   node dev/characters.mjs                   prints the CHARACTERS block for src/shared/characters.js
 //   node dev/characters.mjs --preview a.html  also writes a preview gallery
 import { writeFileSync } from 'node:fs'
 import { cross, dot, gradient, mm, mul, norm, rx, ry, rz, surfaceAt, tr } from '../src/client/avatar/sdf.js'

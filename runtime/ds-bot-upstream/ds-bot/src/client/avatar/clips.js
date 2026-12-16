@@ -138,7 +138,7 @@ export const CLIPS = {
     })
   },
   hop(rng) {
-    return clip(0.84, hopTracks(jitter(rng, 11)), { face: [[0.12, 'wide'], [0.7, null]] })
+    return clip(0.84, hopTracks(jitter(rng, 8.5)), { face: [[0.12, 'wide'], [0.7, null]] })
   },
   sway(rng) {
     return mirror(clip(1.8, {
@@ -311,14 +311,14 @@ export const CLIPS = {
   // until you answer.
   attention() {
     return clip(0.96, {
-      y: [[0, 0], [0.08, 0.6, 'out'], [0.24, -10, 'out'], [0.4, 0, 'in'], [0.46, 0.4, 'out'], [0.6, -7, 'out'], [0.76, 0, 'in'], [0.96, 0]],
+      y: [[0, 0], [0.08, 0.6, 'out'], [0.24, -7, 'out'], [0.4, 0, 'in'], [0.46, 0.4, 'out'], [0.6, -5, 'out'], [0.76, 0, 'in'], [0.96, 0]],
       sq: [[0, 0], [0.08, 0.07, 'out'], [0.16, -0.08, 'out'], [0.3, 0], [0.4, 0.1, 'out'], [0.5, -0.06, 'out'], [0.64, 0], [0.76, 0.08, 'out'], [0.86, -0.02], [0.96, 0]],
       pupil: [[0, 0], [0.24, 0.08], [0.6, 0.06], [0.96, 0]],
     })
   },
   call() {
     return clip(0.9, {
-      y: [[0, 0], [0.07, 0.5, 'out'], [0.22, -7, 'out'], [0.38, 0, 'in'], [0.44, 0.4, 'out'], [0.58, -5, 'out'], [0.74, 0, 'in'], [0.9, 0]],
+      y: [[0, 0], [0.07, 0.5, 'out'], [0.22, -5.5, 'out'], [0.38, 0, 'in'], [0.44, 0.4, 'out'], [0.58, -4, 'out'], [0.74, 0, 'in'], [0.9, 0]],
       sq: [[0, 0], [0.07, 0.06, 'out'], [0.15, -0.07, 'out'], [0.3, 0], [0.38, 0.08, 'out'], [0.47, -0.05, 'out'], [0.6, 0], [0.74, 0.06, 'out'], [0.82, -0.015], [0.9, 0]],
       scale: [[0, 0], [0.22, 0.04], [0.58, 0.03], [0.9, 0]],
       pupil: [[0, 0], [0.22, 0.06], [0.9, 0]],
@@ -345,7 +345,7 @@ export const CLIPS = {
   // ---- Done: a small celebration, not the same one every time.
   celebrate() {
     return clip(1.15, {
-      ...hopTracks(14),
+      ...hopTracks(10),
       yaw: [[0, 0], [0.1, -12, 'out'], [0.62, 360, 'inOut'], [1.15, 360, 'linear']],
     }, { commit: true, face: [[0.14, 'happy']], accent: 'sparkle' })
   },
@@ -356,7 +356,7 @@ export const CLIPS = {
     }, { face: [[0.06, 'happy']], accent: 'sparkle' })
   },
   hopHappy(rng) {
-    return clip(0.84, { ...hopTracks(jitter(rng, 10)), pupil: [[0, 0], [0.3, 0.06], [0.84, 0]] }, { face: [[0.08, 'happy']], accent: 'sparkle' })
+    return clip(0.84, { ...hopTracks(jitter(rng, 8.5)), pupil: [[0, 0], [0.3, 0.06], [0.84, 0]] }, { face: [[0.08, 'happy']], accent: 'sparkle' })
   },
 
   // ---- Asleep: now and then one eye opens a crack, looks to one side, then at you,

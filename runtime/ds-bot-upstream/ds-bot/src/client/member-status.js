@@ -1,51 +1,44 @@
-import { createElement as h, Fragment, useLayoutEffect, useRef, useState } from 'react'
-import { BotMark, colorOf, toolState } from './mark.js'
+import { createElement as h, Fragment, useState } from 'react'
+import { BotMark, RoomAvatar, colorOf, toolState } from './mark.js'
 import { inkText } from './inks.js'
-import { ChevronDownIcon } from './icons.js'
+import { ChevronDownIcon, ChevronRightIcon } from './icons.js'
 import { Elapsed, Shimmer, workPhrase } from './cells.js'
-import { SPRING_SHAPE, SPRING_TAP, spring, useLinger } from './motion.js'
-import { alwaysAllowScopeLabel, cleanApprovalReason } from './approval-helpers.js'
+import { SPRING_TAP, spring } from './motion.js'
+import { AppAccessCard, ToolApprovalCard } from './approval-card.js'
+import { IslandPanel, IslandPod, useIslandExit } from './ui/island.js'
 import { t } from './i18n.js'
+import { OPEN, STATUS_KEY, taskUrgency } from './task-board.js'
+import { memberWorkCount, roomApprovals } from './member-model.js'
+export { memberWorkCount, roomApprovals }
 
 // -------------------------------------------------------------------------
-// What a group's members are doing: above the group's composer, one capsule for the
-// members at work or waiting for an approval; above a Bot's own composer, one for the
-// groups it is at work in; and per member in the details panel, where the approvals
-// their group turns wait on are answered.
+// What a group's members are doing: inside the top Dynamic Island, one pod for
+// non-speaking members at work in this group (or from a Bot's own chat, the
+// groups it is at work in); and per member in the details panel, where the
+// approvals their group turns wait on are answered.
 
 const NO_WORK = { bots: {}, rooms: {}, approvals: [] }
 const NO_COMPUTER = { asks: {} }
 const FACES_MAX = 3
-const DOCK_EXIT_MS = 160
-
-// Pending approvals belonging to this group alone: DSH tool approvals and computer
-// app-access consents raised from members' hidden group Sessions, oldest first.
-export function roomApprovals(room, work = NO_WORK, computer = NO_COMPUTER, roster = { byId: {} }) {
-  if (!room) return []
-  const byId = roster?.byId ?? {}
-  const members = new Set(room.members ?? [])
-  const tools = (work?.approvals ?? [])
-    .filter(entry => entry.roomId === room.id && entry.answerable && byId[entry.botId] && members.has(entry.botId))
-    .map(entry => ({ kind: 'tool', id: entry.id, botId: entry.botId, bot: byId[entry.botId], at: entry.at ?? 0, approval: entry }))
-  const apps = Object.values(computer?.asks ?? {})
-    .filter(ask => ask.roomId === room.id && byId[ask.botId] && members.has(ask.botId))
-    .map(ask => ({ kind: 'computer-app', id: ask.id, botId: ask.botId, bot: byId[ask.botId], at: ask.at ?? 0, ask }))
-  return [...tools, ...apps].sort((a, b) => a.at - b.at)
-}
 
 // Only work in this group counts here; work elsewhere shows on the Bot's own chat
-// (its 'in {group}' capsule and sidebar group tag), not in every group it is in (#473).
+// (its 'in {group}' island pod and sidebar group tag), not in every group it is in (#473).
 export function memberWork(room, work = NO_WORK, computer = NO_COMPUTER) {
   const here = work.rooms?.[room.id] ?? []
   const asks = Object.values(computer?.asks ?? {})
-  return room.members.map((id) => {
+  const seen = new Set()
+  const out = []
+  for (const id of room.members ?? []) {
+    if (seen.has(id)) continue
+    seen.add(id)
     const approvals = (work.approvals ?? []).filter(entry => entry.botId === id && (entry.roomId === undefined || entry.roomId === room.id))
     const computerAsks = asks.filter(ask => ask.botId === id && ask.roomId === room.id)
     const local = here.find(entry => entry.botId === id)
     const doing = local ? { ...local, roomId: room.id } : undefined
     const waiting = approvals.length > 0 || computerAsks.length > 0
-    return { id, approvals, computerAsks, doing, here: local !== undefined, state: waiting ? 'ask' : doing ? 'work' : 'idle' }
-  })
+    out.push({ id, approvals, computerAsks, doing, here: local !== undefined, state: waiting ? 'ask' : doing ? 'work' : 'idle' })
+  }
+  return out
 }
 
 // The busy members, those waiting for an approval first.
@@ -82,148 +75,266 @@ export function summaryText(busy) {
   return { waiting, doing }
 }
 
-// What the capsule shows, as plain data: it outlives the work for its exit.
-function dockModel(sessionId, roster, work, computer) {
-  const room = roster.roomsById[sessionId]
+// Entries surfaced in the group's member-work pod: excludes the round's current
+// speaker (which the inline activity row draws), keeps DM approvals out of group
+// islands (#1623), and skips room approvals that ApprovalIslandPod already displays.
+function roomIslandEntries(room, work, roster, computer) {
+  const roomOnlyWork = { ...work, approvals: (work?.approvals ?? []).filter(entry => entry.roomId === room.id) }
+  const busy = dockMembers(busyMembers(room, roomOnlyWork, roster, computer))
+  if (busy.length === 0) return []
+  return busy.filter((entry) => {
+    if (entry.state !== 'ask') return true
+    return entry.approvals.some(item => !item.answerable)
+  })
+}
+
+// Pure data model for MemberWorkIslandPod (both group chats and a Bot's own DM).
+export function memberWorkIslandModel({ sessionId, roster, work = NO_WORK, computer = NO_COMPUTER, roomWork, roomApprovalsRaw, roomComputerAsksRaw, botAwayWork }) {
+  const room = roster?.roomsById?.[sessionId]
   if (room) {
-    const busy = dockMembers(busyMembers(room, work, roster, computer))
-    if (busy.length === 0) return null
-    const { waiting, doing } = summaryText(busy)
-    const hasRoomApproval = roomApprovals(room, work, computer, roster).length > 0
+    const scopedWork = roomWork !== undefined || roomApprovalsRaw !== undefined
+      ? { bots: {}, rooms: { [room.id]: roomWork ?? [] }, approvals: roomApprovalsRaw ?? [] }
+      : work
+    const scopedComputer = roomComputerAsksRaw !== undefined ? { asks: roomComputerAsksRaw } : computer
+    const items = roomIslandEntries(room, scopedWork, roster, scopedComputer)
+    if (items.length === 0) return null
+    const asks = items.filter(entry => entry.state === 'ask')
+    const workers = items.filter(entry => entry.state === 'work')
+    const waiting = asks.length > 0 ? summaryText(asks).waiting : ''
+    const firstWorker = workers[0]
+    const doing = firstWorker ? `${firstWorker.bot.name} · ${workPhrase(firstWorker.doing)}…` : ''
+    const expandable = items.length > 1
+    const first = items[0]
+    const ariaLabel = [
+      waiting,
+      firstWorker ? `${firstWorker.bot.name} · ${workPhrase(firstWorker.doing)}…${workers.length > 1 ? ` +${workers.length - 1}` : ''}` : '',
+    ].filter(Boolean).join(' · ')
     return {
-      open: hasRoomApproval ? { approval: room.id, details: room.id } : { details: room.id },
-      faces: busy.slice(0, FACES_MAX).map(entry => ({ id: entry.id, ask: entry.state === 'ask', state: workState(entry.doing) })),
-      waiting, doing,
+      kind: 'room',
+      room,
+      items,
+      expandable,
+      dotTone: asks.length > 0 ? 'star' : 'green',
+      waiting,
+      doing,
+      count: expandable ? items.length : null,
+      ariaLabel,
+      faces: items.slice(0, FACES_MAX).map(entry => ({ bot: entry.bot, ask: entry.state === 'ask', state: workState(entry.doing) })),
+      activity: !expandable && first.state === 'work' && first.here
+        ? { roomId: room.id, botId: first.bot.id, since: first.doing?.since, switching: first.doing?.switching === true }
+        : undefined,
     }
   }
-  const bot = roster.byId[sessionId]
-  // A running own chat has its activity row.
-  if (!bot || (work.bots?.[bot.id] !== undefined && work.bots[bot.id].roomId === undefined)) return null
-  const groups = botGroupWork(bot.id, work, roster)
+  const bot = roster?.byId?.[sessionId]
+  if (!bot) return null
+  if (botAwayWork === undefined && work?.bots?.[bot.id] !== undefined && work.bots[bot.id].roomId === undefined) return null
+  const groups = botAwayWork ?? botGroupWork(bot.id, work, roster)
   if (groups.length === 0) return null
   const [first] = groups
+  const expandable = groups.length > 1
+  const doing = `${t('in {name}', { name: first.room.name })} · ${workPhrase(first.doing)}…`
   return {
-    open: { session: first.room.id },
-    faces: [{ id: bot.id, ask: false, state: workState(first.doing) }],
+    kind: 'dm',
+    bot,
+    groups,
+    expandable,
+    dotTone: 'green',
     waiting: '',
-    doing: `${t('in {name}', { name: first.room.name })} · ${workPhrase(first.doing)}…${groups.length > 1 ? ` +${groups.length - 1}` : ''}`,
+    doing,
+    count: expandable ? groups.length : null,
+    ariaLabel: `${doing}${groups.length > 1 ? ` +${groups.length - 1}` : ''}`,
+    faces: [],
   }
 }
 
-function Face({ bot, ask, state }) {
-  return h('span', { className: 'bt-mw-face', 'data-ask': ask || undefined },
-    h(BotMark, { bot, size: 20, state: ask ? 'alert' : state }))
-}
-
-// The capsule springs to the width of what it says; it is measured, so the spring runs
-// between two real widths. A capsule that comes back starts from its own width.
-function useFitWidth(inner, key) {
-  const [width, setWidth] = useState(null)
-  useLayoutEffect(() => { setWidth(key && inner.current ? inner.current.offsetWidth : null) }, [key])
-  return width
-}
-
-// Above the composer, one capsule for everything at work: it opens the group's details
-// (or the header approval island when an approval waits here), or from a Bot's own chat
-// the group it is at work in.
-export function MemberDock({ sessionId, useRoster, useWork, useComputer, actions }) {
-  const roster = useRoster(value => value)
-  const work = useWork(value => value)
-  const computer = useComputer?.(value => value) ?? NO_COMPUTER
-  const live = dockModel(sessionId, roster, work, computer)
-  const [kept, leaving] = useLinger(live ? JSON.stringify(live) : null, DOCK_EXIT_MS)
-  const model = kept ? JSON.parse(kept) : null
-  const inner = useRef(null)
-  const width = useFitWidth(inner, kept)
+// Live member / cross-group work pod rendered inside the top Dynamic Island.
+export function MemberWorkIslandPod({
+  sessionId,
+  roster,
+  work = NO_WORK,
+  computer = NO_COMPUTER,
+  roomWork,
+  roomApprovalsRaw,
+  roomComputerAsksRaw,
+  botAwayWork,
+  open = false,
+  onToggle,
+  onClose,
+  actions = {},
+}) {
+  const model = memberWorkIslandModel({ sessionId, roster, work, computer, roomWork, roomApprovalsRaw, roomComputerAsksRaw, botAwayWork })
   if (!model) return null
-  const faces = model.faces.map(face => ({ ...face, bot: roster.byId[face.id] })).filter(face => face.bot)
-  const label = [model.waiting, model.doing].filter(Boolean).join(' · ')
-  const open = () => (
-    model.open.approval && typeof actions.openApproval === 'function' ? actions.openApproval(model.open.approval)
-      : model.open.details ? actions.showDetails(model.open.details)
-        : actions.openSession(model.open.session)
-  )
-  return h('div', { className: 'bt-mw-dock', 'data-leaving': leaving || undefined },
-    h('button', { type: 'button', className: 'bt-mw-pill', 'aria-label': label, onClick: open, disabled: leaving, style: width ? { width } : undefined },
-      h('span', { ref: inner, className: 'bt-mw-pill-in' },
-        h('span', { className: 'bt-mw-faces', 'aria-hidden': true }, faces.map(face => h(Face, { key: face.id, ...face }))),
-        h('span', { key: label, className: 'bt-mw-label', 'aria-hidden': true },
-          model.waiting ? h('span', { className: 'bt-mw-ask' }, model.waiting) : null,
-          model.waiting && model.doing ? h('span', { className: 'bt-mw-dot' }, '·') : null,
-          model.doing ? h('span', { className: 'bt-mw-doing' }, h(Shimmer, null, model.doing)) : null))))
+
+  const openMember = (entry) => {
+    onClose?.()
+    if (entry.state === 'work' && entry.here && typeof actions.openGroupActivity === 'function') {
+      actions.openGroupActivity(model.room.id, entry.bot.id, entry.doing?.since, entry.doing?.switching === true)
+    } else {
+      actions.showDetails?.(model.room.id)
+    }
+  }
+
+  const openRoom = (roomId) => {
+    onClose?.()
+    actions.openSession?.(roomId)
+  }
+
+  const onBarClick = () => {
+    if (model.expandable) {
+      onToggle?.()
+      return
+    }
+    if (model.kind === 'dm') {
+      actions.openSession?.(model.groups[0].room.id)
+      return
+    }
+    if (model.activity && typeof actions.openGroupActivity === 'function') {
+      actions.openGroupActivity(model.activity.roomId, model.activity.botId, model.activity.since, model.activity.switching)
+    } else {
+      actions.showDetails?.(model.room.id)
+    }
+  }
+
+  const labelNode = model.waiting && model.doing
+    ? h('span', { className: 'bt-mw-bar-text' },
+      h('span', { className: 'bt-mw-ask' }, model.waiting),
+      h('span', { className: 'bt-mw-dot' }, '·'),
+      h('span', { className: 'bt-mw-doing' }, h(Shimmer, null, model.doing)))
+    : model.waiting
+      ? h('span', { className: 'bt-mw-ask' }, model.waiting)
+      : h(Shimmer, null, model.doing)
+
+  const facesNode = model.faces.length > 0
+    ? h('span', { className: 'bt-goal-faces', 'aria-hidden': true },
+      model.faces.map(face => h('span', { key: face.bot.id, className: 'bt-goal-face' },
+        h(BotMark, { bot: face.bot, size: 18, state: face.ask ? 'alert' : face.state }))))
+    : null
+
+  const panel = model.expandable
+    ? h(IslandPanel, {
+      label: model.kind === 'dm'
+        ? t('Group chats · {count}', { count: model.groups.length })
+        : t('Members · {count}', { count: model.items.length }),
+      className: 'bt-mw-island-panel',
+    },
+    h('div', { className: 'bt-mw-island-list', role: 'list' },
+      model.kind === 'dm'
+        ? model.groups.map(item => h('div', { key: item.room.id, className: 'bt-mw-island-row', role: 'listitem' },
+          h('button', { type: 'button', className: 'bt-mw-island-btn', onClick: () => openRoom(item.room.id) },
+            h(RoomAvatar, { room: item.room, roster, size: 22 }),
+            h('span', { className: 'bt-mw-island-text' },
+              h('span', { className: 'bt-mw-island-name' }, item.room.name),
+              h('span', { className: 'bt-mw-island-sub' },
+                h('span', { className: 'bt-member-what' }, h(Shimmer, null, `${workPhrase(item.doing)}…`)),
+                typeof item.since === 'number' ? h(Elapsed, { at: item.since, className: 'bt-member-time' }) : null)),
+            h('span', { className: 'bt-mw-go', 'aria-hidden': true }, h(ChevronRightIcon)))))
+        : model.items.map((entry) => {
+          const at = entry.state === 'ask'
+            ? (entry.approvals?.[0]?.at ?? entry.computerAsks?.[0]?.at)
+            : entry.doing?.since
+          return h('div', { key: entry.id, className: 'bt-mw-island-row', role: 'listitem' },
+            h('button', { type: 'button', className: 'bt-mw-island-btn', onClick: () => openMember(entry) },
+              h(BotMark, { bot: entry.bot, size: 20, state: entry.state === 'ask' ? 'alert' : workState(entry.doing) }),
+              h('span', { className: 'bt-mw-island-text' },
+                h('span', { className: 'bt-mw-island-name', style: { color: inkText(colorOf(entry.bot)) } }, entry.bot.name),
+                h('span', { className: entry.state === 'ask' ? 'bt-mw-island-sub bt-mw-ask' : 'bt-mw-island-sub' },
+                  h('span', { className: 'bt-member-what' },
+                    entry.state === 'ask' ? t('Waiting for your approval') : h(Shimmer, null, `${workPhrase(entry.doing)}…`)),
+                  typeof at === 'number' ? h(Elapsed, { at, className: 'bt-member-time' }) : null))),
+            h(StopMemberWork, { entry, bot: entry.bot, room: model.room, actions }))
+        })))
+    : null
+
+  return h(IslandPod, {
+    dotTone: model.dotTone,
+    label: labelNode,
+    count: model.count,
+    faces: facesNode,
+    action: !model.expandable ? h('span', { className: 'bt-mw-go', 'aria-hidden': true }, h(ChevronRightIcon)) : null,
+    open: model.expandable && open,
+    expandable: model.expandable,
+    onClick: onBarClick,
+    barClassName: 'bt-mw-island-bar',
+    barAttrs: {
+      'aria-label': model.ariaLabel,
+      'data-member-island': model.kind,
+    },
+    panel,
+  })
 }
 
-// The clock stays whole at the end; only what comes before it is cut.
-const stateLine = (className, at, ...what) => h('span', { className },
-  h('span', { className: 'bt-member-what' }, ...what),
+// The clock, and a count after the text, stay whole at the end; only the text is cut.
+const stateLine = (className, at, what, after = null) => h('span', { className },
+  h('span', { className: 'bt-member-what' }, what),
+  after,
   typeof at === 'number' ? h(Elapsed, { at, className: 'bt-member-time' }) : null)
 
-const cardHead = (bot, at, label) => h('div', { className: 'bt-mw-head' },
-  h(BotMark, { bot, size: 18, state: 'alert' }),
+// Island, member details and Inbox name the Bot on the card when several Bots mix.
+const whoMeta = (bot, at) => h('span', { className: 'bt-mw-head' },
   h('span', { className: 'bt-mw-who', style: { color: inkText(colorOf(bot)) } }, bot.name),
-  label ? h('span', { className: 'bt-mw-tool' }, label) : null,
   typeof at === 'number' ? h(Elapsed, { at, className: 'bt-mw-time' }) : null)
 
+// Answering here resolves the request and withdraws the Bot's own DSH card,
+// so group, task and own-chat approvals all get buttons.
 export function ApprovalCard({ approval, bot, actions, showBot = false, readOnly = false }) {
-  const [busy, setBusy] = useState(false)
-  const canAlways = Boolean(approval.alwaysAllow) && !readOnly
-  const answer = (choice) => {
-    if (busy || readOnly) return
-    if (choice === 'always' && !canAlways) return
-    setBusy(true)
-    void Promise.resolve(actions.answerApproval(approval.id, choice))
-      .catch(error => actions.reportError(error, 'approval'))
-      .finally(() => setBusy(false))
-  }
-  const label = approval.taskTitle ? `${approval.taskTitle} · ${approval.tool}` : approval.tool
-  const detailText = typeof approval.detail?.text === 'string' && approval.detail.text.trim() !== '' ? approval.detail.text : ''
-  const reason = cleanApprovalReason(approval, detailText)
-  const scopeText = canAlways ? alwaysAllowScopeLabel(approval.alwaysAllow) : ''
-  return h('div', { className: 'bt-mw-card', role: 'group', 'aria-label': t('{name} is waiting for your approval', { name: bot.name }) },
-    showBot ? cardHead(bot, approval.at, label) : h('div', { className: 'bt-mw-tool' }, label),
-    detailText ? h('div', { className: 'bt-mw-text' }, detailText) : null,
-    reason ? h('div', { className: 'bt-mw-reason' }, reason) : null,
-    approval.review ? h('div', { className: 'bt-mw-reason', role: 'status' }, approval.review.status === 'reviewing' ? t('Reviewing this action…') : approval.review.reason) : null,
-    approval.detail?.code ? h('code', { className: 'bt-mw-code', title: approval.detail.code }, approval.detail.code) : null,
-    scopeText ? h('div', { className: 'bt-mw-scope' }, scopeText) : null,
-    // Answering here resolves the request and withdraws the Bot's own DSH card,
-    // so group, task and own-chat approvals all get buttons.
-    approval.answerable
-      ? h('div', { className: 'bt-mw-actions' },
-        h('button', { type: 'button', className: 'bt-q-btn', disabled: busy || readOnly, onClick: () => answer('reject') }, t('Reject')),
-        h('button', { type: 'button', className: 'bt-q-submit', disabled: busy || readOnly, onClick: () => answer('allow') }, t('Allow once')),
-        canAlways
-          ? h('button', { type: 'button', className: 'bt-q-btn', disabled: busy || readOnly, onClick: () => answer('always') }, t('Always allow'))
-          : null)
-      : h('div', { className: 'bt-mw-actions' },
-        h('button', { type: 'button', className: 'bt-q-btn', onClick: () => actions.openSession(bot.id) }, t("Open {name}'s chat", { name: bot.name }))))
+  return h(ToolApprovalCard, {
+    approval,
+    actions,
+    readOnly,
+    className: 'bt-approval-fill',
+    icon: showBot ? h(BotMark, { bot, size: 18, state: 'alert' }) : null,
+    headMeta: showBot ? whoMeta(bot, approval.at) : null,
+    ariaLabel: t('{name} is waiting for your approval', { name: bot.name }),
+    onOpenChat: () => actions.openSession(bot.id),
+    openChatLabel: t("Open {name}'s chat", { name: bot.name }),
+  })
 }
 
-export function ComputerAppApprovalCard({ ask, bot, actions, showBot = false }) {
-  const [busy, setBusy] = useState(false)
-  const answer = (choice) => {
-    setBusy(true)
-    void Promise.resolve(actions.computerAppAnswer(ask.id, choice))
-      .catch(error => actions.reportError?.(error, 'computer'))
-      .finally(() => setBusy(false))
-  }
-  const title = t('Allow {name} to use {app}?', { name: bot.name, app: ask.appName })
-  return h('div', { className: 'bt-mw-card', role: 'group', 'aria-label': title },
-    showBot ? cardHead(bot, ask.at) : null,
-    h('div', { className: 'bt-mw-text' }, title),
-    h('div', { className: 'bt-mw-actions' },
-      h('button', { type: 'button', className: 'bt-q-btn', disabled: busy, onClick: () => answer('deny') }, t('Deny')),
-      h('button', { type: 'button', className: 'bt-q-btn', disabled: busy, onClick: () => answer('once') }, t('This time')),
-      h('button', { type: 'button', className: 'bt-q-submit', disabled: busy, onClick: () => answer('always') }, t('Always'))))
+export function ComputerAppApprovalCard({ ask, bot, actions, showBot = false, readOnly = false }) {
+  return h(AppAccessCard, {
+    ask,
+    botName: bot.name,
+    actions,
+    readOnly,
+    as: 'div',
+    className: 'bt-approval-fill',
+    icon: showBot ? h(BotMark, { bot, size: 18, state: 'alert' }) : null,
+    headMeta: showBot ? whoMeta(bot, ask.at) : null,
+  })
 }
 
-// A member's second line in the group's details: what it is doing here, or its role.
-export function MemberState({ entry, bot }) {
+// A block the Bot reported itself has no task.blocked; updatedAt is not used, since
+// every note refreshes it.
+const taskSince = task => (task.status === 'blocked' && typeof task.blocked?.at === 'number' ? task.blocked.at : task.startedAt)
+
+// A member's open board tasks in this group alone (#473), the most urgent first.
+// Tasks of one status keep the board's order: by startedAt, the task's creation,
+// oldest first.
+export function memberTasks(room, botId) {
+  const open = Object.values(room?.tasks ?? {})
+    .filter(task => task.botId === botId && OPEN.includes(task.status))
+    .sort((a, b) => taskUrgency(a.status) - taskUrgency(b.status) || a.startedAt - b.startedAt)
+  if (open.length === 0) return null
+  return { top: open[0], more: open.length - 1 }
+}
+
+// A member's second line in the group's details: what it is doing here, its most
+// urgent open task here, or its role.
+export function MemberState({ entry, bot, room }) {
   if (entry?.state === 'ask') {
     const at = entry.approvals?.[0]?.at ?? entry.computerAsks?.[0]?.at
     return stateLine('bt-member-state bt-mw-ask', at, t('Waiting for your approval'))
   }
-  if (entry?.state !== 'work') return bot.role ? stateLine('bt-member-state', undefined, bot.role) : null
+  if (entry?.state !== 'work') {
+    const tasks = memberTasks(room, bot.id)
+    if (tasks) {
+      const { top, more } = tasks
+      return stateLine(top.status === 'blocked' ? 'bt-member-state bt-mw-ask' : 'bt-member-state', taskSince(top),
+        `${t(STATUS_KEY[top.status] ?? top.status)} · ${top.goal}`,
+        more > 0 ? h('span', { className: 'bt-member-more' }, `+${more}`) : null)
+    }
+    return bot.role ? stateLine('bt-member-state', undefined, bot.role) : null
+  }
   return stateLine('bt-member-state', entry.doing.since, h(Shimmer, null, `${workPhrase(entry.doing)}…`))
 }
 
@@ -260,7 +371,7 @@ export function MemberApprovals({ entry, bot, actions, readOnly = false }) {
   if (entry?.state !== 'ask') return null
   return h('div', { className: 'bt-member-cards' },
     (entry.approvals ?? []).map(approval => h(ApprovalCard, { key: `t:${approval.id}`, approval, bot, actions, readOnly })),
-    (entry.computerAsks ?? []).map(ask => h(ComputerAppApprovalCard, { key: `c:${ask.id}`, ask, bot, actions })))
+    (entry.computerAsks ?? []).map(ask => h(ComputerAppApprovalCard, { key: `c:${ask.id}`, ask, bot, actions, readOnly })))
 }
 
 function approvalSummary(approvals) {
@@ -281,7 +392,14 @@ function approvalSummary(approvals) {
 // The approval row and expandable cards rendered inside the top header island
 // (for a group chat or a Bot with background-task approvals).
 export function ApprovalIslandPod({ approvals, open, room, targetId = room?.id, actions, readOnly = false }) {
-  if (!approvals || approvals.length === 0) return null
+  const hasApprovals = Boolean(approvals && approvals.length > 0)
+  const panelSlot = useIslandExit(hasApprovals && open, hasApprovals
+    ? h('div', { className: 'bt-apv-panel', role: 'region', 'aria-label': t('Waiting for your approval') },
+        approvals.map(item => (item.kind === 'computer-app'
+          ? h(ComputerAppApprovalCard, { key: `c:${item.id}`, ask: item.ask, bot: item.bot, actions, showBot: true, readOnly })
+          : h(ApprovalCard, { key: `t:${item.id}`, approval: item.approval, bot: item.bot, actions, showBot: true, readOnly }))))
+    : null)
+  if (!hasApprovals) return null
   const { bots, label } = approvalSummary(approvals)
   return h(Fragment, null,
     h('button', {
@@ -296,10 +414,7 @@ export function ApprovalIslandPod({ approvals, open, room, targetId = room?.id, 
         h(BotMark, { bot, size: 18, state: 'alert' }))),
       bots.length > FACES_MAX ? h('span', { className: 'bt-goal-more' }, `+${bots.length - FACES_MAX}`) : null) : null,
     h('span', { className: 'bt-goal-chev', 'aria-hidden': true }, h(ChevronDownIcon))),
-    open ? h('div', { className: 'bt-apv-panel', role: 'region', 'aria-label': t('Waiting for your approval') },
-      approvals.map(item => (item.kind === 'computer-app'
-        ? h(ComputerAppApprovalCard, { key: `c:${item.id}`, ask: item.ask, bot: item.bot, actions, showBot: true })
-        : h(ApprovalCard, { key: `t:${item.id}`, approval: item.approval, bot: item.bot, actions, showBot: true, readOnly })))) : null)
+    panelSlot)
 }
 
 export function useMemberWork(room, useWork, useComputer) {
@@ -309,25 +424,30 @@ export function useMemberWork(room, useWork, useComputer) {
 }
 
 export const MEMBER_CSS = `
-.bt-mw-dock{display:flex;justify-content:center;margin:0 auto 8px;pointer-events:none}
-.bt-mw-pill{pointer-events:auto;position:relative;display:inline-flex;align-items:center;flex:none;box-sizing:border-box;height:32px;max-width:100%;padding:0;border:0;border-radius:999px;overflow:hidden;background:var(--bt-main);box-shadow:0 0 0 .5px var(--bt-line-2),0 2px 8px -2px rgba(0,0,0,.12);color:var(--bt-ink-2);font:inherit;font-size:13px;line-height:18px;cursor:pointer;animation:bt-mw-in ${SPRING_SHAPE.duration}ms ${SPRING_SHAPE.easing} backwards,bt-veil-in .18s ease-out backwards;transition:background-color .12s ease,${spring(SPRING_SHAPE, 'width')},${spring(SPRING_TAP, 'scale')}}
-.bt-mw-pill:hover{background:color-mix(in srgb,var(--bt-ink) 4%,var(--bt-main))}
-.bt-mw-pill:active{scale:.97}
-.bt-mw-dock[data-leaving] .bt-mw-pill{animation:bt-mw-out .16s cubic-bezier(.4,0,1,1) forwards;pointer-events:none}
-.bt-mw-pill-in{display:inline-flex;align-items:center;gap:8px;flex:none;padding:0 13px 0 6px;white-space:nowrap}
-.bt-mw-faces{display:inline-flex;align-items:center;flex:none;line-height:0}
-.bt-mw-face{position:relative;display:inline-flex;flex:none;border-radius:50%;corner-shape:round;background:var(--bt-main);box-shadow:0 0 0 2px var(--bt-main);animation:bt-mw-seat .26s cubic-bezier(.34,1.56,.64,1) backwards}
-.bt-mw-face+.bt-mw-face{margin-left:-5px}
-.bt-mw-face[data-ask]::after{content:"";position:absolute;right:-1px;bottom:-1px;width:7px;height:7px;border-radius:50%;corner-shape:round;background:var(--bt-star);box-shadow:0 0 0 1.5px var(--bt-main)}
-.bt-mw-label{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:min(420px,58vw);animation:bt-mw-swap .22s ease-out backwards}
-.bt-mw-label>*{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bt-mw-ask{color:var(--bt-warn);flex:none}
+.bt-mw-island-bar{min-height:30px;padding:4px 14px;font-size:12px;line-height:16px}
+.bt-mw-island-bar .bt-island-pod-dot{width:8px;height:8px}
+.bt-mw-island-bar .bt-island-pod-label{font-weight:400;color:var(--bt-ink-2)}
+.bt-mw-island-bar .bt-goal-faces{margin-left:0}
+.bt-mw-island-bar[aria-expanded=true] .bt-goal-faces{display:none}
+.bt-mw-bar-text{display:flex;align-items:center;gap:5px;min-width:0;max-width:100%}
+.bt-mw-bar-text>*{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-mw-ask{color:var(--bt-warn)}
+.bt-mw-bar-text>.bt-mw-ask{flex:0 1 auto}
 .bt-mw-dot{flex:none;color:var(--bt-ink-3)}
 .bt-mw-doing{flex:0 1 auto}
-@keyframes bt-mw-in{from{transform:translateY(8px) scale(.94)}}
-@keyframes bt-mw-out{to{opacity:0;transform:translateY(6px) scale(.96);filter:var(--bt-fx-blur-3,blur(3px))}}
-@keyframes bt-mw-seat{from{opacity:0;scale:.6}}
-@keyframes bt-mw-swap{from{opacity:0;filter:var(--bt-fx-blur-4,blur(4px))}}
+.bt-mw-go{flex:none;display:inline-flex;align-items:center;color:var(--bt-ink-3);transition:color .12s ease}
+.bt-mw-island-bar:hover .bt-mw-go,.bt-mw-island-btn:hover .bt-mw-go{color:var(--bt-ink-2)}
+.bt-mw-island-panel .bt-island-panel-body{gap:2px;padding:6px 8px 8px}
+.bt-mw-island-list{display:flex;flex-direction:column;gap:2px}
+.bt-mw-island-row{display:flex;align-items:center;gap:8px;min-width:0;border-radius:10px;padding:0 6px;transition:background-color .12s ease}
+.bt-mw-island-row:hover{background:var(--bt-hover)}
+.bt-mw-island-btn{flex:1;min-width:0;display:flex;align-items:center;gap:8px;padding:6px 2px;border:0;background:none;color:var(--bt-ink);font:inherit;text-align:left;cursor:pointer;border-radius:8px}
+.bt-mw-island-btn:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
+.bt-mw-island-btn>.bt-mark{flex:none}
+.bt-mw-island-text{flex:1;min-width:0;display:flex;flex-direction:column;gap:1px}
+.bt-mw-island-name{font-size:13px;line-height:18px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bt-mw-island-sub{display:flex;align-items:center;min-width:0;font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap}
+.bt-mw-island-sub.bt-mw-ask{color:var(--bt-warn)}
 .bt-members{display:flex;flex-direction:column;gap:2px;margin:0 -8px}
 .bt-members-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px}
 .bt-members-head>.bt-section-title{margin:0}
@@ -345,6 +465,7 @@ export const MEMBER_CSS = `
 .bt-member-line>.bt-tag{font-size:11px;line-height:15px;padding:0 5px}
 .bt-member-state{display:flex;min-width:0;font-size:12px;line-height:16px;color:var(--bt-ink-3);white-space:nowrap}
 .bt-member-what{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.bt-member-more{flex:none;margin-left:.3em}
 .bt-member-time{flex:none;margin-left:.3em;font-variant-numeric:tabular-nums}
 .bt-member-state.bt-mw-ask{color:var(--bt-warn)}
 .bt-member-stop{flex:none;height:28px;padding:0 11px;border:0;border-radius:999px;background:var(--bt-main);box-shadow:inset 0 0 0 .5px var(--bt-line-2);color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;white-space:nowrap;cursor:pointer;touch-action:manipulation;transition:background-color .12s ease,color .12s ease,${spring(SPRING_TAP, 'scale')}}
@@ -353,17 +474,10 @@ export const MEMBER_CSS = `
 .bt-member-stop:active:not(:disabled){scale:.94}
 .bt-member-stop:disabled{opacity:.5;cursor:default}
 .bt-member-cards{display:flex;flex-direction:column;gap:6px;padding:2px 8px 8px 50px}
-.bt-mw-card{display:flex;flex-direction:column;gap:4px;padding:10px 12px;border-radius:12px;background:var(--bt-hover);font-size:12px;line-height:17px;color:var(--bt-ink-2);animation:bt-rise .2s ease-out backwards}
-.bt-mw-head{display:flex;align-items:center;gap:6px;min-width:0}
+.bt-mw-head{display:flex;align-items:center;gap:6px;min-width:0;font-size:12px;line-height:16px}
 .bt-mw-who{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bt-approval .bt-mw-head{gap:4px}
+.bt-approval .bt-mw-time{margin-left:0}
 .bt-mw-time{flex:none;margin-left:auto;font-size:11px;line-height:16px;color:var(--bt-ink-3);font-variant-numeric:tabular-nums}
-.bt-mw-tool{font-weight:600;color:var(--bt-ink)}
-.bt-mw-text{color:var(--bt-ink);overflow-wrap:anywhere}
-.bt-mw-reason{overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
-.bt-mw-code{display:block;padding:4px 8px;border-radius:6px;background:var(--bt-main);font:11px/16px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--bt-ink);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.bt-mw-scope{padding:5px 8px;border-radius:8px;background:color-mix(in srgb,var(--bt-accent) 8%,transparent);font-size:11.5px;line-height:16px;color:var(--bt-ink-2);overflow-wrap:anywhere}
-.bt-mw-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:4px}
-.bt-mw-actions>button{height:28px;padding:0 12px;font-size:12px}
-.bt-mw-actions>button:disabled{opacity:.5;cursor:default}
-@media (prefers-reduced-motion:reduce){.bt-mw-pill,.bt-mw-dock[data-leaving] .bt-mw-pill,.bt-mw-face,.bt-mw-label,.bt-member,.bt-mw-card{animation:none}.bt-mw-pill{transition:background-color .12s ease}.bt-member-stop{transition:opacity .12s ease,background-color .12s ease,color .12s ease}}
+@media (prefers-reduced-motion:reduce){.bt-member{animation:none}.bt-member-stop{transition:opacity .12s ease,background-color .12s ease,color .12s ease}}
 `

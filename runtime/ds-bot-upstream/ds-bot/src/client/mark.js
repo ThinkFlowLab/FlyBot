@@ -29,19 +29,19 @@ export const latestTurnOf = (list, part) => {
 // counts until a later turn shows in the outline: a retry under way, finished or stopped
 // leaves it behind at once, as the chat's failure card does (turn-error.js). A turn the
 // host could not number (picked up after a restart) cannot be placed, so it counts. A
-// block (a key, a balance) stands for the whole Bot until the host clears it on a
+// DM block (a key, a balance) stands until the host clears it on a
 // completed turn or provider fix: turnOutline records turn/start, so a retry that is
 // manually stopped must not hide an active block.
 export function lastTurnFailed(bot, latestTurn) {
   if (bot === undefined) return false
-  if (bot.blocked !== undefined) return true
+  if (bot.blocked != null && bot.blocked.roomId === undefined) return true
   const failure = bot.failures?.[currentPart(bot)]
   if (failure === undefined) return false
   return !(failure.turn >= 1 && latestTurn > failure.turn)
 }
 
 const useFalse = () => false
-const hasPendingRequest = list => Array.isArray(list) && list.some(entry => entry?.status === 'pending')
+const hasPendingRequest = (list, matches = () => true) => Array.isArray(list) && list.some(entry => entry?.status === 'pending' && matches(entry))
 
 // Pending user-action cards stored on the roster for one Bot's DM:
 // skill / AGENTS.md learning proposals, secret / connector / mail approvals,
@@ -51,7 +51,7 @@ export function botPendingOf(roster, bot) {
   const id = bot.id
   const part = currentPart(bot)
   const learning = (roster?.learning?.[id]?.length ?? 0) > 0
-  const cardApproval = hasPendingRequest(roster?.secretRequests?.[id])
+  const cardApproval = hasPendingRequest(roster?.secretRequests?.[id], entry => entry.roomId === undefined)
     || hasPendingRequest(roster?.connectorRequests?.[id])
     || hasPendingRequest(roster?.mailRequests?.[id])
   const question = roster?.questions?.[part] !== undefined || roster?.views?.[part] !== undefined

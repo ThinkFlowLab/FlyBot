@@ -9,7 +9,7 @@ import { BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { restoreReleasedV4Artifact } from '@deepseek-ai/dsh-session-format-v3-to-v4'
 import { classify, levelAllows, isComputerTool } from '../src/host/computer/catalog.js'
 import { createLeases } from '../src/host/computer/leases.js'
-import { isProtectedApp } from '../src/host/computer/index.js'
+import { COMPUTER_SESSION_RESTARTED_INFO, COMPUTER_USER_DENIED_INFO, isProtectedApp } from '../src/host/computer/index.js'
 
 const TEAM = {
   version: 1,
@@ -34,6 +34,12 @@ function setup({ team = TEAM, services = {} } = {}) {
   const ctx = fakeContext({ services })
   const rt = createRuntime(ctx, { home })
   return { ctx, home, rt }
+}
+
+const deepFreeze = (value) => {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value
+  for (const key of Object.getOwnPropertyNames(value)) deepFreeze(value[key])
+  return Object.freeze(value)
 }
 
 test('the catalog classifies every provider call into observe, background, foreground', () => {
@@ -81,6 +87,9 @@ test('levels admit their kinds and nothing above', () => {
   assert.equal(levelAllows('background', 'background'), true)
   assert.equal(levelAllows('background', 'foreground'), false)
   assert.equal(levelAllows('foreground', 'foreground'), true)
+  assert.equal(levelAllows('full', 'observe'), true)
+  assert.equal(levelAllows('full', 'background'), true)
+  assert.equal(levelAllows('full', 'foreground'), true)
 })
 
 test('leases: one Bot per app, release on turn end, idle and release', async () => {
@@ -211,7 +220,42 @@ test('cua-driver consent: first call asks, This time lasts the session, Deny ref
   const ask2 = Object.entries(rt.computerLive().asks)[0]
   assert.notEqual(ask2, undefined)
   await rt.computerEndpoint('app-answer', { id: ask2[0], answer: 'deny' })
-  assert.equal((await denied).kind, 'deny')
+  const refusal = await denied
+  assert.equal(refusal.kind, 'deny')
+  // The user decided this refusal: the structured info marks it for the runaway
+  // guard, which excludes it from the consecutive-error streak (#3003).
+  assert.deepEqual(refusal.info, COMPUTER_USER_DENIED_INFO)
+  // A policy refusal the user never decided carries no such info: it still counts
+  // as a failure toward the loop pause.
+  const levelDenied = await call('w1', 'cua', { method: 'activate', params: {} })
+  assert.equal(levelDenied.kind, 'deny')
+  assert.equal(levelDenied.info, undefined)
+  // The cached deny needs no card the second time, and still carries the info.
+  const cached = await call('w1', 'cua_driver_native__type_text', { pid: 43 })
+  assert.equal(cached.kind, 'deny')
+  assert.deepEqual(cached.info, COMPUTER_USER_DENIED_INFO)
+})
+
+test('#3003: a getApp consent refusal returns an error envelope marked CUA_USER_DENIED', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  // The provider itself allows the launch, so consentAfterGetApp asks on the card;
+  // the user's Deny becomes a marked error envelope instead of the handle payload.
+  const pending = track({ name: 'cua', arguments: { method: 'getApp', params: { selector: 'Notes' } }, agent: { id: 'w1' }, callId: 'get-denied' },
+    async () => ({ isError: false, value: { appHandle: 'h-denied', pid: 42, authorization: { id: 'com.apple.Notes', name: 'Notes' } } }))
+  await new Promise(resolve => setImmediate(resolve))
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.notEqual(ask, undefined)
+  await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'deny' })
+  const envelope = await pending
+  assert.equal(envelope.isError, true)
+  assert.match(envelope.error.message, /did not allow/)
+  assert.deepEqual(envelope.error.info, COMPUTER_USER_DENIED_INFO)
+  assert.match(envelope.content[0].text, /^Error: The user did not allow/)
 })
 
 test('macOS consent answerer: grants allow, the card answers, Always records only stable identities, DSH Always is never returned', async (t) => {
@@ -454,7 +498,7 @@ test('masking: non-Bot agents and off Bots lose the tools and the sections', asy
   const makeAgent = id => ({
     id, session: { id },
     ctx: {
-      tools: { register: tool => { ctx.registeredTools.set(tool.name, tool); return () => {} }, restrict: filter => { denied.push([id, filter.deny]); return () => {} } },
+      tools: { register: tool => { ctx.registeredTools.set(tool.name, tool); return () => { ctx.registeredTools.delete(tool.name) } }, restrict: filter => { denied.push([id, filter.deny]); return () => {} } },
       on: (event, listener) => { scoped.push({ id, event, listener }); return () => {} },
       effect: () => {},
     },
@@ -471,7 +515,7 @@ test('masking: non-Bot agents and off Bots lose the tools and the sections', asy
   services.agents = { list: () => [w1, plain] }
   await rt.computerEndpoint('set-level', { botId: 'w1', level: 'off' })
   // both masked: w1 is off, plain is not a Bot
-  assert.deepEqual(denied.map(([id, deny]) => [id, deny]), [['w1', ['cua']], ['plain', ['cua']]])
+  assert.deepEqual(denied.map(([id, deny]) => [id, deny]).sort(([a], [b]) => a.localeCompare(b)), [['plain', ['cua']], ['w1', ['cua']]])
   // w1 at view loses its mask but keeps the handoff tool off until background
   const registeredBefore = ctx.registeredTools.size
   await rt.computerEndpoint('set-level', { botId: 'w1', level: 'view' })
@@ -1015,7 +1059,7 @@ test('a provider status change saves, so the view reaches the next poll', async 
   await rt.load()
   const saves = []
   const save = rt.save
-  rt.save = async () => { saves.push(1); return save() }
+  rt.save = async (options) => { saves.push(1); return save(options) }
   await rt.computerEndpoint('set-enabled', { enabled: true })
   const before = saves.length
   await rt.computerEndpoint('provider-retry', {})
@@ -1138,6 +1182,9 @@ test('cua-driver sessions that ended while idle are started again before the nex
     async () => ({ isError: true, content: [{ type: 'text', text: 'Error: this session has ended; call start_session explicitly to reuse its label' }], error: { message: 'this session has ended; call start_session explicitly to reuse its label' } }))
   assert.equal(ended.isError, true)
   assert.match(ended.content[0].text, /started it again; call the tool again/)
+  // The host restarted the session itself: this envelope must not count as a
+  // runaway tool failure (#3003).
+  assert.deepEqual(ended.error.info, COMPUTER_SESSION_RESTARTED_INFO)
   assert.deepEqual(started, [{}])
   // a window listing for a pid not seen yet needs no consent; reading that app's
   // elements does, and so does the whole-desktop capture. Refused calls start nothing.
@@ -1782,7 +1829,10 @@ test('two different apps with the exact same display name each require separate 
   for (let i = 0; i < 50 && Object.keys(rt.computerLive().asks).length === 0; i++) await new Promise(resolve => setImmediate(resolve))
   assert.equal(Object.keys(rt.computerLive().asks).length, 1)
   await rt.computerEndpoint('app-answer', { id: Object.keys(rt.computerLive().asks)[0], answer: 'deny' })
-  assert.equal((await getB).isError, true)
+  const refused = await getB
+  assert.equal(refused.isError, true)
+  assert.deepEqual(refused.error, { message: 'The user did not allow Writer to use Notes.', info: COMPUTER_USER_DENIED_INFO })
+  assert.deepEqual(refused.content, [{ type: 'text', text: 'Error: The user did not allow Writer to use Notes.' }])
   assert.equal((await gate({ name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-b' } }, agent: { id: 'w1' }, callId: 'cb' }, allow)).kind, 'deny')
   // Denying h-b must not affect h-a.
   assert.equal(await gate({ name: 'cua', arguments: { method: 'click', params: { appHandle: 'h-a' } }, agent: { id: 'w1' }, callId: 'ca2' }, allow), 'allowed')
@@ -1841,6 +1891,8 @@ test('legacy display-name-only grants never match and dirty empty-key records ar
   await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
 
   // Empty and whitespace keys were cleaned on load and do not appear in computerView().
+  assert.equal(Object.hasOwn(rt.botOf('w1').computer.apps, ''), false)
+  assert.equal(Object.hasOwn(rt.botOf('w1').computer.apps, '   '), false)
   const viewApps = rt.computerView().bots.w1.apps
   assert.equal(Object.hasOwn(viewApps, ''), false)
   assert.equal(Object.hasOwn(viewApps, '   '), false)
@@ -1936,6 +1988,85 @@ test('prototype property names never false-match grantFor or revokeApp', async (
     assert.equal((await pending).isError, true)
     assert.equal(await rt.computerEndpoint('revoke-app', { botId: 'w1', appKey: key }), true)
   }
+})
+
+test('computerGate leaves stringified cua params untouched for plain Sessions and when the switch is off (#1101 #2410)', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const allow = async () => 'allowed'
+
+  const plainArguments = deepFreeze({ method: 'getCapabilities', params: '{}' })
+  const plain = { name: 'cua', arguments: plainArguments, agent: { id: 'plain' }, callId: 'pre-plain-off' }
+  assert.equal(await gate(plain, allow), 'allowed')
+  assert.equal(plain.arguments, plainArguments)
+  assert.deepEqual(plainArguments, { method: 'getCapabilities', params: '{}' })
+
+  const offArguments = deepFreeze({ method: 'getCapabilities', params: '{}' })
+  const off = { name: 'cua', arguments: offArguments, agent: { id: 'w1' }, callId: 'pre-bot-off' }
+  const offDecision = await gate(off, allow)
+  assert.equal(offDecision.kind, 'deny')
+  assert.match(offDecision.reason, /Computer use is off/)
+  assert.equal(off.arguments, offArguments)
+  assert.deepEqual(offArguments, { method: 'getCapabilities', params: '{}' })
+})
+
+test('computerGate repairs object-valued cua params strings before validation and classification (#2410)', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const allow = async () => 'allowed'
+
+  // The batch executor parses the outer JSON, then pre-execute runs before the
+  // provider's `execute` validates it with Zod. A stringified object must become
+  // that object here, or validation rejects the call before the provider can run it.
+  const capabilityArguments = deepFreeze({ method: 'getCapabilities', params: '{}' })
+  const capabilities = { name: 'cua', arguments: capabilityArguments, agent: { id: 'w1' }, callId: 'pre-caps' }
+  assert.equal(await gate(capabilities, allow), 'allowed')
+  assert.notStrictEqual(capabilities.arguments, capabilityArguments)
+  assert.deepEqual(capabilityArguments, { method: 'getCapabilities', params: '{}' })
+  assert.deepEqual(capabilities.arguments.params, {})
+
+  // Classification reads the repaired object too: a system-pointer move is foreground,
+  // not a background mouseMove merely because params arrived as a string.
+  const moveArguments = deepFreeze({ method: 'mouseMove', params: JSON.stringify({ useSystemPointer: true }) })
+  const move = { name: 'cua', arguments: moveArguments, agent: { id: 'w1' }, callId: 'pre-move' }
+  const moveDecision = await gate(move, allow)
+  assert.equal(moveDecision.kind, 'deny')
+  assert.match(moveDecision.reason, /foreground/)
+  assert.deepEqual(moveArguments, { method: 'mouseMove', params: JSON.stringify({ useSystemPointer: true }) })
+  assert.deepEqual(move.arguments.params, { useSystemPointer: true })
+
+  // A protected getApp target is refused after the same repair, even when params
+  // arrived as a string.
+  const protectedParams = JSON.stringify({ selector: 'Keychain Access' })
+  const protectedArguments = deepFreeze({ method: 'getApp', params: protectedParams })
+  const protectedCall = { name: 'cua', arguments: protectedArguments, agent: { id: 'w1' }, callId: 'pre-protected' }
+  const protectedDecision = await gate(protectedCall, allow)
+  assert.equal(protectedDecision.kind, 'deny')
+  assert.match(protectedDecision.reason, /protected/)
+  assert.deepEqual(protectedArguments, { method: 'getApp', params: protectedParams })
+  assert.deepEqual(protectedCall.arguments.params, { selector: 'Keychain Access' })
+
+  // Malformed JSON and JSON values that are not plain objects stay strict validation failures:
+  // the guard neither crashes nor silently coerces them.
+  for (const bad of ['not json', '[]', 'null', '123', '"str"', 'true']) {
+    const exec = { name: 'cua', arguments: { method: 'getCapabilities', params: bad }, agent: { id: 'w1' }, callId: `pre-bad-${bad}` }
+    assert.equal(await gate(exec, allow), 'allowed', bad)
+    assert.equal(exec.arguments.params, bad, bad)
+  }
+
+  // An inherited params property is not enough to rewrite the call: only the
+  // object JSON itself supplies the nested value.
+  const inheritedArguments = deepFreeze(Object.assign(Object.create({ params: '{}' }), { method: 'getCapabilities' }))
+  const inherited = { name: 'cua', arguments: inheritedArguments, agent: { id: 'w1' }, callId: 'pre-inherited' }
+  assert.equal(await gate(inherited, allow), 'allowed')
+  assert.equal(inherited.arguments, inheritedArguments)
+  assert.equal(Object.hasOwn(inheritedArguments, 'params'), false)
 })
 
 test('llm/stream normalizes cua params sent as a JSON object string (#2410)', async (t) => {
@@ -2049,4 +2180,256 @@ test('llm/stream normalizes cua params sent as a JSON object string (#2410)', as
     { type: 'finish', reason: { kind: 'tool-calls' } },
   ])
   assert.equal(plainSession.blocks[0].arguments, capRaw)
+})
+
+test('#3003: macOS getApp user Deny and its cached replay carry CUA_USER_DENIED; policy refusals never do', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const track = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const agent = { id: 'w1' }
+  // The real contract (@deepseek-ai/dsh-cua): a denied select throws a NativeError
+  // `APP_ACCESS_DENIED: The user denied access to <name>. Do not retry or use another
+  // tool to bypass this decision.` — not a HarnessError, so the tool/result event
+  // carries no durable info and the pipeline's error envelope arrives bare.
+  const deniedMessage = name => `APP_ACCESS_DENIED: The user denied access to ${name}. Do not retry or use another tool to bypass this decision.`
+  const accessDenied = name => ({ isError: true, content: [{ type: 'text', text: `Error: ${deniedMessage(name)}` }], error: { message: deniedMessage(name) } })
+  const consentRequest = caller => ({
+    agent: caller,
+    questions: [{
+      id: 'cua-app-access',
+      question: 'Allow computer use to launch if needed, read, capture, and control Notes?',
+      intent: { kind: 'approval', approve: 'Allow for this session', reject: 'Deny', subject: { name: 'Notes' } },
+      options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+    }],
+  })
+  // Fake the provider: it asks through user-questions once, caches the Deny for the
+  // Session like dsh-cua does, and answers further selects from the cache without asking.
+  let providerCache = false
+  const getApp = (callId, selector = 'Notes') => track(
+    { name: 'cua', arguments: { method: 'getApp', params: { selector } }, agent, callId },
+    async () => {
+      if (providerCache) return accessDenied('Notes')
+      const answer = await consent(consentRequest(agent), async () => assert.fail('DS Bot did not handle the provider approval'))
+      if (answer.answers[0]?.selected[0] === 'Deny') {
+        providerCache = true
+        return accessDenied('Notes')
+      }
+      return { isError: false, value: { appHandle: 'h-notes', pid: 42, authorization: { id: 'com.apple.Notes', name: 'Notes' } } }
+    },
+  )
+
+  // First time: the user denies on the card. The fresh APP_ACCESS_DENIED is provably
+  // the user's decision and is marked for the runaway guard.
+  const pending = getApp('deny-fresh')
+  await new Promise(resolve => setImmediate(resolve))
+  const ask = Object.values(rt.computerLive().asks)[0]
+  assert.notEqual(ask, undefined)
+  await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'deny' })
+  const fresh = await pending
+  assert.equal(fresh.isError, true)
+  assert.deepEqual(fresh.error.info, COMPUTER_USER_DENIED_INFO, 'the fresh user Deny is marked')
+  assert.equal(fresh.error.message, deniedMessage('Notes'), 'the provider message survives untouched')
+
+  // Cached replay: the provider answers the retry from its own session cache without
+  // ever asking again. The selector the user refused still proves the refusal.
+  const replayed = await getApp('deny-cached')
+  assert.equal(replayed.isError, true)
+  assert.deepEqual(replayed.error.info, COMPUTER_USER_DENIED_INFO, 'the cached replay of the user Deny is marked')
+  assert.deepEqual(rt.computerLive().asks, {}, 'a cached denial never opens another card')
+
+  // A policy refusal the user never saw is a plain error: the consent answerer denies
+  // a protected app itself, so nothing is recorded as a user decision and the envelope
+  // must stay unmarked even though the provider caches that same Deny.
+  const protectedAsk = name => ({
+    agent,
+    questions: [{
+      id: 'cua-app-access',
+      question: `Allow computer use to launch if needed, read, capture, and control ${name}?`,
+      intent: { kind: 'approval', approve: 'Allow for this session', reject: 'Deny', subject: { name } },
+      options: [{ label: 'Allow for this session' }, { label: 'Deny' }],
+    }],
+  })
+  let protectedCache = false
+  const protectedGetApp = (callId) => track(
+    { name: 'cua', arguments: { method: 'getApp', params: { selector: 'Keychain Access' } }, agent, callId },
+    async () => {
+      if (protectedCache) return accessDenied('Keychain Access')
+      const answer = await consent(protectedAsk('Keychain Access'), async () => assert.fail('DS Bot did not handle the provider approval'))
+      assert.equal(answer.answers[0]?.selected[0], 'Deny')
+      protectedCache = true
+      return accessDenied('Keychain Access')
+    },
+  )
+  const freshPolicy = await protectedGetApp('policy-fresh')
+  assert.equal(freshPolicy.isError, true)
+  assert.equal(freshPolicy.error.info, undefined, 'a protected-app policy refusal never gets CUA_USER_DENIED')
+  assert.deepEqual(rt.computerLive().asks, {}, 'a policy refusal never opens a card')
+  const cachedPolicy = await protectedGetApp('policy-cached')
+  assert.equal(cachedPolicy.isError, true)
+  assert.equal(cachedPolicy.error.info, undefined, 'the cached replay of a policy refusal stays unmarked')
+})
+
+test('computer app-access Full access grants all non-protected apps and foreground while keeping protected apps blocked', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const execute = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  const consent = ctx.listeners.get('user-questions/request').find(fn => fn.name === 'computerConsent')
+  const allow = async () => 'allowed'
+  const call = (sessionId, name, args = {}, callId = `c-${sessionId}`) => gate({ name, arguments: args, agent: { id: sessionId }, callId }, allow)
+
+  await execute({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'lw-1' },
+    async () => ({
+      windows: [
+        { pid: 41, name: 'rust-app.exe', path: 'C:\\app\\rust-app.exe' },
+        { pid: 42, name: 'OtherApp', path: 'C:\\app\\other.exe' },
+        { pid: 43, name: 'NoStableId' },
+        { pid: 44, name: 'Credential Manager', path: 'C:\\Windows\\System32\\credwiz.exe' },
+      ],
+    }))
+
+  // First deny OtherApp in this session so we verify Full access clears prior denials.
+  const deniedFirst = call('w1', 'cua_driver_native__click', { pid: 42 }, 'c-deny')
+  await new Promise(resolve => setImmediate(resolve))
+  const denyAsk = Object.values(rt.computerLive().asks)[0]
+  await rt.computerEndpoint('app-answer', { id: denyAsk.id, answer: 'deny' })
+  assert.equal((await deniedFirst).kind, 'deny')
+
+  // Open two pending asks on w1 (rust-app.exe and NoStableId), then answer the first with Full access.
+  const firstPending = call('w1', 'cua_driver_native__get_window_state', { pid: 41 }, 'c-rust')
+  await new Promise(resolve => setImmediate(resolve))
+  const secondPending = call('w1', 'cua_driver_native__click', { pid: 43 }, 'c-nostable')
+  await new Promise(resolve => setImmediate(resolve))
+  const openAsks = Object.values(rt.computerLive().asks)
+  assert.equal(openAsks.length, 2)
+  assert.equal(await rt.computerEndpoint('app-answer', { id: openAsks[0].id, answer: 'full' }), true)
+  assert.equal(await firstPending, 'allowed')
+  assert.equal(await secondPending, 'allowed')
+  assert.equal(rt.botOf('w1').computer?.level, 'full')
+  assert.deepEqual(rt.computerLive().asks, {})
+
+  // Previously denied app, foreground calls, and macOS cua consent now pass without prompting.
+  assert.equal(await call('w1', 'cua_driver_native__click', { pid: 42 }, 'c-other-after'), 'allowed')
+  assert.equal(await call('w1', 'cua_driver_native__bring_to_front', { pid: 41 }, 'c-fg'), 'allowed')
+  const macConsent = await consent({
+    agent: { id: 'w1' },
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Safari', id: 'com.apple.Safari' } }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+  }, async () => 'next')
+  assert.deepEqual(macConsent, { answers: [{ id: 'cua-app-access', selected: ['Allow for this session'] }] })
+  const mouseConsent = await consent({
+    agent: { id: 'w1' },
+    questions: [{ id: 'cua-mouse-control', intent: { approve: 'Allow for this session', reject: 'Deny' }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+  }, async () => 'next')
+  assert.deepEqual(mouseConsent, { answers: [{ id: 'cua-mouse-control', selected: ['Allow for this session'] }] })
+
+  // Hard security boundaries stay enforced even at Full access: protected apps, whole desktop capture, refused methods.
+  const protectedCall = await call('w1', 'cua_driver_native__click', { pid: 44 }, 'c-prot')
+  assert.equal(protectedCall.kind, 'deny')
+  assert.match(protectedCall.reason, /protected/)
+  const protectedMac = await consent({
+    agent: { id: 'w1' },
+    questions: [{ id: 'cua-app-access', intent: { subject: { name: 'Keychain Access', id: 'com.apple.keychainaccess' } }, options: [{ label: 'Allow for this session' }, { label: 'Deny' }] }],
+  }, async () => 'next')
+  assert.deepEqual(protectedMac, { answers: [{ id: 'cua-app-access', selected: ['Deny'] }] })
+  assert.equal((await call('w1', 'cua_driver_native__get_desktop_state', {}, 'c-desk')).kind, 'deny')
+  assert.equal((await call('w1', 'cua_driver_native__start_recording', {}, 'c-rec')).kind, 'deny')
+
+  // Downgrading back to background immediately requires per-app consent again.
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  assert.equal(rt.botOf('w1').computer?.level, undefined)
+  const afterDowngrade = call('w1', 'cua_driver_native__click', { pid: 41 }, 'c-down')
+  await new Promise(resolve => setImmediate(resolve))
+  const downgradeAsk = Object.values(rt.computerLive().asks)[0]
+  assert.notEqual(downgradeAsk, undefined)
+  await rt.computerEndpoint('app-answer', { id: downgradeAsk.id, answer: 'deny' })
+  assert.equal((await afterDowngrade).kind, 'deny')
+})
+
+test('computer app-access Full access refuses read-only hosts without resolving the card', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const execute = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  await execute({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'lw-ro' },
+    async () => ({ windows: [{ pid: 50, name: 'Notes', path: '/Applications/Notes.app' }] }))
+  const pending = gate({ name: 'cua_driver_native__click', arguments: { pid: 50 }, agent: { id: 'w1' }, callId: 'c-ro' }, async () => 'allowed')
+  await new Promise(resolve => setImmediate(resolve))
+  const ask = Object.values(rt.computerLive().asks)[0]
+  rt.readOnly = () => 'Read-only window'
+  await assert.rejects(() => rt.computerEndpoint('app-answer', { id: ask.id, answer: 'full' }), /Read-only window/)
+  assert.equal(rt.botOf('w1').computer?.level, undefined)
+  assert.equal(Object.keys(rt.computerLive().asks).length, 1, 'card stays open on read-only refusal')
+  rt.readOnly = () => undefined
+  await rt.computerEndpoint('app-answer', { id: ask.id, answer: 'once' })
+  assert.equal(await pending, 'allowed')
+})
+
+test('computer app-access Full access rolls back on save failure and guards concurrent/aborted races', async (t) => {
+  const { ctx, home, rt } = setup()
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+  await rt.load()
+  await rt.computerEndpoint('set-enabled', { enabled: true })
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const gate = ctx.listeners.get('tools/pre-execute').find(fn => fn.name === 'computerGate')
+  const execute = ctx.listeners.get('tools/execute').find(fn => fn.name === 'computerTrack')
+  await execute({ name: 'cua_driver_native__list_windows', arguments: {}, agent: { id: 'w1' }, callId: 'lw-race' },
+    async () => ({ windows: [{ pid: 60, name: 'Notes', path: '/Applications/Notes.app' }] }))
+
+  // 1) Failed save restores bot.computer.level and keeps the card open for retry.
+  const pending1 = gate({ name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-fail' }, async () => 'allowed')
+  await new Promise(resolve => setImmediate(resolve))
+  const ask1 = Object.values(rt.computerLive().asks)[0]
+  const realSave = rt.save
+  rt.save = async () => { throw new Error('disk full') }
+  await assert.rejects(() => rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'full' }), /disk full/)
+  assert.equal(rt.botOf('w1').computer?.level, undefined, 'failed save must roll back in-memory level')
+  assert.equal(Object.keys(rt.computerLive().asks).length, 1, 'card remains pending after failed save')
+  rt.save = realSave
+
+  // 2) Concurrent answers while a Full access save is in flight return false instead of racing.
+  let releaseSave
+  const saveGate = new Promise(resolve => { releaseSave = resolve })
+  rt.save = async (options) => { await saveGate; return realSave(options) }
+  const firstFull = rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'full' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'full' }), false)
+  assert.equal(await rt.computerEndpoint('app-answer', { id: ask1.id, answer: 'deny' }), false)
+  releaseSave()
+  assert.equal(await firstFull, true)
+  assert.equal(await pending1, 'allowed')
+  assert.equal(rt.botOf('w1').computer?.level, 'full')
+  rt.save = realSave
+
+  // 3) Abort during in-flight Full access save restores the previous level and returns false.
+  await rt.computerEndpoint('set-level', { botId: 'w1', level: 'background' })
+  const ac = new AbortController()
+  const pending2 = gate({ name: 'cua_driver_native__click', arguments: { pid: 60 }, agent: { id: 'w1' }, callId: 'c-abort', signal: ac.signal }, async () => 'allowed')
+  await new Promise(resolve => setImmediate(resolve))
+  const ask2 = Object.values(rt.computerLive().asks)[0]
+  let releaseAbortSave
+  const abortSaveGate = new Promise(resolve => { releaseAbortSave = resolve })
+  let calls = 0
+  rt.save = async (options) => {
+    calls++
+    if (calls === 1) await abortSaveGate
+    return realSave(options)
+  }
+  const abortingFull = rt.computerEndpoint('app-answer', { id: ask2.id, answer: 'full' })
+  await new Promise(resolve => setImmediate(resolve))
+  ac.abort()
+  releaseAbortSave()
+  assert.equal(await abortingFull, false)
+  assert.equal((await pending2).kind, 'deny')
+  assert.equal(rt.botOf('w1').computer?.level, undefined, 'aborted Full access must restore previous level')
+  rt.save = realSave
 })

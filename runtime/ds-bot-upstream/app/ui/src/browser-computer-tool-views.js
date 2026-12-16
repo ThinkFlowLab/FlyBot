@@ -15,6 +15,7 @@ import { ToolCardShell, compact, errorLineOf, readArgText, readArgValue, safeWeb
 
 export const BROWSER_TOOL_NAMES = [
   'read_browser',
+  'open_browser',
   'browser_open',
   'browser_snapshot',
   'browser_click',
@@ -33,6 +34,7 @@ export const BROWSER_TOOL_NAMES = [
 
 const BROWSER_LABELS = {
   read_browser: 'Read page',
+  open_browser: 'Open in browser panel',
   browser_open: 'Open page',
   browser_snapshot: 'Page snapshot',
   browser_click: 'Click',

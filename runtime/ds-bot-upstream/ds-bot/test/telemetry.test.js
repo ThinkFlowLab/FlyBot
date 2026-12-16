@@ -15,7 +15,7 @@ function makeRt(home, opts = {}) {
   const disposers = []
   const ctx = {
     sessions: { get: id => opts.sessions?.get(id) },
-    get: name => (name === 'profileContext' ? { name: 'ds-bot' } : undefined),
+    get: name => (name === 'profileContext' ? { name: 'ds-bot' } : name === 'settings' ? opts.settings : undefined),
     on(event, fn) {
       if (!listeners.has(event)) listeners.set(event, [])
       listeners.get(event).push(fn)
@@ -435,6 +435,403 @@ test('DSH safeguards fail closed on offline/disk-resumed subagents, openParts, a
   }
 })
 
+test('opting out aborts an in-flight error send, records nothing, and does not claim its fingerprint', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-abort-error-'))
+  let started
+  let finish
+  let signal
+  let calls = 0
+  const fetching = new Promise(resolve => { started = resolve })
+  const response = new Promise(resolve => { finish = resolve })
+  const env = makeRt(home, {
+    config: {
+      telemetryFetch: (_url, init) => {
+        calls += 1
+        signal = init.signal
+        started()
+        return response
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+    const args = { source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns', stack: 'at f (/x/ds-bot/src/host/turns.js:10:2)' }
+    const sending = env.rt.telemetry.noteError(args)
+    await fetching
+    assert.equal(signal.aborted, false)
+
+    const updating = env.rt.telemetry.update({ errors: false })
+    assert.equal(signal.aborted, true)
+    finish({ ok: true, status: 204 })
+    assert.equal(await sending, false)
+    await updating
+    assert.equal(env.rt.telemetry.status().recentSent.length, 0)
+
+    // The aborted send never claimed the day's fingerprint, so a later opt-in can send it.
+    await env.rt.telemetry.update({ errors: true })
+    assert.equal(await env.rt.telemetry.noteError(args), true)
+    assert.equal(calls, 2)
+  } finally {
+    finish({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('opting out aborts an in-flight daily fetch before recentSent or lastPingDay can be recorded', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-abort-daily-'))
+  let started
+  let finish
+  let signal
+  const fetching = new Promise(resolve => { started = resolve })
+  const response = new Promise(resolve => { finish = resolve })
+  const env = makeRt(home, {
+    config: {
+      telemetryFetch: (_url, init) => {
+        signal = init.signal
+        started()
+        return response
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+    await fetching
+    assert.equal(signal.aborted, false)
+
+    await env.rt.telemetry.update({ usage: false })
+    assert.equal(signal.aborted, true)
+    finish({ ok: true, status: 204 })
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const status = env.rt.telemetry.status()
+    assert.equal(status.lastPingDay, null)
+    assert.equal(status.recentSent.length, 0)
+    const onDisk = JSON.parse(readFileSync(join(home, 'telemetry.json'), 'utf8'))
+    assert.equal(onDisk.lastPingDay, null)
+    assert.deepEqual(onDisk.recentSent, [])
+  } finally {
+    finish({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('usage opt-out aborts only the daily channel and does not burn an in-flight error fingerprint', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-channels-'))
+  const deferred = () => {
+    let resolve
+    const promise = new Promise(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const dailyStarted = deferred()
+  const errorStarted = deferred()
+  const dailyResponse = deferred()
+  const errorCalls = []
+  let dailySignal
+  const env = makeRt(home, {
+    config: {
+      telemetryFetch: (_url, init) => {
+        const payload = JSON.parse(init.body)
+        if (payload.type === 'error') {
+          const response = deferred()
+          errorCalls.push({ signal: init.signal, response })
+          if (errorCalls.length === 1) errorStarted.resolve()
+          return response.promise
+        }
+        dailySignal = init.signal
+        dailyStarted.resolve()
+        return dailyResponse.promise
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: true })
+    await dailyStarted.promise
+    const args = { source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns', stack: 'at f (/x/ds-bot/src/host/turns.js:10:2)' }
+    const sending = env.rt.telemetry.noteError(args)
+    await errorStarted.promise
+    assert.equal(dailySignal.aborted, false)
+    assert.equal(errorCalls[0].signal.aborted, false)
+
+    const updating = env.rt.telemetry.update({ usage: false })
+    assert.equal(dailySignal.aborted, true)
+    assert.equal(errorCalls[0].signal.aborted, false, 'usage opt-out must not abort error telemetry')
+    errorCalls[0].response.resolve({ ok: false, status: 500 })
+    assert.equal(await sending, false)
+    await updating
+
+    // Because the error epoch was not touched, the transient failure rolls the
+    // fingerprint back and the same error may be sent again while errors stay on.
+    const retry = env.rt.telemetry.noteError(args)
+    assert.equal(errorCalls.length, 2)
+    errorCalls[1].response.resolve({ ok: true, status: 204 })
+    assert.equal(await retry, true)
+  } finally {
+    dailyResponse.resolve({ ok: false, status: 500 })
+    for (const call of errorCalls) call.response.resolve({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('error opt-out aborts only error sends and leaves an in-flight daily ping alive', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-errors-off-'))
+  const deferred = () => {
+    let resolve
+    const promise = new Promise(done => { resolve = done })
+    return { promise, resolve }
+  }
+  const dailyStarted = deferred()
+  const errorStarted = deferred()
+  const dailyResponse = deferred()
+  const errorResponse = deferred()
+  let dailySignal
+  let errorSignal
+  const env = makeRt(home, {
+    config: {
+      telemetryFetch: (_url, init) => {
+        const payload = JSON.parse(init.body)
+        if (payload.type === 'error') {
+          errorSignal = init.signal
+          errorStarted.resolve()
+          return errorResponse.promise
+        }
+        dailySignal = init.signal
+        dailyStarted.resolve()
+        return dailyResponse.promise
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: true })
+    await dailyStarted.promise
+    const sending = env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' })
+    await errorStarted.promise
+
+    const updating = env.rt.telemetry.update({ errors: false })
+    assert.equal(errorSignal.aborted, true)
+    assert.equal(dailySignal.aborted, false, 'error opt-out must not abort daily telemetry')
+    errorResponse.resolve({ ok: true, status: 204 })
+    dailyResponse.resolve({ ok: true, status: 204 })
+    assert.equal(await sending, false)
+    await updating
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(env.rt.telemetry.status().lastPingDay, '2026-11-25')
+    assert.equal(env.rt.telemetry.status().recentSent.some(item => item.payload.type === 'daily'), true)
+    assert.equal(env.rt.telemetry.status().recentSent.some(item => item.payload.type === 'error'), false)
+  } finally {
+    dailyResponse.resolve({ ok: false, status: 500 })
+    errorResponse.resolve({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a channel stays pending-revoked while DSH session-log sync is awaited', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-revoke-window-'))
+  let releaseMutate
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  const env = makeRt(home, {
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+    const updating = env.rt.telemetry.update({ errors: false, dshSessionLog: false })
+    await started
+    const before = env.sent.length
+    assert.equal(await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' }), false)
+    assert.equal(env.sent.length, before, 'no new error fetch may start during the revocation window')
+    releaseMutate()
+    await updating
+
+    await env.rt.telemetry.update({ errors: true })
+    assert.equal(await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' }), true)
+    assert.equal(env.sent.filter(payload => payload.type === 'error').length, 1)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a stale in-flight opt-in cannot overwrite a newer confirmed opt-out', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-stale-intent-'))
+  let releaseMutate
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  const env = makeRt(home, {
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: false })
+    const optingIn = env.rt.telemetry.update({ usage: true, dshSessionLog: true })
+    await started
+
+    // The newer opt-out commits while the older opt-in is still awaiting DSH settings.
+    await env.rt.telemetry.update({ usage: false })
+    releaseMutate()
+    await optingIn
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    assert.equal(env.rt.telemetry.status().usage, false)
+    assert.equal(env.sent.filter(payload => payload.type === 'daily').length, 0)
+    const onDisk = JSON.parse(readFileSync(join(home, 'telemetry.json'), 'utf8'))
+    assert.equal(onDisk.usage, false)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('a privacy-notice-only ack does not cancel an in-flight error opt-out awaiting DSH settings', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-notice-race-'))
+  let releaseMutate
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  const env = makeRt(home, {
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+    // The opt-out is stuck on the DSH session-log write...
+    const optingOut = env.rt.telemetry.update({ errors: false, dshSessionLog: false })
+    await started
+    // ...while the user re-acknowledges only the privacy notice. A notice ack must
+    // never invalidate the in-flight usage/error intent of the older update.
+    await env.rt.telemetry.update({ noticeAccepted: true })
+    releaseMutate()
+    await optingOut
+
+    assert.equal(env.rt.telemetry.status().errors, false, 'the confirmed opt-out must commit despite the racing notice ack')
+    const onDisk = JSON.parse(readFileSync(join(home, 'telemetry.json'), 'utf8'))
+    assert.equal(onDisk.errors, false)
+    assert.equal(await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' }), false)
+    assert.equal(env.sent.filter(payload => payload.type === 'error').length, 0)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('consent withdrawal invalidates a stale in-flight opt-in even after a notice-only re-ack', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-withdraw-race-'))
+  let releaseMutate
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  const env = makeRt(home, {
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: false })
+    // A pre-withdrawal error opt-in stalls on the DSH session-log write...
+    const optingIn = env.rt.telemetry.update({ errors: true, dshSessionLog: true })
+    await started
+    // ...the user withdraws consent entirely...
+    await env.rt.telemetry.update({ noticeAccepted: false })
+    // ...and later re-acknowledges ONLY the privacy notice, opting into nothing.
+    await env.rt.telemetry.update({ noticeAccepted: true })
+    releaseMutate()
+    await optingIn
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    // The withdrawal advanced both channel intents, so the stale opt-in must never
+    // commit: error reporting stays off after the bare notice re-acknowledgement.
+    assert.equal(env.rt.telemetry.status().noticeAccepted, true)
+    assert.equal(env.rt.telemetry.status().errors, false)
+    const onDisk = JSON.parse(readFileSync(join(home, 'telemetry.json'), 'utf8'))
+    assert.equal(onDisk.errors, false)
+    assert.equal(await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns' }), false)
+    assert.equal(env.sent.filter(payload => payload.type === 'error').length, 0)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('an error confirmed across UTC midnight claims its emission day, not the next day', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-midnight-'))
+  let clock = Date.parse('2026-11-25T23:59:59Z')
+  let finish
+  let startedOnce
+  let calls = 0
+  const fetching = new Promise(resolve => { startedOnce = resolve })
+  const response = new Promise(resolve => { finish = resolve })
+  const env = makeRt(home, {
+    now: () => clock,
+    config: {
+      telemetryFetch: () => {
+        calls += 1
+        startedOnce()
+        return response
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+    const args = { source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns', stack: 'at f (/x/ds-bot/src/host/turns.js:10:2)' }
+    // Emitted at 23:59:59Z on the 25th...
+    const sending = env.rt.telemetry.noteError(args)
+    await fetching
+    // ...but confirmed at 00:00:01Z on the 26th.
+    clock = Date.parse('2026-11-26T00:00:01Z')
+    finish({ ok: true, status: 204 })
+    assert.equal(await sending, true)
+
+    const onDisk = JSON.parse(readFileSync(join(home, 'telemetry.json'), 'utf8'))
+    assert.equal(onDisk.sentErrors.countsByDay['2026-11-25'] !== undefined, true, 'the fingerprint is committed under the emission day')
+    const emissionDay = Object.keys(onDisk.sentErrors.countsByDay['2026-11-25'])
+    assert.equal(emissionDay.length, 1)
+
+    // The exact same error again on the 26th is the first report of that new day
+    // and must not be suppressed by the cross-midnight confirmation.
+    assert.equal(await env.rt.telemetry.noteError(args), true)
+    assert.equal(calls, 2)
+    // A third occurrence on the same day is deduplicated as usual.
+    assert.equal(await env.rt.telemetry.noteError(args), false)
+  } finally {
+    finish({ ok: false, status: 500 })
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
 test('real createRuntime wires every host view into a schema-valid daily payload and enforces noticeVersion', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsb-tel-real-'))
   const dsh = join(root, 'dsh')
@@ -608,6 +1005,513 @@ test('telemetry reads ctx.get("settings") safely on strict Cordis Context, forwa
     await assert.rejects(() => env.rt.telemetry.update({ dshSessionLog: false }), { code: 'bot/refused' })
   } finally {
     await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('consent withdrawal paired with a blocked DSH settings write still disables errors even if a notice-only ack arrives concurrently', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-withdraw-race-'))
+  let releaseMutate = () => {}
+  const env = makeRt(home)
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: true })
+    assert.equal(env.rt.telemetry.status().errors, true)
+
+    let mutateStarted
+    const started = new Promise(resolve => { mutateStarted = resolve })
+    const gate = new Promise(resolve => { releaseMutate = resolve })
+    env.rt.ctx.get = name => (name === 'settings'
+      ? {
+          writable: true,
+          describe: () => [{ ns: 'session-log-deepseek', revision: 1, value: { enabled: true }, base: { enabled: false }, user: {} }],
+          mutate: async () => {
+            mutateStarted()
+            await gate
+          },
+        }
+      : undefined)
+
+    // Withdrawal submitted together with a DSH settings change stalls in settings.mutate.
+    const withdrawing = env.rt.telemetry.update({ noticeAccepted: false, dshSessionLog: false })
+    await started
+
+    // A concurrent notice-only ack arrives while withdrawal is blocked.
+    await env.rt.telemetry.update({ noticeAccepted: true })
+
+    // Withdrawal finishes: noticeAccepted stays true, but usage & errors MUST be disabled.
+    releaseMutate()
+    await withdrawing
+
+    assert.equal(env.rt.telemetry.status().noticeAccepted, true)
+    assert.equal(env.rt.telemetry.status().usage, false)
+    assert.equal(env.rt.telemetry.status().errors, false)
+    assert.equal(
+      await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns', stack: 'at f (/x/ds-bot/src/host/turns.js:1:1)' }),
+      false,
+    )
+    assert.equal(env.sent.filter(payload => payload.type === 'error').length, 0)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('re-enabling usage or errors while an earlier revocation awaits slow settings.mutate resumes reporting immediately', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-reoptin-race-'))
+  let releaseMutate = () => {}
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  let clock = Date.parse('2026-11-25T10:00:00Z')
+  const env = makeRt(home, {
+    now: () => clock,
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: true })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(env.sent.filter(payload => payload.type === 'daily').length, 1)
+
+    // Move to the next day so a fresh daily ping is eligible.
+    clock = Date.parse('2026-11-26T10:00:00Z')
+
+    // Revocation stalls in settings.mutate...
+    const revoking = env.rt.telemetry.update({ usage: false, errors: false, dshSessionLog: false })
+    await started
+
+    // ...and the user immediately re-enables both channels before settings.mutate finishes.
+    await env.rt.telemetry.update({ usage: true, errors: true })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(env.sent.filter(payload => payload.type === 'daily').length, 2, 're-enabling usage must not stay suppressed by the superseded revocation')
+    assert.equal(
+      await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', code: 'ENOENT', where: 'turns', stack: 'at f (/x/ds-bot/src/host/turns.js:1:1)' }),
+      true,
+      're-enabling errors must not stay suppressed by the superseded revocation',
+    )
+
+    releaseMutate()
+    await revoking
+    assert.equal(env.rt.telemetry.status().usage, true)
+    assert.equal(env.rt.telemetry.status().errors, true)
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('explicit noticeAccepted: false invalidates stalled in-flight dshSessionLog and dshFeedbackTelemetry opt-ins', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-withdraw-dsh-'))
+  let releaseMutate = () => {}
+  let mutateStarted
+  const started = new Promise(resolve => { mutateStarted = resolve })
+  const gate = new Promise(resolve => { releaseMutate = resolve })
+  const env = makeRt(home, {
+    settings: {
+      writable: true,
+      describe: () => [],
+      mutate: async () => {
+        mutateStarted()
+        await gate
+      },
+    },
+  })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: false })
+    const optingIn = env.rt.telemetry.update({ dshSessionLog: true, dshFeedbackTelemetry: true })
+    await started
+
+    await env.rt.telemetry.update({ noticeAccepted: false })
+    releaseMutate()
+    await optingIn
+
+    const st = env.rt.telemetry.status()
+    assert.equal(st.noticeAccepted, false)
+    assert.equal(st.dshSessionLog, false, 'stale in-flight dshSessionLog opt-in must not commit after noticeAccepted: false')
+    assert.equal(st.dshFeedbackTelemetry, false, 'stale in-flight dshFeedbackTelemetry opt-in must not commit after noticeAccepted: false')
+  } finally {
+    releaseMutate()
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('telemetry blocks noteError and marks private-member rooms and private archives as private', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-private-where-'))
+  const env = makeRt(home)
+  env.rt.state.rooms.rPriv = {
+    id: 'rPriv',
+    name: 'Secret Council',
+    sessionId: 'rPriv-sess',
+    members: ['pub1', 'priv1'],
+    sessions: { pub1: 'rPriv-pub-sess', priv1: 'rPriv-priv-sess' },
+  }
+  env.rt.state.privateArchives.push({ id: 'arch-2', name: 'OldDiary', archivePath: '/private/archives/arch-2', sessionIds: ['arch-2-sess'] })
+  try {
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: false, errors: true })
+    assert.equal(env.rt.telemetry.isPrivateSession('rPriv-sess'), true)
+    assert.equal(env.rt.telemetry.isPrivateSession('rPriv-pub-sess'), true)
+    assert.equal(
+      await env.rt.telemetry.noteError({ source: 'turn', errorName: 'TypeError', where: 'group "Secret Council"' }),
+      false,
+    )
+    assert.equal(
+      await env.rt.telemetry.noteError({ source: 'turn', errorName: 'TypeError', sessionId: 'rPriv-pub-sess' }),
+      false,
+    )
+    assert.equal(
+      await env.rt.telemetry.noteError({ source: 'host', errorName: 'TypeError', where: '/private/archives/arch-2' }),
+      false,
+    )
+    assert.equal(env.sent.filter(payload => payload.type === 'error').length, 0)
+  } finally {
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+async function waitForPing(env, expectedCount, expectedDay) {
+  for (let i = 0; i < 60; i += 1) {
+    if (env.sent.length >= expectedCount && env.rt.telemetry.status().lastPingDay === expectedDay) {
+      await new Promise(r => setTimeout(r, 10))
+      return
+    }
+    await new Promise(r => setTimeout(r, 5))
+  }
+}
+
+test('prev_day settlement reports coarse non-private model usage and full turns for full post-consent days only', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-prevday-'))
+  let currentNow = Date.parse('2026-11-23T09:00:00Z')
+  const env = makeRt(home, { now: () => currentNow })
+  env.rt.isLocalAgentRoute = p => p === 'local-agent-codex'
+  env.rt.state.rooms.rPriv = { id: 'rPriv', name: 'PrivateRoom', members: ['pub1', 'priv1'] }
+  env.rt.usageDayRows = async (day) => {
+    if (day === '2026-11-23') {
+      return [
+        { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 200_000, cacheRead: 0, cacheWrite: 0, output: 20_000, calls: 10 },
+      ]
+    }
+    if (day !== '2026-11-24') return []
+    return [
+      // Public bot on official DeepSeek
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 124_000, cacheRead: 486_000, cacheWrite: 0, output: 31_000, calls: 25 },
+      // Public bot on custom corporate gateway -> must collapse to 'custom'
+      { session: 'pub2', owner: 'pub2', provider: 'my-secret-corp-gateway', input: 52_000, cacheRead: 0, cacheWrite: 11_000, output: 19_000, calls: 8 },
+      // Public bot on local agent route -> must collapse to 'local-agent'
+      { session: 'pub1', owner: 'pub1', provider: 'local-agent-codex', input: 28_000, cacheRead: 12_000, cacheWrite: 0, output: 6_000, calls: 4 },
+      // Private bot direct session -> must be excluded
+      { session: 'priv1', owner: 'priv1', provider: 'anthropic', input: 999_000, cacheRead: 0, cacheWrite: 0, output: 100_000, calls: 50 },
+      // Private archived session -> must be excluded
+      { session: 'archived-sess-1', owner: 'archived-priv', provider: 'openai', input: 888_000, cacheRead: 0, cacheWrite: 0, output: 99_000, calls: 40 },
+      // Private-member room -> must be excluded
+      { session: 'rPriv-sess', owner: 'room:rPriv', provider: 'google', input: 777_000, cacheRead: 0, cacheWrite: 0, output: 88_000, calls: 30 },
+      // Offline/unknown session when private bots exist -> fail-closed excluded
+      { session: 'unknown-offline-sess', owner: '', provider: 'mistral', input: 666_000, cacheRead: 0, cacheWrite: 0, output: 77_000, calls: 20 },
+    ]
+  }
+  try {
+    // Day 1 (Nov 23): opt in.
+    await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+    await waitForPing(env, 1, '2026-11-23')
+    assert.equal(env.sent.length, 1)
+    assert.equal(env.sent[0].prev_day, undefined)
+
+    // Day 2 (Nov 24): opt-in day (Nov 23) may contain pre-consent hours, so MUST NOT be settled.
+    currentNow = Date.parse('2026-11-24T09:00:00Z')
+    assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+    assert.equal(env.sent.length, 2)
+    assert.equal(env.sent[1].day, '2026-11-24')
+    assert.equal(env.sent[1].turns_bucket, '0')
+    assert.equal(env.sent[1].prev_day, undefined)
+
+    // Simulate 8 public turns and 10 private turns during full post-consent Day 2 (Nov 24).
+    const onSession = env.listeners.get('session/event') ?? []
+    for (let i = 0; i < 8; i += 1) {
+      for (const fn of onSession) fn({ id: 'pub1' }, { type: 'turn/end' })
+    }
+    for (let i = 0; i < 10; i += 1) {
+      for (const fn of onSession) fn({ id: 'priv1' }, { type: 'turn/end' })
+    }
+
+    // Day 3 (Nov 25): settles complete Day 2 (Nov 24).
+    currentNow = Date.parse('2026-11-25T09:00:00Z')
+    const ok = await env.rt.telemetry.maybeSendDaily()
+    assert.equal(ok, true)
+    assert.equal(env.sent.length, 3)
+
+    const p3 = env.sent[2]
+    assert.equal(p3.day, '2026-11-25')
+    assert.deepEqual(p3.prev_day, {
+      day: '2026-11-24',
+      turns_bucket: '6-20',
+      model_usage: [
+        { provider: 'custom', in_10k: 5, cr_10k: 0, cw_10k: 1, out_10k: 2, calls: 8 },
+        { provider: 'deepseek-official', in_10k: 12, cr_10k: 49, cw_10k: 0, out_10k: 3, calls: 25 },
+        { provider: 'local-agent', in_10k: 3, cr_10k: 1, cw_10k: 0, out_10k: 1, calls: 4 },
+      ],
+    })
+    const serialized = JSON.stringify(p3)
+    assert.equal(serialized.includes('my-secret-corp-gateway'), false)
+    assert.equal(serialized.includes('anthropic'), false)
+    assert.equal(serialized.includes('openai'), false)
+    assert.equal(serialized.includes('google'), false)
+    assert.equal(serialized.includes('mistral'), false)
+    assert.equal(validatePayload(p3, currentNow).ok, true)
+
+    // Exact sent payload (including prev_day) is visible in recentSent inspector.
+    const st = env.rt.telemetry.status()
+    assert.deepEqual(st.recentSent[0].payload.prev_day, p3.prev_day)
+  } finally {
+    await env.dispose()
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('prev_day privacy guards: never backfill pre-consent, reset-day, cross-month, in-flight reset race, or legacy migration', async () => {
+  // 1. Fresh opt-in on Nov 25 must NEVER backfill Nov 24 local usage history.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-preconsent-'))
+    const now = Date.parse('2026-11-25T10:00:00Z')
+    const env = makeRt(home, { now: () => now })
+    env.rt.usageDayRows = async () => [
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 500_000, cacheRead: 0, cacheWrite: 0, output: 50_000, calls: 20 },
+    ]
+    try {
+      await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+      await waitForPing(env, 1, '2026-11-25')
+      assert.equal(env.sent.length, 1)
+      assert.equal(env.sent[0].prev_day, undefined)
+    } finally {
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+
+  // 2. Crossing a UTC month boundary (Nov 30 -> Dec 1) rotates anon_id and MUST omit prev_day.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-month-'))
+    let currentNow = Date.parse('2026-11-28T10:00:00Z')
+    const env = makeRt(home, { now: () => currentNow })
+    env.rt.usageDayRows = async () => [
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 300_000, cacheRead: 0, cacheWrite: 0, output: 30_000, calls: 15 },
+    ]
+    try {
+      await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+      await waitForPing(env, 1, '2026-11-28')
+      const novId = env.sent[0].anon_id
+
+      currentNow = Date.parse('2026-11-30T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      currentNow = Date.parse('2026-12-01T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      const decPing = env.sent.at(-1)
+      assert.notEqual(decPing.anon_id, novId)
+      assert.equal(decPing.prev_day, undefined)
+    } finally {
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+
+  // 3. Manual resetId on Nov 24 MUST prevent settling Nov 24 on Nov 25 (no reset-day correlation).
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-resetday-'))
+    let currentNow = Date.parse('2026-11-22T10:00:00Z')
+    const env = makeRt(home, { now: () => currentNow })
+    env.rt.usageDayRows = async () => [
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 300_000, cacheRead: 0, cacheWrite: 0, output: 30_000, calls: 15 },
+    ]
+    try {
+      await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+      await waitForPing(env, 1, '2026-11-22')
+
+      currentNow = Date.parse('2026-11-24T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      // User resets ID later on Nov 24 after the old ID already pinged on Nov 24.
+      await env.rt.telemetry.resetId()
+
+      // On Nov 25, the new ID must NOT settle Nov 24 (the reset day).
+      currentNow = Date.parse('2026-11-25T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      assert.equal(env.sent.at(-1).prev_day, undefined)
+
+      // On Nov 26, full post-reset Nov 25 is settled cleanly.
+      currentNow = Date.parse('2026-11-26T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      assert.equal(env.sent.at(-1).prev_day?.day, '2026-11-25')
+    } finally {
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+
+  // 4. Race: calling resetId while usageDayRows is awaiting MUST abort the in-flight send so new ID never ships old prev_day.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-reset-race-'))
+    let currentNow = Date.parse('2026-11-22T10:00:00Z')
+    const env = makeRt(home, { now: () => currentNow })
+    let releaseLookup
+    let lookupStarted
+    const started = new Promise((resolve) => { lookupStarted = resolve })
+    env.rt.usageDayRows = async (day) => {
+      if (day === '2026-11-24') {
+        lookupStarted()
+        await new Promise((resolve) => { releaseLookup = resolve })
+      }
+      return [{ session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 300_000, cacheRead: 0, cacheWrite: 0, output: 30_000, calls: 15 }]
+    }
+    try {
+      await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+      await waitForPing(env, 1, '2026-11-22')
+
+      currentNow = Date.parse('2026-11-24T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      const beforeRaceCount = env.sent.length
+
+      currentNow = Date.parse('2026-11-25T10:00:00Z')
+      const pendingSend = env.rt.telemetry.maybeSendDaily()
+      await started
+      await env.rt.telemetry.resetId()
+      releaseLookup()
+      const sentResult = await pendingSend
+      assert.equal(sentResult, false)
+      assert.equal(env.sent.length, beforeRaceCount)
+    } finally {
+      releaseLookup?.()
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+
+  // 5. Disabling usage on Nov 24 and re-enabling on Nov 25 MUST NOT backfill Nov 24 or Nov 25.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-reenable-'))
+    let currentNow = Date.parse('2026-11-22T10:00:00Z')
+    const env = makeRt(home, { now: () => currentNow })
+    env.rt.usageDayRows = async () => [
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 300_000, cacheRead: 0, cacheWrite: 0, output: 30_000, calls: 15 },
+    ]
+    try {
+      await env.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+      await waitForPing(env, 1, '2026-11-22')
+      await env.rt.telemetry.update({ usage: false })
+
+      currentNow = Date.parse('2026-11-25T10:00:00Z')
+      await env.rt.telemetry.update({ usage: true })
+      await waitForPing(env, 2, '2026-11-25')
+      assert.equal(env.sent.at(-1).prev_day, undefined)
+
+      currentNow = Date.parse('2026-11-26T10:00:00Z')
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      assert.equal(env.sent.at(-1).prev_day, undefined)
+    } finally {
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+
+  // 6. Legacy telemetry.json lacking usageEnabledSinceDay/anonIdCreatedDay fails closed on upgrade day.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'dsb-tel-legacy-'))
+    const legacy = {
+      version: 1,
+      noticeAccepted: true,
+      noticeVersion: 1,
+      usage: true,
+      errors: false,
+      anonId: '11111111-2222-4333-8444-555555555555',
+      anonMonth: '2026-11',
+      firstSeenDay: '2026-11-10',
+      lastPingDay: '2026-11-24',
+      daily: { day: '2026-11-24', turns: 12, features: [] },
+      sentErrors: { day: '2026-11-24', countsByDay: {} },
+      recentSent: [],
+    }
+    writeFileSync(join(home, 'telemetry.json'), JSON.stringify(legacy))
+    const now = Date.parse('2026-11-25T10:00:00Z')
+    const env = makeRt(home, { now: () => now })
+    env.rt.usageDayRows = async () => [
+      { session: 'pub1', owner: 'pub1', provider: 'deepseek-official', input: 300_000, cacheRead: 0, cacheWrite: 0, output: 30_000, calls: 15 },
+    ]
+    try {
+      assert.equal(await env.rt.telemetry.maybeSendDaily(), true)
+      assert.equal(env.sent.length, 1)
+      assert.equal(env.sent[0].prev_day, undefined)
+    } finally {
+      await env.dispose()
+      rmSync(home, { recursive: true, force: true })
+    }
+  }
+})
+
+test('prev_day survives restart across midnight and integrates with real usage.sqlite ledger', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-tel-usage-e2e-'))
+  try {
+    // Day 1 (Nov 23): opt in. Day 2 (Nov 24): record 6 turns and persist telemetry.json.
+    let currentNow = Date.parse('2026-11-23T10:00:00Z')
+    const env1 = makeRt(home, { now: () => currentNow })
+    await env1.rt.telemetry.update({ noticeAccepted: true, usage: true, errors: false })
+    await waitForPing(env1, 1, '2026-11-23')
+    currentNow = Date.parse('2026-11-24T10:00:00Z')
+    assert.equal(await env1.rt.telemetry.maybeSendDaily(), true)
+    const onSession = env1.listeners.get('session/event') ?? []
+    for (let i = 0; i < 6; i += 1) {
+      for (const fn of onSession) fn({ id: 'pub1' }, { type: 'turn/end' })
+    }
+    // Flush queued persist() before disposing env1.
+    await env1.rt.telemetry.update({})
+    await env1.dispose()
+
+    // Write real usage calls on Nov 24 into usage.sqlite via sqliteLedger.
+    const { DatabaseSync } = await import('node:sqlite')
+    const { sqliteLedger } = await import('../src/host/usage.js')
+    const db = sqliteLedger(DatabaseSync, join(home, 'usage.sqlite'))
+    db.add({
+      key: 'k1', session: 'pub1', time: Date.parse('2026-11-24T15:30:00Z'),
+      provider: 'deepseek-official', model: 'deepseek-reasoner', kind: 'chat',
+      input: 85_000, cacheRead: 210_000, cacheWrite: 0, output: 15_000, calls: 10,
+    })
+    db.add({
+      key: 'k2', session: 'priv1', time: Date.parse('2026-11-24T16:00:00Z'),
+      provider: 'anthropic', model: 'claude-opus-4-6', kind: 'chat',
+      input: 400_000, cacheRead: 0, cacheWrite: 0, output: 50_000, calls: 12,
+    })
+    // Outside Nov 24 UTC (Nov 25) -> must not be included in Nov 24 summary.
+    db.add({
+      key: 'k3', session: 'pub1', time: Date.parse('2026-11-25T00:05:00Z'),
+      provider: 'openai', model: 'gpt-5', kind: 'chat',
+      input: 90_000, cacheRead: 0, cacheWrite: 0, output: 10_000, calls: 5,
+    })
+    const nov24StartSlot = Math.floor(Date.parse('2026-11-24T00:00:00Z') / (15 * 60_000))
+    const nov24Rows = db.groupsInSlots(nov24StartSlot, nov24StartSlot + 96)
+    db.close()
+
+    // Day 3 (Nov 25) restart: telemetry.json reloads Nov 24 turns into prevDaily and sends prev_day.
+    const day3 = Date.parse('2026-11-25T08:00:00Z')
+    const env2 = makeRt(home, { now: () => day3 })
+    env2.rt.usageDayRows = async (day) => (day === '2026-11-24' ? nov24Rows.map(r => ({ ...r, owner: r.session })) : [])
+    const ok = await env2.rt.telemetry.maybeSendDaily()
+    assert.equal(ok, true)
+    assert.equal(env2.sent.length, 1)
+    assert.deepEqual(env2.sent[0].prev_day, {
+      day: '2026-11-24',
+      turns_bucket: '6-20',
+      model_usage: [
+        { provider: 'deepseek-official', in_10k: 9, cr_10k: 21, cw_10k: 0, out_10k: 2, calls: 10 },
+      ],
+    })
+    assert.equal(validatePayload(env2.sent[0], day3).ok, true)
+    await env2.dispose()
+  } finally {
     rmSync(home, { recursive: true, force: true })
   }
 })

@@ -2,7 +2,7 @@ import semver from 'semver'
 import host from '@deepseek-ai/dsh-tools/package.json' with { type: 'json' }
 
 const minimum = '0.2.2-rc.1'
-const required = ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/dsh-tool-executor-ptc', '@deepseek-ai/dsh-ptc-runtime', '@deepseek-ai/schemastery']
+const required = ['@deepseek-ai/dsh-tool-executor-native', '@deepseek-ai/schemastery']
 const missing = required.filter(name => {
   try {
     import.meta.resolve(name)
@@ -22,4 +22,12 @@ const implementation = await import('./src/host/code-mode.js').catch(error => {
   throw new Error(`${requirement}; ${error.message}`, { cause: error })
 })
 
-export const { name, inject, Config, apply, createFallbackExecutor } = implementation
+export const {
+  name,
+  inject,
+  Config,
+  VALID_CODE_MODES,
+  apply,
+  createFallbackExecutor,
+  renderDeltaBindings,
+} = implementation

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { resolvedMentionSpans } from '../src/shared/mentions.js'
 import { botMentionRule, installBotMentionRule } from '../src/client/user-text-rule.js'
 
 const bots = [{ id: 'g', name: 'BetterNotch GM' }, { id: 'n', name: 'BetterNotch' }, { id: 'd', name: 'Docs' }, { id: 'c', name: 'Chief' }]
@@ -107,4 +108,80 @@ test('the rule follows the roster: a new Bot name is matched, and the old rule i
   off()
   assert.equal(registered.length, 0)
   assert.equal(listeners.size, 0)
+})
+
+test('botMentionRule memoizes span resolution across multiple from offsets and invalidates when context references change', () => {
+  let scans = 0
+  const spyResolve = (...args) => {
+    scans += 1
+    return resolvedMentionSpans(...args)
+  }
+  const cachedRule = botMentionRule(bots, { resolve: spyResolve, maxCache: 4 })
+  const longText = `${'@file.txt '.repeat(40)}问 @chief 再问 @BetterNotch GM ${'@other.md '.repeat(40)}最后 @Docs`
+
+  // Full multi-token parse (many calls with increasing `from`) scans `longText` exactly once.
+  const parsed = nodesOf(longText, [fileRule, cachedRule])
+  const botNodes = parsed.filter(node => node.id === 'bot-mention')
+  assert.deepEqual(botNodes.map(node => [node.text, node.data.botId]), [
+    ['@chief', 'c'],
+    ['@BetterNotch GM', 'g'],
+    ['@Docs', 'd'],
+  ])
+  assert.equal(scans, 1, 'long message with many tokens scans text only once')
+
+  // Repeated lookups at arbitrary `from` offsets hit the cache and match uncached results identically.
+  const firstAt0 = cachedRule.match(longText, 0, read())
+  const secondAtMid = cachedRule.match(longText, firstAt0.end, read())
+  const thirdAtEnd = cachedRule.match(longText, secondAtMid.end, read())
+  assert.equal(cachedRule.match(longText, thirdAtEnd.end, read()), undefined)
+  assert.equal(scans, 1)
+  assert.deepEqual(firstAt0, rule.match(longText, 0, read()))
+  assert.deepEqual(secondAtMid, rule.match(longText, firstAt0.end, read()))
+  assert.deepEqual(thirdAtEnd, rule.match(longText, secondAtMid.end, read()))
+
+  // Changing `sessionLabels` invalidates immediately (even when mutating the same array in place).
+  const labels = ['Chief']
+  const text2 = '看 @Chief 的记录'
+  assert.equal(cachedRule.match(text2, 0, read({ sessionLabels: labels })), undefined)
+  assert.equal(scans, 2)
+  assert.equal(cachedRule.match(text2, 0, read({ sessionLabels: ['Chief'] })), undefined)
+  assert.equal(scans, 2, 'equivalent sessionLabels array hits cache')
+  labels.pop()
+  assert.equal(cachedRule.match(text2, 0, read({ sessionLabels: labels })).data.botId, 'c')
+  assert.equal(scans, 3, 'mutated sessionLabels invalidates cache')
+
+  // Changing `botMentionRefs` invalidates immediately (and handles undefined vs [] cleanly).
+  const refs = [{ start: 2, end: 8, botId: 'g' }]
+  assert.deepEqual(cachedRule.match(text2, 0, read({ botMentionRefs: refs })), {
+    id: 'bot-mention', start: 2, end: 8, data: { botId: 'g', label: 'BetterNotch GM' },
+  })
+  assert.equal(scans, 4)
+  assert.equal(cachedRule.match(text2, 0, read({ botMentionRefs: [{ start: 2, end: 8, botId: 'g' }] })).data.botId, 'g')
+  assert.equal(scans, 4, 'equivalent botMentionRefs hits cache')
+  assert.equal(cachedRule.match(text2, 0, read({ botMentionRefs: [] })), undefined)
+  assert.equal(scans, 5, 'empty botMentionRefs invalidates previous refs')
+  refs[0].botId = 'n'
+  assert.equal(cachedRule.match(text2, 0, read({ botMentionRefs: refs })).data.botId, 'n')
+  assert.equal(scans, 6, 'in-place botMentionRefs mutation invalidates cache')
+
+  // Changing `botMentionTime` invalidates immediately.
+  const timedBots = [{ id: 'c', name: 'NewChief', mentionNames: [{ name: 'OldChief', until: 200 }] }]
+  let timedScans = 0
+  const timedRule = botMentionRule(timedBots, { resolve: (...args) => { timedScans += 1; return resolvedMentionSpans(...args) } })
+  assert.equal(timedRule.match('hi @OldChief', 0, read({ botMentionTime: 100 })).data.label, 'NewChief')
+  assert.equal(timedRule.match('hi @OldChief', 0, read({ botMentionTime: 100 })).data.label, 'NewChief')
+  assert.equal(timedScans, 1)
+  assert.equal(timedRule.match('hi @OldChief', 0, read({ botMentionTime: 300 })), undefined)
+  assert.equal(timedScans, 2, 'different botMentionTime invalidates cache')
+
+  // Messages without `@` skip span scanning completely.
+  const beforePlain = scans
+  assert.equal(cachedRule.match('plain message with no mentions at all', 0, read()), undefined)
+  assert.equal(scans, beforePlain)
+
+  // Bounded LRU evicts oldest entry past maxCache.
+  for (let i = 0; i < 6; i += 1) cachedRule.match(`msg ${i} @Chief`, 0, read())
+  const beforeEvicted = scans
+  cachedRule.match('msg 0 @Chief', 0, read())
+  assert.equal(scans, beforeEvicted + 1, 'oldest entry was evicted by LRU bound')
 })

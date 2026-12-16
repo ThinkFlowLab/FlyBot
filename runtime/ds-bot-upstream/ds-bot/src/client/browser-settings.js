@@ -129,13 +129,14 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
       h(Row, {
         label: t('Browser plugin'),
         hint: activeBrowserLabel,
+        settingId: 'browser-plugin',
       },
       h('button', {
         type: 'button',
         className: 'bt-soft bt-soft-sm',
         onClick: () => actions.openSettings?.('plugins', 'browser'),
       }, t('Switch')))),
-    imports ? h(Section, { title: t('Import cookies') },
+    imports ? h(Section, { title: t('Import cookies'), settingId: 'browser-cookies' },
       h('div', { className: 'bt-browser-import-targets' },
         h('div', { className: 'bt-browser-import-targets-head' },
           h('span', { className: 'bt-browser-import-targets-label' },
@@ -245,7 +246,7 @@ export function BrowserPage({ roster, actions, run, Section, Row }) {
             className: 'bt-send bt-soft-sm',
             disabled: busy || !selectedBot || kinds.length === 0,
           }, busy ? t('Saving…') : t('Add'))))) : null,
-    h(Section, { title: t('Allowed actions'), action: addBtn },
+    h(Section, { title: t('Allowed actions'), action: addBtn, settingId: 'browser-grants' },
       grants.length === 0
         ? h('div', { className: 'bt-set-row' }, h('span', { className: 'bt-set-hint' }, t('Nothing allowed yet.')))
         : grants.map(({ bot, grant, index, expired }) => h('div', {
