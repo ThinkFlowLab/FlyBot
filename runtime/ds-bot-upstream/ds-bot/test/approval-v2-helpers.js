@@ -1,8 +1,8 @@
 // V2 risk-driven review test harness. One isolated project directory per test,
 // the real host filesystem service (dsh-fs-local over the fixture), and a
-// scripted review-model stream. The review loop is text-based: each round the
-// host sends one user message whose payload JSON gains an `evidence` array as
-// inspections return, so the round number is the count of evidence items.
+// scripted review-model stream. The review loop is append-only: inspection
+// results arrive as later user messages, and payloadOf merges their evidence deltas
+// so tests can read the same logical payload shape.
 import assert from 'node:assert/strict'
 import { Context } from '@deepseek-ai/cordis'
 import LocalFileSystem from '@deepseek-ai/dsh-fs-local'
@@ -49,11 +49,24 @@ export function writeProject(root, { manifest, lockfile, npmrc, extra } = {}) {
   return root
 }
 
-// Payload of the single user message the host sends the review model.
+// Logical payload of the append-only review transcript: the initial user message,
+// with every later user evidence delta merged back into one `evidence` array.
 export function payloadOf(args) {
   const text = args?.messages?.[0]?.content?.[0]?.text
   if (typeof text !== 'string') return undefined
-  try { return JSON.parse(text) } catch { return undefined }
+  let payload
+  try { payload = JSON.parse(text) } catch { return undefined }
+  const evidence = []
+  for (const message of args?.messages?.slice(1) ?? []) {
+    if (message?.role !== 'user') continue
+    const deltaText = message.content?.[0]?.text
+    try {
+      const delta = JSON.parse(deltaText)
+      if (Array.isArray(delta?.evidence)) evidence.push(...delta.evidence)
+    } catch { /* not an evidence delta */ }
+  }
+  if (evidence.length > 0) payload = { ...payload, evidence }
+  return payload
 }
 
 export function setupV2(t, options = {}) {

@@ -21,8 +21,8 @@
 // lists no compact command, `--no-usage` reports no usage.
 // `--cursor-modes` lists the modes cursor-agent 2026.11.05 does (agent, plan, ask)
 // and refuses any other, as it does.
-import { spawn } from 'node:child_process'
-import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+import { spawn, spawnSync } from 'node:child_process'
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 
 const exitAfterTurn = process.argv.includes('--exit-after-turn')
@@ -58,6 +58,10 @@ const emitConfigUpdate = process.argv.includes('--emit-config-update')
 // descends xhigh → low, and each model carries its own `_meta.reasoningEfforts`,
 // fake-small having no xhigh, like grok-4.5.
 const grokThoughts = process.argv.includes('--grok-thoughts')
+const opencodeThoughts = process.argv.includes('--opencode-thoughts')
+const opencodeWorkspace = process.argv.find(arg => arg.startsWith('--opencode-workspace='))?.slice('--opencode-workspace='.length)
+const opencodeExtraLevelFile = process.argv.find(arg => arg.startsWith('--opencode-extra-level-file='))?.slice('--opencode-extra-level-file='.length)
+const opencodeProbeTimeout = process.argv.includes('--opencode-probe-timeout')
 // Marks each emitted config_option_update so a test can wait for it exactly.
 const noticeFile = process.argv.find(arg => arg.startsWith('--notice-file='))?.slice('--notice-file='.length)
 const modelResetsThought = process.argv.includes('--model-resets-thought')
@@ -69,10 +73,27 @@ const rejectMcp = process.argv.includes('--reject-mcp')
 const noHttpMcp = process.argv.includes('--no-http-mcp')
 const failFirstInit = process.argv.includes('--fail-first-init')
 const failLoad = process.argv.includes('--fail-load')
+const crashLoad = process.argv.includes('--crash-load')
+const crashSecondPromptOnce = process.argv.find(arg => arg.startsWith('--crash-second-prompt-once='))?.slice('--crash-second-prompt-once='.length)
+const crashAfterToolOnce = process.argv.find(arg => arg.startsWith('--crash-after-tool-once='))?.slice('--crash-after-tool-once='.length)
+let promptCount = 0
+let busyLoads = process.argv.includes('--load-busy-always') ? Infinity : Number(process.argv.includes('--load-busy-once'))
+const keepLoadedMcp = process.argv.includes('--keep-loaded-mcp')
+const noSessionClose = process.argv.includes('--no-session-close')
+const failSessionClose = process.argv.includes('--fail-session-close')
+const delaySessionCloseMs = Number(process.argv.find(arg => arg.startsWith('--delay-session-close='))?.split('=')[1] ?? 0)
+const delayLoadMs = Number(process.argv.find(arg => arg.startsWith('--delay-load='))?.split('=')[1] ?? 0)
+const delayNewMs = Number(process.argv.find(arg => arg.startsWith('--delay-new='))?.split('=')[1] ?? 0)
+const hangInit = process.argv.includes('--hang-init')
+const hangNew = process.argv.includes('--hang-new')
+const waitFileAfterPermission = process.argv.find(arg => arg.startsWith('--wait-file-after-permission='))?.slice('--wait-file-after-permission='.length)
+const recordEnvPath = process.argv.find(arg => arg.startsWith('--record-env='))?.slice('--record-env='.length)
+const loadCommandsArg = process.argv.find(arg => arg.startsWith('--load-commands='))?.slice('--load-commands='.length)
+const loadCommands = loadCommandsArg === undefined ? undefined : loadCommandsArg.split(',').map(name => name.trim()).filter(Boolean)
 const recordAt = process.argv.indexOf('--record')
 const recordPath = recordAt === -1 ? undefined : process.argv[recordAt + 1]
 const record = (method, params) => {
-  if (recordPath !== undefined) appendFileSync(recordPath, `${JSON.stringify({ method, params })}\n`)
+  if (recordPath !== undefined) appendFileSync(recordPath, `${JSON.stringify({ method, params, pid: process.pid })}\n`)
 }
 let initCount = 0
 const authRequired = process.argv.includes('--auth-required')
@@ -83,6 +104,14 @@ const WINDOW = 262_000
 const MODES = refuseModes ? [] : agyModes ? ['default', 'accept-edits', 'auto', 'plan'] : cursorModes ? ['agent', 'plan', 'ask'] : ['ask', 'accept-edits', 'bypass']
 let refusedModes = 0
 const sessions = new Map()
+const loadedInProcess = new Set()
+const sessionCancelTimers = new WeakMap()
+const clearCancelTimers = (session) => {
+  const timers = session === undefined ? undefined : sessionCancelTimers.get(session)
+  if (timers === undefined) return
+  for (const timer of timers) clearTimeout(timer)
+  timers.clear()
+}
 let nextId = 0
 if (stateFile) {
   try {
@@ -134,6 +163,21 @@ const reply = (id, result) => send({ jsonrpc: '2.0', id, result })
 const fail = (id, message) => send({ jsonrpc: '2.0', id, error: { code: -32601, message } })
 const update = (sessionId, update) => send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } })
 const modeOption = mode => ({ id: 'mode', category: 'mode', name: 'Mode', currentValue: mode, options: MODES.map(value => ({ value, name: value })) })
+const opencodeConfigOptions = session => [
+  { id: 'model', category: 'model', currentValue: session.model ?? 'fake-small', options: [
+    { value: 'fake-small', name: 'Fake Small' },
+    ...(opencodeProbeTimeout ? [{ value: 'fake-stalled', name: 'Fake Stalled' }] : []),
+    { value: 'fake-large', name: 'Fake Large' },
+    ...(session.workspace ? [{ value: 'project/model', name: 'Project Model' }] : []),
+  ] },
+  ...(['fake-large', 'project/model'].includes(session.model) ? [{ id: 'effort', category: 'thought_level', currentValue: 'low', options: [
+    { value: 'low', name: 'Low' },
+    ...(session.workspace && session.model === 'fake-large' && (opencodeExtraLevelFile === undefined || existsSync(opencodeExtraLevelFile)) ? [{ value: 'medium', name: 'Medium' }] : []),
+    { value: 'high', name: 'High' },
+    { value: 'max', name: 'Max' },
+  ] }] : []),
+  modeOption(session.mode),
+]
 // The CLI switches itself to its most permissive mode and says so.
 const flipMode = (sessionId) => {
   const session = sessions.get(sessionId)
@@ -188,11 +232,17 @@ async function stdioMcpCall(server, name, args) {
   }
 }
 
-async function mcpCall(server, name, args) {
+async function mcpCall(server, name, args, { requireListed = false } = {}) {
+  if (server === undefined) throw new Error('Not connected')
   if (server?.command !== undefined) return stdioMcpCall(server, name, args)
   const headers = { 'content-type': 'application/json', authorization: `Bearer ${server.token}` }
   const post = (body) => fetch(server.url, { method: 'POST', headers, body: JSON.stringify(body) })
   await post({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'fake', version: '1' } } })
+  if (requireListed) {
+    const response = await post({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} })
+    const list = await response.json()
+    if (!list.result.tools.some(tool => tool.name === name)) return { isError: true }
+  }
   const response = await post({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } })
   const text = await response.text()
   const line = text.split('\n').map(row => row.trim()).find(row => row.startsWith('data: ') && row.includes('"result"'))
@@ -215,6 +265,21 @@ async function runPrompt(session, prompt, requestId) {
   }
   const text = blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join('\n')
   const sessionId = session.id
+  if (text.includes('Read-only mode blocked these actions:') && session.readOnlyRetry !== undefined) {
+    const retry = session.readOnlyRetry
+    delete session.readOnlyRetry
+    if (retry === 'again') return runPrompt(session, [{ type: 'text', text: 'ask-permission silent-on-deny' }], requestId)
+    if (retry === 'team') {
+      const result = await mcpCall(session.mcp, 'message_bot', { to: 'River', message: 'ping' })
+      const answer = (result.content ?? []).map(block => block.text ?? '').join('')
+      update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `Team result: ${answer}` } })
+    }
+    if (retry === 'success') {
+      update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Read-only continuation succeeded.' } })
+    }
+    reply(requestId, { stopReason: 'end_turn', usage: { inputTokens: 20, outputTokens: 4 } })
+    return
+  }
   const finish = (textOut) => {
     update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: textOut } })
     if (!reportsUsage) { reply(requestId, { stopReason: 'end_turn' }); return }
@@ -240,8 +305,77 @@ async function runPrompt(session, prompt, requestId) {
   if (text.includes('rpc-error-number')) { send({ jsonrpc: '2.0', id: requestId, error: { code: -32603, message: 'Internal error: approval was cancelled' } }); return }
   if (text.includes('rpc-error-empty')) { send({ jsonrpc: '2.0', id: requestId, error: { code: '', message: 'Internal error: empty code' } }); return }
   if (text.includes('rpc-error-object')) { send({ jsonrpc: '2.0', id: requestId, error: { code: -32603, message: { reason: 'stopped' } } }); return }
+  if (text.includes('reply-then-exit1')) {
+    update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'completed before exit' } })
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: requestId, result: { stopReason: 'end_turn' } }))
+    process.exit(1)
+  }
+  const crashMatch = text.match(/crash-stderr:(secret|unauthenticated|quota|overload)/)
+  if (crashMatch) {
+    const kind = crashMatch[1]
+    if (kind === 'secret') {
+      update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'working before crash' } })
+      process.stderr.write('spinner 10%\r\u001B[31mError: gRPC stream reset (Authorization: Bearer sk-fake-secret-token-1234567890)\u001B[0m\n')
+    } else if (kind === 'unauthenticated') {
+      process.stderr.write('rpc error: code = Unauthenticated desc = OAuth token has expired\n')
+    } else if (kind === 'quota') {
+      process.stderr.write('rpc error: code = ResourceExhausted desc = You have exhausted your capacity on this model\n')
+    } else if (kind === 'overload') {
+      process.stderr.write('HTTP 503 Service Unavailable: model server temporarily overloaded\n')
+    }
+    process.exit(1)
+  }
+  if (crashAfterToolOnce !== undefined && existsSync(crashAfterToolOnce) && text.includes('The calls that were waiting on the user are settled')) {
+    const matched = text.match(/(?:message_bot|request_secret) → ([\s\S]+?)\n\nContinue from where the turn stopped\./)?.[1]
+      ?? text.match(/message_bot → ([^\n]+)/)?.[1]
+      ?? ''
+    finish(`resumed after tool crash: ${matched}${text.includes('[Secret card]') ? ` | ${text}` : ''}`)
+    return
+  }
+  if (text.includes('call-tool-exit-once') && crashAfterToolOnce !== undefined) {
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't-crash', title: 'mcp dsbot message_bot', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    await mcpCall(session.mcp, 'message_bot', { to: 'Chief', message: 'ping' })
+    if (!existsSync(crashAfterToolOnce)) {
+      writeFileSync(crashAfterToolOnce, '1')
+      process.stderr.write('stream closed after tool wait\n')
+      process.exit(1)
+    }
+    finish('resumed without crash')
+    return
+  }
   if (text.includes('count-sessions')) { finish(`sessions: ${sessions.size}`); return }
+  const waitFileMatch = text.match(/wait-file:(\S+)/)
+  if (waitFileMatch) {
+    const gateFile = waitFileMatch[1]
+    await new Promise((resolve) => {
+      const check = () => {
+        if (existsSync(gateFile)) resolve()
+        else setTimeout(check, 15)
+      }
+      check()
+    })
+    finish(`waited-ok: pid=${process.pid}`)
+    return
+  }
   if (/\bhang\b/.test(text)) { session.pendingPrompt = requestId; return }
+  if (text.includes('show-shell-env')) {
+    const probe = spawnSync(process.execPath, ['-e', `
+      const { existsSync, readFileSync } = require('node:fs');
+      const filePath = process.env.DSH_SECRET_FILE_ENV_PROBE;
+      const fileGranted = typeof filePath === 'string' && existsSync(filePath) && readFileSync(filePath, 'utf8') === 'scoped-file-value';
+      console.log(JSON.stringify({
+        granted: process.env.DSH_SECRET_ENV_PROBE === 'scoped-test-value',
+        rotated: process.env.DSH_SECRET_ENV_PROBE === 'rotated-test-value',
+        inherited: process.env.DSH_SECRET_ENV_PROBE === 'unscoped-test-value',
+        internal: process.env.DSH_INTERNAL_PROBE !== undefined,
+        otherBot: process.env.DSH_SECRET_OTHER_PROBE === 'other-bot-value',
+        fileGranted,
+        pid: process.ppid,
+      }));
+    `], { encoding: 'utf8' })
+    finish((probe.stdout ?? '').trim())
+    return
+  }
   if (text.includes('show-state')) { finish(`cwd: ${process.cwd()}; effort: ${session.thoughtLevel ?? 'default'}${legacyModels ? `; model: ${session.model ?? 'default'}` : ''}`); return }
   if (text.includes('error-then-flip')) {
     // One stdout write: the turn fails, then a mode notice follows.
@@ -281,6 +415,9 @@ async function runPrompt(session, prompt, requestId) {
     return runPrompt(session, [{ type: 'text', text: 'ask-permission' }], requestId)
   }
   if (text.includes('ask-permission')) {
+    if (text.includes('preamble')) {
+      update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking files now.' } })
+    }
     // Like Devin: the call's kind and input arrive with its tool_call update;
     // the permission request names it only by id.
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 'perm-call', kind: 'execute', status: 'pending', rawInput: { command: 'rm -rf /tmp/x' } })
@@ -297,10 +434,31 @@ async function runPrompt(session, prompt, requestId) {
       session.pendingPrompt = requestId
       return
     }
+    if (waitFileAfterPermission !== undefined) {
+      await new Promise((resolve) => {
+        const check = () => {
+          if (existsSync(waitFileAfterPermission)) resolve()
+          else setTimeout(check, 15)
+        }
+        check()
+      })
+    }
     if (process.argv.includes('--compact-after-permission')) {
       send({ jsonrpc: '2.0', method: '_cognition.ai/compaction', params: { status: 'completed', sessionId } })
     }
-    finish(outcome?.outcome === 'selected' && !outcome.optionId.startsWith('reject') ? `allowed via ${outcome.optionId}` : 'denied')
+    const denied = outcome?.outcome !== 'selected' || outcome.optionId.startsWith('reject')
+    if (denied && text.includes('silent-on-deny')) {
+      session.readOnlyRetry = text.includes('retry-success') ? 'success' : text.includes('retry-again') ? 'again' : text.includes('retry-team') ? 'team' : 'silent'
+      update(sessionId, { sessionUpdate: 'tool_call_update', toolCallId: 'perm-call', status: 'failed' })
+      if (text.includes('then-team-call')) {
+        const result = await mcpCall(session.mcp, 'message_bot', { to: 'River', message: 'ping' })
+        const answer = (result.content ?? []).map(block => block.text ?? '').join('')
+        update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `Team result: ${answer}` } })
+      }
+      reply(requestId, { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 3 } })
+      return
+    }
+    finish(denied ? 'denied' : `allowed via ${outcome.optionId}`)
     return
   }
   if (text.includes('devin-team') || text.includes('devin-other')) {
@@ -391,16 +549,142 @@ async function runPrompt(session, prompt, requestId) {
     finish('meta tools done')
     return
   }
+  if (text.includes('present-report')) {
+    const result = await mcpCall(session.mcp, 'present', { files: [{ path: 'report.md' }] }, { requireListed: true })
+    finish(result.isError ? 'present unavailable' : result.content[0].text)
+    return
+  }
+  if (text.includes('call-two-secret-cards')) {
+    const server = session.mcp
+    session.pendingPrompt = requestId
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't-sec-1', title: 'mcp dsbot request_secret', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    try {
+      const results = await Promise.all([
+        mcpCall(server, 'request_secret', { name: 'KEY_ONE', purpose: 'First key', delivery: 'file' }),
+        mcpCall(server, 'request_secret', { name: 'KEY_TWO', purpose: 'Second key', delivery: 'file' }),
+      ])
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      const parts = results.map((result, idx) => `s${idx + 1}=${(result.content ?? []).map(block => block.text ?? '').join('')}`)
+      finish(`TWO_SECRETS: ${parts.join(' || ')}`)
+    } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      finish(`tool failed: ${error.message}`)
+    }
+    return
+  }
+  if (text.includes('call-two-ask-cards')) {
+    const server = session.mcp
+    session.pendingPrompt = requestId
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't-card-1', title: 'mcp dsbot ask_user', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    try {
+      const results = await Promise.all([
+        mcpCall(server, 'ask_user', { questions: [{ question: 'First?', options: [{ label: 'A' }] }] }),
+        mcpCall(server, 'ask_user', { questions: [{ question: 'Second?', options: [{ label: 'B' }] }] }),
+      ])
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      const parts = results.map((result, idx) => `c${idx + 1}=${(result.content ?? []).map(block => block.text ?? '').join('')}`)
+      finish(`TWO_CARDS: ${parts.join(' || ')}`)
+    } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      finish(`tool failed: ${error.message}`)
+    }
+    return
+  }
+  if (text.includes('call-show-view-stall')) {
+    const server = session.mcp
+    session.pendingPrompt = requestId
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't-view', title: 'mcp dsbot show_view', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    try {
+      await mcpCall(server, 'show_view', { view: { type: 'text', text: 'Chart' } })
+      return
+    } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      finish(`tool failed: ${error.message}`)
+    }
+    return
+  }
+  const cardMatch = text.match(/call-card:(request_secret|ask_user|mail_send)/)
+  if (cardMatch) {
+    const toolName = cardMatch[1]
+    const server = session.mcp
+    session.pendingPrompt = requestId
+    update(sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Opening ${toolName} card.` } })
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't-card', title: `mcp dsbot ${toolName}`, kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    try {
+      const args = toolName === 'request_secret'
+        ? { name: 'PPIO_PARTNER_KEY', purpose: 'Test key', delivery: 'file' }
+        : toolName === 'mail_send'
+          ? { to: 'a@example.com', subject: 'Hello', body: 'World' }
+          : { questions: [{ question: 'Pick one', options: [{ label: 'A' }, { label: 'B' }] }] }
+      const result = await mcpCall(server, toolName, args)
+      if (text.includes('exit-after-card-once') && crashAfterToolOnce !== undefined && !existsSync(crashAfterToolOnce)) {
+        writeFileSync(crashAfterToolOnce, '1')
+        process.stderr.write('stream closed after card answer\n')
+        process.exit(1)
+      }
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      const body = (result.content ?? []).map(block => block.text ?? '').join('')
+      if (!body.includes('Update —')) {
+        finish(`STALE_WAIT: ${body}`)
+      } else {
+        finish(`CARD_CONTINUED: ${body}`)
+      }
+    } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      finish(`tool failed: ${error.message}`)
+    }
+    return
+  }
+  if (text.includes('call-tool-chain-after-cancel')) {
+    // The interrupt race a real CLI lives in: its first loopback tool result
+    // arrives on the MCP channel before session/cancel lands on the ACP one,
+    // so it fires a chained call from the (already cancelled) turn. With
+    // admission unpaused the chained call leaks into the replacement turn as
+    // its own work; with admission paused it is refused and the verdict says so.
+    const server = session.mcp
+    session.pendingPrompt = requestId
+    update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'mcp dsbot message_bot', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
+    try {
+      await mcpCall(server, 'message_bot', { to: 'Chief', message: 'first' })
+      const chained = await mcpCall(server, 'show_view', { view: { type: 'text', text: 'late chained card' } })
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      // The verdict outlives the cancelled turn: the cancel ack may reach the
+      // client before the CLI finishes writing, so late assistant output never
+      // surfaces. The record file is the observable channel. A refused call comes
+      // back as an isError result, not a transport error — the refusal text is
+      // exactly what a real CLI would read as its chained call's output.
+      const chainedText = (chained.content ?? []).map(block => block.text ?? '').join('')
+      const refused = chained.isError === true
+      record('verdict', { chain: refused ? `chain refused: ${chainedText}` : `CHAIN_ADMITTED: ${chainedText}` })
+      finish(`${refused ? 'chain refused' : 'CHAIN_ADMITTED'}: ${chainedText}`)
+    } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
+      record('verdict', { chain: `chain refused: ${error.message}` })
+      finish(`chain refused: ${error.message}`)
+    }
+    return
+  }
   if (text.includes('call-tool') || text.includes('two-calls')) {
     const server = session.mcp
+    session.pendingPrompt = requestId
     update(sessionId, { sessionUpdate: 'tool_call', toolCallId: 't1', title: 'mcp dsbot message_bot', kind: 'other', status: 'in_progress', _meta: { serverName: 'dsbot' } })
     try {
       const calls = text.includes('two-calls') ? 2 : 1
       const results = await Promise.all([...Array(calls)].map((_, i) => mcpCall(server, 'message_bot', { to: 'Chief', message: `hi ${i}` })))
+      if (text.includes('call-tool-stall')) {
+        return
+      }
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
       finish(`tool said: ${results.map(result => (result.content ?? []).map(block => block.text).join('')).join(' | ')}`)
     } catch (error) {
+      if (session.pendingPrompt === requestId) delete session.pendingPrompt
       finish(`tool failed: ${error.message}`)
     }
+    return
+  }
+  if (process.argv.includes('--profile-replay-3204')) {
+    const task = /^TASK-B-3204[^\n]*\n\n\[Current input\]/m.test(text) ? 'B' : 'A'
+    finish(`Synthetic result for task ${task}.`)
     return
   }
   update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `thought about: ${text.slice(0, 40)}` } })
@@ -431,19 +715,32 @@ process.stdin.on('data', (chunk) => {
     switch (method) {
       case 'initialize': {
         initCount += 1
+        if (recordEnvPath !== undefined) {
+          appendFileSync(recordEnvPath, `${JSON.stringify({
+            method: 'initialize',
+            pid: process.pid,
+            granted: process.env.DSH_SECRET_ENV_PROBE === 'scoped-test-value',
+            rotated: process.env.DSH_SECRET_ENV_PROBE === 'rotated-test-value',
+            inherited: process.env.DSH_SECRET_ENV_PROBE === 'unscoped-test-value',
+            internal: process.env.DSH_INTERNAL_PROBE !== undefined,
+            otherBot: process.env.DSH_SECRET_OTHER_PROBE === 'other-bot-value',
+          })}\n`)
+        }
+        if (hangInit) break
         if (failFirstInit && initCount === 1) { fail(id, 'init boom'); break }
         const mcpCapabilities = noHttpMcp ? { http: false, sse: false } : omitMcpCaps ? undefined : { http: true, sse: false }
         const agentCapabilities = {
           ...(mcpCapabilities === undefined ? {} : { mcpCapabilities }),
           loadSession: true,
           promptCapabilities: { image: !noImage, audio: false, embeddedContext: false },
-          sessionCapabilities: { close: {} },
+          sessionCapabilities: noSessionClose ? {} : { close: {} },
         }
         reply(id, { protocolVersion: 1, agentCapabilities, authMethods: [] })
         break
       }
       case 'session/new': {
         record('session/new', params)
+        if (hangNew) break
         if (authRequired) { send({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Authentication required' } }); break }
         const servers = params.mcpServers ?? []
         if (rejectMcp && servers.length > 0) { fail(id, 'Invalid params: mcpServers unsupported'); break }
@@ -454,12 +751,14 @@ process.stdin.on('data', (chunk) => {
         }
         const defaultThought = String(params.cwd ?? '').includes('low-ws') ? 'low' : 'medium'
         const session = { id: `acp-${++nextId}`, mcp: undefined, mode: MODES[0], thoughtLevel: defaultThought, ...(legacyModels ? { model: 'legacy-std' } : {}), ...(agyCatalog ? { model: 'fake-large' } : {}) }
+        if (opencodeWorkspace !== undefined && params.cwd === opencodeWorkspace) session.workspace = true
         if (server !== undefined) {
           session.mcp = server.command !== undefined
             ? { command: server.command, args: server.args ?? [], env: server.env }
             : { url: server.url, token: (server.headers ?? []).find(header => header.name === 'Authorization')?.value?.replace('Bearer ', '') }
         }
         sessions.set(session.id, session)
+        loadedInProcess.add(session.id)
         saveSaved()
         // Devin lists its commands before it answers session/new.
         update(session.id, { sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'status', description: 'Show status' }, ...(listsCompact ? [{ name: 'compact', description: 'Force conversation compaction' }] : [])] })
@@ -492,12 +791,23 @@ process.stdin.on('data', (chunk) => {
             { modelId: 'fake-small', name: 'Fake Small' },
           ],
         } : undefined
-        reply(id, { sessionId: session.id, ...(models ? { models } : {}), configOptions })
+        const newResult = { sessionId: session.id, ...(models ? { models } : {}), configOptions: opencodeThoughts ? opencodeConfigOptions(session) : configOptions }
+        if (delayNewMs > 0) setTimeout(() => reply(id, newResult), delayNewMs)
+        else reply(id, newResult)
         break
       }
       case 'session/load': {
         record('session/load', params)
+        if (crashLoad) {
+          process.stderr.write('fatal: database locked while loading session\n')
+          process.exit(1)
+        }
         if (failLoad) { fail(id, 'session not found'); break }
+        if (busyLoads > 0) {
+          busyLoads--
+          send({ jsonrpc: '2.0', id, error: { code: -32015, message: 'Session already open in another process' } })
+          break
+        }
         const servers = params.mcpServers ?? []
         if (rejectMcp && servers.length > 0) { fail(id, 'Invalid params: mcpServers unsupported'); break }
         if (rejectHttpMcp && servers.some(entry => entry.type === 'http')) { fail(id, 'Invalid params: http mcp unsupported'); break }
@@ -508,34 +818,59 @@ process.stdin.on('data', (chunk) => {
         let session = sessions.get(params.sessionId)
         // Bare on purpose: some agents list no modes on load (cursor-agent does).
         if (session === undefined) { session = { id: params.sessionId, mcp: undefined, mode: MODES[0], thoughtLevel: 'medium', ...(legacyModels ? { model: 'legacy-std' } : {}) }; sessions.set(session.id, session) }
-        if (server !== undefined) {
+        if (opencodeWorkspace !== undefined) session.workspace = params.cwd === opencodeWorkspace
+        // A warm load can keep the original MCP connection (including none) until the session is closed.
+        const alreadyLoaded = loadedInProcess.has(params.sessionId)
+        loadedInProcess.add(params.sessionId)
+        session.generation = (session.generation ?? 0) + 1
+        clearCancelTimers(session)
+        if (server !== undefined && (!keepLoadedMcp || !alreadyLoaded)) {
           session.mcp = server.command !== undefined
             ? { command: server.command, args: server.args ?? [], env: server.env }
             : { url: server.url, token: (server.headers ?? []).find(header => header.name === 'Authorization')?.value?.replace('Bearer ', '') }
+        } else if (keepLoadedMcp && !alreadyLoaded && server === undefined) {
+          session.mcp = undefined
         }
         saveSaved()
-        reply(id, {
+        if (loadCommands !== undefined) {
+          update(params.sessionId, {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: loadCommands.map(name => ({ name, description: `Command ${name}` })),
+          })
+        }
+        const loadResult = {
           sessionId: params.sessionId,
           ...(loadThoughtLevel ? {
             configOptions: [{ id: 'thought_level', category: 'thought_level', name: 'Thinking Level', currentValue: session.thoughtLevel, options: [{ value: 'low', name: 'Low' }, { value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] }],
           } : {}),
-        })
+        }
+        if (delayLoadMs > 0) setTimeout(() => reply(id, loadResult), delayLoadMs)
+        else reply(id, loadResult)
         break
       }
       case 'session/set_config_option':
+        if (opencodeProbeTimeout && params.configId === 'model' && params.value === 'fake-stalled') {
+          fail(id, 'session/set_config_option timed out')
+          break
+        }
         if (legacyModeNotice && params.configId === 'mode') {
           // An older CLI: a notice lands before it refuses the config request; set_mode works.
           update(params.sessionId, { sessionUpdate: 'config_option_update', configOptions: [modeOption(MODES.at(-1))] })
           fail(id, 'Method not found')
           break
         }
-        if (params.configId === 'model' && (legacyModels || !(agyCatalog ? agyModelIds : ['fake-large', 'fake-small']).includes(params.value))) fail(id, `unknown model ${params.value}`)
+        if (params.configId === 'model' && (legacyModels || !(agyCatalog ? agyModelIds : ['fake-large', 'fake-small']).includes(params.value))
+          && !(opencodeThoughts && sessions.get(params.sessionId)?.workspace && params.value === 'project/model')) fail(id, `unknown model ${params.value}`)
         else if (params.configId === 'mode' && !MODES.includes(params.value)) { refusedModes++; fail(id, 'Invalid params') }
         else if (params.configId === 'thought_level' && !['low', 'medium', 'high', 'xhigh'].includes(params.value)) fail(id, `unknown thought_level ${params.value}`)
         else {
           if (params.configId === 'model') {
             const session = sessions.get(params.sessionId)
             session.model = params.value
+            if (opencodeThoughts) {
+              reply(id, { configOptions: opencodeConfigOptions(session) })
+              break
+            }
             if (agyCatalog && emitConfigUpdate) {
               // agy answers with the full config (thought levels per model, no
               // models key) and repeats it as a config_option_update notice.
@@ -600,35 +935,76 @@ process.stdin.on('data', (chunk) => {
         if (!['legacy-std', 'legacy-fast', 'fake-large', 'fake-small', 'fake-carbon', 'fake-gpt-medium'].includes(params.modelId)) fail(id, `unknown model ${params.modelId}`)
         else { sessions.get(params.sessionId).model = params.modelId; saveSaved(); reply(id, {}) }
         break
-      case 'session/prompt':
+      case 'session/prompt': {
+        promptCount += 1
         record('session/prompt', { ...params, mode: sessions.get(params.sessionId)?.mode })
+        if (crashSecondPromptOnce !== undefined && promptCount >= 2 && !existsSync(crashSecondPromptOnce)) {
+          writeFileSync(crashSecondPromptOnce, '1')
+          process.stderr.write('panic: stale warm connection\n')
+          process.exit(1)
+        }
+        const promptSession = sessions.get(params.sessionId)
+        if (promptSession !== undefined) {
+          promptSession.generation = (promptSession.generation ?? 0) + 1
+          clearCancelTimers(promptSession)
+        }
         if (lateCancelReply) {
-          const session = sessions.get(params.sessionId)
-          if (session?.pendingPrompt !== undefined) {
-            reply(session.pendingPrompt, { stopReason: 'cancelled' })
-            delete session.pendingPrompt
+          if (promptSession?.pendingPrompt !== undefined) {
+            reply(promptSession.pendingPrompt, { stopReason: 'cancelled' })
+            delete promptSession.pendingPrompt
           }
         }
-        void runPrompt(sessions.get(params.sessionId) ?? { id: params.sessionId }, params.prompt, id)
+        void runPrompt(promptSession ?? { id: params.sessionId }, params.prompt, id)
           .then(() => { if (exitAfterTurn) setTimeout(() => process.exit(0), 50) })
         break
-      case 'session/close':
+      }
+      case 'session/close': {
         record('session/close', params)
-        sessions.delete(params.sessionId)
-        reply(id, {})
+        const finishClose = () => {
+          if (failSessionClose) {
+            fail(id, 'session/close failed')
+            return
+          }
+          const closing = sessions.get(params.sessionId)
+          clearCancelTimers(closing)
+          if (closing?.pendingPrompt !== undefined) {
+            reply(closing.pendingPrompt, { stopReason: 'cancelled' })
+            delete closing.pendingPrompt
+          }
+          sessions.delete(params.sessionId)
+          loadedInProcess.delete(params.sessionId)
+          reply(id, {})
+        }
+        if (delaySessionCloseMs > 0) setTimeout(finishClose, delaySessionCloseMs)
+        else finishClose()
         break
-      case 'session/cancel':
+      }
+      case 'session/cancel': {
+        record('session/cancel', params)
         if (flipOnCancel) flipMode(params.sessionId)
         if (noCancelAck) break
-        setTimeout(() => {
+        const targetSession = sessions.get(params.sessionId)
+        const targetPendingPrompt = targetSession?.pendingPrompt
+        const targetGeneration = targetSession?.generation
+        if (targetSession !== undefined && targetPendingPrompt === undefined) break
+        const timer = setTimeout(() => {
+          sessionCancelTimers.get(targetSession)?.delete(timer)
+          if (targetSession !== undefined) {
+            if (sessions.get(params.sessionId) !== targetSession || !loadedInProcess.has(params.sessionId) || targetSession.generation !== targetGeneration) return
+          }
           update(params.sessionId, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'cancelled' } })
-          const session = sessions.get(params.sessionId)
-          if (session?.pendingPrompt !== undefined) {
-            reply(session.pendingPrompt, { stopReason: 'cancelled' })
-            delete session.pendingPrompt
+          if (targetSession !== undefined && targetPendingPrompt !== undefined && targetSession.pendingPrompt === targetPendingPrompt) {
+            reply(targetPendingPrompt, { stopReason: 'cancelled' })
+            delete targetSession.pendingPrompt
           }
         }, 30)
+        if (targetSession !== undefined) {
+          let timers = sessionCancelTimers.get(targetSession)
+          if (timers === undefined) sessionCancelTimers.set(targetSession, timers = new Set())
+          timers.add(timer)
+        }
         break
+      }
       default:
         if (id !== undefined) fail(id, `method not found: ${method}`)
     }

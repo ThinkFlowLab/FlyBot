@@ -8,6 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import { serviceOf } from './services.js'
 import { own } from './store.js'
 
 // The text answer every team tool gives (tools.js exports the same shape).
@@ -52,6 +53,9 @@ export function normalizeServices(input) {
   if (input?.ocr === true) out.ocr = true
   if (input?.tts === 'deepseek' || input?.tts === 'system') out.tts = input.tts
   if (VOICES.includes(input?.voice)) out.voice = input.voice
+  // `asr` is a boolean flag, not a service default: absent reads as enabled so an
+  // upgrade never silences a dictation selection the user already made.
+  if (input?.asr === true || input?.asr === false) out.asr = input.asr
   return out
 }
 const servicePrefs = rt => ({ ...defaultServices(), ...normalizeServices(rt.state?.prefs?.deepseekServices) })
@@ -345,6 +349,14 @@ export function install(rt) {
       async cancel() {},
     },
     async transcribe(input, signal) {
+      // Fail closed even when the speech Remote still selects this provider: the
+      // UI saves `off` first and only then tries to move the selection, so a failed
+      // or never-attempted move — or a direct configure — must not spend the key.
+      // Cold start loads first, the same guarantee the status and config endpoints carry.
+      await rt.load?.()
+      if (servicePrefs(rt).asr === false) {
+        throw new Error('DeepSeek speech recognition is off. Turn it on in DS Bot settings before using this recognizer.')
+      }
       if (asrReady !== true) {
         const key = await refreshAsrKey()
         if (asrReady !== true && key.configured !== true) {
@@ -356,16 +368,54 @@ export function install(rt) {
   }
   scheduleAsrRefresh()
 
+  // DSH 0.3.0+ ships its own `@deepseek-ai/dsh-speech-to-text-deepseek` provider under
+  // the same `deepseek-asr` id (authenticated via `ctx.deepseekAuth`, supporting both
+  // DeepSeek account sign-in and API keys). Detect and adopt it rather than colliding.
+  const upstreamAsrEntry = (service) => {
+    const snap = typeof service?.snapshot === 'function' ? service.snapshot() : undefined
+    const providers = Array.isArray(snap?.providers)
+      ? snap.providers
+      : (typeof service?.listProviders === 'function' ? service.listProviders() : undefined)
+    if (!Array.isArray(providers)) return undefined
+    const match = providers.find(item => item?.id === ASR_PROVIDER_ID)
+    if (match === undefined || match.location !== 'cloud') return undefined
+    return match
+  }
+
   const mountAsr = (sub) => {
     sub.effect(() => {
       let unregister
-      try {
-        const service = ctx.get?.('speechToText') ?? ctx.speechToText
-        unregister = service.register(asrProvider)
-        asrRegistration = 'registered'
-        scheduleAsrRefresh()
-      } catch (error) {
-        asrRegistration = `another provider already answers as ${ASR_PROVIDER_ID}: ${error?.message ?? error}`
+      let disposed = false
+      const registerOrAdopt = () => {
+        if (disposed) return
+        try {
+          const service = serviceOf(ctx, 'speechToText')
+          if (typeof service?.register !== 'function') return
+          if (upstreamAsrEntry(service) !== undefined) {
+            asrRegistration = 'upstream'
+          } else {
+            unregister = service.register(asrProvider)
+            asrRegistration = 'registered'
+            scheduleAsrRefresh()
+          }
+        } catch (error) {
+          const service = serviceOf(ctx, 'speechToText')
+          if (upstreamAsrEntry(service) !== undefined) {
+            asrRegistration = 'upstream'
+          } else {
+            asrRegistration = `another provider already answers as ${ASR_PROVIDER_ID}: ${error?.message ?? error}`
+          }
+        }
+      }
+      const initialService = serviceOf(ctx, 'speechToText')
+      if (typeof initialService?.register !== 'function') return
+      // DSH 0.3.0 (`selection().mode` present) ships its own `dsh-speech-to-text-deepseek`
+      // alongside `speechToText`. Yield one microtask when no upstream entry is visible yet
+      // so sibling registration settles first instead of colliding by load order.
+      if (upstreamAsrEntry(initialService) === undefined && initialService.selection?.()?.mode !== undefined) {
+        queueMicrotask(registerOrAdopt)
+      } else {
+        registerOrAdopt()
       }
       // Readiness re-reads on key changes, on the route's settings document
       // (baseURL/apiKeyEnv may move the effective endpoint), and on the provider
@@ -376,6 +426,7 @@ export function install(rt) {
         ctx.on?.('llm/adapters-updated', scheduleAsrRefresh),
       ]
       return async () => {
+        disposed = true
         asrRegistration = 'pending'
         cancelAsrRefresh()
         for (const off of offs) off?.()
@@ -600,15 +651,18 @@ export function install(rt) {
     const pages = Array.isArray(body.pages) ? body.pages : []
     const count = typeof body.page_count === 'number' ? body.page_count : pages.length
     if (pages.length === 0) throw refused('Document recognition returned no pages')
-    const whole = pages.map((page) => {
+    const raw = pages.map((page) => {
       const index = typeof page?.index === 'number' ? page.index : '?'
       const cut = page?.finish_reason === 'length' ? ' — possibly incomplete' : ''
       return `[page ${index}${cut}]\n${typeof page?.text === 'string' ? page.text : ''}`
     }).join('\n\n')
+    const sessionId = exec.agent?.session?.id ?? exec.agent?.id
+    const whole = rt.redactGroupVault?.(sessionId, raw) ?? raw
     const head = [`Recognized ${input.name} on api.deepseek.com: ${count} page${count === 1 ? '' : 's'}, ${pages.reduce((total, page) => total + String(page?.text ?? '').length, 0)} characters.`]
     if (pages.some(page => page?.finish_reason === 'length')) head.push('Pages marked "possibly incomplete" were cut at the service\'s per-page output limit.')
     if (whole.length <= OCR_INLINE_MAX) return `${head.join(' ')}\n\n${whole}`
-    const spilled = await spillResult(exec, whole, input.name, { isPrivateBot, privateBot: callerBot })
+    const spillName = rt.redactGroupVault?.(sessionId, input.name) ?? input.name
+    const spilled = await spillResult(exec, whole, spillName, { isPrivateBot, privateBot: callerBot })
     if (spilled?.privateTruncated === true) {
       const preview = sliceSafe(whole, OCR_INLINE_MAX)
       return `${head.join(' ')} Showing the first ${preview.length} characters; the rest was omitted because this private Bot could not save a private copy.\n\n${preview}\n\n[... ${whole.length - preview.length} more characters omitted]`
@@ -659,7 +713,58 @@ export function install(rt) {
   async function servicesStatus() {
     const key = await refreshAsrKey()
     const prefs = servicePrefs(rt)
-    const speechService = ctx.get?.('speechToText') !== undefined
+    const speech = serviceOf(ctx, 'speechToText')
+    const speechService = speech !== undefined
+    let speechStatus
+    if (asrRegistration === 'upstream') {
+      const upstream = upstreamAsrEntry(speech)
+      const phase = upstream?.preparation?.phase
+      const upstreamReady = upstream !== undefined && (phase === undefined || phase === 'ready' || phase === 'standby' || phase === 'waking')
+      const unavailableReason = typeof upstream?.preparation?.reason === 'string'
+        && upstream.preparation.reason !== ''
+        && upstream.preparation.reason !== 'sign-in-required'
+        ? upstream.preparation.reason
+        : 'Cloud recognition requires a DeepSeek account sign-in or a DeepSeek API key'
+      const upstreamReason = upstream === undefined
+        ? 'The upstream DeepSeek speech provider is no longer registered'
+        : upstreamReady
+          ? undefined
+          : (phase === 'failed' && typeof upstream?.preparation?.message === 'string' && upstream.preparation.message !== ''
+            ? upstream.preparation.message
+            : phase === 'unavailable'
+              ? unavailableReason
+              : (key.configured === true
+                ? 'The upstream DeepSeek speech provider is not ready'
+                : (key.reason ?? `The DeepSeek API key (${key.ref}) is not set`)))
+      speechStatus = {
+        registered: upstream !== undefined,
+        providerId: ASR_PROVIDER_ID,
+        source: 'upstream',
+        enabled: prefs.asr !== false,
+        configured: upstreamReady || key.configured === true,
+        // Keep `ready` reflecting upstream availability so Settings → DeepSeek Services
+        // lets users re-enable dictation after stopping it (`enabled: false` still gates
+        // transcription fail-closed via `isDeepseekAsrDisabled` and client `allowDeepseekAsr`).
+        ready: upstreamReady,
+        reason: upstreamReason,
+      }
+    } else {
+      speechStatus = {
+        registered: asrRegistration === 'registered',
+        providerId: ASR_PROVIDER_ID,
+        // Absent preference reads as enabled: dictation only ever runs after the
+        // user selects this recognizer, so nothing is silently on — and nothing
+        // an upgrade writes turns an existing selection off.
+        enabled: prefs.asr !== false,
+        configured: key.configured,
+        ready: asrRegistration === 'registered' && key.configured === true && asrReady === true,
+        reason: speechService === false ? 'This DSH has no speech-to-text service (voice input is not mounted)'
+          : asrRegistration === 'pending' ? 'The speech provider is registering'
+            : asrRegistration === 'registered'
+              ? (key.configured !== true ? (key.reason ?? `The DeepSeek API key (${key.ref}) is not set`) : undefined)
+              : asrRegistration,
+      }
+    }
     return {
       endpoint: OFFICIAL_ORIGIN,
       key,
@@ -676,17 +781,7 @@ export function install(rt) {
         voices: [...TTS_VOICES],
         reason: key.configured !== true ? (key.reason ?? `The DeepSeek API key (${key.ref}) is not set`) : undefined,
       },
-      speech: {
-        registered: asrRegistration === 'registered',
-        providerId: ASR_PROVIDER_ID,
-        configured: key.configured,
-        ready: asrRegistration === 'registered' && key.configured === true && asrReady === true,
-        reason: speechService === false ? 'This DSH has no speech-to-text service (voice input is not mounted)'
-          : asrRegistration === 'pending' ? 'The speech provider is registering'
-            : asrRegistration === 'registered'
-              ? (key.configured !== true ? (key.reason ?? `The DeepSeek API key (${key.ref}) is not set`) : undefined)
-              : asrRegistration,
-      },
+      speech: speechStatus,
       preferences: prefs,
     }
   }
@@ -712,6 +807,11 @@ export function install(rt) {
       if (body.voice === null) delete next.voice
       else if (TTS_VOICES.includes(body.voice)) next.voice = body.voice
       else throw invalid(`voice must be ${TTS_VOICES.join(' or ')} or null`)
+    }
+    if (Object.hasOwn(body, 'asr')) {
+      if (body.asr === null) delete next.asr
+      else if (body.asr === true || body.asr === false) next.asr = body.asr
+      else throw invalid('asr must be true, false or null')
     }
     const cleaned = normalizeServices(next)
     if (Object.keys(cleaned).length === 0) delete rt.state.prefs.deepseekServices
@@ -747,5 +847,6 @@ export function install(rt) {
     void Promise.resolve(rt.load?.()).then(() => { syncOcrTool() }).catch(() => {})
   })
 
-  Object.assign(rt, { servicesStatus, deepseekEndpoint, servicePrefs: () => servicePrefs(rt), syncDeepseekTools: syncOcrTool })
+  const isDeepseekAsrDisabled = () => asrRegistration === 'upstream' && servicePrefs(rt).asr === false
+  Object.assign(rt, { servicesStatus, deepseekEndpoint, servicePrefs: () => servicePrefs(rt), syncDeepseekTools: syncOcrTool, isDeepseekAsrDisabled })
 }

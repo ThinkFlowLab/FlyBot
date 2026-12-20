@@ -12,7 +12,8 @@ const { outputFiles } = await build({
   stdin: {
     contents: [
       "import './src/client/locales/all.js'",
-      "export { FailureCell, accountModel, failureFacts, failureText, fixesFor, retryShown } from './src/client/turn-error.js'",
+      "export { FailureCell, GroupFailureEvent, accountModel, failureFacts, failureText, fixesFor, retryShown } from './src/client/turn-error.js'",
+      "export { extractProviderReason, shouldShowProviderReason } from './src/client/diagnostics.js'",
       "export { installLocale } from './src/client/i18n.js'",
     ].join('\n'),
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
@@ -46,7 +47,7 @@ const react = {
       effects.push(effect)
     }
   },
-  useMemo: make => make(), useLayoutEffect() {}, useSyncExternalStore: (subscribe, get) => get(), useId: () => 'id',
+  useMemo: make => make(), useCallback: fn => fn, useLayoutEffect() {}, useSyncExternalStore: (subscribe, get) => get(), useId: () => 'id',
 }
 const copied = []
 // Timers the card set, for a test to run.
@@ -59,7 +60,7 @@ runInNewContext(outputFiles[0].text, {
   clearTimeout: () => {},
   require: name => (name === 'react' ? react : name === 'react-dom' ? { createPortal: node => node } : {}),
 })
-const { FailureCell, accountModel, failureFacts, failureText, fixesFor, retryShown, installLocale } = module.exports
+const { FailureCell, GroupFailureEvent, accountModel, failureFacts, failureText, fixesFor, retryShown, extractProviderReason, shouldShowProviderReason, installLocale } = module.exports
 
 const tick = () => new Promise(resolve => setTimeout(resolve, 0))
 const walk = (node, match, out = []) => {
@@ -99,17 +100,17 @@ const models = [
 // the failed one; `account` is the shell account snapshot's view, which a test may change
 // between renders; `asked` marks the failed turn, or the turns listed, as ones another
 // Bot asked for.
-function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, later = false, signIn = true, account, sessionId = 'chief-part', bot: botPatch = {}, catalog = models, defaultModel = null, asked = false } = {}) {
+function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, later = false, signIn = true, account, sessionId = 'chief-part', bot: botPatch = {}, catalog = models, defaultModel = null, asked = false, rooms = [] } = {}) {
   slots.clear()
   effects.length = 0
   const calls = []
   const bot = { id: 'chief', name: 'Chief', model, sessionId: 'chief-part', blocked, ...botPatch }
   const byId = Object.fromEntries([...(bot.parts ?? []), 'chief-part', 'chief'].map(id => [id, bot]))
-  const roster = { ready: true, byId, roomsById: {}, models: catalog, defaultModel, exchangeTurns: asked ? { [sessionId]: asked === true ? [turn] : asked } : {} }
+  const roster = { ready: true, byId, bots: [bot], rooms, roomsById: {}, models: catalog, defaultModel, exchangeTurns: asked ? { [sessionId]: asked === true ? [turn] : asked } : {} }
   const ops = account ? { hooks: { account: { subscribe: () => () => {}, getSnapshot: () => ({ view: account }) } } } : {}
   const actions = {
     resume: async (id) => { calls.push(['resume', id]); if (actions.failResume) throw new Error(actions.failResume) },
-    newPart: async (id, sid) => { calls.push(['newPart', id, sid]); if (actions.failNewPart) throw new Error(actions.failNewPart) },
+    newPart: async (id, sid, options) => { calls.push(options ? ['newPart', id, sid, { ...options }] : ['newPart', id, sid]); if (actions.failNewPart) throw new Error(actions.failNewPart) },
     updateBot: async (id, patch) => { calls.push(['updateBot', id, { ...patch }]); if (actions.failUpdate) throw new Error(actions.failUpdate) },
     signIn: () => calls.push(['signIn']),
     canSignIn: () => signIn,
@@ -137,6 +138,34 @@ function cell({ code, message = '', turn = 3, blocked, model = models[0].ref, la
   return { render, buttons, tech, calls, actions, bot, roster }
 }
 const labels = list => list.filter(entry => !entry.node.props.className?.includes('bt-fail-copy')).map(entry => entry.label)
+
+test('an AUTH block in another session gates Retry without replacing private failure facts', () => {
+  const side = cell({ code: 'AUTH', blocked: { code: 'AUTH', sessionId: 'chief-part', requestId: 'private-request' } })
+  const retryIsShown = () => labels(side.buttons(side.render())).includes('Retry')
+  assert.ok(side.tech(side.render()).includes('private-request'))
+  assert.equal(retryIsShown(), false)
+  side.bot.blocked = { code: 'AUTH', roomId: 'desk', sessionId: 'desk-chief', requestId: 'group-request' }
+  assert.ok(!side.tech(side.render()).includes('group-request'))
+  assert.equal(retryIsShown(), false)
+  side.bot.blocked = undefined
+  assert.equal(retryIsShown(), true)
+})
+
+test('a hidden group failure still retries its original member session after credentials are repaired', () => {
+  const room = { id: 'desk', memberSessions: { chief: 'desk-chief' }, parts: ['desk-chief', 'desk-chief-older'] }
+  const side = cell({ code: 'AUTH', sessionId: 'desk-chief', rooms: [room], blocked: { code: 'AUTH', roomId: 'desk', sessionId: 'desk-chief' } })
+  side.actions.resume = (id, target) => side.calls.push(['resume', id, { ...target }])
+  assert.ok(labels(side.buttons(side.render())).includes('Enter the key again'))
+  assert.ok(!labels(side.buttons(side.render())).includes('Retry'))
+  side.bot.blocked = undefined
+  const retry = side.buttons(side.render()).find(button => button.label === 'Retry')
+  assert.ok(retry)
+  retry.node.props.onClick()
+  assert.deepEqual(side.calls, [['resume', 'chief', { sessionId: 'desk-chief', roomId: 'desk' }]])
+
+  const retired = cell({ code: 'AUTH', sessionId: 'desk-chief-older', rooms: [room] })
+  assert.ok(!labels(retired.buttons(retired.render())).includes('Retry'))
+})
 
 test('a missing key offers the key first, the sign-in and another model, but no retry while the host holds it', () => {
   const side = cell({ code: 'MISSING_CREDENTIAL', message: 'llm-deepseek: no API key for provider route', blocked: { code: 'MISSING_CREDENTIAL', provider: 'deepseek-official', at: 1 } })
@@ -373,6 +402,33 @@ test('connection, rate and server failures retry; other codes keep a short line,
   }
 })
 
+test('only a recognized input block offers Start a clean part without retrying the rejected turn', async () => {
+  const code = 'INPUT_CONTENT_BLOCKED'
+  const message = 'data_inspection_failed'
+  const side = cell({
+    code: 'INVALID_REQUEST', message,
+    bot: { failures: { 'chief-part': { turn: 3, code, message } } },
+  })
+  const tree = side.render()
+  assert.match(textOf(tree), /The model service blocked this input\./)
+  const list = side.buttons(tree)
+  assert.deepEqual(labels(list), ['Start a clean part'])
+  assert.equal(list[0].primary, true)
+  list[0].node.props.onClick()
+  await tick()
+  assert.deepEqual(side.calls, [['newPart', 'chief', 'chief-part']])
+
+  for (const other of ['INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED']) {
+    const rejected = cell({ code: other, message })
+    assert.deepEqual(labels(rejected.buttons(rejected.render())), ['Retry'])
+  }
+  const readOnlyPart = cell({ code, bot: { sessionId: 'current', parts: ['chief-part', 'current'] } })
+  assert.deepEqual(labels(readOnlyPart.buttons(readOnlyPart.render())), [])
+  const unsupported = cell({ code })
+  delete unsupported.actions.newPart
+  assert.deepEqual(labels(unsupported.buttons(unsupported.render())), [])
+})
+
 test('CONTEXT_WINDOW_EXCEEDED offers Start a new part as primary recovery action, handles busy/error state, and localizes in Chinese', async () => {
   const side = cell({ code: 'CONTEXT_WINDOW_EXCEEDED', message: 'Prompt is too long' })
   const tree = side.render()
@@ -548,7 +604,7 @@ test('the host correction reaches the card for the failed turn', () => {
 })
 
 // The words a Chinese interface may still show in English (design note, 用词).
-const ENGLISH_ALLOWED = /\b(DeepSeek|DS Bot|Bot|API|Key|Harness|DSH|HTTP|Router|Chief)\b/gi
+const ENGLISH_ALLOWED = /\b(DeepSeek|DS Bot|Bot|Agent|API|Key|Harness|DSH|HTTP|Router|Chief)\b/gi
 
 test('in a Chinese interface every repair card state reads in Chinese, outside Technical details', () => {
   const dicts = new Map()
@@ -560,16 +616,16 @@ test('in a Chinese interface every repair card state reads in Chinese, outside T
     },
     getLocale: () => ({ active: 'zh' }),
   })
-  // Text shown to the user, leaving out the Technical details, which keep the raw facts.
+  // Text shown to the user, leaving out Technical details and verbatim provider reasons.
   const shown = (node) => {
     if (node === null || node === undefined || typeof node === 'boolean') return ''
     if (typeof node === 'string' || typeof node === 'number') return String(node)
     if (Array.isArray(node)) return node.map(shown).join(' ')
-    if (node.type === 'details') return ''
+    if (node.type === 'details' || node.props?.['data-provider-reason'] !== undefined) return ''
     return shown(node.props?.children)
   }
   try {
-    const codes = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'TRANSPORT', 'TIMEOUT', 'RATE_LIMIT', 'SERVER', 'NO_ADAPTER', 'INTERRUPTED', 'CONTEXT_WINDOW_EXCEEDED', 'MODEL_SWITCH_COMPACTION_FAILED', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'OTHER']
+    const codes = ['MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'AUTH', 'QUOTA', 'ACCOUNT_QUOTA', 'ACCOUNT_SIGN_IN_REQUIRED', 'ACCOUNT_SIGNED_OUT', 'ACCOUNT_TOKEN_INVALID', 'TRANSPORT', 'TIMEOUT', 'RATE_LIMIT', 'SERVER', 'NO_ADAPTER', 'INTERRUPTED', 'INPUT_CONTENT_BLOCKED', 'CONTEXT_WINDOW_EXCEEDED', 'REQUEST_TOO_LARGE', 'TOOL_HISTORY_INVALID', 'INVALID_REPLAY_STATE', 'UNKNOWN_MODEL', 'MODEL_UNSUPPORTED', 'UNSUPPORTED_CONTENT', 'MODEL_SWITCH_COMPACTION_FAILED', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'INVALID_REQUEST', 'LOCAL_AGENT_MISSING', 'LOCAL_AGENT_SIGNIN', 'LOCAL_AGENT_QUOTA', 'LOCAL_AGENT_BUSY', 'LOCAL_AGENT_EXIT', 'LOCAL_AGENT_ERROR', 'LOCAL_AGENT_MODEL', 'LOCAL_AGENT_MODE', 'LOCAL_AGENT_SESSION_LOST', 'OTHER']
     const account = { status: 'credential-stored', links: { topUpUrl: 'https://platform.example/top_up' }, attempt: null }
     for (const code of codes) {
       for (const blocked of [undefined, { code, status: 401, requestId: 'req-1', provider: 'deepseek-official', at: 1 }]) {
@@ -596,4 +652,464 @@ test('a provider that is not in the catalog yet keeps a readable name in the key
   const [card] = walk(side.render(), node => node.props?.model !== undefined)
   assert.equal(card.props.model.provider, 'deepseek-official')
   assert.equal(card.props.model.providerName, 'DeepSeek')
+})
+
+test('INVALID_REQUEST surfaces the extracted provider reason and HTTP status, while AUTH never surfaces provider text', () => {
+  const invalid = cell({
+    code: 'INVALID_REQUEST',
+    message: '400 {"error":{"message":"Unknown parameter: reasoning_effort (request_id: req-9)"}}',
+    bot: { failures: { 'chief-part': { turn: 3, code: 'INVALID_REQUEST', status: 400, requestId: 'req-9', message: '400 {"error":{"message":"Unknown parameter: reasoning_effort (request_id: req-9)"}}' } } },
+  })
+  const invalidTree = invalid.render()
+  assert.equal(textOf(walk(invalidTree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek refused this request (400).')
+  const [reasonNode] = walk(invalidTree, node => node.props?.['data-provider-reason'] !== undefined)
+  assert.equal(textOf(reasonNode), 'Unknown parameter: reasoning_effort')
+
+  const auth = cell({ code: 'AUTH', message: 'Bearer sk-secret-key rejected', blocked: { code: 'AUTH', status: 401, provider: 'deepseek-official', at: 1 } })
+  const authTree = auth.render()
+  assert.equal(walk(authTree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+
+  const http401 = cell({ code: 'HTTP_401', message: 'Bearer sk-secret-http401 rejected', bot: { failures: { 'chief-part': { turn: 3, code: 'HTTP_401', status: 401, message: 'Bearer sk-secret-http401 rejected' } } } })
+  const http401Tree = http401.render()
+  assert.equal(walk(http401Tree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+  assert.equal(http401.tech(http401Tree).some(line => line.includes('sk-secret-http401')), false)
+})
+
+test('REQUEST_TOO_LARGE, TOOL_HISTORY_INVALID, and UNKNOWN_MODEL show clear copy and recovery actions', () => {
+  const large = cell({
+    code: 'REQUEST_TOO_LARGE',
+    bot: { failures: { 'chief-part': { turn: 3, code: 'REQUEST_TOO_LARGE', status: 413, message: '413 Payload Too Large' } } },
+  })
+  const largeTree = large.render()
+  assert.equal(textOf(walk(largeTree, node => node.props?.className === 'bt-fail-text')[0]), 'DeepSeek rejected this request because it is too large (413). Start a new part or send less content.')
+  assert.deepEqual(labels(large.buttons(largeTree)), ['Start a new part', 'Pick another model', 'Retry'])
+
+  const brokenTools = cell({ code: 'TOOL_HISTORY_INVALID', message: '400 tool_use ids were found without tool_result blocks' })
+  const brokenTree = brokenTools.render()
+  assert.equal(textOf(walk(brokenTree, node => node.props?.className === 'bt-fail-text')[0]), 'This conversation has an incomplete tool call in its history. Start a new part to continue.')
+  assert.deepEqual(labels(brokenTools.buttons(brokenTree)), ['Start a new part', 'Retry'])
+
+  const unknownModel = cell({ code: 'UNKNOWN_MODEL', message: 'model_not_found' })
+  assert.deepEqual(labels(unknownModel.buttons(unknownModel.render())), ['Pick another model', 'Retry'])
+})
+
+test('consecutive >= 2 recoverable failures show a clean-part hint and secondary Start a clean part button', async () => {
+  for (const code of ['INVALID_REQUEST', 'CONTENT_POLICY', 'CONTENT_REFUSED', 'SERVER']) {
+    const repeated = cell({
+      code,
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code, consecutive: 2, message: 'upstream error' } } },
+    })
+    const tree = repeated.render()
+    const hints = walk(tree, node => node.props?.className === 'bt-fail-hint')
+    assert.equal(hints.length, 1, code)
+    assert.equal(textOf(hints[0]), 'Failed 2 times in a row. Starting a clean part can clear stuck context or upstream blocks.')
+    const list = repeated.buttons(tree)
+    assert.deepEqual(labels(list), ['Retry', 'Start a clean part'], code)
+    assert.equal(list[0].primary, true, `${code} keeps Retry primary`)
+    assert.equal(list[1].primary, false, `${code} keeps Start a clean part secondary`)
+
+    list[1].node.props.onClick()
+    await tick()
+    assert.deepEqual(repeated.calls, [['newPart', 'chief', 'chief-part', { clean: true }]], code)
+
+    // Single failure (consecutive: 1) does not show the hint or button.
+    const single = cell({
+      code,
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code, consecutive: 1, message: 'upstream error' } } },
+    })
+    const singleTree = single.render()
+    assert.equal(walk(singleTree, node => node.props?.className === 'bt-fail-hint').length, 0, code)
+    assert.deepEqual(labels(single.buttons(singleTree)), ['Retry'], code)
+  }
+
+  // Non-recoverable codes (credentials, quota, missing model, config, paused, and 401/402/403 auth/billing statuses) never show the hint/button even when consecutive >= 2.
+  for (const entry of [
+    { code: 'MISSING_CREDENTIAL' },
+    { code: 'INVALID_CREDENTIAL' },
+    { code: 'AUTH' },
+    { code: 'HTTP_401', status: 401 },
+    { code: 'HTTP_403', status: 403 },
+    { code: 'INVALID_REQUEST', status: 401 },
+    { code: 'INVALID_REQUEST', status: 402 },
+    { code: 'INVALID_REQUEST', status: 403 },
+    { code: 'ACCOUNT_SIGN_IN_REQUIRED' },
+    { code: 'ACCOUNT_SIGNED_OUT' },
+    { code: 'ACCOUNT_TOKEN_INVALID' },
+    { code: 'QUOTA' },
+    { code: 'ACCOUNT_QUOTA' },
+    { code: 'LOCAL_AGENT_QUOTA' },
+    { code: 'LOCAL_AGENT_SIGNIN' },
+    { code: 'LOCAL_AGENT_MISSING' },
+    { code: 'NO_ADAPTER' },
+    { code: 'UNKNOWN_MODEL' },
+    { code: 'MODEL_UNSUPPORTED' },
+    { code: 'INVALID_CONFIG' },
+    { code: 'CLIENT_UPGRADE_REQUIRED' },
+    { code: 'TURN_PAUSED_LOOP' },
+    { code: 'TURN_PAUSED_SWITCH_LIMIT' },
+  ]) {
+    const nonRec = cell({
+      code: entry.code,
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code: entry.code, status: entry.status, consecutive: 3 } } },
+    })
+    const tree = nonRec.render()
+    assert.equal(walk(tree, node => node.props?.className === 'bt-fail-hint').length, 0, `${entry.code}:${entry.status ?? ''}`)
+    assert.equal(labels(nonRec.buttons(tree)).includes('Start a clean part'), false, `${entry.code}:${entry.status ?? ''}`)
+  }
+
+  // CONTENT_POLICY with HTTP 403 still shows the consecutive clean-part hint and button.
+  const policy403 = cell({
+    code: 'CONTENT_POLICY',
+    turn: 4,
+    bot: { failures: { 'chief-part': { turn: 4, code: 'CONTENT_POLICY', status: 403, consecutive: 2 } } },
+  })
+  assert.equal(walk(policy403.render(), node => node.props?.className === 'bt-fail-hint').length, 1)
+
+  // Codes that already offer new-part in fixes do not duplicate the button or show the hint.
+  const overflow = cell({
+    code: 'CONTEXT_WINDOW_EXCEEDED',
+    turn: 4,
+    bot: { failures: { 'chief-part': { turn: 4, code: 'CONTEXT_WINDOW_EXCEEDED', consecutive: 3 } } },
+  })
+  const overflowTree = overflow.render()
+  assert.equal(walk(overflowTree, node => node.props?.className === 'bt-fail-hint').length, 0)
+  assert.deepEqual(labels(overflow.buttons(overflowTree)), ['Start a new part', 'Pick another model', 'Retry'])
+
+  // Chinese copy reads cleanly in Chinese.
+  const dicts = new Map()
+  const off = installLocale({
+    register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
+    bind: ns => (key, params) => {
+      const text = dicts.get(`${ns}:zh`)?.[key] ?? key
+      return params ? text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match)) : text
+    },
+    getLocale: () => ({ active: 'zh' }),
+  })
+  try {
+    const zhSide = cell({
+      code: 'SERVER',
+      turn: 4,
+      bot: { failures: { 'chief-part': { turn: 4, code: 'SERVER', consecutive: 3 } } },
+    })
+    const zhTree = zhSide.render()
+    assert.equal(
+      textOf(walk(zhTree, node => node.props?.className === 'bt-fail-hint')[0]),
+      '已连续失败 3 次。换到全新的一段可清除卡住的上下文或上游拦截。',
+    )
+    assert.deepEqual(labels(zhSide.buttons(zhTree)), ['重试', '换到全新的一段'])
+  } finally {
+    off()
+  }
+})
+
+test('INVALID_TOOL_ARGUMENTS maps to the same user-facing reply error copy as MALFORMED_RESPONSE', () => {
+  assert.equal(failureText('INVALID_TOOL_ARGUMENTS', 'OpenAI'), failureText('MALFORMED_RESPONSE', 'OpenAI'))
+  assert.match(failureText('INVALID_TOOL_ARGUMENTS', 'OpenAI'), /unreadable reply/i)
+})
+
+test('Chinese LOCAL_AGENT_MODEL card uses 本地 Agent copy and localizes host reason while preserving raw Technical details', () => {
+  const dicts = new Map()
+  const off = installLocale({
+    register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
+    bind: ns => (key, params) => {
+      const text = dicts.get(`${ns}:zh`)?.[key] ?? key
+      return params ? text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match)) : text
+    },
+    getLocale: () => ({ active: 'zh' }),
+  })
+  try {
+    const raw = "Antigravity did not switch to the model gemini-4-neon: Unknown model ID: gemini-4-neon. Pick another model in the Bot's settings."
+    const side = cell({ code: 'LOCAL_AGENT_MODEL', message: raw })
+    const tree = side.render()
+    const head = textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0])
+    assert.equal(head, '本地 Agent 无法切换该模型，请换个模型试试。')
+    assert.doesNotMatch(head, /本地代理/)
+    const [reasonNode] = walk(tree, node => node.props?.['data-provider-reason'] !== undefined)
+    assert.equal(textOf(reasonNode), 'Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon。请在 Bot 设置中更换模型')
+    assert.ok(side.tech(tree).includes(raw), 'Technical details keeps the verbatim English host message')
+
+    // Colon-containing model IDs (e.g. Ollama qwen3:32b) still localize cleanly.
+    const colonRaw = "OpenCode did not switch to the model qwen3:32b: model not found. Pick another model in the Bot's settings."
+    const colonTree = cell({ code: 'LOCAL_AGENT_MODEL', message: colonRaw }).render()
+    assert.equal(
+      textOf(walk(colonTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
+      'OpenCode 无法切换模型 qwen3:32b：model not found。请在 Bot 设置中更换模型',
+    )
+
+    // ACP/Claude exit & stall host messages localize cleanly under LOCAL_AGENT_EXIT.
+    for (const [msg, expected] of [
+      ['Antigravity exited (1): EOF', 'Antigravity 意外退出（1）：EOF'],
+      ['Claude Code exited with code 1', 'Claude Code 意外退出（退出码 1）'],
+      ['Antigravity stalled: no activity before the local-agent idle timeout.', 'Antigravity 长时间无响应，已空闲超时'],
+    ]) {
+      const exitTree = cell({ code: 'LOCAL_AGENT_EXIT', message: msg }).render()
+      assert.equal(textOf(walk(exitTree, node => node.props?.['data-provider-reason'] !== undefined)[0]), expected)
+    }
+
+    // External provider error bodies must NOT be mis-translated by UI/form hostText rules.
+    for (const [code, msg] of [
+      ['INVALID_REQUEST', 'messages is required'],
+      ['SERVER', 'Timeout'],
+      ['HTTP_502', 'HTTP 502'],
+    ]) {
+      const extTree = cell({ code, message: msg }).render()
+      assert.equal(textOf(walk(extTree, node => node.props?.['data-provider-reason'] !== undefined)[0]), msg)
+    }
+
+    // P2-1: Local-agent failures match only dedicated local-agent rules and never fall through
+    // into generic form-validation or static dictionary translations.
+    for (const [code, msg, expected] of [
+      ['LOCAL_AGENT_EXIT', 'Antigravity exited (1): configuration is required', 'Antigravity 意外退出（1）：configuration is required'],
+      ['LOCAL_AGENT_EXIT', 'Claude Code exited with code 1: token must be text', 'Claude Code 意外退出（退出码 1）：token must be text'],
+      ['LOCAL_AGENT_EXIT', 'configuration is required', 'configuration is required'],
+      ['LOCAL_AGENT_MODEL', 'model must be text', 'model must be text'],
+      ['LOCAL_AGENT_EXIT', 'Timeout', 'Timeout'],
+      ['LOCAL_AGENT_EXIT', 'HTTP 502', 'HTTP 502'],
+    ]) {
+      const tree2 = cell({ code, message: msg }).render()
+      assert.equal(textOf(walk(tree2, node => node.props?.['data-provider-reason'] !== undefined)[0]), expected, `${code}: ${msg}`)
+    }
+
+    // P2-2 (Chinese): JSON error payloads inside ACP local-agent host messages unwrap only the
+    // inner detail while preserving Agent name and model ID.
+    const jsonModelRaw = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Unknown model ID: gemini-4-neon"}}. Pick another model in the Bot\'s settings.'
+    const jsonModelSide = cell({ code: 'LOCAL_AGENT_MODEL', message: jsonModelRaw })
+    const jsonModelTree = jsonModelSide.render()
+    assert.equal(
+      textOf(walk(jsonModelTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
+      'Antigravity 无法切换模型 gemini-4-neon：Unknown model ID: gemini-4-neon。请在 Bot 设置中更换模型',
+    )
+    assert.ok(jsonModelSide.tech(jsonModelTree).includes(jsonModelRaw))
+
+    const jsonColonRaw = 'OpenCode did not switch to the model qwen3:32b: 400 {"error":{"message":"model not found"}}. Pick another model in the Bot\'s settings.'
+    assert.equal(
+      extractProviderReason(jsonColonRaw, 'LOCAL_AGENT_MODEL'),
+      'OpenCode 无法切换模型 qwen3:32b：model not found。请在 Bot 设置中更换模型',
+    )
+
+    const jsonExitRaw = 'Antigravity exited (1): {"error":{"message":"configuration is required"}}'
+    assert.equal(
+      extractProviderReason(jsonExitRaw, 'LOCAL_AGENT_EXIT'),
+      'Antigravity 意外退出（1）：configuration is required',
+    )
+
+    // P2-3: LOCAL_AGENT_SESSION_LOST is detail-bearing in both FailureCell and GroupFailureEvent,
+    // keeps deduplication when identical to the headline, and preserves raw Technical details.
+    assert.equal(shouldShowProviderReason('LOCAL_AGENT_SESSION_LOST'), true)
+    const lostRaw = 'Antigravity no longer has this conversation'
+    const lostSide = cell({ code: 'LOCAL_AGENT_SESSION_LOST', message: lostRaw })
+    const lostTree = lostSide.render()
+    assert.equal(textOf(walk(lostTree, node => node.props?.className === 'bt-fail-text')[0]), '本地 Agent 会话无法恢复')
+    assert.equal(
+      textOf(walk(lostTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
+      'Antigravity 中已找不到这段对话',
+    )
+    assert.ok(lostSide.tech(lostTree).includes(lostRaw))
+
+    const resumeLostRaw = 'the saved local agent session could not be resumed'
+    const resumeLostTree = cell({ code: 'LOCAL_AGENT_SESSION_LOST', message: resumeLostRaw }).render()
+    assert.equal(
+      textOf(walk(resumeLostTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
+      '无法恢复已保存的本地 Agent 会话',
+    )
+
+    // Dedup still suppresses bt-fail-reason when the extracted reason matches the headline verbatim.
+    const dupLostSide = cell({ code: 'LOCAL_AGENT_SESSION_LOST', message: '本地 Agent 会话无法恢复' })
+    const dupLostTree = dupLostSide.render()
+    assert.equal(walk(dupLostTree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+    assert.ok(dupLostSide.tech(dupLostTree).includes('本地 Agent 会话无法恢复'))
+
+    // GroupFailureEvent also surfaces the localized LOCAL_AGENT_SESSION_LOST detail when collapsed
+    // and reveals the verbatim raw message in Technical details when expanded.
+    slots.clear()
+    effects.length = 0
+    const renderGroupLost = () => {
+      scope = ''
+      cursor = 0
+      return expand(GroupFailureEvent({
+        reply: { kind: 'failed', code: 'LOCAL_AGENT_SESSION_LOST', text: lostRaw },
+        bot: { id: 'chief', name: 'Chief' },
+      }))
+    }
+    const groupLostTree = renderGroupLost()
+    assert.equal(
+      textOf(walk(groupLostTree, node => node.props?.['data-provider-reason'] !== undefined)[0]),
+      'Antigravity 中已找不到这段对话',
+    )
+    const [toggleBtn] = walk(groupLostTree, node => node.type === 'button' && String(node.props?.className ?? '').includes('bt-fail-row-toggle'))
+    assert.ok(toggleBtn)
+    toggleBtn.props.onClick()
+    const expandedGroupLostTree = renderGroupLost()
+    assert.ok(walk(expandedGroupLostTree, node => node.type === 'dd').map(textOf).includes(lostRaw))
+  } finally {
+    off()
+  }
+})
+
+test('English LOCAL_AGENT_MODEL JSON errors unwrap only the inner payload and preserve Agent name, model ID, and guidance', () => {
+  const jsonRaw = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Unknown model ID: gemini-4-neon"}}. Pick another model in the Bot\'s settings.'
+  assert.equal(
+    extractProviderReason(jsonRaw, 'LOCAL_AGENT_MODEL'),
+    'Antigravity did not switch to the model gemini-4-neon: Unknown model ID: gemini-4-neon',
+  )
+  // Avoid doubled period when the JSON message already ends with a period.
+  const dottedRaw = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Model not supported."}}. Pick another model in the Bot\'s settings.'
+  assert.equal(
+    extractProviderReason(dottedRaw, 'LOCAL_AGENT_MODEL'),
+    'Antigravity did not switch to the model gemini-4-neon: Model not supported.',
+  )
+  // Truncated JSON inside a LOCAL_AGENT_MODEL error still preserves the Agent name and model ID.
+  const truncatedRaw = 'OpenCode did not switch to the model qwen3:32b: {"error":{"message":"model not found","detail":"cut'
+  assert.equal(
+    extractProviderReason(truncatedRaw, 'LOCAL_AGENT_MODEL'),
+    'OpenCode did not switch to the model qwen3:32b: model not found',
+  )
+  // LOCAL_AGENT_SESSION_LOST dedup in English when raw message equals the failure headline.
+  const dupEnSide = cell({ code: 'LOCAL_AGENT_SESSION_LOST', message: 'The local agent session could not be resumed' })
+  const dupEnTree = dupEnSide.render()
+  assert.equal(walk(dupEnTree, node => node.props?.['data-provider-reason'] !== undefined).length, 0)
+  assert.ok(dupEnSide.tech(dupEnTree).includes('The local agent session could not be resumed'))
+})
+
+test('Chinese host templates cover stopped-reading-input, mid-run stops, and keep the localized guidance', () => {
+  const dicts = new Map()
+  const off = installLocale({
+    register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
+    bind: ns => (key, params) => {
+      const text = dicts.get(`${ns}:zh`)?.[key] ?? key
+      return params ? text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match)) : text
+    },
+    getLocale: () => ({ active: 'zh' }),
+  })
+  try {
+    // "stopped reading input" (claude.js) and the mid-run closeRoute reasons
+    // (adapter.js) are host-built local-agent messages: they localize like the others
+    // instead of surfacing raw English on a Chinese card.
+    assert.equal(
+      extractProviderReason('Claude Code stopped reading input: write EPIPE', 'LOCAL_AGENT_EXIT'),
+      'Claude Code 停止读取输入：write EPIPE',
+    )
+    assert.equal(
+      extractProviderReason('Antigravity stopped: the local agent configuration changed.', 'LOCAL_AGENT_EXIT'),
+      'Antigravity 已停止：运行中修改了本地 Agent 配置',
+    )
+    assert.equal(
+      extractProviderReason('Antigravity stopped: the account on this route changed.', 'LOCAL_AGENT_EXIT'),
+      'Antigravity 已停止：运行中切换了该线路的账号',
+    )
+    assert.equal(
+      extractProviderReason('Antigravity stopped: the local agent profile was removed.', 'LOCAL_AGENT_EXIT'),
+      'Antigravity 已停止：运行中移除了本地 Agent 配置',
+    )
+    // The host guidance is not dropped silently: the Chinese copy of "Pick another
+    // model in the Bot's settings" re-appears in the translated reason, once.
+    const guided = extractProviderReason(
+      "OpenCode did not switch to the model qwen3:32b: model not found. Pick another model in the Bot's settings.",
+      'LOCAL_AGENT_MODEL',
+    )
+    assert.equal(guided, 'OpenCode 无法切换模型 qwen3:32b：model not found。请在 Bot 设置中更换模型')
+    assert.equal((guided.match(/请在 Bot 设置中更换模型/g) ?? []).length, 1)
+    // A detail that already ends with a period must not print a doubled one.
+    const dotted = extractProviderReason(
+      'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"Model not supported."}}. Pick another model in the Bot\'s settings.',
+      'LOCAL_AGENT_MODEL',
+    )
+    assert.equal(dotted, 'Antigravity 无法切换模型 gemini-4-neon：Model not supported。请在 Bot 设置中更换模型')
+    assert.doesNotMatch(dotted, /。。/)
+    // Plain stderr inside the exit wrapper keeps its source marker in Chinese too.
+    assert.equal(
+      extractProviderReason('Claude Code exited with code 1: CUDA: out of memory', 'LOCAL_AGENT_EXIT'),
+      'Claude Code 意外退出（退出码 1）：CUDA: out of memory',
+    )
+    // External service errors are not local-agent deaths: the SERVER reason never
+    // goes through the local-agent wrapper rules or templates.
+    assert.equal(extractProviderReason('Upstream worker is closed.', 'SERVER'), 'Upstream worker is closed.')
+  } finally {
+    off()
+  }
+})
+
+const zhLocale = () => {
+  const dicts = new Map()
+  return installLocale({
+    register: (ns, locale, dict) => { dicts.set(`${ns}:${locale}`, dict); return () => dicts.delete(`${ns}:${locale}`) },
+    bind: ns => (key, params) => {
+      const text = dicts.get(`${ns}:zh`)?.[key] ?? key
+      return params ? text.replace(/\{(\w+)\}/g, (match, name) => (name in params ? String(params[name]) : match)) : text
+    },
+    getLocale: () => ({ active: 'zh' }),
+  })
+}
+
+test('a JSON message the host cut at 500 characters reads as text, never as a raw JSON body', () => {
+  // turns.js rememberFailure keeps only the first 500 characters, so a long ACP
+  // JSON-RPC error loses its closing quote and its host guidance tail.
+  const long = 'the requested model is not available for this account and region '.repeat(12)
+  const raw = `Antigravity did not switch to the model gemini-4-neon: {"error":{"code":-32603,"message":"Internal error: ${long}`.slice(0, 500)
+  const english = extractProviderReason(raw, 'LOCAL_AGENT_MODEL')
+  assert.ok(english.startsWith('Antigravity did not switch to the model gemini-4-neon: Internal error: the requested model'), english)
+  assert.doesNotMatch(english, /[{}"]/)
+  // An escape the cut split in half never leaks its backslash.
+  const split = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"message":"line one\\nline \\"two\\" \\u00'
+  assert.equal(extractProviderReason(split, 'LOCAL_AGENT_MODEL'), 'Antigravity did not switch to the model gemini-4-neon: line one line "two"…')
+  // Nothing readable inside: the clean host summary stays, without the JSON junk.
+  const opaque = 'Antigravity did not switch to the model gemini-4-neon: {"error":{"code":-32603,"data":{"stack":"at foo (/x.js:1'
+  assert.equal(extractProviderReason(opaque, 'LOCAL_AGENT_MODEL'), 'Antigravity did not switch to the model gemini-4-neon')
+  const opaqueExit = 'Antigravity exited (1): {"jsonrpc":"2.0","error":{"code":-32603,"data":{"x":1'
+  assert.equal(extractProviderReason(opaqueExit, 'LOCAL_AGENT_EXIT'), 'Antigravity exited (1)')
+  const off = zhLocale()
+  try {
+    const chinese = extractProviderReason(raw, 'LOCAL_AGENT_MODEL')
+    assert.ok(chinese.startsWith('Antigravity 无法切换模型 gemini-4-neon：Internal error: the requested model'), chinese)
+    assert.doesNotMatch(chinese, /[{}"]/)
+    assert.equal(extractProviderReason(opaque, 'LOCAL_AGENT_MODEL'), 'Antigravity 无法切换模型 gemini-4-neon。请在 Bot 设置中更换模型')
+    assert.equal(extractProviderReason(opaqueExit, 'LOCAL_AGENT_EXIT'), 'Antigravity 意外退出（1）')
+  } finally {
+    off()
+  }
+})
+
+test('Claude "stopped reading input" keeps its meaning when stderr carries JSON or HTML', () => {
+  const json = 'Claude Code stopped reading input: write EPIPE: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'
+  const page = 'Claude Code stopped reading input: write EPIPE: <html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>'
+  const tags = 'Claude Code stopped reading input: write EPIPE: <p>upstream <b>closed</b> the stream</p>'
+  assert.equal(extractProviderReason(json, 'LOCAL_AGENT_EXIT'), 'Claude Code stopped reading input: Overloaded')
+  assert.equal(extractProviderReason(page, 'LOCAL_AGENT_EXIT'), 'Claude Code stopped reading input: 502 Bad Gateway')
+  assert.equal(extractProviderReason(tags, 'LOCAL_AGENT_EXIT'), 'Claude Code stopped reading input: write EPIPE: upstream closed the stream')
+  const off = zhLocale()
+  try {
+    assert.equal(extractProviderReason(json, 'LOCAL_AGENT_EXIT'), 'Claude Code 停止读取输入：Overloaded')
+    assert.equal(extractProviderReason(page, 'LOCAL_AGENT_EXIT'), 'Claude Code 停止读取输入：502 Bad Gateway')
+    assert.equal(extractProviderReason(tags, 'LOCAL_AGENT_EXIT'), 'Claude Code 停止读取输入：write EPIPE: upstream closed the stream')
+  } finally {
+    off()
+  }
+})
+
+test('removing a running local agent profile reads in Chinese on the desktop card', () => {
+  const raw = 'Antigravity stopped: the local agent profile was removed.'
+  const reasonOf = tree => walk(tree, node => node.props?.['data-provider-reason'] !== undefined).map(textOf)
+  assert.equal(shouldShowProviderReason('LOCAL_AGENT_MISSING', undefined, raw), true)
+  // Other LOCAL_AGENT_MISSING messages stay as before: the headline says it all.
+  assert.equal(shouldShowProviderReason('LOCAL_AGENT_MISSING', undefined, 'Unknown local agent acp-x'), false)
+  assert.deepEqual(reasonOf(cell({ code: 'LOCAL_AGENT_MISSING', message: raw }).render()), [raw])
+  const off = zhLocale()
+  try {
+    assert.equal(extractProviderReason(raw, 'LOCAL_AGENT_MISSING'), 'Antigravity 已停止：运行中移除了本地 Agent 配置')
+    const side = cell({ code: 'LOCAL_AGENT_MISSING', message: raw })
+    const tree = side.render()
+    assert.equal(textOf(walk(tree, node => node.props?.className === 'bt-fail-text')[0]), '本地 Agent 不可用，请检查安装状态或换个模型。')
+    assert.deepEqual(reasonOf(tree), ['Antigravity 已停止：运行中移除了本地 Agent 配置'])
+    assert.ok(side.tech(tree).includes(raw), 'Technical details keeps the verbatim English host message')
+    assert.deepEqual(reasonOf(cell({ code: 'LOCAL_AGENT_MISSING', message: 'Unknown local agent acp-x' }).render()), [])
+    scope = ''
+    cursor = 0
+    const group = expand(GroupFailureEvent({ reply: { kind: 'failed', code: 'LOCAL_AGENT_MISSING', text: raw }, bot: { id: 'chief', name: 'Chief' } }))
+    assert.deepEqual(reasonOf(group), ['Antigravity 已停止：运行中移除了本地 Agent 配置'])
+  } finally {
+    off()
+  }
 })

@@ -1,11 +1,11 @@
-import { inputDefault, validateViewAnswer } from 'deep-view/core'
+import { inputDefault, validateViewAnswer } from '../../deep-view/core.js'
 
 function schema(view) {
   const actions = []
   const fields = []
   const visit = node => {
-    if (node.type === 'stack' || node.type === 'row') return node.children.forEach(visit)
-    if (['number', 'slider', 'toggle', 'choice'].includes(node.type)) fields.push({ node })
+    if ((node.type === 'stack' || node.type === 'row' || node.type === 'tabs') && Array.isArray(node.children)) return node.children.forEach(visit)
+    if (['number', 'slider', 'toggle', 'choice', 'input'].includes(node.type)) fields.push({ node })
     if (node.type === 'form') {
       actions.push({ node, label: node.submitLabel ?? 'Submit', values: {} })
       for (const field of node.fields) fields.push({ node: field, form: node.id })
@@ -32,12 +32,14 @@ export function imViewFormText(view, code) {
     }
   }
   for (const [index, { node, form }] of fields.entries()) {
-    const type = form === undefined ? node.type : node.multiline ? 'multiline text' : 'text'
+    const type = form === undefined
+      ? (node.type === 'input' ? (node.multiline ? 'multiline text' : 'text') : node.type)
+      : node.multiline ? 'multiline text' : 'text'
     const details = [type]
     if (node.min !== undefined) details.push(`min ${node.min}`)
     if (node.max !== undefined) details.push(`max ${node.max}`)
     if (node.step !== undefined) details.push(`step ${node.step}`)
-    if (node.type === 'choice') details.push(node.options.map((option, i) => `${i + 1}=${option.label}`).join('; '))
+    if (node.type === 'choice') details.push(`${node.multi === true ? 'comma-separated: ' : ''}${node.options.map((option, i) => `${i + 1}=${option.label}`).join('; ')}`)
     if (node.type === 'toggle') details.push('yes/no, true/false, on/off')
     if (form !== undefined && actions.length > 1) details.push(`action ${actions.findIndex(action => action.node.id === form) + 1}`)
     if (node.readOnly === true) details.push('read-only')
@@ -126,10 +128,24 @@ export function parseImViewForm(view, text) {
       } else if (node.type === 'toggle') {
         if (!/^(?:yes|no|true|false|on|off)$/i.test(raw)) return { error: `${node.label}: use yes/no, true/false or on/off.` }
         value = /^(yes|true|on)$/i.test(raw)
+      } else if (node.type === 'input') {
+        value = node.readOnly === true ? (node.value ?? '') : sent
+      } else if (node.type === 'choice' && node.multi === true) {
+        const parts = raw === '' ? [] : raw.split(/[,;]+/).map(part => part.trim()).filter(Boolean)
+        const picked = []
+        for (const part of parts) {
+          const option = node.options.find(item => item.label === part) ?? (/^[1-9]\d*$/.test(part) ? node.options[Number(part) - 1] : undefined)
+          if (option !== undefined) picked.push(option.value ?? option.label)
+          else if (node.allowCustom === true) picked.push(part)
+          else return { error: `${node.label}: choose option numbers or exact labels separated by commas.` }
+        }
+        value = picked
       } else {
         const option = node.options.find(item => item.label === raw) ?? (/^[1-9]\d*$/.test(raw) ? node.options[Number(raw) - 1] : undefined)
-        if (option === undefined) return { error: `${node.label}: choose an option number or exact label.` }
-        value = option.value ?? option.label
+        if (option === undefined) {
+          if (node.allowCustom === true && raw !== '') value = raw
+          else return { error: `${node.label}: choose an option number or exact label.` }
+        } else value = option.value ?? option.label
       }
     }
     inputs[node.id] = value

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
+  MOUSE_BACK_CODE,
+  MOUSE_FORWARD_CODE,
   SHORTCUT_DEFS,
   bindingKey,
   bindingToDshModifiers,
@@ -10,10 +12,14 @@ import {
   findConflict,
   formatBindingAria,
   formatBindingCaps,
+  isMouseBinding,
   isReservedZoomKeyEvent,
   loadShortcutOverrides,
+  matchMouseShortcutEvent,
   matchShortcutEvent,
+  mouseEventToBinding,
   pluginShortcutDefaults,
+  resolveMouseShortcutEvent,
   saveShortcutOverrides,
   setShortcutRecording,
   shortcutsForHost,
@@ -62,6 +68,8 @@ test('matchShortcutEvent recognizes core v0.4.0 commands on macOS and Windows/Li
   assert.equal(matchShortcutEvent({ metaKey: true, code: 'Period' }, { mac: true, overrides: {} }), 'stop-turn')
   assert.equal(matchShortcutEvent({ metaKey: true, code: 'BracketLeft' }, { mac: true, overrides: {} }), 'prev-chat')
   assert.equal(matchShortcutEvent({ metaKey: true, code: 'BracketRight' }, { mac: true, overrides: {} }), 'next-chat')
+  assert.equal(matchMouseShortcutEvent({ button: 3 }, { mac: true, overrides: {} }), 'history-back')
+  assert.equal(matchMouseShortcutEvent({ button: 4 }, { mac: false, overrides: {} }), 'history-forward')
 
   for (let n = 1; n <= 9; n += 1) {
     assert.equal(matchShortcutEvent({ metaKey: true, code: `Digit${n}` }, { mac: true, overrides: {} }), `switch-bot-${n}`)
@@ -298,20 +306,22 @@ test('visibleSidebarTargets mirrors sidebar.js order (Main -> ungrouped -> expan
   assert.deepEqual(classic.map(item => item.id), ['s3', 's2', 's1'])
 })
 
-test('unified shortcut table filters by host and keeps desktop/plugin defaults aligned on Mod+Shift+B', () => {
+test('unified shortcut table filters by host and avoids DSH Desktop browser-panel Mod+Shift+B conflict in plugin mode (#2876)', () => {
   const desktopDefs = shortcutsForHost('desktop')
   const pluginDefs = shortcutsForHost('plugin')
-  assert.equal(desktopDefs.length, 26)
+  assert.equal(desktopDefs.length, 28)
   assert.equal(pluginDefs.length, 13)
   assert.equal(pluginDefs.every(def => desktopDefs.includes(def)), true)
 
+  // Standalone DS Bot desktop keeps Mod+Shift+B; plugin mode uses Mod+Alt+Shift+B so
+  // `ds-bot.open-browser` does not collide with DSH Desktop's `botharness.panel.<browser>`.
   const browserDef = desktopDefs.find(def => def.id === 'browser')
   assert.deepEqual(browserDef.defaultBinding, { code: 'KeyB', mod: true, ctrl: false, alt: false, shift: true })
   assert.deepEqual(bindingToDshModifiers(browserDef.defaultBinding), ['primary', 'shift'])
   assert.deepEqual(pluginShortcutDefaults(browserDef), {
-    'desktop:macos': { code: 'KeyB', modifiers: ['primary', 'shift'] },
-    'desktop:windows': { code: 'KeyB', modifiers: ['primary', 'shift'] },
-    'desktop:linux': { code: 'KeyB', modifiers: ['primary', 'shift'] },
+    'desktop:macos': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
+    'desktop:windows': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
+    'desktop:linux': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
     'web:macos': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
     'web:windows': { code: 'KeyB', modifiers: ['primary', 'alt', 'shift'] },
   })
@@ -437,9 +447,66 @@ test('visibleSidebarTargets keeps a Bot in place when its open row has no time y
   }
   roster.byId = Object.fromEntries(roster.bots.map(bot => [bot.id, bot]))
   // Opening a conversation can add its row before any message gives it a time.
-  const targets = visibleSidebarTargets(roster, {
-    'bot-new': { retainedBy: { mainView: 1 } },
-    'bot-old': { updatedAt: 200 },
-  })
-  assert.deepEqual(targets.map(item => item.id), ['bot-main', 'bot-new', 'bot-old'])
+  for (const updatedAt of [undefined, 0, -1, Number.NaN, Infinity]) {
+    const targets = visibleSidebarTargets(roster, {
+      'bot-new': { retainedBy: { mainView: 1 }, updatedAt },
+      'bot-old': { updatedAt: 200 },
+    })
+    assert.deepEqual(targets.map(item => item.id), ['bot-main', 'bot-new', 'bot-old'])
+  }
+})
+
+test('mouse side-button shortcuts integrate with validation, resolution, persistence, and plugin defaults', () => {
+  // history-back / history-forward are desktop-only (never break DSH keyboard-only ShortcutRegistry).
+  assert.equal(shortcutsForHost('plugin').some(def => def.id === 'history-back' || def.id === 'history-forward'), false)
+  assert.deepEqual(pluginShortcutDefaults({ defaultBinding: { code: MOUSE_BACK_CODE, mod: false, ctrl: false, alt: false, shift: false } }), {})
+
+  // Bare and modified mouse side buttons validate cleanly; Windows Meta+MouseBack is rejected.
+  assert.deepEqual(validateBinding({ code: MOUSE_BACK_CODE, mod: false, ctrl: false, alt: false, shift: false }, true), { ok: true })
+  assert.deepEqual(validateBinding({ code: MOUSE_FORWARD_CODE, mod: false, ctrl: false, alt: false, shift: true }, false), { ok: true })
+  assert.deepEqual(validateBinding({ code: MOUSE_BACK_CODE, mod: true, ctrl: false, alt: true, shift: false }, false), { ok: true })
+  assert.equal(isMouseBinding({ code: MOUSE_BACK_CODE }), true)
+  assert.equal(isMouseBinding({ code: 'KeyK' }), false)
+
+  // mouseEventToBinding converts buttons 3/4, keeps modifiers, and ignores webviews / non-side buttons / Win Meta.
+  assert.deepEqual(mouseEventToBinding({ button: 3 }, true), { code: MOUSE_BACK_CODE, mod: false, ctrl: false, alt: false, shift: false })
+  assert.deepEqual(mouseEventToBinding({ button: 4, metaKey: true, shiftKey: true }, true), { code: MOUSE_FORWARD_CODE, mod: true, ctrl: false, alt: false, shift: true })
+  assert.equal(mouseEventToBinding({ button: 3, metaKey: true }, false), null)
+  assert.equal(mouseEventToBinding({ button: 0 }, true), null)
+  assert.equal(mouseEventToBinding({ button: 3, target: { closest: sel => (sel === 'webview' ? {} : null) } }, true), null)
+  assert.deepEqual(formatBindingCaps({ code: MOUSE_BACK_CODE, mod: true, ctrl: false, alt: false, shift: false }, true), ['⌘', 'Mouse Back'])
+  assert.equal(formatBindingAria({ code: MOUSE_FORWARD_CODE, mod: false, ctrl: false, alt: false, shift: false }, true), undefined)
+
+  // Resolution honors Inbox allowInModal, blocks Settings while reporting bound:true, and respects unbinds/rebinds.
+  assert.equal(matchMouseShortcutEvent({ button: 3 }, { mac: true, modal: 'inbox', overrides: {} }), 'history-back')
+  const blockedInSettings = resolveMouseShortcutEvent({ button: 3 }, { mac: true, modal: 'settings', overrides: {} })
+  assert.equal(blockedInSettings.bound, true)
+  assert.equal(blockedInSettings.matchedId, 'history-back')
+  assert.equal(blockedInSettings.id, null)
+
+  const storage = memoryStorage()
+  const store = createShortcutStore({ storage, mac: true })
+  // activeBindings omits mouse bindings (keyboard-only Electron before-input-event forwarding).
+  assert.equal(store.activeBindings().some(entry => entry.id === 'history-back' || entry.id === 'history-forward'), false)
+
+  // Unbinding history-back releases MouseBack completely.
+  assert.deepEqual(store.setBinding('history-back', null), { ok: true })
+  const unbound = resolveMouseShortcutEvent({ button: 3 }, { mac: true, overrides: store.getSnapshot() })
+  assert.equal(unbound.bound, false)
+  assert.equal(unbound.id, null)
+
+  // Rebinding history-back to keyboard Alt+ArrowLeft enables keyboard matching and includes it in activeBindings.
+  const altLeft = { code: 'ArrowLeft', mod: false, ctrl: false, alt: true, shift: false }
+  assert.deepEqual(store.setBinding('history-back', altLeft), { ok: true })
+  assert.equal(matchShortcutEvent({ altKey: true, code: 'ArrowLeft' }, { mac: true, overrides: store.getSnapshot() }), 'history-back')
+  assert.equal(store.activeBindings().some(entry => entry.id === 'history-back' && entry.code === 'ArrowLeft'), true)
+
+  // Any other shortcut can bind to MouseBack (bare or modified) and persists across reload.
+  const shiftBack = { code: MOUSE_BACK_CODE, mod: false, ctrl: false, alt: false, shift: true }
+  assert.deepEqual(store.setBinding('browser', shiftBack), { ok: true })
+  assert.equal(matchMouseShortcutEvent({ button: 3, shiftKey: true }, { mac: true, overrides: store.getSnapshot() }), 'browser')
+
+  const reloaded = createShortcutStore({ storage, mac: true })
+  assert.deepEqual(reloaded.bindingOf('history-back'), altLeft)
+  assert.deepEqual(reloaded.bindingOf('browser'), shiftBack)
 })

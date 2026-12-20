@@ -7,8 +7,9 @@
 // by PATCH. The tiny protobuf codec below implements only this frame shape.
 // Protocol ported from @larksuiteoapi/node-sdk (MIT, see NOTICE).
 import { chunkMarkdown } from '../format.js'
-import { discardBody, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes } from './media.js'
+import { createChatQueue, discardBody, fetchTimeoutOf, fetchWithDeadline, FILE_LIMIT, IMAGE_LIMIT, mediaSignal, readCappedBytes, readJson } from './media.js'
 import { retryDelay, retryWait } from './retry.js'
+import { closeOrTerminate, socketClass } from './socket.js'
 
 const TEXT_LIMIT = 4000
 const SOCKET_TIMEOUT = 30_000
@@ -20,6 +21,22 @@ const isPolicyDenial = message => typeof message === 'string' && /^access denied
 const pingInterval = seconds => {
   const ms = Number(seconds) * 1000
   return Number.isFinite(ms) && ms >= 1000 && ms <= 2_147_483_647 ? ms : undefined
+}
+
+// The Retry-After header is numeric seconds or an RFC 9110 HTTP-date. Anything
+// else — a missing header, a malformed value, zero, a negative count, or a date
+// in the past — is no hint at all: `Number(null)` is 0 and `Number('abc')` is
+// NaN, and either one used to land on the error as a retryAfter that paused the
+// queue for zero or NaN milliseconds.
+const parseRetryAfter = (headers) => {
+  const raw = headers?.get?.('retry-after')?.trim()
+  if (!raw) return undefined
+  const seconds = Number(raw)
+  if (Number.isFinite(seconds)) return seconds > 0 ? seconds : undefined
+  const at = Date.parse(raw)
+  if (!Number.isFinite(at)) return undefined
+  const delta = (at - Date.now()) / 1000
+  return delta > 0 ? delta : undefined
 }
 
 const apiBase = (env, fields) => String(env.config?.api ?? (fields.domain === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn')).replace(/\/+$/, '')
@@ -155,15 +172,26 @@ export default {
     let tokenExpiresAt = 0
     let refreshing
     let botOpenId = ''
+    // A send invoked after stop() must not touch the wire and carries `stopped`
+    // so the core drops it. An in-flight send interrupted by stop() rejects
+    // retryably WITHOUT `stopped: true`, matching Slack/QQ/WeCom, so
+    // im/index.js preserves it for replay on the restarted connection instead
+    // of dropping the reply.
+    const stoppedError = () => Object.assign(new Error('stopped'), { stopped: true })
+    const interruptedByStopError = () => new Error('Feishu connection stopped before delivery')
     // Split data frames reassemble by (sum, seq) until all parts arrive.
     const parts = new Map()
+    // Two events of one chat run in arrival order: a slow image download on the
+    // first must not let the second overtake it into onMessage, while chats
+    // unrelated to it still run freely.
+    const inOrder = createChatQueue()
 
     // Inbound downloads share the expiry check: a socket that only receives
     // still needs a live token. Callers wait on the one in-flight refresh —
     // two images arriving together must not race two tokens.
     const freshToken = async () => {
       if (token === undefined || Date.now() > tokenExpiresAt - 30_000) {
-        refreshing ??= tenantToken({ appId, appSecret }, env)
+        refreshing ??= tenantToken({ appId, appSecret }, env, { signal: stopping.signal })
           .then(got => { token = got.token; tokenExpiresAt = got.expiresAt })
           .finally(() => { refreshing = undefined })
         await refreshing
@@ -171,8 +199,8 @@ export default {
       return token
     }
 
-    const rest = async (path, { method = 'POST', body } = {}) =>
-      api(env, apiBase(env, fields), await freshToken(), path, { method, body })
+    const rest = async (path, { method = 'POST', body, delivery } = {}) =>
+      api(env, apiBase(env, fields), await freshToken(), path, { method, body, signal: stopping.signal, delivery })
 
     const sendFrame = (buffer) => { if (socket?.readyState === 1) socket.send(buffer) }
     const pong = (frame) => sendFrame(encodeFrame({ ...frame, headers: frame.headers.map(h => h.key === 'type' ? { key: 'type', value: 'pong' } : h), payload: Buffer.from('pong') }))
@@ -187,8 +215,14 @@ export default {
       .then(bearer => resource(env, apiBase(env, fields), bearer, messageId, key, resourceType, resourceType === 'image' ? IMAGE_LIMIT : FILE_LIMIT, stopping.signal))
       .catch(() => undefined)
 
-    const dispatch = async (type, body) => {
-      const payload = JSON.parse(body.toString('utf8'))
+    // The key both inbound branches hand to the core: the message event takes
+    // the chat id, the card action the open_chat_id of where its card sits,
+    // whichever shape the frame arrived in. The listener reads it before
+    // queueing so only one chat serializes.
+    const inboundKey = payload => String(payload?.event?.context?.open_chat_id ?? payload?.event?.message?.chat_id ?? '')
+
+    const dispatch = async (type, payload) => {
+      if (stopped) return
       if (type === 'event' && payload.header?.event_type === 'im.message.receive_v1') {
         const event = payload.event ?? {}
         const message = event.message ?? {}
@@ -239,6 +273,7 @@ export default {
           else env.log?.warn?.('ds-bot im: feishu %s download failed for %s', String(message.message_type), String(message.message_id ?? ''))
         }
         const sender = event.sender?.sender_id?.open_id ?? event.sender?.user_id ?? ''
+        if (stopped) return
         await handlers.onMessage({
           chat: { key: String(message.chat_id ?? ''), kind: direct ? 'direct' : 'group', title: String(message.chat_id ?? '') },
           sender: { id: String(sender), name: String(sender) },
@@ -250,6 +285,7 @@ export default {
         const event = payload.event ?? {}
         const action = event.action ?? event.actions?.[0] ?? {}
         const data = action.value ?? action.action_data?.value ?? action.action_data ?? {}
+        if (stopped) return
         await handlers.onAction({
           chat: { key: String(event.context?.open_chat_id ?? event.message?.chat_id ?? ''), kind: 'direct', title: '' },
           sender: { id: String(event.operator?.open_id ?? event.user_id ?? ''), name: '' },
@@ -267,6 +303,16 @@ export default {
     }
     let openFailures = 0
     let gatewayRefusals = 0
+    // The gateway endpoint lookup of one generation, aborted the moment that
+    // generation ends: without it stop() (or a superseding retry) left an
+    // unanswered fetch hanging until the server or the OS gave up on it, and
+    // its late answer could still steer a connection that no longer existed.
+    let endpointAbort
+    const supersedeEndpoint = () => {
+      endpointAbort?.abort()
+      endpointAbort = new AbortController()
+      return endpointAbort
+    }
     const pruneParts = (now = Date.now()) => {
       for (const [id, entry] of parts) {
         if (now - entry.at > PARTS_TTL_MS) parts.delete(id)
@@ -275,11 +321,12 @@ export default {
     const retry = (gen, error, delay = retryDelay(openFailures)) => {
       if (stopped || generation !== gen) return
       generation += 1
+      supersedeEndpoint()
       clearSocketTimers()
       pruneParts()
       const previous = socket
       socket = undefined
-      try { previous?.close(4001, 'reconnect') } catch { /* already gone */ }
+      closeOrTerminate(previous, 4001, 'reconnect')
       handlers.onStatus({ state: 'retrying', error })
       clearTimeout(reconnectTimer)
       reconnectTimer = setTimeout(() => { if (!stopped) void open() }, delay)
@@ -289,16 +336,70 @@ export default {
     const open = async () => {
       if (stopped) return
       const gen = ++generation
+      const endpoint = supersedeEndpoint()
       let url
       let pingEvery = 90_000
       try {
-        const answer = await postAppCredentials(env, `${apiBase(env, fields)}/callback/ws/endpoint`,
-          { AppID: appId, AppSecret: appSecret }, { locale: 'zh', 'user-agent': 'DS-Bot' })
-        const body = await answer.json().catch(() => ({}))
+        // The endpoint lookup is bounded end to end: both stop() and a
+        // superseding generation abort it through the parent signals, while
+        // fetchWithDeadline's own timer covers the response headers AND the
+        // body read — a bare stopping signal used to bypass the timeout
+        // entirely, so a server that accepted the request and stalled (even
+        // after flushing headers and a partial JSON body) hung the connection
+        // in connecting until stop().
+        const endpointAnswer = await fetchWithDeadline(
+          env.fetch,
+          `${apiBase(env, fields)}/callback/ws/endpoint`,
+          {
+            method: 'POST',
+            redirect: 'manual',
+            headers: { 'content-type': 'application/json', locale: 'zh', 'user-agent': 'DS-Bot' },
+            body: JSON.stringify({ AppID: appId, AppSecret: appSecret }),
+            signal: AbortSignal.any([stopping.signal, endpoint.signal]),
+          },
+          async (answer, deadlineSignal) => {
+            // An unexpected redirect means the credentials were forwarded to
+            // a stranger: refused permanently, like tenantToken does.
+            if (answer.status >= 300 && answer.status < 400) {
+              const error = new Error('Feishu/Lark returned an unexpected redirect; app credentials were not forwarded.')
+              error.status = answer.status
+              error.permanent = true
+              throw error
+            }
+            // A permanent refusal is decided by the status line alone: when
+            // the body read itself fails or is truncated, the 4xx must not
+            // fall back to the generic retry path — re-authenticating against
+            // a definitive rejection only stalls the connection in retrying
+            // forever. The same permanent error the parsed path raises below
+            // is rethrown here, without the message the body never delivered.
+            let parsed
+            try {
+              parsed = await readJson(answer, { allowInvalid: true, signal: deadlineSignal })
+            } catch (error) {
+              if (answer.status >= 400 && answer.status < 500 && answer.status !== 429) {
+                const refused = new Error(`Feishu answered ${answer.status}`)
+                refused.status = answer.status
+                refused.permanent = true
+                throw refused
+              }
+              throw error
+            }
+            if (answer.ok && !parsed.ok) {
+              throw new Error(`Feishu returned an invalid JSON endpoint response (HTTP ${answer.status})`)
+            }
+            return {
+              ok: answer.ok,
+              status: answer.status,
+              body: parsed.value && typeof parsed.value === 'object' ? parsed.value : {},
+            }
+          },
+          fetchTimeoutOf(env),
+        )
+        const { ok, status, body } = endpointAnswer
         url = body.data?.URL
-        if (!answer.ok || url === undefined || (body.code !== undefined && body.code !== 0)) {
+        if (!ok || url === undefined || (body.code !== undefined && body.code !== 0)) {
           const deniedByPolicy = isPolicyDenial(body.msg)
-          if (deniedByPolicy && answer.status === 200 && body.code === undefined) {
+          if (deniedByPolicy && status === 200 && body.code === undefined) {
             const delay = GATEWAY_RETRY_DELAYS[gatewayRefusals]
             if (delay !== undefined) {
               if (stopped || generation !== gen) return
@@ -307,10 +408,10 @@ export default {
               return
             }
           }
-          const reason = deniedByPolicy ? POLICY_ERROR : (body.msg ?? `Feishu answered ${answer.status}`)
+          const reason = deniedByPolicy ? POLICY_ERROR : (body.msg ?? `Feishu answered ${status}`)
           const error = new Error(deniedByPolicy || body.code === undefined ? reason : `${reason} (code ${body.code})`)
-          error.status = answer.status
-          error.permanent = answer.ok || (answer.status >= 400 && answer.status < 500 && answer.status !== 429)
+          error.status = status
+          error.permanent = ok || (status >= 400 && status < 500 && status !== 429)
           throw error
         }
         pingEvery = pingInterval(body.data?.ClientConfig?.PingInterval) ?? pingEvery
@@ -331,7 +432,11 @@ export default {
       try {
         const id = Number(new URL(url).searchParams.get('service_id') ?? 0)
         service = Number.isSafeInteger(id) && id >= 0 ? id : 0
-        next = new env.WebSocket(url)
+        // `ws` loads lazily, so the constructor is asynchronous in shape even
+        // though it stays synchronous for a test's own class.
+        const Socket = await socketClass(env)
+        if (stopped || generation !== gen) return
+        next = new Socket(url)
         next.binaryType = 'arraybuffer'
         socket = next
       } catch (error) {
@@ -394,7 +499,25 @@ export default {
           frame.payload = Buffer.concat([...held.received.keys()].sort((a, b) => a - b).map(s => held.received.get(s)))
           parts.delete(messageId)
         }
-        void dispatch(type, frame.payload).catch(error => env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error))
+        // The frame is already ACKed above: the queue behind a slow download
+        // must never delay the protocol, only the chat's own delivery.
+        let payload
+        try { payload = JSON.parse(frame.payload.toString('utf8')) } catch (error) {
+          env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error)
+          return
+        }
+        // Valid JSON is not necessarily an event object: a null or scalar
+        // payload must not throw inside the socket listener.
+        if (payload === null || typeof payload !== 'object') {
+          env.log?.warn?.('ds-bot im: feishu event failed: payload is not an object')
+          return
+        }
+        const key = inboundKey(payload)
+        // A frame with no chat at all orders nothing, so keyless events do not
+        // wait on each other in a shared empty-key queue.
+        const task = () => dispatch(type, payload)
+        void (key === '' ? task() : inOrder(key, task))
+          .catch(error => env.log?.warn?.('ds-bot im: feishu event failed: %s', error?.message ?? error))
       })
       next.addEventListener('open', () => {
         if (!current()) return
@@ -417,10 +540,10 @@ export default {
       let attempt = 0
       while (!stopped) {
         try {
-          const got = await tenantToken({ appId, appSecret }, env)
+          const got = await tenantToken({ appId, appSecret }, env, { signal: stopping.signal })
           token = got.token
           tokenExpiresAt = got.expiresAt
-          const me = await api(env, apiBase(env, fields), token, '/open-apis/bot/v3/info', { method: 'GET' }).catch(() => ({}))
+          const me = await api(env, apiBase(env, fields), token, '/open-apis/bot/v3/info', { method: 'GET', signal: stopping.signal }).catch(() => ({}))
           botOpenId = String(me?.bot?.open_id ?? me?.open_id ?? '')
           break
         } catch (error) {
@@ -464,56 +587,108 @@ export default {
 
     return {
       send: async (chat, { text, buttons }) => {
+        if (stopped || stopping.signal.aborted) throw stoppedError()
         const chunks = chunkMarkdown(String(text ?? ''), TEXT_LIMIT)
         let messageId
-        for (const [index, chunk] of chunks.entries()) {
-          const interactive = buttons !== undefined && index === chunks.length - 1
-          const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
-            body: {
-              receive_id: chat.key,
-              msg_type: interactive ? 'interactive' : 'text',
-              content: interactive ? card(chunk, buttons) : JSON.stringify({ text: chunk }),
-            },
-          })
-          messageId = String(sent?.data?.message_id ?? messageId ?? '')
+        try {
+          for (const [index, chunk] of chunks.entries()) {
+            if (stopped || stopping.signal.aborted) throw interruptedByStopError()
+            const interactive = buttons !== undefined && index === chunks.length - 1
+            const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
+              body: {
+                receive_id: chat.key,
+                msg_type: interactive ? 'interactive' : 'text',
+                content: interactive ? card(chunk, buttons) : JSON.stringify({ text: chunk }),
+              },
+              delivery: true,
+            })
+            messageId = String(sent?.data?.message_id ?? messageId ?? '')
+          }
+          return { messageId }
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
+          throw error
         }
-        return { messageId }
       },
       sendImage: async (chat, image) => {
         const bytes = Buffer.isBuffer(image?.data) ? image.data : Buffer.from(image?.data ?? [])
         if (bytes.byteLength === 0) throw Object.assign(new Error('Empty image'), { permanent: true })
-        const form = new FormData()
-        form.append('image_type', 'message')
-        form.append('image', new Blob([bytes], { type: image.mediaType || 'image/png' }), image.name || 'image.png')
-        const upload = await env.fetch(`${apiBase(env, fields)}/open-apis/im/v1/images`, {
-          method: 'POST',
-          headers: { authorization: `Bearer ${await freshToken()}` },
-          body: form,
-          signal: AbortSignal.timeout(30_000),
-        })
-        const json = await upload.json().catch(() => ({}))
-        const imageKey = String(json?.data?.image_key ?? '')
-        if (!upload.ok || (json.code !== undefined && json.code !== 0) || imageKey === '') {
-          const error = new Error(String(json.msg ?? `Feishu image upload answered ${upload.status}`))
-          error.status = upload.status
-          error.permanent = upload.status >= 400 && upload.status < 500 && upload.status !== 429
-          if (upload.status === 429) error.retryAfter = Number(upload.headers.get('retry-after'))
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        try {
+          const form = new FormData()
+          form.append('image_type', 'message')
+          form.append('image', new Blob([bytes], { type: image.mediaType || 'image/png' }), image.name || 'image.png')
+          // The image upload posts nothing into any chat, so a timeout here is
+          // safely retryable — the unknown-delivery classification belongs to
+          // the message POST below alone.
+          const { status: uploadStatus, headers: uploadHeaders, json } = await fetchWithDeadline(
+            env.fetch,
+            `${apiBase(env, fields)}/open-apis/im/v1/images`,
+            {
+              method: 'POST',
+              headers: { authorization: `Bearer ${await freshToken()}` },
+              body: form,
+              signal: stopping.signal,
+            },
+            async (upload, deadlineSignal) => {
+              let parsed
+              try {
+                parsed = await readJson(upload, { allowInvalid: true, signal: deadlineSignal })
+              } catch (error) {
+                // A non-2xx is a definite refusal decided by the status line;
+                // an unreadable error body must not mask it as a retryable
+                // transport failure — and the upload is idempotent anyway.
+                if (!upload.ok) {
+                  const failure = apiError(upload, undefined, `Feishu image upload answered ${upload.status}`)
+                  failure.cause = error
+                  throw failure
+                }
+                throw error
+              }
+              return {
+                status: upload.status,
+                headers: upload.headers,
+                json: parsed.value && typeof parsed.value === 'object' ? parsed.value : {},
+              }
+            },
+            fetchTimeoutOf(env, 30_000),
+          )
+          const imageKey = String(json?.data?.image_key ?? '')
+          if (uploadStatus < 200 || uploadStatus >= 300 || (json.code !== undefined && json.code !== 0) || imageKey === '') {
+            throw apiError({ ok: uploadStatus >= 200 && uploadStatus < 300, status: uploadStatus, headers: uploadHeaders }, json, `Feishu image upload answered ${uploadStatus}`)
+          }
+          const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
+            body: {
+              receive_id: chat.key,
+              msg_type: 'image',
+              content: JSON.stringify({ image_key: imageKey }),
+            },
+            delivery: true,
+          })
+          return { messageId: String(sent?.data?.message_id ?? '') }
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true && error?.unknown !== true) throw interruptedByStopError()
           throw error
         }
-        const sent = await rest('/open-apis/im/v1/messages?receive_id_type=chat_id', {
-          body: {
-            receive_id: chat.key,
-            msg_type: 'image',
-            content: JSON.stringify({ image_key: imageKey }),
-          },
-        })
-        return { messageId: String(sent?.data?.message_id ?? '') }
       },
-      edit: async (chat, messageId, { text, buttons }) => {
-        await rest(`/open-apis/im/v1/messages/${messageId}`, {
-          method: 'PATCH',
-          body: { msg_type: 'interactive', content: card(toMarkdown(text).slice(0, TEXT_LIMIT), buttons) },
-        })
+      edit: async (chat, messageId, { text, buttons, sentLength }) => {
+        // `send` spreads a long reply over several messages and returns the last one, so
+        // the edit has to describe that message's own chunk. Slicing the whole reply to
+        // the limit wrote the head of it into the last message, over that message's tail.
+        const last = editedBody(text, sentLength)
+        if (stopped || stopping.signal.aborted) throw stoppedError()
+        try {
+          // A PATCH overwrites the same message, so it is idempotent: a timeout
+          // stays plainly retryable and never needs the unknown verdict a
+          // message POST gets.
+          await rest(`/open-apis/im/v1/messages/${messageId}`, {
+            method: 'PATCH',
+            body: { msg_type: 'interactive', content: card(toMarkdown(last), buttons) },
+          })
+        } catch (error) {
+          if ((stopped || stopping.signal.aborted) && error?.permanent !== true) throw interruptedByStopError()
+          throw error
+        }
       },
       stop: () => {
         stopped = true
@@ -524,7 +699,7 @@ export default {
         parts.clear()
         const previous = socket
         socket = undefined
-        try { previous?.close(1000, 'stop') } catch { /* not open */ }
+        closeOrTerminate(previous, 1000, 'stop')
       },
     }
   },
@@ -596,53 +771,144 @@ function imageMediaType(bytes) {
   throw new Error('Feishu returned an unsupported image format')
 }
 
-async function postAppCredentials(env, url, payload, headers = {}) {
-  const response = await env.fetch(url, {
-    method: 'POST',
-    redirect: 'manual',
-    headers: { 'content-type': 'application/json', ...headers },
-    body: JSON.stringify(payload),
-  })
-  if (response.status >= 300 && response.status < 400) {
-    void response.body?.cancel().catch(() => {})
-    const error = new Error('Feishu/Lark returned an unexpected redirect; app credentials were not forwarded.')
-    error.status = response.status
-    error.permanent = true
-    throw error
+// One HTTP-verdict shape for the token endpoint, the OpenAPI calls and the
+// image upload: a 4xx other than 429 is permanent, everything else retries,
+// and a retryable failure carries the server's Retry-After hint when it sent
+// a parseable one. On a permanent error the hint would only steer the
+// reconnect loop, so it is dropped there, matching slack.js.
+function apiError(response, json, fallback) {
+  const body = json && typeof json === 'object' ? json : {}
+  const error = new Error(String(body.msg ?? fallback ?? `Feishu answered ${response.status}`))
+  error.status = response.status
+  error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+  if (!error.permanent) {
+    const retryAfter = parseRetryAfter(response.headers)
+    if (retryAfter !== undefined) error.retryAfter = retryAfter
   }
-  return response
+  return error
 }
 
-async function tenantToken(fields, env) {
-  const response = await postAppCredentials(env, `${apiBase(env, fields)}/open-apis/auth/v3/tenant_access_token/internal`, {
-    app_id: String(fields.appId ?? '').trim(),
-    app_secret: String(fields.appSecret ?? '').trim(),
-  })
-  const body = await response.json().catch(() => ({}))
-  if (body.tenant_access_token === undefined) {
-    const error = new Error(body.msg ?? 'Feishu refused these credentials')
-    error.status = response.status
-    // A 5xx or a 429 is the service, not the credentials: retry those.
-    error.permanent = !(response.status >= 500 || response.status === 429)
+// A non-2xx answer is decided by its status line: the server already gave a
+// definite refusal, so a body read that stalls, truncates or aborts underneath
+// it rethrows the same HTTP error the parsed path would have raised — never the
+// bare abort, which the send classification would misread as a transport
+// failure (or worse, as an unknown delivery). Conversely, once an HTTP 2xx
+// response header arrives for a delivery call, any body-read failure — deadline
+// timeout, stop() abort, or mid-body socket reset (TypeError: terminated) —
+// leaves the delivery outcome unknown unconditionally, matching slack.js.
+async function readApiJson(response, deadlineSignal, { unknownOnOkError } = {}) {
+  try {
+    return await readJson(response, { allowInvalid: true, signal: deadlineSignal })
+  } catch (error) {
+    if (!response.ok) {
+      const failure = apiError(response, undefined)
+      failure.cause = error
+      throw failure
+    }
+    if (unknownOnOkError !== undefined) {
+      throw Object.assign(new Error(unknownOnOkError), { unknown: true, cause: error })
+    }
     throw error
   }
-  return { token: body.tenant_access_token, expiresAt: Date.now() + Math.max(60, Number(body.expire ?? 7200) - 300) * 1000 }
 }
 
-async function api(env, base, token, path, { method = 'GET', body } = {}) {
-  const response = await env.fetch(`${base}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  })
-  const json = await response.json().catch(() => ({}))
-  if (!response.ok || (json.code !== undefined && json.code !== 0)) {
-    const error = new Error(String(json.msg ?? `Feishu answered ${response.status}`))
-    error.status = response.status
-    error.permanent = response.status >= 400 && response.status < 500 && response.status !== 429
+// The app credentials are posted with redirect: 'manual' and a redirect is
+// refused permanently: following it would forward them to a stranger.
+async function tenantToken(fields, env, { signal } = {}) {
+  return fetchWithDeadline(
+    env.fetch,
+    `${apiBase(env, fields)}/open-apis/auth/v3/tenant_access_token/internal`,
+    {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        app_id: String(fields.appId ?? '').trim(),
+        app_secret: String(fields.appSecret ?? '').trim(),
+      }),
+      ...(signal !== undefined ? { signal } : {}),
+    },
+    async (response, deadlineSignal) => {
+      if (response.status >= 300 && response.status < 400) {
+        const error = new Error('Feishu/Lark returned an unexpected redirect; app credentials were not forwarded.')
+        error.status = response.status
+        error.permanent = true
+        throw error
+      }
+      const parsed = await readApiJson(response, deadlineSignal)
+      const body = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+      if (body.tenant_access_token === undefined) {
+        // A valid JSON answer without a token refuses these credentials and is
+        // permanent; an unreadable or invalid body is the service failing, so
+        // it keeps the transient verdict of its own status line. Either way a
+        // 5xx or a 429 is the service, not the credentials: retry those.
+        if (response.ok && parsed.ok) {
+          const error = new Error(body.msg ?? 'Feishu refused these credentials')
+          error.status = response.status
+          error.permanent = true
+          throw error
+        }
+        throw apiError(response, body)
+      }
+      // A malformed expire (`"abc"` numberifies to NaN, and Math.max(60, NaN)
+      // is NaN) made `Date.now() > NaN` false forever: the dead token was
+      // never refreshed. Anything unreadable falls back to the two hours the
+      // endpoint documents, while a genuine zero keeps the safe one-minute TTL.
+      const expire = Number(body.expire ?? 7200)
+      return {
+        token: body.tenant_access_token,
+        expiresAt: Date.now() + Math.max(60, (Number.isFinite(expire) ? expire : 7200) - 300) * 1000,
+      }
+    },
+    fetchTimeoutOf(env),
+  )
+}
+
+// Every call is bounded end to end by fetchWithDeadline and answers to the
+// connection's stopping signal, so a stalled OpenAPI socket can neither pin a
+// send nor outlive stop(). `delivery` marks the POST that puts a message into
+// a chat: a timeout there — or an aborted or invalid body on an HTTP 2xx —
+// leaves the outcome unknown, because retrying would post the message twice.
+async function api(env, base, token, path, { method = 'GET', body, signal, delivery = false } = {}) {
+  try {
+    return await fetchWithDeadline(
+      env.fetch,
+      `${base}${path}`,
+      {
+        method,
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        ...(signal !== undefined ? { signal } : {}),
+      },
+      async (response, deadlineSignal) => {
+        const parsed = await readApiJson(response, deadlineSignal, {
+          unknownOnOkError: delivery ? 'Feishu accepted the send but did not finish the response body' : undefined,
+        })
+        if (!response.ok) throw apiError(response, parsed.value)
+        if (!parsed.ok) {
+          // An HTTP 2xx whose body is not valid JSON proves neither success
+          // nor refusal. For a delivery that uncertainty is exactly the
+          // unknown verdict; anywhere else the answer is simply broken and
+          // the call retries.
+          if (delivery) {
+            throw Object.assign(new Error('Feishu accepted the send but answered an unreadable body'), { unknown: true })
+          }
+          throw new Error(`Feishu returned an invalid JSON response (HTTP ${response.status})`)
+        }
+        const json = parsed.value && typeof parsed.value === 'object' ? parsed.value : {}
+        if (json.code !== undefined && json.code !== 0) throw apiError(response, json)
+        return json
+      },
+      fetchTimeoutOf(env),
+    )
+  } catch (error) {
+    if (delivery === true && error?.unknown !== true && error?.permanent !== true
+      && signal?.aborted !== true
+      && (error?.name === 'TimeoutError' || error?.name === 'AbortError')) {
+      throw Object.assign(new Error('Feishu did not answer the send in time'), { unknown: true, cause: error })
+    }
     throw error
   }
-  return json
 }
 
 async function resource(env, base, token, messageId, key, type, limit = FILE_LIMIT, signal) {
@@ -660,4 +926,79 @@ async function resource(env, base, token, messageId, key, type, limit = FILE_LIM
     return undefined
   }
   return got.bytes === undefined ? undefined : new Uint8Array(got.bytes.buffer, got.bytes.byteOffset, got.bytes.byteLength)
+}
+
+// The body an edit has to write. `send` spreads a long reply over several messages and
+// answers with the last one, so the edit belongs to that message's own chunk. A settled
+// card arrives as the card plus `\n— <answer>`: cutting the combined text again moves
+// every boundary, and a card already near the limit comes out as the answer alone. Cut
+// the part that was already sent, then append what came after it, giving up the tail of
+// the card only when the answer needs the room.
+function editedBody(text, sentLength) {
+  const whole = String(text ?? '')
+  if (sentLength === undefined || sentLength >= whole.length) return chunkMarkdown(whole, TEXT_LIMIT).at(-1) ?? ''
+  const sent = whole.slice(0, Math.max(0, sentLength))
+  const tail = whole.slice(Math.max(0, sentLength))
+  const room = TEXT_LIMIT - Array.from(tail).length
+  if (room <= 0) return Array.from(tail).slice(-TEXT_LIMIT).join('')
+  const head = chunkMarkdown(sent, TEXT_LIMIT).at(-1) ?? ''
+  let kept = Array.from(head).slice(0, room).join('')
+  // Reserving room for the answer can cut away the closing fence of a card that ends in a
+  // code block. Only that case is repaired: the block has to be closed in `head` and left
+  // open by the trim. A card that was already inside a fence (opened in an earlier chunk),
+  // and a card the trim never touched, are left exactly as they were.
+  const before = openFence(head)
+  const after = openFence(kept)
+  if (before === null && after !== null) kept = keepFence(head, after, room)
+  return kept + tail
+}
+
+// The last fence still open at the end of `text`, with where its line starts, or null
+// when every block is closed. A closing fence repeats the marker and carries no info
+// string; a backtick fence whose info string holds a backtick (```` ```npm test``` ````)
+// is an inline code span and opens nothing (CommonMark §4.5). Lines are matched without
+// their CR so a card written on Windows closes where it looks closed.
+function openFence(text) {
+  let open = null
+  let start = null
+  let offset = 0
+  for (const raw of text.split('\n')) {
+    const fence = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(raw.endsWith('\r') ? raw.slice(0, -1) : raw)
+    if (fence) {
+      if (!open) {
+        if (fence[1][0] === '~' || !fence[2].includes('`')) {
+          open = fence[1]
+          start = offset
+        }
+      } else if (fence[1][0] === open[0] && fence[1].length >= open.length && fence[2].trim() === '') {
+        open = null
+        start = null
+      }
+    }
+    offset += raw.length + 1
+  }
+  return start === null ? null : { start, marker: open }
+}
+
+// The trim cut into a block that was closed before it. The block is what the card asks
+// about — an approval card without its command is worthless — so it is carried whole and
+// the prose before it gives way. When the block alone is over budget it is closed again
+// on a whole line, and only a block with no room left at all is dropped.
+function keepFence(head, { start, marker }, room) {
+  const block = Array.from(head.slice(start))
+  if (block.length <= room) {
+    const prefix = Array.from(head.slice(0, start)).slice(0, room - block.length).join('')
+    // A fence has to start its own line, so the prose stops at the last line break.
+    return prefix.slice(0, prefix.lastIndexOf('\n') + 1) + block.join('')
+  }
+  const closing = `\n${marker}`
+  // A long answer can leave less room than the closing marker itself. There is then no
+  // room for the block at all, and a negative end offset for `slice` would drop that
+  // many characters from the tail instead of keeping none.
+  if (room - closing.length > 0) {
+    const body = Array.from(head.slice(start)).slice(0, room - closing.length).join('')
+    const cut = body.lastIndexOf('\n')
+    if (cut > 0) return body.slice(0, cut) + closing
+  }
+  return Array.from(head.slice(0, start).trimEnd()).slice(0, room).join('')
 }

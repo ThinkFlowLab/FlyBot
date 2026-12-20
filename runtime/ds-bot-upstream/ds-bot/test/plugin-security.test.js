@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 import { createRuntime, defineBotPlugin } from '../index.js'
 import { parsePluginRegistry } from '../src/host/plugins/catalog.js'
-import { hashPluginTree, localPluginDirOf, ContentHashError, CONTENT_HASH_LIMITS } from '../src/host/plugins/content-hash.js'
+import { hashPluginTree, hashPluginTreeWithRetry, isAsarPath, isTransientHashReadError, localPluginDirOf, resolvePluginRoot, ContentHashError, CONTENT_HASH_LIMITS, formatByteLimit } from '../src/host/plugins/content-hash.js'
 import { consentFingerprint, evaluateConsent } from '../src/host/plugins/consent.js'
 import { sanitizePluginEnv, isSafePluginEnvName } from '../src/host/plugins/env.js'
 import { createKillListStore, evaluateKillEntry, validateKillListDocument } from '../src/host/plugins/kill-list.js'
@@ -194,11 +194,18 @@ test('hashPluginTree rejects escaping symlinks and caps file count and bytes', a
   try {
     for (let i = 0; i < 5; i += 1) writeFileSync(join(many, `f${i}.txt`), 'x')
     await assert.rejects(() => hashPluginTree(many, { maxFiles: 3 }), error => error.code === 'too-many-files')
-    // Byte cap stops large trees.
-    writeFileSync(join(many, 'big.bin'), Buffer.alloc(1024))
-    await assert.rejects(() => hashPluginTree(many, { maxBytes: 100 }), error => error.code === 'too-large')
-    assert.equal(CONTENT_HASH_LIMITS.maxFiles, 2000)
-    assert.equal(CONTENT_HASH_LIMITS.maxBytes, 50 * 1024 * 1024)
+    // Byte cap stops large trees and reports the active limit in a human-readable unit.
+    writeFileSync(join(many, 'big.bin'), Buffer.alloc(2048))
+    await assert.rejects(() => hashPluginTree(many, { maxBytes: 100 }), error => error.code === 'too-large' && error.message.includes('100 byte'))
+    await assert.rejects(() => hashPluginTree(many, { maxBytes: 1024 }), error => error.code === 'too-large' && error.message.includes('1 KB content hash limit'))
+    assert.equal(formatByteLimit(100), '100 byte')
+    assert.equal(formatByteLimit(1024), '1 KB')
+    assert.equal(formatByteLimit(1536), '1.5 KB')
+    assert.equal(formatByteLimit(1024 * 1024), '1 MB')
+    assert.equal(formatByteLimit(256 * 1024 * 1024), '256 MB')
+    assert.equal(formatByteLimit(1024 * 1024 * 1024), '1 GB')
+    assert.equal(CONTENT_HASH_LIMITS.maxFiles, 5000)
+    assert.equal(CONTENT_HASH_LIMITS.maxBytes, 256 * 1024 * 1024)
   } finally {
     rmSync(many, { recursive: true, force: true })
   }
@@ -549,7 +556,7 @@ test('killed plugins refuse activation with explicit reason and fall back safely
   assert.equal(res.value.slots.browser.status, 'killed')
   assert.match(res.value.slots.browser.error, /kill list/i)
   assert.match(res.value.slots.browser.error, /Critical vulnerability/)
-  // The slot falls back to the safe built-in instead of running the killed plugin.
+  // The slot fails closed to read-only instead of running the killed plugin or expanding writes.
   assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly')
 
   // The killed plugin is visibly marked in the unified view.
@@ -565,9 +572,11 @@ test('killed plugins refuse activation with explicit reason and fall back safely
   const ctx2 = fakeContext({ services: { loader: fakeLoader } })
   ctx2.plugin = () => ({ async await() {}, async dispose() {} })
   const home2 = mkdtempSync(join(tmpdir(), 'ds-bot-killrun-'))
+  let ctx3
   t.after(async () => {
+    await ctx3?.dispose()
     await ctx2.dispose()
-    rmSync(home2, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(home2, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
   let route2
   const register2 = ctx2.connection.fetch.register
@@ -608,13 +617,12 @@ test('killed plugins refuse activation with explicit reason and fall back safely
   // kill list alone is enough, no network involved.
   await ctx2.dispose()
   let mountedAfterRestart = false
-  const ctx3 = fakeContext({ services: { loader: fakeLoader } })
+  ctx3 = fakeContext({ services: { loader: fakeLoader } })
   ctx3.plugin = () => ({ async await() {}, async dispose() {} })
   const rt3 = createRuntime(ctx3, {
     home: home2,
     pluginFetch: async () => { throw new Error('offline') },
   })
-  t.after(() => ctx3.dispose())
   await rt3.load()
   rt3.plugins.registerNative(defineBotPlugin({
     id: 'ext:killable',
@@ -736,7 +744,7 @@ test('dsh bundle version drift breaks the fast path and invalidates consent', as
   const retry = await call('plugins-retry', {})
   assert.equal(retry.ok, true)
   assert.equal(retry.value.slots.browser.status, 'consent-required')
-  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly', 'falls back instead of running upgraded code')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly', 'fails closed to read-only instead of running upgraded code')
   const item = retry.value.plugins.find(p => p.id === 'dsh:drifting-browser')
   assert.equal(item.consentRequired, true)
 
@@ -749,18 +757,35 @@ test('dsh bundle version drift breaks the fast path and invalidates consent', as
 })
 
 test('plugins view exposes execution tiers and defaults legacy entries to trusted-worker', async (t) => {
-  const { rt, call, stop } = startRuntime()
+  const { rt, call, stop } = startRuntime({
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [{
+          id: 'mcp:sample-browser',
+          name: 'Sample Browser MCP',
+          kind: 'mcp',
+          slot: 'browser',
+          category: 'browser',
+          install: { mcp: { transport: 'stdio', packageSpec: '@example/browser-mcp@latest', args: [] } },
+        }],
+      }), { status: 200 }),
+    },
+  })
   t.after(stop)
   await rt.load()
 
   const list = await call('plugins-list', {})
   assert.equal(list.ok, true)
+  const botBrowser = list.value.plugins.find(p => p.id === 'builtin:bot-browser')
+  assert.equal(botBrowser.execution, 'trusted-worker')
+  assert.equal(botBrowser.consentRequired, false)
   const readonly = list.value.plugins.find(p => p.id === 'builtin:readonly')
   assert.equal(readonly.execution, 'trusted-worker')
   assert.equal(readonly.consentRequired, false)
-  const pw = list.value.plugins.find(p => p.id === 'mcp:playwright-mcp')
-  assert.equal(pw.execution, 'trusted-worker')
-  assert.deepEqual(pw.capabilities ?? undefined, undefined) // view exposes tier only; capabilities stay in fingerprints
+  const mcpEntry = list.value.plugins.find(p => p.id === 'mcp:sample-browser')
+  assert.equal(mcpEntry.execution, 'trusted-worker')
+  assert.deepEqual(mcpEntry.capabilities ?? undefined, undefined) // view exposes tier only; capabilities stay in fingerprints
 })
 
 // --- 7. Pin analysis, nullification overlay, and spawn contract ---
@@ -1035,7 +1060,7 @@ test('unverifiable plugin trees (symlink escape) fail closed instead of binding 
   assert.equal(res.ok, true)
   assert.equal(res.value.slots.browser.status, 'unverifiable')
   assert.match(res.value.slots.browser.error, /cannot be verified/)
-  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly', 'unverifiable bytes never activate')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly', 'unverifiable bytes fail closed to read-only')
 
   // The consent endpoint refuses outright: approval can never be recorded for bytes
   // that cannot be verified — that is the whole point of failing closed.
@@ -1044,6 +1069,277 @@ test('unverifiable plugin trees (symlink escape) fail closed instead of binding 
   assert.match(consent.error.message, /cannot be verified/)
   const view = await call('plugins-list', {})
   assert.equal(view.value.slots.browser.status, 'unverifiable')
+})
+
+test('an app.asar tree gets exactly one retry for a transient read error; everything else keeps one attempt', async () => {
+  const transient = (code) => Object.assign(new Error(`${code}: injected read failure`), { code })
+  const digest = { hash: 'a'.repeat(64), files: 1, bytes: 1 }
+
+  // The asar marker is a path segment, not a substring: `my.asarx` is a plain directory.
+  assert.equal(isAsarPath('/opt/App/resources/app.asar/node_modules/x'), true)
+  assert.equal(isAsarPath('/opt/App/resources/app.asar.unpacked/node_modules/x'), true)
+  assert.equal(isAsarPath('App\\resources\\app.asar\\node_modules\\x'), true)
+  assert.equal(isAsarPath('/opt/App/resources/APP.ASAR/node_modules/x'), true)
+  assert.equal(isAsarPath('/opt/App/resources/my.asarx/node_modules/x'), false)
+  assert.equal(isAsarPath('/tmp/plain-plugin'), false)
+  assert.equal(isAsarPath(''), false)
+
+  // Only raw fs read errors are transient; a ContentHashError is a verdict.
+  assert.equal(isTransientHashReadError(transient('ENOENT')), true)
+  assert.equal(isTransientHashReadError(transient('EBUSY')), true)
+  assert.equal(isTransientHashReadError(transient('EACCES')), true)
+  assert.equal(isTransientHashReadError(transient('EPERM')), true)
+  assert.equal(isTransientHashReadError(transient('EISDIR')), false)
+  assert.equal(isTransientHashReadError(new ContentHashError('symlink-escape', 'escape')), false)
+
+  const asarDir = '/opt/App/resources/app.asar/node_modules/x'
+  let reads = 0
+  const failOnce = async () => {
+    reads += 1
+    if (reads === 1) throw transient('ENOENT')
+    return digest
+  }
+  assert.deepEqual(await hashPluginTreeWithRetry(asarDir, CONTENT_HASH_LIMITS, { hash: failOnce, delayMs: 0 }), digest)
+  assert.equal(reads, 2, 'one transient read failure inside app.asar is retried exactly once')
+
+  reads = 0
+  const alwaysFails = async () => { reads += 1; throw transient('ENOENT') }
+  await assert.rejects(hashPluginTreeWithRetry(asarDir, CONTENT_HASH_LIMITS, { hash: alwaysFails, delayMs: 0 }), /ENOENT/)
+  assert.equal(reads, 2, 'a persistent read failure stops after the single retry')
+
+  reads = 0
+  await assert.rejects(hashPluginTreeWithRetry('/tmp/plain-plugin', CONTENT_HASH_LIMITS, { hash: failOnce, delayMs: 0 }), /ENOENT/)
+  assert.equal(reads, 1, 'a plain directory is never retried')
+
+  reads = 0
+  const verdict = async () => { reads += 1; throw new ContentHashError('symlink-escape', 'escape') }
+  await assert.rejects(hashPluginTreeWithRetry(asarDir, CONTENT_HASH_LIMITS, { hash: verdict, delayMs: 0 }), /escape/)
+  assert.equal(reads, 1, 'a security verdict is never retried')
+})
+
+test('a transient fs error at the plugin root is retried once inside app.asar, and the second failure is rethrown unchanged', async (t) => {
+  const transient = (code) => Object.assign(new Error(`${code}: injected root read failure`), { code })
+  const asarDir = '/opt/App/resources/app.asar/node_modules/x'
+
+  // Both root reads happen before any member file, so during an archive replacement
+  // they are the FIRST ones to fail. Each keeps the raw fs error as `cause`, which is
+  // what lets the retry classification see a transient code instead of a verdict.
+  for (const read of ['realpath', 'lstat']) {
+    for (const code of ['ENOENT', 'EBUSY']) {
+      const ops = read === 'realpath'
+        ? { realpath: async () => { throw transient(code) } }
+        : { realpath: async () => asarDir, lstat: async () => { throw transient(code) } }
+      const error = await resolvePluginRoot(asarDir, ops).then(() => null, (e) => e)
+      const label = `root ${read} ${code}`
+      assert.ok(error instanceof ContentHashError, `${label}: root failure is a ContentHashError`)
+      assert.equal(error.code, 'unreadable', label)
+      assert.equal(error.cause?.code, code, `${label}: the raw fs code survives as the cause`)
+      assert.equal(isTransientHashReadError(error), true, `${label}: a transient root read is retryable`)
+    }
+  }
+
+  // Deterministic root failures and security verdicts stay non-retryable.
+  const loop = await resolvePluginRoot(asarDir, { realpath: async () => { throw transient('ELOOP') } }).then(() => null, (e) => e)
+  assert.equal(isTransientHashReadError(loop), false, 'a non-transient root failure is a verdict')
+  assert.equal(isTransientHashReadError(new ContentHashError('symlink-escape', 'escape')), false)
+  assert.equal(isTransientHashReadError(new ContentHashError('not-directory', 'not a directory')), false)
+  assert.equal(isTransientHashReadError(new ContentHashError('too-large', 'big', { cause: transient('ENOENT') })), false,
+    'a size cap is never retried, even when it carries a cause')
+
+  const pluginDir = mkdtempSync(join(tmpdir(), 'ds-bot-root-retry-'))
+  t.after(() => rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 }))
+  const rootAsarDir = join(pluginDir, 'resources', 'app.asar', 'node_modules', 'pkg')
+  mkdirSync(rootAsarDir, { recursive: true })
+  writeFileSync(join(rootAsarDir, 'index.js'), 'export {}\n')
+  const expected = await hashPluginTree(rootAsarDir)
+
+  // End to end through the retry wrapper: a root lstat EBUSY on the first attempt is
+  // retried, and the second attempt hashes the real tree.
+  let attempts = 0
+  const hash = async (dir, limits) => {
+    attempts += 1
+    if (attempts === 1) await resolvePluginRoot(dir, { lstat: async () => { throw transient('EBUSY') } })
+    return hashPluginTree(dir, limits)
+  }
+  assert.deepEqual(await hashPluginTreeWithRetry(rootAsarDir, CONTENT_HASH_LIMITS, { hash, delayMs: 0 }), expected)
+  assert.equal(attempts, 2, 'a root lstat failure inside app.asar is retried exactly once')
+
+  // A missing root on an asar path: real fs ENOENT at realpath, retried once, then the
+  // same ContentHashError is rethrown — not swallowed and not wrapped a second time.
+  const goneAsarDir = join(pluginDir, 'resources', 'app.asar', 'node_modules', 'gone')
+  attempts = 0
+  const realHash = async (dir, limits) => { attempts += 1; return hashPluginTree(dir, limits) }
+  const missing = await hashPluginTreeWithRetry(goneAsarDir, CONTENT_HASH_LIMITS, { hash: realHash, delayMs: 0 }).then(() => null, (e) => e)
+  assert.ok(missing instanceof ContentHashError, 'the second failure is the same ContentHashError')
+  assert.equal(missing.code, 'unreadable')
+  assert.equal(missing.cause?.code, 'ENOENT', 'the second failure keeps the raw fs cause')
+  assert.equal(attempts, 2, 'a persistent root read failure stops after the single retry')
+
+  // The same root failure on a plain directory is never retried.
+  attempts = 0
+  const plainGone = join(pluginDir, 'plain-gone')
+  await assert.rejects(
+    hashPluginTreeWithRetry(plainGone, CONTENT_HASH_LIMITS, { hash: realHash, delayMs: 0 }),
+    (error) => error.code === 'unreadable',
+  )
+  assert.equal(attempts, 1, 'a plain directory root failure is never retried')
+})
+
+function shippedBundleFixture(t, name, availability, { asar = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), `ds-bot-${availability}-plugin-`))
+  // A bundle whose install directory lives inside an `app.asar` segment is shipped
+  // with the app even when its availability does not say so.
+  const pluginDir = asar ? join(root, 'resources', 'app.asar', 'node_modules', name) : root
+  if (asar) mkdirSync(pluginDir, { recursive: true })
+  writeFileSync(join(pluginDir, 'index.js'), 'export {}\n')
+  writeFileSync(join(pluginDir, 'package.json'), JSON.stringify({ name, version: '1.0.0' }))
+  t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  const state = {
+    name,
+    official: availability === 'installation',
+    availability,
+    version: '1.0.0',
+    enabled: true,
+    installed: true,
+    optional: availability === 'installation',
+    removable: availability !== 'installation',
+    updatable: false,
+    rows: [],
+    overrides: [],
+    source: `link:${pluginDir}`,
+  }
+  const fakePm = {
+    async listBundles() { return [{ ...state }] },
+    async setBundleEnabled(_name, enabled) {
+      state.enabled = enabled
+      return { application: 'applied' }
+    },
+  }
+  return { pluginDir, fakePm }
+}
+
+test('an unverifiable bundle that ships with the app points at restarting or updating the app, not at reinstalling the plugin', async (t) => {
+  const { pluginDir, fakePm } = shippedBundleFixture(t, 'shipped-plugin', 'installation')
+  const { rt, call, stop } = startRuntime({ services: { pluginManager: fakePm } })
+  t.after(stop)
+  const warns = []
+  try {
+    const originalWarn = rt.warn
+    rt.warn = (...args) => {
+      warns.push(args.map(arg => String(arg)).join(' '))
+      return originalWarn?.apply(rt, args)
+    }
+  } catch { /* rt.warn is not writable in this build */ }
+  await rt.load()
+
+  // The transient condition the issue reports: the shipped tree is unreadable right now.
+  rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 })
+
+  const res = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:shipped-plugin' })
+  const slot = res.value.slots.browser
+  assert.equal(slot.status, 'unverifiable')
+  assert.match(slot.error, /Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/)
+  assert.doesNotMatch(slot.error, /Remove and reinstall the plugin/)
+
+  const consent = await call('plugins-consent', { id: 'dsh:shipped-plugin' })
+  assert.equal(consent.ok, false)
+  assert.match(consent.error.message, /Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/)
+  assert.doesNotMatch(consent.error.message, /Remove and reinstall the plugin/)
+
+  // The enforcement disable log is the third surface of the same copy.
+  assert.ok(warns.some(line => line.includes('Restart DS Bot and try again')),
+    `no disable log line carried the shipped-bundle copy: ${warns.join(' | ')}`)
+})
+
+test('a shipped bundle that activates through a native provider also points at restarting or updating the app', async (t) => {
+  const shippedCopy = /Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/
+  const profileCopy = /Remove and reinstall the plugin/
+
+  // Both spellings reach the native-provider shortcut, whose security spec carries no
+  // `bundle`; each one gets its own runtime so switching slots cannot mask the gate.
+  for (const id of ['native-shipped', 'dsh:shipped-native-plugin']) {
+    const { pluginDir, fakePm } = shippedBundleFixture(t, 'shipped-native-plugin', 'installation')
+    const { rt, call, stop } = startRuntime({ services: { pluginManager: fakePm } })
+    t.after(stop)
+    await rt.load()
+    rt.plugins.registerNative(defineBotPlugin({
+      id: 'native-shipped',
+      name: 'Shipped Native',
+      category: 'tools',
+      packageName: 'shipped-native-plugin',
+      mount() { return { dispose() {} } },
+    }))
+    rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 })
+
+    const res = await call('plugins-slot-set', { slot: 'browser', id })
+    const slot = res.value?.slots?.browser
+    assert.equal(slot?.status, 'unverifiable', `${id}: ${JSON.stringify(res).slice(0, 400)}`)
+    assert.match(slot.error, shippedCopy, id)
+    assert.doesNotMatch(slot.error, profileCopy, id)
+
+    const consent = await call('plugins-consent', { id })
+    assert.equal(consent.ok, false, id)
+    assert.match(consent.error.message, shippedCopy, id)
+    assert.doesNotMatch(consent.error.message, profileCopy, id)
+  }
+})
+
+test('a profile-installed bundle keeps the remove-and-reinstall copy', async (t) => {
+  const { pluginDir, fakePm } = shippedBundleFixture(t, 'profile-plugin', 'profile')
+  const { rt, call, stop } = startRuntime({ services: { pluginManager: fakePm } })
+  t.after(stop)
+  await rt.load()
+  rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 })
+
+  const res = await call('plugins-slot-set', { slot: 'browser', id: 'dsh:profile-plugin' })
+  const slot = res.value.slots.browser
+  assert.equal(slot.status, 'unverifiable')
+  assert.match(slot.error, /Remove and reinstall the plugin if the problem persists\.$/)
+  assert.doesNotMatch(slot.error, /desktop app/)
+})
+
+test('the enforcement disable log picks the shipped copy for a bundle inside app.asar, and the reinstall copy for a profile install', async (t) => {
+  const shippedCopy = /Restart DS Bot and try again; if the problem persists, update or reinstall the desktop app\.$/
+  const profileCopy = /Remove and reinstall the plugin if the problem persists\.$/
+
+  // Same availability ('profile'), same transient failure: only the install location
+  // differs, so only the app.asar one ships with the app. The slot and consent gates
+  // already read that signal; the disable log must read the same one instead of
+  // re-deriving it from `bundle.availability`.
+  for (const { name, asar, expectShipped } of [
+    { name: 'enforce-asar-plugin', asar: true, expectShipped: true },
+    { name: 'enforce-plain-plugin', asar: false, expectShipped: false },
+  ]) {
+    const { pluginDir, fakePm } = shippedBundleFixture(t, name, 'profile', { asar })
+    const { rt, call, stop } = startRuntime({ services: { pluginManager: fakePm } })
+    t.after(stop)
+    const warns = []
+    try {
+      const originalWarn = rt.warn
+      rt.warn = (...args) => {
+        // rt.warn is printf-style; render it so the assertion sees the log line the
+        // operator would actually read, not the format string and its arguments.
+        const [format, ...rest] = args
+        let next = 0
+        warns.push(String(format).replace(/%s/g, () => String(rest[next++] ?? '')))
+        return originalWarn?.apply(rt, args)
+      }
+    } catch { /* rt.warn is not writable in this build */ }
+    await rt.load()
+    rmSync(pluginDir, { recursive: true, force: true, maxRetries: 5 })
+
+    const res = await call('plugins-slot-set', { slot: 'browser', id: `dsh:${name}` })
+    assert.equal(res.value.slots.browser.status, 'unverifiable', name)
+    const disabled = warns.filter(line => line.includes(`disabled plugin bundle ${name} in the profile:`))
+    assert.equal(disabled.length, 1, `${name}: enforcement disabled the bundle once: ${warns.join(' | ')}`)
+    if (expectShipped) {
+      assert.match(disabled[0], shippedCopy, name)
+      assert.doesNotMatch(disabled[0], profileCopy, name)
+    } else {
+      assert.match(disabled[0], profileCopy, name)
+      assert.doesNotMatch(disabled[0], /desktop app/, name)
+    }
+  }
 })
 
 test('content hashing binds the installed bundle directory and byte drift invalidates consent without a version move', async (t) => {
@@ -1096,6 +1392,276 @@ test('content hashing binds the installed bundle directory and byte drift invali
 })
 
 // --- 9. Bundle-level enforcement ---
+
+test('never-enabled bundles do not gain consent baselines or count as installed just because they ship with DSH', async (t) => {
+  const bundles = [
+    { name: 'unused-shipped', availability: 'installation', installed: false, enabled: false, official: true, optional: true },
+    { name: 'unused-profile', availability: 'profile', installed: true, enabled: false },
+  ]
+  const { call, stop, rt } = startRuntime({
+    services: { pluginManager: {
+      async listBundles() { return bundles },
+      async setBundleEnabled() { assert.fail('never-enabled bundles must not be toggled') },
+    } },
+  })
+  t.after(stop)
+  const listed = await call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  assert.equal(listed.value.plugins.find(p => p.id === 'dsh:unused-shipped').installed, false)
+  assert.equal(listed.value.plugins.find(p => p.id === 'dsh:unused-profile').installed, true)
+  assert.deepEqual(Object.keys(rt.state.plugins.consent), [])
+  assert.equal(rt.pluginsSummary().installedCount, listed.value.plugins.filter(p => p.builtin).length + 1)
+})
+
+test('a failed enforcement disable does not let reconciliation undo a subsequent user disable', async (t) => {
+  const bundle = { name: 'failed-drift', version: '1.0.0', availability: 'profile', installed: true, enabled: true }
+  const toggles = []
+  const { call, stop, rt } = startRuntime({
+    services: { pluginManager: {
+      async listBundles() { return [{ ...bundle }] },
+      async setBundleEnabled(name, enabled) {
+        toggles.push([name, enabled])
+        return { application: 'failed', error: { diagnostic: 'profile write failed' } }
+      },
+    } },
+  })
+  t.after(stop)
+  await call('plugins-retry', {})
+  assert.ok(rt.state.plugins.consent['dsh:failed-drift'])
+  bundle.version = '2.0.0'
+  await call('plugins-retry', {})
+  assert.deepEqual(toggles, [[bundle.name, false]])
+  assert.equal(bundle.enabled, true)
+
+  bundle.enabled = false
+  bundle.version = '1.0.0'
+  const reconciled = await call('plugins-retry', {})
+  assert.equal(reconciled.ok, true)
+  assert.equal(reconciled.value.plugins.find(p => p.packageName === bundle.name).consentRequired, false)
+  assert.deepEqual(toggles, [[bundle.name, false]])
+})
+
+test('a blocked engine bundle warns about consent drift without pointing to Settings', async (t) => {
+  const bundle = {
+    name: '@deepseek-ai/dsh-subagent-codex', version: '1.0.0',
+    availability: 'installation', installed: false, enabled: true,
+  }
+  const { call, stop, rt } = startRuntime({
+    services: { pluginManager: {
+      async listBundles() { return [{ ...bundle }] },
+      async setBundleEnabled(name, enabled) {
+        assert.equal(name, bundle.name)
+        bundle.enabled = enabled
+        return { application: 'applied' }
+      },
+    } },
+  })
+  t.after(stop)
+  const warnings = []
+  rt.warn = (message, ...args) => warnings.push([message, ...args].join(' '))
+  await call('plugins-retry', {})
+  bundle.version = '2.0.0'
+  await call('plugins-retry', {})
+  assert.equal(bundle.enabled, false)
+  assert.match(warnings.join('\n'), /disabled plugin bundle .*dsh-subagent-codex.*changed since it was approved/)
+  assert.doesNotMatch(warnings.join('\n'), /Settings → Plugins/)
+})
+
+test('first plugins-list reconciles a disabled profile bundle with persisted drift', async (t) => {
+  const bundle = { name: 'cold-profile', version: '1.0.0', availability: 'profile', installed: true, enabled: true }
+  const services = { pluginManager: {
+    async listBundles() { return [{ ...bundle }] },
+    async setBundleEnabled() { assert.fail('a deselected bundle must not be toggled on cold start') },
+  } }
+  const first = startRuntime({ services })
+  t.after(first.stop)
+  await first.call('plugins-retry', {})
+  const state = structuredClone(first.rt.state)
+  const id = 'dsh:cold-profile'
+  assert.ok(state.plugins.consent[id])
+  await first.stop()
+
+  bundle.enabled = false
+  bundle.version = '2.0.0'
+  const restarted = startRuntime({ services, state })
+  t.after(restarted.stop)
+  restarted.rt.onPluginsStoreSync = undefined
+  const listed = await restarted.call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  const item = listed.value.plugins.find(p => p.id === id)
+  assert.equal(item.installed, true)
+  assert.equal(item.enabled, false)
+  assert.equal(item.status, 'consent-required')
+  assert.equal(item.consentRequired, true)
+})
+
+test('first plugins-list applies cached kill rules and finds oversized disabled bundles without prior consent', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-cold-oversized-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  writeFileSync(join(dir, 'bundle.bin'), '')
+  truncateSync(join(dir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  const { call, stop, rt, home } = startRuntime({
+    services: { pluginManager: {
+      async listBundles() {
+        return [
+          { name: 'cold-killed', availability: 'profile', installed: true, enabled: false },
+          { name: 'cold-oversized', availability: 'profile', installed: true, enabled: false, source: `link:${dir}` },
+        ]
+      },
+      async setBundleEnabled() { assert.fail('deselected bundles must not be toggled on cold start') },
+    } },
+    config: { pluginContentHashLimits: TEST_OVERSIZED_LIMITS },
+  })
+  t.after(stop)
+  rt.onPluginsStoreSync = undefined
+  writeFileSync(join(home, 'plugin-kill-list.json'), JSON.stringify({
+    schemaVersion: 1,
+    sources: { cached: {
+      schemaVersion: 1, issuedAt: new Date().toISOString(), entries: [{ id: 'dsh:cold-killed' }],
+    } },
+  }))
+  const listed = await call('plugins-list', {})
+  assert.equal(listed.ok, true)
+  assert.equal(listed.value.plugins.find(p => p.id === 'dsh:cold-killed').status, 'killed')
+  assert.equal(listed.value.plugins.find(p => p.id === 'dsh:cold-oversized').status, 'consent-required')
+  assert.deepEqual(Object.keys(rt.state.plugins.consent), [])
+})
+
+test('deselected installation-owned bundles remain approvable after consent drift and restart', async (t) => {
+  const bundle = {
+    name: 'shipped-optional', version: '1.0.0', official: true, optional: true,
+    availability: 'installation', installed: false, enabled: true, removable: false,
+  }
+  const toggles = []
+  const services = {
+    pluginManager: {
+      async listBundles() { return [{ ...bundle }] },
+      async setBundleEnabled(name, enabled) {
+        toggles.push([name, enabled])
+        bundle.enabled = enabled
+        return { changed: true, application: 'applied' }
+      },
+    },
+  }
+  const id = 'dsh:shipped-optional'
+  const first = startRuntime({ services })
+  t.after(first.stop)
+  const warnings = []
+  first.rt.warn = (message, ...args) => warnings.push([message, ...args].join(' '))
+  await first.call('plugins-retry', {})
+  assert.ok(first.rt.state.plugins.consent[id])
+
+  bundle.version = '2.0.0'
+  await first.call('plugins-retry', {})
+  assert.deepEqual(toggles, [[bundle.name, false]])
+  assert.match(warnings.join('\n'), /changed since it was approved.*Approve it again in Settings → Plugins/)
+  const assertBlocked = async (call) => {
+    const listed = await call('plugins-list', {})
+    assert.equal(listed.ok, true)
+    const item = listed.value.plugins.find(plugin => plugin.id === id)
+    assert.ok(item)
+    assert.equal(item.installed, true)
+    assert.equal(item.enabled, false)
+    assert.equal(item.status, 'consent-required')
+    assert.equal(item.consentRequired, true)
+  }
+  await assertBlocked(first.call)
+
+  const state = structuredClone(first.rt.state)
+  await first.stop()
+  const restarted = startRuntime({ services, state })
+  t.after(restarted.stop)
+  await assertBlocked(restarted.call)
+  assert.deepEqual(toggles, [[bundle.name, false]])
+
+  const consent = await restarted.call('plugins-consent', { id })
+  assert.equal(consent.ok, true)
+  assert.equal(consent.value.granted, true)
+  const item = consent.value.view.plugins.find(plugin => plugin.id === id)
+  assert.equal(item.enabled, true)
+  assert.equal(item.status, 'ready')
+  assert.equal(item.consentRequired, false)
+  assert.deepEqual(toggles, [[bundle.name, false], [bundle.name, true]])
+})
+
+test('bundle enforcement surfaces drift on each matching catalog row', async (t) => {
+  const bundle = { name: 'shared-package', version: '1.0.0', availability: 'profile', installed: true, enabled: true }
+  const ids = ['dsh:shared-first', 'dsh:shared-second']
+  const { call, stop, rt } = startRuntime({
+    services: {
+      pluginManager: {
+        async listBundles() { return [{ ...bundle }] },
+        async setBundleEnabled(name, enabled) {
+          assert.equal(name, bundle.name)
+          bundle.enabled = enabled
+          return { changed: true, application: 'applied' }
+        },
+      },
+    },
+    config: {
+      pluginFetch: async () => Response.json({
+        schemaVersion: 1,
+        plugins: ids.map(id => ({ id, name: id, kind: 'dsh', install: { packageName: bundle.name } })),
+      }),
+    },
+  })
+  t.after(stop)
+  await call('plugins-list', { refresh: true })
+  await call('plugins-retry', {})
+  assert.ok(rt.state.plugins.consent['dsh:shared-package'])
+  bundle.version = '2.0.0'
+  await call('plugins-retry', {})
+
+  const listed = await call('plugins-list', {})
+  assert.equal(bundle.enabled, false)
+  for (const id of ids) {
+    const item = listed.value.plugins.find(plugin => plugin.id === id)
+    assert.equal(item.status, 'consent-required', id)
+    assert.equal(item.consentRequired, true, id)
+  }
+})
+
+test('bundle enforcement warns about non-approvable blocks and disable failures without advising approval', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-enforcement-warnings-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+  const bundles = ['killed-package', 'missing-files', 'failed-disable'].map(name => ({
+    name, version: '1.0.0', availability: 'profile', installed: true, enabled: true,
+    ...(name === 'missing-files' ? { source: `link:${join(dir, 'missing')}` } : {}),
+  }))
+  const { rt, call, stop } = startRuntime({
+    services: {
+      pluginManager: {
+        async listBundles() { return bundles.map(bundle => ({ ...bundle })) },
+        async setBundleEnabled(name, enabled) {
+          if (name === 'failed-disable') return { application: 'failed', error: { diagnostic: 'profile write failed' } }
+          bundles.find(bundle => bundle.name === name).enabled = enabled
+          return { changed: true, application: 'applied' }
+        },
+      },
+    },
+    config: {
+      pluginFetch: async () => Response.json({
+        schemaVersion: 1, plugins: [],
+        killList: {
+          schemaVersion: 1, issuedAt: new Date().toISOString(),
+          entries: ['killed-package', 'failed-disable'].map(name => ({ id: `dsh:${name}`, reason: 'revoked for test' })),
+        },
+      }),
+    },
+  })
+  t.after(stop)
+  const warnings = []
+  rt.warn = (message, ...args) => warnings.push([message, ...args].join(' '))
+  await call('plugins-list', { refresh: true })
+  await call('plugins-retry', {})
+
+  const logged = warnings.join('\n')
+  assert.match(logged, /disabled plugin bundle .*killed-package.*kill list.*revoked for test/)
+  assert.match(logged, /disabled plugin bundle .*missing-files.*cannot be read/)
+  assert.match(logged, /could not disable plugin bundle .*failed-disable.*profile write failed/)
+  assert.doesNotMatch(logged, /disabled plugin bundle .*failed-disable|approve.*Settings/i)
+  assert.deepEqual(bundles.map(bundle => bundle.enabled), [false, false, true])
+})
 
 test('enforcement disables consent-invalid bundles in the profile and re-enables them on approval', async (t) => {
   const bundle = {
@@ -2022,7 +2588,7 @@ test('browser bundle disabled directly in Engine plugins stays disabled across r
   await rt.plugins.reconcileAll()
   assert.equal(bundles.get('eng-browser').enabled, false, 'reconcile must not undo a manual Engine plugins disable')
   assert.equal(pmEvents.length, 0)
-  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly', 'fallback stays active while disabled in Engine plugins')
+  assert.equal(rt.plugins.getSlotActiveId('browser'), 'builtin:readonly', 'fails closed to read-only while disabled in Engine plugins')
 })
 
 test('approving a drifted package-only non-slot bundle clears consentRequired so users can disable it again', async (t) => {
@@ -2165,4 +2731,1127 @@ test('catalog refresh detects declared capability drift on standalone package-on
   const item = refreshed.value.plugins.find(p => p.id === 'tools:standalone')
   assert.equal(item.consentRequired, true, 'catalog refresh must recheck package-only DSH bundles when capabilities change')
   assert.equal(bundles.get('standalone-tool').enabled, false)
+})
+
+const TEST_OVERSIZED_LIMITS = Object.freeze({ maxFiles: 12, maxBytes: 4096 })
+
+test('default content hash limit allows 60 MB plugins automatically and blocks >256 MB with a readable limit message', async (t) => {
+  const sixtyMbDir = mkdtempSync(join(tmpdir(), 'ds-bot-60mb-'))
+  writeFileSync(join(sixtyMbDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(sixtyMbDir, 'bundle.bin'), '')
+  truncateSync(join(sixtyMbDir, 'bundle.bin'), 60 * 1024 * 1024)
+  t.after(() => rmSync(sixtyMbDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const overCapDir = mkdtempSync(join(tmpdir(), 'ds-bot-over-256mb-'))
+  writeFileSync(join(overCapDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(overCapDir, 'bundle.bin'), '')
+  truncateSync(join(overCapDir, 'bundle.bin'), CONTENT_HASH_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(overCapDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['sixty-mb-bundle', { name: 'sixty-mb-bundle', version: '1.0.0', source: `link:${sixtyMbDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+    ['over-cap-bundle', { name: 'over-cap-bundle', version: '1.0.0', source: `link:${overCapDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      // Invalid limit overrides (Infinity / non-positive) must fall back to CONTENT_HASH_LIMITS.
+      pluginContentHashLimits: { maxBytes: Infinity, maxFiles: -1 },
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [] }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get('sixty-mb-bundle').enabled, true, '60 MB plugin must pass the raised 256 MB default limit automatically')
+  assert.equal(bundles.get('over-cap-bundle').enabled, false, '>256 MB plugin must still block for explicit approval')
+
+  const listed = await call('plugins-list', {})
+  const okItem = listed.value.plugins.find(p => p.id === 'dsh:sixty-mb-bundle')
+  const blockedItem = listed.value.plugins.find(p => p.id === 'dsh:over-cap-bundle')
+  assert.equal(okItem.consentRequired, false)
+  assert.equal(blockedItem.status, 'consent-required')
+  assert.equal(blockedItem.consentRequired, true)
+  assert.match(blockedItem.error, /256 MB content hash limit/i)
+})
+
+test('oversized plugin trees (>byte cap) require explicit approval instead of dead-ending as unverifiable, and still enforce kill-list and drift', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-bytes-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let killEntries = []
+  const bundles = new Map([
+    ['big-bundle', { name: 'big-bundle', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:big', name: 'Big Bundle', kind: 'dsh', install: { packageName: 'big-bundle', spec: `link:${pkgDir}` } },
+        ],
+        ...(killEntries.length > 0 ? {
+          killList: { schemaVersion: 1, issuedAt: new Date().toISOString(), entries: killEntries },
+        } : {}),
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  // Initial reconcile disables the oversized bundle and surfaces consent-required (never dead-end unverifiable).
+  assert.equal(bundles.get('big-bundle').enabled, false, 'oversized bundle must not silently auto-baseline or stay enabled')
+  const before = await call('plugins-list', {})
+  const itemBefore = before.value.plugins.find(p => p.id === 'tools:big')
+  assert.equal(itemBefore.status, 'consent-required')
+  assert.equal(itemBefore.consentRequired, true)
+  assert.match(itemBefore.error, /exceed the content hash limit/i)
+
+  // Toggling on before approval still refuses without enabling.
+  const toggleRefused = await call('plugins-toggle', { id: 'tools:big', enabled: true })
+  assert.equal(toggleRefused.ok, false)
+  assert.equal(bundles.get('big-bundle').enabled, false)
+
+  // Explicit approval records consent, re-enables the bundle, and clears consentRequired.
+  const approved = await call('plugins-consent', { id: 'tools:big' })
+  assert.equal(approved.ok, true, 'oversized bundle must be approvable via plugins-consent')
+  assert.equal(bundles.get('big-bundle').enabled, true, 'approved oversized bundle re-enables')
+  const itemAfter = approved.value.view.plugins.find(p => p.id === 'tools:big')
+  assert.equal(itemAfter.consentRequired, false)
+  assert.notEqual(itemAfter.status, 'unverifiable')
+
+  // Subsequent reconciles keep the approved oversized bundle enabled.
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('big-bundle').enabled, true)
+
+  // Version drift invalidates the oversized approval and requires explicit re-approval.
+  bundles.get('big-bundle').version = '1.1.0'
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('big-bundle').enabled, false, 'version change invalidates oversized approval')
+  const drifted = await call('plugins-list', {})
+  assert.equal(drifted.value.plugins.find(p => p.id === 'tools:big').consentRequired, true)
+
+  // Kill list still takes precedence over oversized approval.
+  killEntries = [{ id: 'dsh:big-bundle', versions: '>=1.1.0', reason: 'revoked oversized build' }]
+  await call('plugins-catalog-refresh', {})
+  const killedApprove = await call('plugins-consent', { id: 'tools:big' })
+  assert.equal(killedApprove.ok, false)
+  assert.match(killedApprove.error.message, /kill list/i)
+  assert.equal(bundles.get('big-bundle').enabled, false)
+})
+
+test('oversized plugin trees (>file cap) also allow explicit approval', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-files-'))
+  for (let i = 0; i <= TEST_OVERSIZED_LIMITS.maxFiles; i += 1) {
+    writeFileSync(join(pkgDir, `f${i}.txt`), '')
+  }
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['many-files-bundle', { name: 'many-files-bundle', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [] }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get('many-files-bundle').enabled, false)
+  const listed = await call('plugins-list', {})
+  const item = listed.value.plugins.find(p => p.id === 'dsh:many-files-bundle')
+  assert.equal(item.status, 'consent-required')
+  assert.equal(item.consentRequired, true)
+  assert.match(item.error, new RegExp(`${TEST_OVERSIZED_LIMITS.maxFiles} file content hash limit`, 'i'))
+
+  const approved = await call('plugins-consent', { id: 'dsh:many-files-bundle' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('many-files-bundle').enabled, true)
+})
+
+test('approving an oversized catalog bundle also mounts its folded non-slot native plugin', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-native-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let mounted = false
+  const bundles = new Map([
+    ['big-native-pkg', { name: 'big-native-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:big-native', name: 'Big Native Tool', kind: 'dsh', install: { packageName: 'big-native-pkg', spec: `link:${pkgDir}` } },
+        ],
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:big-native',
+    name: 'Big Native Extension',
+    packageName: 'big-native-pkg',
+    mount() {
+      mounted = true
+      return { dispose() { mounted = false } }
+    },
+  }))
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get('big-native-pkg').enabled, false)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:big-native'), null, 'oversized native extension stays unmounted before approval')
+  assert.equal(mounted, false, 'oversized native extension stays unmounted before approval')
+
+  const approved = await call('plugins-consent', { id: 'tools:big-native' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('big-native-pkg').enabled, true)
+  assert.ok(rt.plugins.getActiveMount('plugin:ext:big-native'), 'approving the catalog entry mounts its folded native extension')
+  assert.equal(mounted, true, 'approving the catalog entry mounts its folded native extension')
+})
+
+test('oversized approval walks the full tree: rejects escaping symlinks past the cap, enforces hash-only kill-list rules, and detects byte drift', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-fullhash-'))
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  writeFileSync(join(pkgDir, 'zzz-tail.js'), 'export const rev = 1\n')
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  // Compute the true full SHA-256 of the oversized tree before adding any escape.
+  const fullBefore = await hashPluginTree(pkgDir, { maxFiles: Infinity, maxBytes: Infinity })
+  assert.ok(fullBefore.bytes > TEST_OVERSIZED_LIMITS.maxBytes)
+
+  let killEntries = []
+  const bundles = new Map([
+    ['fullhash-pkg', { name: 'fullhash-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:fullhash', name: 'Full Hash Tool', kind: 'dsh', install: { packageName: 'fullhash-pkg', spec: `link:${pkgDir}` } },
+        ],
+        ...(killEntries.length > 0 ? {
+          killList: { schemaVersion: 1, issuedAt: new Date().toISOString(), entries: killEntries },
+        } : {}),
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('fullhash-pkg').enabled, false)
+
+  // 1. Escaping symlink placed lexicographically AFTER the oversized file: the default cap
+  //    stops before seeing it, so explicit approval must walk past the cap and refuse.
+  const escapeLink = join(pkgDir, 'zzz-escape')
+  symlinkSync(tmpdir(), escapeLink)
+  const escapedApprove = await call('plugins-consent', { id: 'tools:fullhash' })
+  assert.equal(escapedApprove.ok, false, 'oversized approval must refuse escaping symlinks past the cap')
+  assert.match(escapedApprove.error.message, /escapes|cannot be verified/i)
+  assert.equal(bundles.get('fullhash-pkg').enabled, false)
+  rmSync(escapeLink)
+
+  // 2. Hash-only kill-list rule matching the full SHA-256 of the oversized tree must block approval.
+  killEntries = [{ id: 'dsh:fullhash-pkg', contentHashes: [fullBefore.hash], reason: 'hash-revoked oversized build' }]
+  await call('plugins-catalog-refresh', {})
+  const hashKilledApprove = await call('plugins-consent', { id: 'tools:fullhash' })
+  assert.equal(hashKilledApprove.ok, false, 'hash-only kill-list entry must block oversized approval')
+  assert.match(hashKilledApprove.error.message, /kill list/i)
+  assert.equal(bundles.get('fullhash-pkg').enabled, false)
+
+  // 3. Once a new safe tree no longer matches the revoked hash, approval succeeds and enables it.
+  writeFileSync(join(pkgDir, 'zzz-tail.js'), 'export const rev = 2\n')
+  const approved = await call('plugins-consent', { id: 'tools:fullhash' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('fullhash-pkg').enabled, true)
+
+  // 4. Byte drift past the oversized file invalidates the oversized approval on reconcile.
+  writeFileSync(join(pkgDir, 'zzz-tail.js'), 'export const rev = 3\n')
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('fullhash-pkg').enabled, false, 'byte drift past the cap invalidates oversized consent')
+})
+
+test('approving a separately listed native plugin does not record consent for the first plugin in the same package', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-sibling-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['multi-native-pkg', { name: 'multi-native-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:multi-native', name: 'Multi Native Tool', kind: 'dsh', install: { packageName: 'multi-native-pkg', spec: `link:${pkgDir}` } },
+        ],
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:first-native',
+    name: 'First Native',
+    packageName: 'multi-native-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:second-native',
+    name: 'Second Native',
+    packageName: 'multi-native-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.plugins.reconcileAll()
+
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:second-native'), null)
+
+  // Approving the separately listed second native plugin via its `provider:` alias
+  // mounts ONLY the second plugin, enables the backing bundle (and keeps it enabled
+  // across subsequent reconciliation), and never records consent for or mounts the
+  // first plugin in the same package.
+  const approvedAlias = await call('plugins-consent', { id: 'provider:ext:second-native' })
+  assert.equal(approvedAlias.ok, true)
+  assert.equal(bundles.get('multi-native-pkg').enabled, true, 'backing bundle stays enabled after direct oversized native approval')
+  assert.ok(rt.plugins.getActiveMount('plugin:ext:second-native'), 'approving sibling native via provider: alias mounts it')
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null, 'approving sibling native alias must not mount the first native plugin')
+
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('multi-native-pkg').enabled, true, 'bundle reconciliation honors direct native oversized approval instead of disabling the bundle')
+  assert.ok(rt.plugins.getActiveMount('plugin:ext:second-native'))
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:first-native'), null)
+})
+
+test('approving a native plugin cannot enable a shared oversized bundle when a sibling native id is revoked', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-revoked-sibling-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['revoked-sibling-pkg', { name: 'revoked-sibling-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:revoked-sibling', name: 'Revoked Sibling Tool', kind: 'dsh', install: { packageName: 'revoked-sibling-pkg', spec: `link:${pkgDir}` } },
+        ],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'ext:revoked-first', reason: 'sibling revoked' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:revoked-first',
+    name: 'Revoked First',
+    packageName: 'revoked-sibling-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:healthy-second',
+    name: 'Healthy Second',
+    packageName: 'revoked-sibling-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('revoked-sibling-pkg').enabled, false)
+
+  const directApproved = await call('plugins-consent', { id: 'ext:healthy-second' })
+  assert.equal(directApproved.ok, false, 'direct native approval must refuse when a sibling native id in the shared package is killed')
+  assert.match(directApproved.error.message, /kill list/i)
+  assert.equal(bundles.get('revoked-sibling-pkg').enabled, false)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:healthy-second'), null)
+
+  const aliasApproved = await call('plugins-consent', { id: 'provider:ext:healthy-second' })
+  assert.equal(aliasApproved.ok, false, 'provider: alias approval must refuse when a sibling native id in the shared package is killed')
+  assert.match(aliasApproved.error.message, /kill list/i)
+  assert.equal(bundles.get('revoked-sibling-pkg').enabled, false)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:healthy-second'), null)
+})
+
+test('failed update rollback never re-enables a restored oversized bundle revoked by kill list', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-rollback-kill-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const v = 1\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const fullHash = (await hashPluginTree(pkgDir, { maxFiles: Infinity, maxBytes: Infinity })).hash
+  let killEntries = []
+  const bundles = new Map([
+    ['rollback-big-pkg', { name: 'rollback-big-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+    async updateBundle() {
+      return {
+        result: { application: 'failed', error: { code: 'install-failed', diagnostic: 'registry 500' } },
+        restore: { application: 'applied' },
+      }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:rollback-big', name: 'Rollback Big Tool', kind: 'dsh', install: { packageName: 'rollback-big-pkg', spec: `link:${pkgDir}` } },
+        ],
+        ...(killEntries.length > 0 ? {
+          killList: { schemaVersion: 1, issuedAt: new Date().toISOString(), entries: killEntries },
+        } : {}),
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+
+  const approved = await call('plugins-consent', { id: 'tools:rollback-big' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('rollback-big-pkg').enabled, true)
+
+  // Revoke the approved oversized build by content hash, refresh catalog, then simulate
+  // a failing update while the bundle was enabled (as if kill landed mid-update).
+  killEntries = [{ id: 'dsh:rollback-big-pkg', contentHashes: [fullHash], reason: 'revoked before rollback' }]
+  await call('plugins-catalog-refresh', {})
+  // Simulate the bundle still being marked enabled right before updateBundle runs.
+  bundles.get('rollback-big-pkg').enabled = true
+
+  const updated = await call('plugins-update', { id: 'tools:rollback-big', version: '2.0.0' })
+  assert.equal(updated.ok, false)
+  assert.equal(bundles.get('rollback-big-pkg').enabled, false, 'failed update rollback must not re-enable a kill-listed oversized bundle')
+})
+
+test('approving a native plugin via provider: alias enforces kill-list rules targeting its canonical native id', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-oversized-alias-kill-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['alias-kill-pkg', { name: 'alias-kill-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'tools:alias-kill', name: 'Alias Kill Tool', kind: 'dsh', install: { packageName: 'alias-kill-pkg', spec: `link:${pkgDir}` } },
+        ],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'ext:killed-native', reason: 'revoked by canonical native id' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:killed-native',
+    name: 'Killed Native',
+    packageName: 'alias-kill-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.plugins.reconcileAll()
+
+  const approved = await call('plugins-consent', { id: 'provider:ext:killed-native' })
+  assert.equal(approved.ok, false, 'provider: alias approval must enforce kill-list rules for canonical native id')
+  assert.match(approved.error.message, /kill list/i)
+  assert.equal(bundles.get('alias-kill-pkg').enabled, false)
+  assert.equal(rt.plugins.getActiveMount('plugin:ext:killed-native'), null)
+
+  // Catalog approval, bare dsh:<package> approval, and plugins-toggle must also enforce
+  // kill-list rules targeting the resolved canonical native id and never enable the bundle.
+  const catalogApproved = await call('plugins-consent', { id: 'tools:alias-kill' })
+  assert.equal(catalogApproved.ok, false, 'catalog approval must enforce kill-list rules for canonical native id')
+  assert.match(catalogApproved.error.message, /kill list/i)
+  assert.equal(bundles.get('alias-kill-pkg').enabled, false)
+
+  const dshApproved = await call('plugins-consent', { id: 'dsh:alias-kill-pkg' })
+  assert.equal(dshApproved.ok, false, 'dsh:<pkg> approval must enforce kill-list rules for canonical native id')
+  assert.match(dshApproved.error.message, /kill list/i)
+  assert.equal(bundles.get('alias-kill-pkg').enabled, false)
+
+  const toggled = await call('plugins-toggle', { id: 'tools:alias-kill', enabled: true })
+  assert.equal(toggled.ok, false, 'plugins-toggle must enforce kill-list rules for canonical native id')
+  assert.match(toggled.error.message, /kill list/i)
+  assert.equal(bundles.get('alias-kill-pkg').enabled, false)
+
+  // Bundle reconciliation must also disable an already-enabled bundle when its folded
+  // canonical native id is on the kill list.
+  bundles.get('alias-kill-pkg').enabled = true
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('alias-kill-pkg').enabled, false, 'bundle reconciliation must disable bundle killed by canonical native id')
+})
+
+test('primary oversized catalog approval does not re-enable an installed fallback alias bundle', async (t) => {
+  const primaryDir = mkdtempSync(join(tmpdir(), 'ds-bot-primary-pkg-'))
+  const aliasDir = mkdtempSync(join(tmpdir(), 'ds-bot-alias-pkg-'))
+  writeFileSync(join(primaryDir, 'index.js'), 'export const pkg = "primary"\n')
+  writeFileSync(join(primaryDir, 'bundle.bin'), '')
+  truncateSync(join(primaryDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  writeFileSync(join(aliasDir, 'index.js'), 'export const pkg = "alias"\n')
+  writeFileSync(join(aliasDir, 'bundle.bin'), '')
+  truncateSync(join(aliasDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => {
+    rmSync(primaryDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(aliasDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const bundles = new Map([
+    ['primary-pkg', { name: 'primary-pkg', version: '1.0.0', source: `link:${primaryDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+    ['alias-pkg', { name: 'alias-pkg', version: '1.0.0', source: `link:${aliasDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          {
+            id: 'tools:dual-pkg',
+            name: 'Dual Pkg Tool',
+            kind: 'dsh',
+            install: { packageName: 'primary-pkg', aliases: ['alias-pkg'], spec: `link:${primaryDir}` },
+          },
+        ],
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('primary-pkg').enabled, false)
+  assert.equal(bundles.get('alias-pkg').enabled, false)
+
+  const approved = await call('plugins-consent', { id: 'tools:dual-pkg' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('primary-pkg').enabled, true, 'primary package should be enabled after approval')
+  assert.equal(bundles.get('alias-pkg').enabled, false, 'unapproved fallback alias package must stay disabled')
+
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('primary-pkg').enabled, true)
+  assert.equal(bundles.get('alias-pkg').enabled, false, 'reconciliation must not reuse primary approval to enable alias bundle')
+})
+
+test('standalone native slot enable checks revocations filed under the package catalog id before setBundleEnabled', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-slot-cat-kill-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let enableCalls = 0
+  const bundles = new Map([
+    ['slot-cat-pkg', { name: 'slot-cat-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: false, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      if (enabled) enableCalls++
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [
+          { id: 'browser:slot-cat', name: 'Slot Cat Browser', kind: 'dsh', slot: 'browser', install: { packageName: 'slot-cat-pkg', spec: `link:${pkgDir}` } },
+        ],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'browser:slot-cat', reason: 'revoked by catalog id' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:slot-native',
+    name: 'Slot Native',
+    slot: 'browser',
+    packageName: 'slot-cat-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.plugins.reconcileAll()
+
+  const switched = await call('plugins-slot-set', { slot: 'browser', id: 'ext:slot-native' })
+  assert.equal(switched.ok, false, 'selecting standalone native slot provider must refuse when package catalog id is killed')
+  assert.match(switched.error.message, /kill list/i)
+  assert.equal(enableCalls, 0, 'setBundleEnabled(true) must never be called for a catalog-killed bundle')
+  assert.equal(bundles.get('slot-cat-pkg').enabled, false)
+})
+
+test('provider: alias slot assignment recovers its approved oversized bundle when a revocation lifts', async (t) => {
+  const pkgDir = mkdtempSync(join(tmpdir(), 'ds-bot-provider-slot-recover-'))
+  writeFileSync(join(pkgDir, 'index.js'), 'export const ok = true\n')
+  writeFileSync(join(pkgDir, 'bundle.bin'), '')
+  truncateSync(join(pkgDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5 }))
+
+  let killEntries = []
+  let issuedAt = new Date().toISOString()
+  const bundles = new Map([
+    ['provider-slot-pkg', { name: 'provider-slot-pkg', version: '1.0.0', source: `link:${pkgDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: { schemaVersion: 1, issuedAt, entries: killEntries },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:alias-browser',
+    name: 'Alias Browser',
+    slot: 'browser',
+    packageName: 'provider-slot-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  // Persist the slot assignment under the `provider:` alias spelling.
+  rt.state.plugins.slots.browser = 'provider:ext:alias-browser'
+  await rt.save()
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('provider-slot-pkg').enabled, false)
+
+  // Approve through the native card's canonical id (as Settings -> Plugins submits it).
+  // Both the backing bundle AND the browser slot mount (saved under `provider:`) must activate.
+  const approved = await call('plugins-consent', { id: 'ext:alias-browser' })
+  assert.equal(approved.ok, true)
+  assert.equal(bundles.get('provider-slot-pkg').enabled, true)
+  assert.equal(
+    rt.plugins.getActiveMount('slot:browser')?.id,
+    'ext:alias-browser',
+    'approving via canonical native card must mount the provider:-aliased browser slot instead of falling back',
+  )
+
+  // Revoke the provider so enforcement disables the bundle and falls back the slot.
+  killEntries = [{ id: 'ext:alias-browser', reason: 'temporary revocation' }]
+  issuedAt = new Date(Date.now() + 1000).toISOString()
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('provider-slot-pkg').enabled, false)
+  assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:alias-browser')
+
+  // Lift the revocation: alignment recovery should recognize `provider:ext:alias-browser`
+  // as matching `ext:alias-browser`, re-enable the approved bundle, and re-mount the slot.
+  killEntries = []
+  issuedAt = new Date(Date.now() + 2000).toISOString()
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('provider-slot-pkg').enabled, true, 'lifted revocation must recover bundle assigned via provider: alias slot')
+  assert.equal(
+    rt.plugins.getActiveMount('slot:browser')?.id,
+    'ext:alias-browser',
+    'lifted revocation must re-mount the provider:-aliased browser slot',
+  )
+})
+
+test('exact registered provider:-prefixed native id does not alias a distinct suffix native provider', async (t) => {
+  const exactDir = mkdtempSync(join(tmpdir(), 'ds-bot-exact-prefixed-'))
+  const suffixDir = mkdtempSync(join(tmpdir(), 'ds-bot-suffix-provider-'))
+  writeFileSync(join(exactDir, 'index.js'), 'export const which = "exact"\n')
+  writeFileSync(join(suffixDir, 'index.js'), 'export const which = "suffix"\n')
+  writeFileSync(join(suffixDir, 'bundle.bin'), '')
+  truncateSync(join(suffixDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => {
+    rmSync(exactDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(suffixDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const bundles = new Map([
+    ['exact-prefixed-pkg', { name: 'exact-prefixed-pkg', version: '1.0.0', source: `link:${exactDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+    ['suffix-provider-pkg', { name: 'suffix-provider-pkg', version: '1.0.0', source: `link:${suffixDir}`, availability: 'profile', installed: true, enabled: false, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [] }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'provider:ext:exact-slot',
+    name: 'Exact Prefixed Browser',
+    slot: 'browser',
+    packageName: 'exact-prefixed-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:exact-slot',
+    name: 'Unselected Suffix Browser',
+    slot: 'browser',
+    packageName: 'suffix-provider-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.state.plugins.slots.browser = 'provider:ext:exact-slot'
+  await rt.save()
+  await rt.plugins.reconcileAll()
+
+  const approved = await call('plugins-consent', { id: 'ext:exact-slot' })
+  assert.equal(approved.ok, true)
+  assert.equal(
+    bundles.get('suffix-provider-pkg').enabled,
+    false,
+    'approving unselected suffix provider must not enable its bundle when provider:<id> is a distinct registered provider',
+  )
+})
+
+test('canonical re-approval after byte drift mounts provider:-aliased slot even when an older provider: alias consent existed', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-stale-alias-consent-'))
+  writeFileSync(join(dir, 'index.js'), 'export const v = 1\n')
+  writeFileSync(join(dir, 'bundle.bin'), '')
+  truncateSync(join(dir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['stale-alias-pkg', { name: 'stale-alias-pkg', version: '1.0.0', source: `link:${dir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [] }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:stale-alias-browser',
+    name: 'Stale Alias Browser',
+    slot: 'browser',
+    packageName: 'stale-alias-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.state.plugins.slots.browser = 'provider:ext:stale-alias-browser'
+  await rt.save()
+  await rt.plugins.reconcileAll()
+
+  // First approve via the `provider:` alias spelling, and also seed a legacy
+  // persisted `provider:` consent record (as older stores could have on disk).
+  const firstApproval = await call('plugins-consent', { id: 'provider:ext:stale-alias-browser' })
+  assert.equal(firstApproval.ok, true)
+  assert.equal(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:stale-alias-browser')
+  rt.state.plugins.consent['provider:ext:stale-alias-browser'] = {
+    fingerprint: rt.state.plugins.consent['ext:stale-alias-browser'].fingerprint,
+    grantedAt: '2026-01-01T00:00:00.000Z',
+    allowOversized: true,
+  }
+  await rt.save()
+
+  // Mutate plugin bytes so the previous approval is invalidated and slot falls back.
+  writeFileSync(join(dir, 'index.js'), 'export const v = 2\n')
+  await rt.plugins.reconcileAll()
+  assert.equal(bundles.get('stale-alias-pkg').enabled, false)
+  assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:stale-alias-browser')
+
+  // Re-approve through the canonical native card: the fresh canonical approval must
+  // win over the stale `provider:` alias record and mount the browser slot.
+  const secondApproval = await call('plugins-consent', { id: 'ext:stale-alias-browser' })
+  assert.equal(secondApproval.ok, true)
+  assert.equal(bundles.get('stale-alias-pkg').enabled, true)
+  assert.equal(
+    rt.plugins.getActiveMount('slot:browser')?.id,
+    'ext:stale-alias-browser',
+    'fresh canonical re-approval must mount the provider:-aliased browser slot instead of staying on builtin fallback',
+  )
+})
+
+test('approving a native provider never deletes another provider:-prefixed provider consent record while it is unregistered', async (t) => {
+  const exactDir = mkdtempSync(join(tmpdir(), 'ds-bot-unreg-exact-'))
+  const suffixDir = mkdtempSync(join(tmpdir(), 'ds-bot-unreg-suffix-'))
+  writeFileSync(join(exactDir, 'index.js'), 'export const v = 1\n')
+  writeFileSync(join(suffixDir, 'index.js'), 'export const v = 1\n')
+  writeFileSync(join(suffixDir, 'bundle.bin'), '')
+  truncateSync(join(suffixDir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => {
+    rmSync(exactDir, { recursive: true, force: true, maxRetries: 5 })
+    rmSync(suffixDir, { recursive: true, force: true, maxRetries: 5 })
+  })
+
+  const bundles = new Map([
+    ['unreg-exact-pkg', { name: 'unreg-exact-pkg', version: '1.0.0', source: `link:${exactDir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+    ['unreg-suffix-pkg', { name: 'unreg-suffix-pkg', version: '1.0.0', source: `link:${suffixDir}`, availability: 'profile', installed: true, enabled: false, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({ schemaVersion: 1, plugins: [] }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+
+  // Seed a persisted consent record for a distinct `provider:`-prefixed provider
+  // that is not currently registered (e.g. temporarily unregistered during reload).
+  rt.state.plugins.consent['provider:ext:temp-unreg'] = {
+    fingerprint: '0'.repeat(64),
+    grantedAt: '2026-01-01T00:00:00.000Z',
+  }
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:temp-unreg',
+    name: 'Suffix Provider',
+    packageName: 'unreg-suffix-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.save()
+  await rt.plugins.reconcileAll()
+
+  // Approving `ext:temp-unreg` must NOT delete `provider:ext:temp-unreg`'s consent record.
+  const approved = await call('plugins-consent', { id: 'ext:temp-unreg' })
+  assert.equal(approved.ok, true)
+  assert.ok(
+    rt.state.plugins.consent['provider:ext:temp-unreg'],
+    'approving suffix provider must never delete another provider:-prefixed consent record',
+  )
+
+  // Now register `provider:ext:temp-unreg` with changed bytes; because its prior
+  // consent record was preserved, it must be blocked as consent-required rather than
+  // silently baselining and mounting the changed bytes.
+  writeFileSync(join(exactDir, 'index.js'), 'export const v = 2\n')
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'provider:ext:temp-unreg',
+    name: 'Exact Prefixed Provider',
+    packageName: 'unreg-exact-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await rt.plugins.reconcileAll()
+  assert.equal(
+    rt.plugins.getActiveMount('plugin:provider:ext:temp-unreg'),
+    null,
+    're-registered provider:-prefixed provider with changed bytes must not mount without renewed consent',
+  )
+})
+
+test('alias-only provider: revocation refuses canonical oversized approval and keeps backing bundle disabled', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-alias-only-revoke-'))
+  writeFileSync(join(dir, 'index.js'), 'export default {}\n')
+  writeFileSync(join(dir, 'bundle.bin'), '')
+  truncateSync(join(dir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['alias-revoked-pkg', { name: 'alias-revoked-pkg', version: '1.0.0', source: `link:${dir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'provider:ext:alias-revoked', reason: 'alias-only revocation' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'ext:alias-revoked',
+    name: 'Alias Revoked Browser',
+    slot: 'browser',
+    packageName: 'alias-revoked-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.state.plugins.slots.browser = 'provider:ext:alias-revoked'
+  await rt.save()
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get('alias-revoked-pkg').enabled, false, 'reconciliation must disable bundle for alias-only revocation')
+  assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:alias-revoked')
+
+  const approved = await call('plugins-consent', { id: 'ext:alias-revoked' })
+  assert.equal(approved.ok, false, 'canonical card approval must refuse when provider: alias is revoked')
+  assert.match(approved.error.message, /alias-only revocation/i)
+  assert.equal(bundles.get('alias-revoked-pkg').enabled, false, 'backing bundle must remain disabled after refused approval')
+  assert.notEqual(rt.plugins.getActiveMount('slot:browser')?.id, 'ext:alias-revoked')
+})
+
+test('provider:-prefixed native id enforces alias-only provider:provider: revocation during approval and reconciliation', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-double-provider-revoke-'))
+  writeFileSync(join(dir, 'index.js'), 'export default {}\n')
+  writeFileSync(join(dir, 'bundle.bin'), '')
+  truncateSync(join(dir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['double-provider-pkg', { name: 'double-provider-pkg', version: '1.0.0', source: `link:${dir}`, availability: 'profile', installed: true, enabled: true, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'provider:provider:ext:prefixed-revoked', reason: 'prefixed alias revocation' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'provider:ext:prefixed-revoked',
+    name: 'Prefixed Native Browser',
+    slot: 'browser',
+    packageName: 'double-provider-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  rt.state.plugins.slots.browser = 'provider:provider:ext:prefixed-revoked'
+  await rt.save()
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+
+  assert.equal(bundles.get('double-provider-pkg').enabled, false)
+  const approved = await call('plugins-consent', { id: 'provider:ext:prefixed-revoked' })
+  assert.equal(approved.ok, false, 'canonical approval must refuse when provider:provider: slot alias is revoked')
+  assert.match(approved.error.message, /prefixed alias revocation/i)
+  assert.equal(bundles.get('double-provider-pkg').enabled, false)
+})
+
+test('dsh:-prefixed native id is not conflated with an unrelated package of the same name', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'ds-bot-dsh-prefixed-native-'))
+  writeFileSync(join(dir, 'index.js'), 'export default {}\n')
+  writeFileSync(join(dir, 'bundle.bin'), '')
+  truncateSync(join(dir, 'bundle.bin'), TEST_OVERSIZED_LIMITS.maxBytes + 1)
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }))
+
+  const bundles = new Map([
+    ['own-native-pkg', { name: 'own-native-pkg', version: '1.0.0', source: `link:${dir}`, availability: 'profile', installed: true, enabled: false, removable: true }],
+  ])
+  const fakePm = {
+    async listBundles() { return [...bundles.values()] },
+    async setBundleEnabled(name, enabled) {
+      const b = bundles.get(name)
+      if (b) b.enabled = enabled
+      return { changed: true, application: 'applied', stage: 'enable', target: name, enabled }
+    },
+  }
+  const { rt, call, stop } = startRuntime({
+    services: { pluginManager: fakePm },
+    config: {
+      pluginContentHashLimits: TEST_OVERSIZED_LIMITS,
+      pluginFetch: async () => new Response(JSON.stringify({
+        schemaVersion: 1,
+        plugins: [{
+          id: 'tools:unrelated-revoked',
+          name: 'Unrelated Package',
+          kind: 'dsh',
+          install: { packageName: 'unrelated-pkg', spec: 'unrelated-pkg@1.0.0' },
+        }],
+        killList: {
+          schemaVersion: 1,
+          issuedAt: new Date().toISOString(),
+          entries: [{ id: 'tools:unrelated-revoked', reason: 'unrelated package revoked' }],
+        },
+      }), { status: 200 }),
+    },
+  })
+  t.after(stop)
+  await rt.load()
+  rt.plugins.registerNative(defineBotPlugin({
+    id: 'dsh:unrelated-pkg',
+    name: 'DSH-Prefixed Native Plugin',
+    packageName: 'own-native-pkg',
+    mount() { return { dispose() {} } },
+  }))
+  await call('plugins-catalog-refresh', {})
+  await rt.plugins.reconcileAll()
+
+  const approved = await call('plugins-consent', { id: 'dsh:unrelated-pkg' })
+  assert.equal(approved.ok, true, 'revocation on unrelated package must not block dsh:-prefixed native id backed by a different package')
+  assert.equal(bundles.get('own-native-pkg').enabled, true, 'own backing bundle must enable after approval')
 })

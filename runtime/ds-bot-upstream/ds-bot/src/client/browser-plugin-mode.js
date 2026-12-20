@@ -3,12 +3,8 @@
 import { language, t } from './i18n.js'
 
 const KNOWN_BROWSER_LABELS = {
+  'builtin:bot-browser': () => t('Bot Browser'),
   'builtin:readonly': () => t('Read-only Browser'),
-  'builtin:refs': () => t('Playwright (Refs)'),
-  'builtin:script': () => t('Playwright (Script)'),
-  'builtin:task': () => t('Playwright (Task)'),
-  'mcp:playwright-mcp': () => 'Playwright MCP',
-  'mcp:chrome-devtools-mcp': () => 'Chrome DevTools MCP',
 }
 
 function localizedNameFrom(locales) {
@@ -32,11 +28,11 @@ export function isExternalBrowserPlugin(plugin) {
 
 /** Resolve active browser-slot surface mode, takeover visibility, and localized label. */
 export function browserPaneMode(browserSlot, hold = null) {
-  const active = browserSlot?.active ?? 'builtin:readonly'
+  const active = browserSlot?.active ?? 'builtin:bot-browser'
   const controlsPane = typeof browserSlot?.controlsPane === 'boolean'
     ? browserSlot.controlsPane
     : browserSlot?.windowMode === 'pane'
-      || (browserSlot?.windowMode == null && /^builtin:(refs|script|task|injected)$/.test(active))
+      || (browserSlot?.windowMode == null && /^builtin:(bot-browser|refs|script|task|injected)$/.test(active))
   const windowMode = browserSlot?.windowMode === 'pane'
     || browserSlot?.windowMode === 'readonly'
     || browserSlot?.windowMode === 'external'

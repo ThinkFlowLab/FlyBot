@@ -142,7 +142,7 @@ test('the Browser page shows the active Browser plugin row with Switch and omits
   const tree = expand(inst.render())
   const text = textOf(tree)
   assert.match(text, /Browser plugin/)
-  assert.match(text, /Read-only Browser/)
+  assert.match(text, /Bot Browser/)
   assert.match(text, /Allowed actions/)
   assert.match(text, /Nothing allowed yet\./)
   assert.doesNotMatch(text, /browserPlugin/)

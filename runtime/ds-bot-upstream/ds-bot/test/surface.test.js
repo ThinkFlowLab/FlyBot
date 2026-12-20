@@ -1,7 +1,29 @@
 import assert from 'node:assert/strict'
+import { setImmediate } from 'node:timers/promises'
 import { test } from 'node:test'
-import { freePriority, groupsFor, readMode, surfaceGroups, writeMode } from '../src/client/surface.js'
+import { freePriority, groupsFor, readMode, surfaceGroups, watchPluginSurface, writeMode } from '../src/client/surface.js'
+import { createSource } from '../src/client/sources.js'
 import { STORAGE } from '../src/client/storage.js'
+
+test('plugin surface sync follows the initial mode and changes, not plain-session changes', async () => {
+  const surface = createSource({ mode: 'agent', plain: false })
+  const calls = []
+  const errors = []
+  const failure = new Error('offline')
+  const stop = watchPluginSurface(surface, async (endpoint, payload) => {
+    calls.push([endpoint, payload.mode])
+    if (payload.mode === 'agent') throw failure
+  }, error => errors.push(error))
+  await setImmediate()
+  surface.set({ mode: 'agent', plain: true })
+  surface.set({ mode: 'bot', plain: false })
+  await setImmediate()
+  stop()
+  surface.set({ mode: 'agent', plain: false })
+  await setImmediate()
+  assert.deepEqual(calls, [['plugins-surface', 'agent'], ['plugins-surface', 'bot']])
+  assert.deepEqual(errors, [failure])
+})
 
 test('Bot mode mounts both groups; Agent mode mounts neither', () => {
   assert.deepEqual(groupsFor({ mode: 'bot' }), { shell: true, conversation: true })

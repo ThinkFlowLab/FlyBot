@@ -14,7 +14,10 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 const document = attrs => new JSDOM(`<!doctype html><body><div ${attrs}><div data-rightbar-col></div></div></body>`).window.document
 
 const bundle = await build({
-  entryPoints: [fileURLToPath(new URL('../src/client/details-drawer.js', import.meta.url))],
+  stdin: {
+    contents: "import './src/client/browser-pane.js'\nexport { DetailsDrawer } from './src/client/details-drawer.js'",
+    resolveDir: PLUGIN,
+  },
   bundle: true, format: 'cjs', platform: 'node', write: false,
   external: ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives'],
 })

@@ -21,8 +21,9 @@ const harness = process.env.DSH_HARNESS
 const frontend = harness === undefined ? undefined
   : [join(harness, 'node_modules/@deepseek-ai/dsh-web-frontend/dist/assets'), join(harness, 'packages/web/frontend/dist/assets')].find(existsSync)
 
-// The browser bundle hands plugins the primitives module as a frozen namespace object:
-// `"@deepseek-ai/dsh-client-ui-primitives":X`, with `X=Object.freeze(...{__proto__:null,A:a,...})`.
+// The browser bundle hands plugins the primitives module as a frozen namespace object
+// (0.2.2: `"@deepseek-ai/dsh-client-ui-primitives":X` in `index-*.js`) or publishes a
+// standalone `/client` package bundle (0.3.0: `@deepseek-ai/dsh-client-ui-primitives/lib/client.js`).
 function hostExports() {
   for (const file of readdirSync(frontend).filter(name => /^index-.*\.js$/.test(name))) {
     const source = readFileSync(join(frontend, file), 'utf8')
@@ -31,6 +32,24 @@ function hostExports() {
     const start = source.indexOf(`${binding}=Object.freeze(`)
     const body = source.slice(start, source.indexOf('},Symbol.toStringTag', start))
     return new Set([...body.matchAll(/(?:\{__proto__:null,|,)([A-Za-z_$][\w$]*):/g)].map(match => match[1]))
+  }
+  const clientPkg = [
+    join(harness, 'node_modules/@deepseek-ai/dsh-client-ui-primitives/lib/client.js'),
+    join(harness, 'packages/client/ui-primitives/lib/client.js'),
+  ].find(existsSync)
+  if (clientPkg !== undefined) {
+    const source = readFileSync(clientPkg, 'utf8')
+    const exportsSet = new Set()
+    for (const match of source.matchAll(/__export\([^,]+,\s*\{([\s\S]*?)\}\)/g)) {
+      for (const key of match[1].matchAll(/(?:^|,)([A-Za-z_$][\w$]*):/g)) exportsSet.add(key[1])
+    }
+    for (const match of source.matchAll(/export\s*\{([^}]+)\}/g)) {
+      for (const part of match[1].split(',')) {
+        const name = (part.trim().split(/\s+as\s+/).pop() ?? '').trim()
+        if (name && name !== 'default') exportsSet.add(name)
+      }
+    }
+    if (exportsSet.size > 0) return exportsSet
   }
   return undefined
 }

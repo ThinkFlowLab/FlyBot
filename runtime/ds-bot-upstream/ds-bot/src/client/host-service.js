@@ -10,6 +10,20 @@
 // plain property on `uiSession` (such as 0.2.2-rc.5).
 
 const EMPTY_SESSION_STATUS = new Map()
+const EMPTY_PENDING_INTERACTIONS = new Map()
+
+function mergeSessionStatusAndPending(statusMap, pendingMap) {
+  if (!pendingMap || pendingMap.size === 0) return statusMap ?? EMPTY_SESSION_STATUS
+  const base = statusMap ?? EMPTY_SESSION_STATUS
+  const merged = new Map(base)
+  for (const [sessionId, entry] of pendingMap) {
+    const interaction = entry?.pendingInteraction ?? (entry?.kind ? entry : undefined)
+    if (interaction === undefined) continue
+    const existing = merged.get(sessionId)
+    merged.set(sessionId, { ...(existing ?? { running: false }), pendingInteraction: interaction })
+  }
+  return merged
+}
 
 export function hasContextProperty(ctx, name) {
   const props = ctx?.reflect?.props
@@ -33,23 +47,41 @@ export function callServiceMethod(ctx, serviceName, methodName, ...args) {
   return typeof service?.[methodName] === 'function' ? service[methodName](...args) : undefined
 }
 
-// Reactive `HostObservable` bridge for `uiSession.sessionStatus`.
-// Reading `ctx.uiSession` directly enforces the top-level `uiSession` inject declaration.
-// Supports both DSH layouts: a plain `uiSession.sessionStatus` property (0.2.2-rc.5) and a
-// split dotted Cordis service `'uiSession.sessionStatus'` (0.2.3-alpha.2+), subscribing to
-// the dotted service through a child `ctx.inject` fiber so hosts without it never block.
+// Reactive `HostObservable` bridge for `uiSession.sessionStatus` (plus DSH 0.3.0's
+// split `uiSession.pendingInteractions`). Reading `ctx.uiSession` directly enforces the
+// top-level `uiSession` inject declaration. Supports both DSH layouts: plain properties
+// on `uiSession` (0.2.2-rc.5) and split dotted Cordis services (`'uiSession.sessionStatus'`,
+// `'uiSession.pendingInteractions'` in 0.2.3-alpha.2+ / 0.3.0), subscribing through child
+// `ctx.inject` fibers so hosts without them never block.
 export function createSessionStatusSource(ctx) {
   const uiSession = ctx.uiSession
   const listeners = new Set()
+  const pendingListeners = new Set()
   let disposed = false
   let active = null
   let unsubActive = null
   let dottedSource = null
   let fallbackSource = null
+  let activePending = null
+  let unsubPending = null
+  let dottedPending = null
+  let fallbackPending = null
+  let cachedStatusRef
+  let cachedPendingRef
+  let cachedMerged = EMPTY_SESSION_STATUS
 
   const emit = () => {
     if (disposed) return
-    for (const listener of Array.from(listeners)) listener()
+    for (const listener of Array.from(listeners)) {
+      try { listener() } catch {}
+    }
+  }
+  const emitPending = () => {
+    if (disposed) return
+    for (const listener of Array.from(pendingListeners)) {
+      try { listener() } catch {}
+    }
+    emit()
   }
 
   const rebind = () => {
@@ -63,6 +95,19 @@ export function createSessionStatusSource(ctx) {
       unsubActive = active.subscribe(emit)
     }
     emit()
+  }
+
+  const rebindPending = () => {
+    if (disposed) return
+    const next = dottedPending ?? fallbackPending ?? null
+    if (next === activePending) return
+    unsubPending?.()
+    unsubPending = null
+    activePending = next
+    if (activePending && typeof activePending.subscribe === 'function') {
+      unsubPending = activePending.subscribe(emitPending)
+    }
+    emitPending()
   }
 
   const dottedFiber = typeof ctx.inject === 'function'
@@ -80,6 +125,21 @@ export function createSessionStatusSource(ctx) {
     })
     : null
 
+  const pendingFiber = typeof ctx.inject === 'function'
+    ? ctx.inject(['uiSession.pendingInteractions'], (scope) => {
+      scope.effect(() => {
+        if (disposed) return () => {}
+        const pending = scope['uiSession.pendingInteractions']
+        dottedPending = pending && typeof pending.getSnapshot === 'function' ? pending : null
+        rebindPending()
+        return () => {
+          dottedPending = null
+          rebindPending()
+        }
+      }, 'ds-bot: uiSession.pendingInteractions')
+    })
+    : null
+
   if (!hasContextProperty(ctx, 'uiSession.sessionStatus')) {
     const direct = uiSession?.sessionStatus
     if (direct && typeof direct.getSnapshot === 'function') {
@@ -87,14 +147,41 @@ export function createSessionStatusSource(ctx) {
       rebind()
     }
   }
+  if (!hasContextProperty(ctx, 'uiSession.pendingInteractions')) {
+    const directPending = uiSession?.pendingInteractions
+    if (directPending && typeof directPending.getSnapshot === 'function') {
+      fallbackPending = directPending
+      rebindPending()
+    }
+  }
+
+  const getMergedSnapshot = () => {
+    if (disposed) return EMPTY_SESSION_STATUS
+    const statusMap = active?.getSnapshot?.() ?? EMPTY_SESSION_STATUS
+    const pendingMap = activePending?.getSnapshot?.() ?? EMPTY_PENDING_INTERACTIONS
+    if (statusMap === cachedStatusRef && pendingMap === cachedPendingRef) return cachedMerged
+    cachedStatusRef = statusMap
+    cachedPendingRef = pendingMap
+    cachedMerged = mergeSessionStatusAndPending(statusMap, pendingMap)
+    return cachedMerged
+  }
 
   return {
+    hasActiveSource: () => !disposed && (active !== null || activePending !== null),
     source: {
-      getSnapshot: () => (disposed ? EMPTY_SESSION_STATUS : active?.getSnapshot?.() ?? EMPTY_SESSION_STATUS),
+      getSnapshot: getMergedSnapshot,
       subscribe: (listener) => {
         if (disposed) return () => {}
         listeners.add(listener)
         return () => { listeners.delete(listener) }
+      },
+    },
+    pendingInteractions: {
+      getSnapshot: () => (disposed ? EMPTY_PENDING_INTERACTIONS : activePending?.getSnapshot?.() ?? EMPTY_PENDING_INTERACTIONS),
+      subscribe: (listener) => {
+        if (disposed) return () => {}
+        pendingListeners.add(listener)
+        return () => { pendingListeners.delete(listener) }
       },
     },
     dispose: () => {
@@ -105,8 +192,18 @@ export function createSessionStatusSource(ctx) {
       active = null
       dottedSource = null
       fallbackSource = null
+      unsubPending?.()
+      unsubPending = null
+      activePending = null
+      dottedPending = null
+      fallbackPending = null
+      cachedStatusRef = undefined
+      cachedPendingRef = undefined
+      cachedMerged = EMPTY_SESSION_STATUS
       listeners.clear()
+      pendingListeners.clear()
       dottedFiber?.dispose?.()
+      pendingFiber?.dispose?.()
     },
   }
 }

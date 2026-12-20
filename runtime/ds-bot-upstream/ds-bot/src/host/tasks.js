@@ -16,7 +16,7 @@ const REASON_MAX = 500
 
 const oneLine = (text, max) => String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 const tasksOf = room => (room.tasks ??= {})
-const listOf = room => Object.values(tasksOf(room)).sort((a, b) => a.startedAt - b.startedAt)
+const listOf = room => Object.values(room.tasks ?? {}).sort((a, b) => a.startedAt - b.startedAt)
 export const openTasksOf = room => listOf(room).filter(task => OPEN_STATUSES.includes(task.status))
 export const pastTasksOf = room => listOf(room).filter(task => !OPEN_STATUSES.includes(task.status))
 const newId = () => `t_${randomBytes(4).toString('hex')}`
@@ -127,6 +127,7 @@ export function install(rt) {
       reason: { type: 'string', description: 'cancel: why the task stops' },
     },
     output,
+    isConcurrencySafe: args => args?.action === 'show',
     async execute(args, exec) {
       await rt.load()
       const self = rt.selfOf(exec.agent?.id)

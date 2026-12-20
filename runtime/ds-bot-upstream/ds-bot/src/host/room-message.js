@@ -156,3 +156,40 @@ export function waitsOnMember(coordDbOrBatches, roomId, callerBotId, targetBotId
   }
   return false
 }
+
+const RELAY_ROUND_ID_PART = '(?: roundId: "[\\da-f-]+" )?'
+const RELAY_DUAL_CONTRACT_BODY_SOURCE = `const r = await tools\\.group_relay\\(\\{${RELAY_ROUND_ID_PART}\\}\\); if \\(typeof inspect === 'function'\\) \\{ inspect\\(r\\); return \\} return r`
+const RELAY_RUN_CODE_LEGACY = new RegExp(`^(?:return )?await tools\\.group_relay\\(\\{${RELAY_ROUND_ID_PART}\\}\\)$`)
+const RELAY_RUN_CODE_BODY = new RegExp(`^${RELAY_DUAL_CONTRACT_BODY_SOURCE}$`)
+const RELAY_RUN_CODE_IIFE = new RegExp(`^await \\(async \\(\\) => \\{ ${RELAY_DUAL_CONTRACT_BODY_SOURCE} \\}\\)\\(\\)$`)
+
+// Build the synthesized PTC `run_code` snippet for `group_relay`.
+// Both `function-body` and REPL/Script modes share the dual output contract:
+// newer DSH `PtcToolRegistry` runs every program with `discardCompletion: true`
+// (even under `per-call` / `function-body`) and captures `inspect(r)`, while
+// older `PtcExecutor` has no `inspect` global and reads the completion value.
+export function buildRelayRunCode(roundId, ptcFormat = 'function-body') {
+  const relayBody = `const r = await tools.group_relay({ roundId: ${JSON.stringify(roundId)} }); if (typeof inspect === 'function') { inspect(r); return } return r`
+  return ptcFormat === 'function-body'
+    ? relayBody
+    : `await (async () => { ${relayBody} })()`
+}
+
+export function isRelayRunCode(code) {
+  return typeof code === 'string' && (
+    RELAY_RUN_CODE_LEGACY.test(code)
+    || RELAY_RUN_CODE_BODY.test(code)
+    || RELAY_RUN_CODE_IIFE.test(code)
+  )
+}
+
+export function isRelayToolCall(event) {
+  if (event?.type !== 'tool/call') return false
+  if (event.data?.name === 'group_relay') return true
+  if (event.data?.name !== 'run_code') return false
+  let args = event.data?.arguments
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args) } catch { return false }
+  }
+  return isRelayRunCode(args?.code)
+}

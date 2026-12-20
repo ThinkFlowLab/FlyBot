@@ -17,7 +17,7 @@ const react = {
 }
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, { module, exports: module.exports, require: () => react })
-const { BotCapabilitiesCard } = module.exports
+const { BotCapabilitiesCard, CapabilitiesPage } = module.exports
 const Card = () => {}
 const items = [{ name: 'echo', kind: 'mcp' }, { name: 'guide', kind: 'skill' }, { name: 'bundle', kind: 'pack' }]
 const walk = node => !node || typeof node !== 'object' ? [] : Array.isArray(node)
@@ -39,6 +39,34 @@ test('each capability kind renders Always on, In catalog and Off from the saved 
       assert.deepEqual(Array.from(group.props.children, node => node.props['aria-pressed']), ['always', 'catalog', 'off'].map(value => value === mode))
     }
   }
+})
+
+test('Shared capabilities hides Edit and Delete only for built-in rows', () => {
+  const builtin = { name: 'built-in-guide', kind: 'skill', builtin: true }
+  const builtinPack = { name: 'built-in-pack', kind: 'pack', items: [builtin.name], builtin: true }
+  const savedPack = { name: 'saved-pack', kind: 'pack', items: [builtin.name] }
+  const guide = items[1]
+  const tree = CapabilitiesPage({ roster: { capabilities: [builtin, builtinPack, savedPack, guide] } })
+  const rows = walk(tree).filter(node => node.props.item)
+  for (const item of [builtin, builtinPack, savedPack, guide]) {
+    const row = rows.find(node => node.props.item === item)
+    const labels = walk(row.type(row.props)).filter(node => node.type === 'button').map(textOf)
+    assert.deepEqual(labels, item.builtin ? [] : ['Edit', 'Delete'], item.name)
+  }
+})
+
+test('the Bot picker omits Always on for built-ins and for packs with a built-in member', () => {
+  const builtin = { name: 'built-in-guide', kind: 'skill', builtin: true }
+  const builtinPack = { name: 'built-in-pack', kind: 'pack', items: [], builtin: true }
+  const savedPack = { name: 'saved-pack', kind: 'pack', items: ['guide', builtin.name] }
+  const roster = { capabilities: [...items, builtin, builtinPack, savedPack] }
+  const options = (tree, name) => Array.from(groups(tree).find(node => node.props.label === name).props.children, textOf)
+  const tree = render({}, { roster })
+  for (const item of [builtin, builtinPack, savedPack]) {
+    assert.deepEqual(options(tree, item.name), ['In catalog', 'Off'], item.name)
+  }
+  const shadowed = { capabilities: roster.capabilities.map(item => item === builtin ? { ...item, builtin: false } : item) }
+  assert.deepEqual(options(render({}, { roster: shadowed }), savedPack.name), ['Always on', 'In catalog', 'Off'])
 })
 
 test('a capability choice changes only that Bot and item, and reselecting the current mode does nothing', async () => {

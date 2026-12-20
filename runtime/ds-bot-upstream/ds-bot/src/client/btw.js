@@ -6,6 +6,7 @@ import { hostText, mdLabels, t } from './i18n.js'
 import { CloseIcon } from './icons.js'
 import { messageClock } from './text.js'
 import { dockCards, tailCards } from './btw-model.js'
+import { DeepView } from './ui/deep-view.js'
 
 const EMPTY_TURN_FACTS = { turns: undefined, openTurn: undefined }
 const EMPTY_CARDS = []
@@ -44,31 +45,36 @@ export function BtwCardView({ card, compact = false, sessionId, actions, onDelet
       setDeleting(false)
     }
   }
-  return h('div', {
+  const mediaSessionId = card.partId ?? sessionId
+  const metaParts = [
+    when !== undefined ? h('time', { key: 'time', className: 'bt-btw-time', dateTime: new Date(when).toISOString() }, messageClock(when)) : null,
+    answering ? h('span', { key: 'ans', className: 'bt-shimmer' }, t('Answering…')) : null,
+    card.status === 'cancelled' ? h('span', { key: 'can', className: 'bt-btw-status' }, t('Cancelled')) : null,
+  ].filter(Boolean)
+  const deleteBtn = h('button', {
+    type: 'button',
+    className: 'bt-icon-btn bt-btw-delete',
+    disabled: deleting,
+    'aria-label': t('Delete side chat'),
+    title: t('Delete side chat'),
+    onClick: () => { void remove() },
+  }, h(CloseIcon))
+  return h(DeepView, {
+    settled: true,
+    expandable: true,
+    open,
+    onToggle: () => setOpen(value => !value),
+    showBody: open,
     className: compact ? 'bt-btw bt-btw-compact' : 'bt-btw',
-    'data-open': open || undefined,
-    'data-status': card.status,
-    role: 'region',
-    'aria-label': t('Side chat'),
+    ariaLabel: t('Side chat'),
+    dataAttrs: { 'data-status': card.status },
+    title: h('span', { className: 'bt-btw-q' }, question),
+    detail: t('Answered from progress so far; nothing was run'),
+    badge: metaParts.length > 0 ? h('span', { className: 'bt-btw-meta' }, ...metaParts) : null,
+    headerAction: deleteBtn,
   },
-  h('div', { className: 'bt-btw-head' },
-    h('button', {
-      type: 'button', className: 'bt-btw-toggle', 'aria-expanded': open,
-      onClick: () => setOpen(value => !value),
-    },
-    h('span', { className: 'bt-btw-chevron', 'aria-hidden': true }),
-    h('span', { className: 'bt-btw-q' }, question)),
-    when !== undefined ? h('time', { className: 'bt-btw-time', dateTime: new Date(when).toISOString() }, messageClock(when)) : null,
-    answering ? h('span', { className: 'bt-shimmer' }, t('Answering…')) : null,
-    card.status === 'cancelled' ? h('span', { className: 'bt-btw-status' }, t('Cancelled')) : null,
-    h('button', {
-      type: 'button', className: 'bt-icon-btn bt-btw-delete', disabled: deleting,
-      'aria-label': t('Delete side chat'), title: t('Delete side chat'), onClick: () => { void remove() },
-    }, h(CloseIcon))),
-  h('p', { className: 'bt-btw-note' }, t('Answered from progress so far; nothing was run')),
-  open ? h('div', { className: 'bt-btw-body' },
-    card.status === 'failed' ? h('p', { className: 'bt-btw-fail' }, failureText(card)) : null,
-    answer !== '' ? h('div', { className: 'bt-btw-answer' }, h(MarkdownText, { text: answer, labels: mdLabels(), variant: 'compact' })) : null) : null)
+  card.status === 'failed' ? h('p', { className: 'bt-btw-fail' }, failureText(card)) : null,
+  answer !== '' ? h('div', { className: 'bt-btw-answer' }, h(MarkdownText, { text: answer, labels: mdLabels(), variant: 'compact', ...(mediaSessionId ? { sessionId: mediaSessionId } : {}) })) : null)
 }
 
 export function useTurnFacts(sessionId, actions, active = true) {
@@ -102,13 +108,16 @@ function useSessionBtwCards(useRoster, sessionId) {
 }
 
 // Cards whose turn is still open, or that no closed turn owns, sit in the
-// composer dock. No new cards can arrive, and old ones leave when deleted.
-export function BtwDock({ sessionId, useRoster, actions }) {
-  const partCards = useSessionBtwCards(useRoster, sessionId)
-  const facts = useTurnFacts(sessionId, actions, partCards.length > 0)
-  const cards = partCards.length > 0 ? dockCards(partCards, facts) : EMPTY_CARDS
+// conversation tail. No new cards can arrive, and old ones leave when deleted.
+export function BtwTail({ ctx }) {
+  const { sessionId, actions, use } = ctx
+  const partCards = useSessionBtwCards(use.roster, sessionId)
+  const canWatch = typeof actions.turnFacts === 'function' && typeof actions.watchTurns === 'function'
+  const facts = useTurnFacts(sessionId, actions, canWatch && partCards.length > 0)
+  const cards = canWatch && partCards.length > 0 ? dockCards(partCards, facts) : EMPTY_CARDS
   if (cards.length === 0) return null
-  return h('div', { className: 'bt-btw-dock' }, cards.map(card => h(BtwCardView, { key: card.id, card, compact: true, sessionId, actions })))
+  return cards.map(card => h('div', { key: card.id, className: 'bt-q-inline' },
+    h(BtwCardView, { card, compact: true, sessionId, actions })))
 }
 
 export function BtwTurnTail({ turn, sessionId, useRoster, actions }) {
@@ -116,5 +125,6 @@ export function BtwTurnTail({ turn, sessionId, useRoster, actions }) {
   const facts = useTurnFacts(sessionId, actions, partCards.length > 0)
   const cards = partCards.length > 0 ? tailCards(partCards, turn, facts?.turns) : EMPTY_CARDS
   if (cards.length === 0) return null
-  return h('div', { className: 'bt-btw-stack' }, cards.map(card => h(BtwCardView, { key: card.id, card, sessionId, actions })))
+  return h('div', { className: 'bt-btw-stack' }, cards.map(card => h('div', { key: card.id, className: 'bt-q-inline' },
+    h(BtwCardView, { card, sessionId, actions }))))
 }

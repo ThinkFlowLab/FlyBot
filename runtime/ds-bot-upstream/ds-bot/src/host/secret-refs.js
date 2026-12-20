@@ -3,10 +3,10 @@
 // `secrets.json` and are deleted before their value is returned so a single handle can
 // never be consumed twice.
 import { createHash, createHmac, randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
-import { chmod, lstat, mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { replaceFile } from './files.js'
+import { chmodSync, existsSync, mkdirSync, rmdirSync, unlinkSync } from 'node:fs'
+import { chmod, link, lstat, mkdir, readdir, readFile, rename, rmdir, unlink, writeFile } from 'node:fs/promises'
+import { dirname, join, resolve } from 'node:path'
+import { replaceFile, replaceFileSync, syncDir, syncFile, writeFileFlushed, writeFileFlushedSync } from './files.js'
 import { decryptSecretRecord, encryptSecretRecord, isEncryptedSecretsFile } from './secrets-crypto.js'
 
 export const SECRET_REF_PREFIX = 'secret-ref:'
@@ -19,6 +19,7 @@ const SALT_BYTES = 32
 const MAX_RESTORE_BYTES = 64 * 1024
 const SF_FILE_RE = /^sf-(?:([a-z0-9_]{1,32})-)?([0-9a-f]{32})\.secret$/
 const CONSUMING_REF_RE = /\.json\.consuming-[A-Za-z0-9-]+$/
+const LINK_UNSUPPORTED = new Set(['EXDEV', 'EPERM', 'ENOSYS', 'ENOTSUP'])
 
 export function isSecretRef(value) {
   return typeof value === 'string' && SECRET_REF_PATTERN.test(value)
@@ -41,8 +42,9 @@ function codedError(code, message) {
 }
 
 async function ensurePrivateDir(dir) {
-  await mkdir(dir, { recursive: true, mode: 0o700 })
+  const firstCreated = await mkdir(dir, { recursive: true, mode: 0o700 })
   try { await chmod(dir, 0o700) } catch {}
+  return firstCreated
 }
 
 function ensurePrivateDirSync(dir) {
@@ -72,15 +74,42 @@ export function createSecretRefs({
     return job
   }
 
+  const resolvedRefsDir = resolve(refsDir)
+  const resolvedRefsParent = dirname(resolvedRefsDir)
+
+  async function syncSaltDirs(firstCreated) {
+    const dirs = new Set([resolvedRefsDir])
+    if (resolvedRefsParent !== resolvedRefsDir) dirs.add(resolvedRefsParent)
+    if (firstCreated !== undefined) {
+      const stop = resolve(firstCreated)
+      let cur = resolvedRefsDir
+      while (true) {
+        dirs.add(cur)
+        if (cur === stop) break
+        const next = dirname(cur)
+        if (next === cur) break
+        cur = next
+      }
+      const anchor = dirname(stop)
+      if (anchor !== stop) dirs.add(anchor)
+    }
+    for (const dir of dirs) await syncDir(dir)
+  }
+
   let cachedSalt = null
   async function loadOrCreateSalt() {
     if (cachedSalt !== null) return cachedSalt
-    await ensurePrivateDir(refsDir)
+    const firstCreated = await ensurePrivateDir(refsDir)
     let corruptedBytes = null
     try {
       const existing = await readFile(saltPath)
       if (existing.length === SALT_BYTES) {
         try { await chmod(saltPath, 0o600) } catch {}
+        // Enforce the .salt durability barrier once per instance lifecycle even
+        // on the existing-file path so a retry after an earlier syncDir EIO never
+        // issues a ref before .salt and its directories are durable.
+        await syncFile(saltPath)
+        await syncSaltDirs(firstCreated)
         cachedSalt = existing
         return existing
       }
@@ -92,29 +121,52 @@ export function createSecretRefs({
     if (corruptedBytes !== null) {
       warn('ds-bot: secret-refs salt is invalid (%d bytes); replacing atomically', corruptedBytes)
       await atomicWritePrivate(saltPath, fresh)
+      await syncSaltDirs(firstCreated)
       cachedSalt = fresh
       return fresh
     }
+    const temp = `${saltPath}.${process.pid}.${randomBytes(6).toString('hex')}.partial`
     try {
-      await writeFile(saltPath, fresh, { flag: 'wx', mode: 0o600 })
-      try { await chmod(saltPath, 0o600) } catch {}
-      cachedSalt = fresh
-      return fresh
-    } catch (error) {
-      if (error?.code === 'EEXIST') {
-        const existing = await readFile(saltPath)
-        if (existing.length === SALT_BYTES) {
-          try { await chmod(saltPath, 0o600) } catch {}
-          cachedSalt = existing
-          return existing
+      await writeFileFlushed(temp, fresh, { flag: 'wx', mode: 0o600 })
+      try { await chmod(temp, 0o600) } catch {}
+      let published = false
+      try {
+        await link(temp, saltPath)
+        published = true
+      } catch (error) {
+        if (LINK_UNSUPPORTED.has(error?.code)) {
+          try {
+            await writeFileFlushed(saltPath, fresh, { flag: 'wx', mode: 0o600 })
+            published = true
+          } catch (fallbackError) {
+            if (fallbackError?.code !== 'EEXIST') throw fallbackError
+          }
+        } else if (error?.code !== 'EEXIST') {
+          throw error
         }
-        warn('ds-bot: secret-refs salt is invalid (%d bytes); replacing atomically', existing.length)
-        await atomicWritePrivate(saltPath, fresh)
+      }
+      if (published) {
+        try { await chmod(saltPath, 0o600) } catch {}
+        await syncSaltDirs(firstCreated)
         cachedSalt = fresh
         return fresh
       }
-      throw error
+    } finally {
+      await unlink(temp).catch(() => {})
     }
+    const existing = await readFile(saltPath)
+    if (existing.length === SALT_BYTES) {
+      try { await chmod(saltPath, 0o600) } catch {}
+      await syncFile(saltPath)
+      await syncSaltDirs(firstCreated)
+      cachedSalt = existing
+      return existing
+    }
+    warn('ds-bot: secret-refs salt is invalid (%d bytes); replacing atomically', existing.length)
+    await atomicWritePrivate(saltPath, fresh)
+    await syncSaltDirs(firstCreated)
+    cachedSalt = fresh
+    return fresh
   }
 
   async function atomicWritePrivate(filePath, contents) {
@@ -123,7 +175,7 @@ export function createSecretRefs({
       const opts = typeof contents === 'string'
         ? { encoding: 'utf8', flag: 'wx', mode: 0o600 }
         : { flag: 'wx', mode: 0o600 }
-      await writeFile(partial, contents, opts)
+      await writeFileFlushed(partial, contents, opts)
       try { await chmod(partial, 0o600) } catch {}
       await replaceFile(partial, filePath)
       try { await chmod(filePath, 0o600) } catch {}
@@ -136,9 +188,9 @@ export function createSecretRefs({
   function atomicWritePrivateSync(filePath, contents) {
     const partial = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.partial`
     try {
-      writeFileSync(partial, contents, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+      writeFileFlushedSync(partial, contents, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
       try { chmodSync(partial, 0o600) } catch {}
-      renameSync(partial, filePath)
+      replaceFileSync(partial, filePath)
       try { chmodSync(filePath, 0o600) } catch {}
     } catch (error) {
       try { unlinkSync(partial) } catch {}

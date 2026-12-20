@@ -64,4 +64,5 @@ Check these thresholds when investigating truncated context, frequent handoffs, 
 ## Schedules (`schedules.js` & `tools.js`)
 
 - **`this_session` target requirement:** `schedule_create` and `schedule_edit` (`SCHEDULE_TARGET_TOOLS`) require `target` to be `'this_session'` so scheduled runs stay bound to the Bot's owning session.
+- **Current-group schedules:** `group_schedule_create` accepts no target. It checks the calling Bot's current group-session binding and membership, and delivers the scheduled prompt as a user message in that group.
 - **Bot-owned task tools (`OWN_TASK_TOOLS`):** Recurring cron schedules are managed by DSH's injected `schedule` service (`schedules.js`); Bots inspect and edit their own jobs through `schedule_list`, `schedule_create`, `schedule_edit`, `schedule_delete`.

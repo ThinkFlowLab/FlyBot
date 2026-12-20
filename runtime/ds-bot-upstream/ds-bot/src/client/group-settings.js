@@ -4,14 +4,14 @@ import { PlusIcon, ChevronRightIcon, PencilIcon } from './icons.js'
 import { AdminStar, BotAvatar, BotMark, RoomAvatar } from './mark.js'
 import { AvatarEditor, Card, Row, InlineText, SwitchRow } from './bot-settings.js'
 import { Segmented, useLinger } from './motion.js'
-import { ExtraFolders, FolderMenu } from './folder-menu.js'
+import { WorkingFolders } from './folder-menu.js'
 import { PermissionPicker } from './permission-picker.js'
 import { ChatBackgroundSection } from './appearance-page.js'
 import { t } from './i18n.js'
 import { ApprovalSettings } from './approval-settings.js'
 
 export const ROOM_MODES = [
-  ['admin', 'Admin leads', 'Plain messages go to the admin, who calls others with @Name.'],
+  ['admin', 'Admin leads', 'The admin answers plain messages.'],
   ['everyone', 'Everyone', 'Every member answers in turn, admin first.'],
 ]
 
@@ -104,7 +104,7 @@ export function GroupSettingsForm({ room, roster, actions, run, onDeleted }) {
     h(Card, { title: t('Profile') },
       h(Row, { label: t('Name'), hint: t('Leave it empty to name the group after its members.') },
         h(InlineText, { label: t('Group name'), value: room.named ? room.name : '', placeholder: t('Name after members'), maxLength: 60, disabled: readOnly, onSave: name => update({ name }) })),
-      h(Row, { label: t('Notice'), hint: t('Every member reads it before speaking in this group.'), stack: true },
+      h(Row, { label: t('Notice'), stack: true },
         h(InlineText, { label: t('Group notice'), value: room.notice, multiline: true, maxLength: 2000, disabled: readOnly, placeholder: t('Shared instructions every member reads before speaking…'), onSave: notice => update({ notice }) }))),
     h(Card, { title: t('Who answers') },
       h('div', { className: 'bt-set-row bt-bs-row bt-bs-stack' },
@@ -113,12 +113,18 @@ export function GroupSettingsForm({ room, roster, actions, run, onDeleted }) {
           title: id === 'admin' && !admin ? t('Choose an admin first') : undefined,
           onClick: () => { if (!readOnly && mode !== id) void update({ mode: id }) },
         }, t(label)))),
-        h('span', { key: mode, className: 'bt-set-hint bt-veil' }, `${t(modeHint)} ${t('@mentions always pick who answers.')}`))),
+        h('span', { key: mode, className: 'bt-set-hint bt-veil' }, `${t(modeHint)} ${t('Use @Name in your message to choose who answers.')}`))),
     h(Card, { title: t('Working folder') },
-      h('div', { className: 'bt-set-row bt-bs-row' },
-        h('span', { className: 'bt-set-copy' }, h('span', { className: 'bt-bs-label' }, t('Folder'))),
-        h(FolderMenu, { value: room.workDir, group: true, actions, run, disabled: readOnly, onPick: workDir => update({ workDir }) })),
-      h(ExtraFolders, { value: room.extraDirs, group: true, actions, run, disabled: readOnly, onSave: extraDirs => update({ extraDirs }) })),
+      h(WorkingFolders, {
+        workDir: room.workDir,
+        extraDirs: room.extraDirs,
+        group: true,
+        multiple: true,
+        actions,
+        run,
+        disabled: readOnly,
+        onChange: patch => update(patch),
+      })),
     h(GroupPermission, { room, catalog: roster.permissions, update, disabled: readOnly }),
     h(ApprovalSettings, { target: room, group: true, roster, Card }),
     h(Card, { title: t('Members · {count}', { count: members.length }) },
@@ -146,11 +152,11 @@ export function GroupSettingsForm({ room, roster, actions, run, onDeleted }) {
       h('div', { className: 'bt-set-row bt-gs-note' }, h('span', { className: 'bt-set-hint' },
         // The host checks for two members on every change, even a rename.
         members.length < 2 ? t('Add a Bot first: a group chat needs at least two.')
-          : admin ? t('{name} leads this group: it can call members with @Name, change the group, and post here.', { name: admin.name })
-            : t('No admin yet. An admin can call members with @Name, change the group, and post here.')))),
+          : admin ? t('As admin, {name} can assign work to members, change group settings, and post here.', { name: admin.name })
+            : t('No admin yet. An admin can assign work to members, change group settings, and post here.')))),
     h(ChatBackgroundSection, { owner: room, ownerKind: 'room', actions, run, Section: Card, disabled: readOnly }),
     h(Card, { title: t('Sidebar') },
-      h(SwitchRow, { label: t('Pin'), hint: t('Kept above the other chats.'), on: room.pinned === true, disabled: readOnly, onChange: pinned => run(actions.setFlags(room.id, { pinned })) }),
+      h(SwitchRow, { label: t('Pin'), on: room.pinned === true, disabled: readOnly, onChange: pinned => run(actions.setFlags(room.id, { pinned })) }),
       h(SwitchRow, { label: t('Hide from sidebar'), hint: t('Search still finds it.'), on: room.hidden === true, disabled: readOnly, onChange: hidden => run(actions.setFlags(room.id, { hidden })) })),
     h(Card, { title: t('Manage') },
       h('button', { type: 'button', className: 'bt-set-row bt-bs-row bt-bs-danger', disabled: readOnly, 'data-confirm': confirming || undefined, onClick: remove },

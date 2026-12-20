@@ -26,9 +26,19 @@ export function useSidebarPanel(registry, id) {
   return id == null ? undefined : entries.find(entry => entry.key === id)
 }
 
+function resolveLabel(entry) {
+  const labelSource = entry?.options?.label ?? entry?.meta?.label
+  try {
+    const value = typeof labelSource === 'function' ? labelSource() : labelSource
+    if (value !== undefined && value !== null && String(value).trim() !== '') return String(value)
+  } catch {
+    // Fall back to the entry id if a third-party label getter throws.
+  }
+  return entry?.id ?? entry?.key ?? ''
+}
+
 function PanelRow({ entry, wide, active, onSelectPanel, children }) {
-  const labelSource = entry.options.label ?? entry.meta?.label
-  const label = (typeof labelSource === 'function' ? labelSource() : labelSource) || entry.id
+  const label = resolveLabel(entry)
   return h('button', {
     type: 'button', className: 'bt-row', 'aria-label': label, title: wide ? undefined : label,
     'aria-current': active ? 'page' : undefined,
@@ -66,9 +76,14 @@ export function SidebarFooterActions({ registry = slots, wide, className }) {
   })))
 }
 
-export function SidebarMainPanel({ entry, onClose }) {
+export function SidebarMainPanel({ entry, onClose, registry = slots }) {
+  const rows = useSlotEntries(registry, SIDEBAR_PANEL_LIST_SLOT)
+  const navRow = rows.find(row => row.id === entry.key)
+  const title = navRow ? resolveLabel(navRow) : resolveLabel(entry)
   return h('section', { className: 'dsb-sidebar-plugin-panel' },
     h('div', { className: 'dsb-sidebar-plugin-panel-head' },
+      title ? h('h2', { className: 'dsb-sidebar-plugin-panel-title' }, title) : null,
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: onClose }, t('Close'))),
-    h(SlotEntryView, { key: entry.key, name: MAIN_PANEL_SLOT, entry }))
+    h('div', { className: 'dsb-sidebar-plugin-panel-body dsb-dsh-plugin-surface' },
+      h(SlotEntryView, { key: entry.key, name: MAIN_PANEL_SLOT, entry, registry })))
 }

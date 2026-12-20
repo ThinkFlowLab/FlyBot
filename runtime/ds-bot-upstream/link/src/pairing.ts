@@ -1,9 +1,12 @@
 import { deviceIdFor, randomToken } from './keys.ts'
 
+export const BINARY_RPC_FEATURE = 'binary-rpc'
+
 /** What each side tells the other inside the encrypted handshake. */
 export interface HandshakeHello {
   name?: string
   pairingCode?: string
+  features?: string[]
 }
 
 export interface PushSubscription {
@@ -46,7 +49,7 @@ export function decodeHandshakeHello(data: Uint8Array): HandshakeHello {
 
 function checkHello(value: unknown): HandshakeHello {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) throw new Error('The handshake hello is invalid.')
-  const { name, pairingCode } = value as Record<string, unknown>
+  const { name, pairingCode, features } = value as Record<string, unknown>
   const hello: HandshakeHello = {}
   if (name !== undefined) {
     if (typeof name !== 'string' || name.length > MAX_NAME) throw new Error('The device name is invalid.')
@@ -57,6 +60,12 @@ function checkHello(value: unknown): HandshakeHello {
       throw new Error('The pairing code is invalid.')
     }
     hello.pairingCode = pairingCode
+  }
+  if (features !== undefined) {
+    if (!Array.isArray(features) || features.length > 16 || !features.every(item => typeof item === 'string' && item.length > 0 && item.length <= 32)) {
+      throw new Error('The handshake features are invalid.')
+    }
+    hello.features = features
   }
   return hello
 }

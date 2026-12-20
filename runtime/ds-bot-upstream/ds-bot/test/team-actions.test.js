@@ -84,6 +84,7 @@ test('every window reaches the host model providers, and key changes read the te
   await actions.setProviderKey('deepseek-official', null)
   await actions.addProvider({ provider: 'router', key: 'k' })
   await actions.providerModels({ baseURL: 'https://gateway.example/v1', api: 'openai-completions', key: '' })
+  await actions.testProvider({ provider: 'router', model: 'm1' })
   await actions.removeProvider('router')
   assert.deepEqual(sent, [
     ['providers', undefined],
@@ -91,9 +92,10 @@ test('every window reaches the host model providers, and key changes read the te
     ['provider-key', { provider: 'deepseek-official', value: null }],
     ['provider-add', { provider: 'router', key: 'k' }],
     ['provider-models', { baseURL: 'https://gateway.example/v1', api: 'openai-completions', key: '' }],
+    ['provider-test', { provider: 'router', model: 'm1' }],
     ['provider-remove', { provider: 'router' }],
   ])
-  // Reads (the list and a model discovery) leave the team as it is.
+  // Reads (the list, model discovery and connection tests) leave the team as it is.
   assert.equal(pulls(), 4)
 })
 
@@ -149,4 +151,50 @@ test('computerAppAnswer refreshes team state and approval island stays mutually 
   actions.toggleGoal('r1')
   assert.equal(ui.getSnapshot().goalOpen, 'r1')
   assert.equal(ui.getSnapshot().approvalOpen, null)
+})
+
+// A card from an earlier part reopens only after the host proves it again for that part.
+function sideAppBench(call) {
+  const roster = createSource({ byId: { bot1: { id: 'bot1' } }, roomsById: {}, sideChats: {} })
+  const ui = createSource({ details: null, view: 'details', fileTabs: {}, fileTab: null, panelYield: false })
+  const actions = teamActions({ call, after: promise => promise, partFor: id => id, roster, ui, panelFolded: () => false })
+  return { actions, ui }
+}
+const card = { v: 1, app: 'reader', sessionId: 'old-part', workspaceTag: 'tag', displayPath: 'docs/a.md' }
+
+test('a reopened card asks the host to prove its own conversation before the tab takes focus', async () => {
+  const sent = []
+  const { actions, ui } = sideAppBench(async (name, body) => { sent.push([name, body]); return { ok: true } })
+  await actions.openSideApp('bot1', card, { reopen: true })
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0][0], 'side-app-open')
+  assert.deepEqual(JSON.parse(JSON.stringify(sent[0][1])), { app: 'reader', sessionId: 'old-part', file: { app: 'reader', displayPath: 'docs/a.md', workspaceTag: 'tag' } })
+  assert.equal(ui.getSnapshot().view, 'reader')
+})
+
+test('a refused reopen leaves the panel and its tabs exactly as they were', async () => {
+  const refuse = async () => { throw Object.assign(new Error('The working folder changed'), { code: 'bot/workspace-changed' }) }
+  const { actions, ui } = sideAppBench(refuse)
+  const before = ui.getSnapshot()
+  await assert.rejects(actions.openSideApp('bot1', card, { reopen: true }), { code: 'bot/workspace-changed' })
+  assert.equal(ui.getSnapshot(), before, 'no tab was added or focused')
+})
+
+test('a live open and a reader link do not wait on the extra check', async () => {
+  const sent = []
+  const { actions } = sideAppBench(async (name) => { sent.push(name); return {} })
+  await actions.openSideApp('bot1', card, { auto: true })
+  await actions.openSideApp('bot1', { ...card, displayPath: 'docs/b.md' })
+  assert.deepEqual(sent, [])
+})
+test('draftInsert targets the current part through partFor', () => {
+  const ui = createSource({ draft: null })
+  const actions = teamActions({
+    call: async () => ({}), after: promise => promise,
+    partFor: id => (id === 'old-part' ? 'current-part' : id),
+    roster: createSource({}), ui,
+  })
+  actions.draftInsert('old-part', ' revise this ')
+  assert.equal(ui.getSnapshot().draft.sessionId, 'current-part')
+  assert.equal(ui.getSnapshot().draft.text, ' revise this ')
 })

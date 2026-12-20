@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import repl from 'node:repl'
 import { test } from 'node:test'
 import { format } from 'node:util'
 import * as repeatReminder from '@deepseek-ai/dsh-repeat-tool-reminder'
@@ -28,11 +29,22 @@ const TEAM = {
   questions: {},
 }
 
-function start({ presets } = {}) {
+function start({ presets, ptcRuntime, sessionPtcRuntime } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-agent-preset-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
-  const services = presets === undefined ? {} : { agentPresets: { list: async () => presets } }
+  const agents = sessionPtcRuntime === undefined
+    ? undefined
+    : new Map([['room', { id: 'room', ctx: fakeContext({ services: { ptcRuntime: sessionPtcRuntime } }) }]])
+  const services = {
+    ...(presets === undefined ? {} : { agentPresets: { list: async () => presets } }),
+    ...(ptcRuntime === undefined ? {} : { ptcRuntime }),
+    ...(agents === undefined ? {} : { agents }),
+  }
   const ctx = fakeContext({ services })
+  // Match real Cordis: reading an un-injected service property throws unless accessed via ctx.get().
+  Object.defineProperty(ctx, 'ptcRuntime', {
+    get() { throw new Error('cannot get property "ptcRuntime" without inject') },
+  })
   const created = []
   Object.assign(ctx, {
     workspaceRegistry: {
@@ -112,10 +124,13 @@ test('a group round calls group_relay directly when the Session declares it', as
   assert.equal(new Set(rounds.map(args => args.roundId)).size, rounds.length)
 })
 
-const runPtc = async block => {
+const runPtc = async (block, { inspect } = {}) => {
   const args = JSON.parse(block.arguments)
   let inner
-  const value = await Function('tools', `return (async () => { ${args.code} })()`)({ group_relay: async input => { inner = input; return input } })
+  const tools = { group_relay: async input => { inner = input; return input } }
+  const value = inspect === undefined
+    ? await Function('tools', `return (async () => { ${args.code} })()`)(tools)
+    : await Function('tools', 'inspect', `return (async () => { ${args.code} })()`)(tools, inspect)
   return { args, inner, value }
 }
 
@@ -128,12 +143,79 @@ test('a group made under the PTC preset changes the run_code and inner relay arg
     const { args, inner, value } = await runPtc(block)
     const roundId = args.description.match(/^Relay the group chat to its Bots \((\d+-[0-9a-f-]{36})\)$/)?.[1]
     assert.ok(roundId)
-    assert.equal(args.code, `return await tools.group_relay({ roundId: ${JSON.stringify(roundId)} })`)
+    assert.equal(
+      args.code,
+      `const r = await tools.group_relay({ roundId: ${JSON.stringify(roundId)} }); if (typeof inspect === 'function') { inspect(r); return } return r`,
+    )
     assert.equal(args.timeoutMs, 600_000)
     assert.deepEqual(value, { roundId })
     assert.deepEqual(inner, { roundId })
+    // DSH 0.2.3+ / 0.3.0 per-call mode (programFormat: 'function-body' with discardCompletion: true)
+    // captures output via inspect(r) once without duplicating the return value.
+    const inspected = []
+    const perCall = await runPtc(block, { inspect: item => inspected.push(item) })
+    assert.equal(perCall.value, undefined)
+    assert.deepEqual(inspected, [{ roundId }])
   }
   assert.notEqual(blocks[0].arguments, blocks[1].arguments)
+})
+
+test('a group under a REPL PTC runtime (DSH 0.3.0) omits top-level return, works across stateful rounds, and emits inspect output (#4078)', async (t) => {
+  const { relay, stop } = start({ ptcRuntime: { programFormat: 'repl' } })
+  t.after(stop)
+  const blocks = [await relayCall(relay, declared('run_code')), await relayCall(relay, declared('run_code'))]
+  const replServer = repl.start({ prompt: '', terminal: false, useGlobal: false })
+  t.after(() => replServer.close())
+  const inspected = []
+  const seen = []
+  replServer.context.tools = {
+    group_relay: async (input) => {
+      seen.push(input)
+      return JSON.stringify({ from: seen.length, anchor: input.roundId })
+    },
+  }
+  replServer.context.inspect = (value) => { inspected.push(value) }
+  for (const [index, block] of blocks.entries()) {
+    assert.equal(block.name, 'run_code')
+    const args = JSON.parse(block.arguments)
+    const roundId = args.description.match(/^Relay the group chat to its Bots \((\d+-[0-9a-f-]{36})\)$/)?.[1]
+    assert.ok(roundId)
+    const outcome = await new Promise((resolve) => {
+      replServer.eval(`${args.code}\n`, replServer.context, 'ptc-repl', (error, result) => {
+        resolve(error ? { error } : { result })
+      })
+    })
+    assert.equal(outcome.error, undefined, outcome.error?.message)
+    assert.equal(outcome.result, undefined, 'inspect branch should not duplicate the completion value')
+    assert.deepEqual({ ...seen[index] }, { roundId })
+    assert.deepEqual(JSON.parse(inspected[index]), { from: index + 1, anchor: roundId })
+  }
+  // Without an inspect global (completion-value REPL), the expression evaluates to the relay result.
+  delete replServer.context.inspect
+  const third = await relayCall(relay, declared('run_code'))
+  const thirdArgs = JSON.parse(third.arguments)
+  const thirdRoundId = thirdArgs.description.match(/^Relay the group chat to its Bots \((\d+-[0-9a-f-]{36})\)$/)?.[1]
+  const thirdOutcome = await new Promise((resolve) => {
+    replServer.eval(`${thirdArgs.code}\n`, replServer.context, 'ptc-repl', (error, result) => {
+      resolve(error ? { error } : { result })
+    })
+  })
+  assert.equal(thirdOutcome.error, undefined, thirdOutcome.error?.message)
+  assert.deepEqual(JSON.parse(thirdOutcome.result), { from: 3, anchor: thirdRoundId })
+})
+
+test('a group reads session-scoped agent.ctx ptcRuntime before falling back to root ctx (#4078)', async (t) => {
+  const { relay, stop } = start({ sessionPtcRuntime: { programFormat: 'scoped-repl' } })
+  t.after(stop)
+  const block = await relayCall(relay, declared('run_code'))
+  assert.equal(block.name, 'run_code')
+  const args = JSON.parse(block.arguments)
+  const roundId = args.description.match(/^Relay the group chat to its Bots \((\d+-[0-9a-f-]{36})\)$/)?.[1]
+  assert.ok(roundId)
+  assert.equal(
+    args.code,
+    `await (async () => { const r = await tools.group_relay({ roundId: ${JSON.stringify(roundId)} }); if (typeof inspect === 'function') { inspect(r); return } return r })()`,
+  )
 })
 
 test('a legacy round without roundId returns the same result as a new one', async (t) => {

@@ -28,6 +28,24 @@ test('a node with an argument reader uses the reader', () => {
   assert.equal(toolArgs(root).value('to'), 'Coder')
 })
 
+test('toolArgs matches PartialArguments contract where value() returns undefined for strings', () => {
+  // Mirrors @deepseek-ai/dsh-util-values PartialArguments: value() returns undefined for strings,
+  // returning only non-string JSON values (objects, arrays, booleans, numbers, null).
+  const partialArgs = {
+    text: key => (key === 'method' ? 'screenshot' : undefined),
+    value: key => (key === 'params' ? { app: 'Safari' } : key === 'flag' ? false : key === 'count' ? 0 : key === 'empty' ? null : undefined),
+  }
+  const root = { kind: 'tool-result', name: 'cua', args: partialArgs, argsRaw: '{"method":"screenshot","params":{"app":"Safari"}}' }
+  const args = toolArgs(root)
+  assert.equal(args.text('method'), 'screenshot')
+  assert.equal(args.value('method'), 'screenshot')
+  assert.deepEqual(args.value('params'), { app: 'Safari' })
+  assert.equal(args.value('flag'), false)
+  assert.equal(args.value('count'), 0)
+  assert.equal(args.value('empty'), null)
+  assert.equal(args.value('missing'), undefined)
+})
+
 test('an empty name falls back to the call, and unreadable arguments read as absent', () => {
   const root = { kind: 'tool-result', name: '', call: { name: 'ask_user', argsRaw: '{"question":' } }
   assert.equal(toolName(root), 'ask_user')

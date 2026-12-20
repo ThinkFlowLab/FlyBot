@@ -10,7 +10,7 @@
 // decouple collaboration routing from mutable DSH Session containers: part rollovers
 // update the underlying Session mapping without changing logical addresses, and an
 // inactive/missing task or room address NEVER falls back to a Bot's foreground DM.
-export const currentSession = bot => bot?.sessionId ?? bot?.id
+export const currentSession = bot => (typeof bot?.sessionId === 'string' && bot.sessionId !== '' ? bot.sessionId : bot?.id)
 
 export const ACTIVE_TASK_STATUSES = new Set(['running', 'waiting_work', 'waiting_approval'])
 

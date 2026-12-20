@@ -410,9 +410,6 @@ test('secrets.js avoids rt.save in noteUsed via shellEnv.resolve, skips reload o
     await new Promise(resolve => setTimeout(resolve, 10))
   }
   assert.equal(typeof persistedSecrets?.secrets[0].lastUsedAt, 'number', 'noteUsed persisted lastUsedAt to secrets.json')
-  // Wait a timer turn after rename visibility so libuv delivers replaceFile's completion
-  // and persist() records seenStamp before read-only onStoreSync checks fileStamp().
-  await new Promise(resolve => setTimeout(resolve, 20))
   assert.equal(saveCalls, savesAfterSet, 'noteUsed timer firing must persist secrets.json without calling rt.save()')
 
   // Unchanged objects/arrays in redactDeep return identical reference (zero allocation).
@@ -432,10 +429,10 @@ test('secrets.js avoids rt.save in noteUsed via shellEnv.resolve, skips reload o
   const changedBeforePoll = secretsChangedCalls
   rt.onStoreSync()
   rt.onStoreSync()
-  await new Promise(resolve => setTimeout(resolve, 25))
+  await Promise.resolve()
   assert.equal(secretsChangedCalls, changedBeforePoll, 'unchanged read-only onStoreSync must not reload or emit secretsChanged')
 
-  // Externally changing secrets.json DOES trigger reload and secretsChanged on next onStoreSync.
+  // Externally replacing secrets.json DOES trigger reload and secretsChanged on next onStoreSync.
   const updatedPayload = {
     version: 1,
     secrets: [
@@ -443,14 +440,295 @@ test('secrets.js avoids rt.save in noteUsed via shellEnv.resolve, skips reload o
       { name: 'EXTRA_KEY', value: 'extra-value-99999', purpose: 'ext', scope: 'all', createdAt: 2, updatedAt: 2 },
     ],
   }
-  writeFileSync(join(home, 'secrets.json'), JSON.stringify(updatedPayload))
+  const extTemp = join(home, 'secrets.json.ext.tmp')
+  writeFileSync(extTemp, JSON.stringify(updatedPayload))
+  fs.renameSync(extTemp, join(home, 'secrets.json'))
   rt.onStoreSync()
-  const reloadDeadline = Date.now() + 2000
-  while (secretsChangedCalls === changedBeforePoll && Date.now() < reloadDeadline) {
-    await new Promise(resolve => setTimeout(resolve, 10))
-  }
+  await Promise.resolve()
   assert.equal(secretsChangedCalls, changedBeforePoll + 1, 'modified secrets.json must trigger reload on read-only onStoreSync')
   assert.ok(rt.secretsView().some(item => item.name === 'EXTRA_KEY'))
+})
+
+test('secrets.js deterministic barriers: own in-flight rename skips false reload without swallowing external revocations', async (t) => {
+  const home = tempDir(t, 'ds-bot-secrets-barriers-')
+  let registeredShellEnv = null
+  const shellEnv = {
+    register(spec) {
+      registeredShellEnv = spec
+      return () => { if (registeredShellEnv === spec) registeredShellEnv = null }
+    },
+  }
+  const ctx = fakeContext({ services: { shellEnv } })
+  let secretsChangedCalls = 0
+  let readOnlyReason
+  const rt = {
+    ctx,
+    home,
+    state: { bots: { a: { id: 'a', name: 'Chief', sessionId: 'a' } }, rooms: {} },
+    teamTools: [],
+    readOnly: () => readOnlyReason,
+    hasLoaded: () => true,
+    botOf: id => rt.state.bots[id],
+    selfOf: id => id,
+    isBotSession: id => id === 'a',
+    secretsChanged: () => { secretsChangedCalls += 1 },
+    save: async () => {},
+    load: async () => {},
+    warn() {},
+  }
+  installSecrets(rt)
+  t.after(() => ctx.dispose())
+
+  const secretsPath = join(home, 'secrets.json')
+  const atomicReplace = (payload) => {
+    const tmp = `${secretsPath}.ext.${Date.now()}.${Math.random()}.tmp`
+    writeFileSync(tmp, JSON.stringify(payload, null, 2))
+    fs.renameSync(tmp, secretsPath)
+  }
+
+  // Case 1: Own rename has already published on disk, but the write continuation has not resumed yet.
+  // A read-only onStoreSync in this exact window must NOT mistake our own file for an external edit.
+  const origRename = fsp.rename
+  let holdNextRename = false
+  let renamePublishedResolve
+  let releaseRenameResolve
+  const patchRename = () => {
+    fsp.rename = async (src, dst) => {
+      const res = await origRename(src, dst)
+      if (holdNextRename && dst === secretsPath) {
+        holdNextRename = false
+        renamePublishedResolve?.()
+        await new Promise((resolve) => { releaseRenameResolve = resolve })
+      }
+      return res
+    }
+    syncBuiltinESMExports()
+  }
+  t.after(() => {
+    fsp.rename = origRename
+    syncBuiltinESMExports()
+  })
+  patchRename()
+
+  await rt.secretEndpoint('secret-set', { name: 'TOKEN_A', value: 'secret-value-aaaa' })
+  holdNextRename = true
+  const published1 = new Promise((resolve) => { renamePublishedResolve = resolve })
+  const write1 = rt.secretEndpoint('secret-set', { name: 'TOKEN_B', value: 'secret-value-bbbb' })
+  await published1
+  readOnlyReason = 'Another host'
+  const changedDuringOwnRename = secretsChangedCalls
+  rt.onStoreSync()
+  rt.onStoreSync()
+  await Promise.resolve()
+  assert.equal(secretsChangedCalls, changedDuringOwnRename, 'own published rename before continuation must not trigger false reload')
+  releaseRenameResolve()
+  await write1
+  const changedAfterOwnWrite = secretsChangedCalls
+  assert.equal(changedAfterOwnWrite, changedDuringOwnRename + 1, 'secret-set emits one notification upon completion')
+  rt.onStoreSync()
+  await Promise.resolve()
+  assert.equal(secretsChangedCalls, changedAfterOwnWrite, 'settled own rename must remain unchanged on read-only sync')
+
+  // Case 2: Own rename publishes, then another host atomically replaces secrets.json (revoking TOKEN_A)
+  // BEFORE our write continuation resumes. The continuation must NOT stamp the external file as seen.
+  readOnlyReason = undefined
+  holdNextRename = true
+  const published2 = new Promise((resolve) => { renamePublishedResolve = resolve })
+  const write2 = rt.secretEndpoint('secret-set', { name: 'TOKEN_C', value: 'secret-value-cccc' })
+  await published2
+  atomicReplace({
+    version: 1,
+    secrets: [
+      { name: 'TOKEN_EXT', value: 'external-value-9999', purpose: 'ext', scope: 'all', createdAt: 3, updatedAt: 3 },
+    ],
+  })
+  releaseRenameResolve()
+  await write2
+  // Even without another read-only poll, resolving env after regaining/keeping write ownership must see the revocation.
+  const envAfterExternalOverwrite = registeredShellEnv.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_TOKEN_A $DSH_SECRET_TOKEN_EXT' },
+  })
+  assert.equal(envAfterExternalOverwrite.DSH_SECRET_TOKEN_A, undefined, 'revoked TOKEN_A must not be injected after external overwrite during continuation')
+  assert.equal(rt.secretsView().some(item => item.name === 'TOKEN_A'), false)
+  assert.equal(rt.secretsView().some(item => item.name === 'TOKEN_EXT'), true)
+  // After microtask re-declaration, the newly registered shellEnv resolves TOKEN_EXT too.
+  await Promise.resolve()
+  const envAfterRedeclare = registeredShellEnv.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_TOKEN_A $DSH_SECRET_TOKEN_EXT' },
+  })
+  assert.equal(envAfterRedeclare.DSH_SECRET_TOKEN_A, undefined)
+  assert.equal(envAfterRedeclare.DSH_SECRET_TOKEN_EXT, 'external-value-9999')
+
+  // Case 3: In-flight lease-aware write fails after lease loss while another host revokes a secret,
+  // then this host regains write ownership before the next read. The cached revoked key must NOT be injected.
+  const home2 = tempDir(t, 'ds-bot-secrets-lease-loss-')
+  let shellEnv2 = null
+  const ctx2 = fakeContext({
+    services: {
+      shellEnv: {
+        register(spec) {
+          shellEnv2 = spec
+          return () => { if (shellEnv2 === spec) shellEnv2 = null }
+        },
+      },
+    },
+  })
+  let readOnly2
+  let failOnAssertCall = 0
+  let assertCount = 0
+  const secretsPath2 = join(home2, 'secrets.json')
+  const rt2 = {
+    ctx: ctx2,
+    home: home2,
+    state: { bots: { a: { id: 'a', name: 'Chief', sessionId: 'a' } }, rooms: {} },
+    teamTools: [],
+    readOnly: () => readOnly2,
+    hasLoaded: () => true,
+    teamWriteLease: () => ({ epoch: 1 }),
+    assertTeamWriteLease: () => {
+      assertCount += 1
+      if (failOnAssertCall > 0 && assertCount === failOnAssertCall) {
+        readOnly2 = 'Another host'
+        const tmp = `${secretsPath2}.rev.${Date.now()}.tmp`
+        writeFileSync(tmp, JSON.stringify({
+          version: 1,
+          secrets: [
+            { name: 'KEPT_KEY', value: 'kept-value-8888', purpose: 'kept', scope: 'all', createdAt: 4, updatedAt: 4 },
+          ],
+        }, null, 2))
+        fs.renameSync(tmp, secretsPath2)
+        // Intentionally do NOT call rt2.onStoreSync() here so the failed write alone
+        // must force reconciliation when write ownership is later reacquired.
+        throw Object.assign(new Error('lease lost'), { code: 'ELOCKLOST' })
+      }
+    },
+    botOf: id => rt2.state.bots[id],
+    selfOf: id => id,
+    isBotSession: id => id === 'a',
+    secretsChanged() {},
+    save: async () => {},
+    load: async () => {},
+    warn() {},
+  }
+  installSecrets(rt2)
+  t.after(() => ctx2.dispose())
+
+  await rt2.secretEndpoint('secret-set', { name: 'REVOKED_KEY', value: 'secret-value-1111' })
+  assert.equal(
+    shellEnv2.resolve({ agent: { id: 'a' }, arguments: { command: 'echo $DSH_SECRET_REVOKED_KEY' } }).DSH_SECRET_REVOKED_KEY,
+    'secret-value-1111',
+  )
+  // Trigger a second write that loses its lease mid-flight while another process revokes REVOKED_KEY.
+  assertCount = 0
+  failOnAssertCall = 3
+  await assert.rejects(
+    rt2.secretEndpoint('secret-set', { name: 'OTHER_KEY', value: 'secret-value-2222' }),
+    /lease lost/,
+  )
+  // Host regains write ownership before reading env.
+  readOnly2 = undefined
+  const envAfterReacquire = shellEnv2.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_REVOKED_KEY' },
+  })
+  assert.equal(envAfterReacquire.DSH_SECRET_REVOKED_KEY, undefined, 'revoked key must not leak after failed in-flight write and lock reacquisition')
+  assert.equal(rt2.secretsView().some(item => item.name === 'REVOKED_KEY'), false)
+  assert.equal(rt2.secretsView().some(item => item.name === 'KEPT_KEY'), true)
+
+  // Case 4: Another host revokes KEPT_KEY and this host reloads that revocation via onStoreSync()
+  // WHILE an in-flight secret-set on KEPT_KEY is still running and subsequently fails. The failed
+  // write's rollback must NOT resurrect KEPT_KEY into memory over the newer disk reload.
+  let triggerSyncAndFail = false
+  let assertCount4 = 0
+  const origAssert2 = rt2.assertTeamWriteLease
+  rt2.assertTeamWriteLease = () => {
+    assertCount4 += 1
+    if (triggerSyncAndFail && assertCount4 === 3) {
+      triggerSyncAndFail = false
+      readOnly2 = 'Another host'
+      const tmp = `${secretsPath2}.rev4.${Date.now()}.tmp`
+      writeFileSync(tmp, JSON.stringify({
+        version: 1,
+        secrets: [
+          { name: 'SURVIVOR_KEY', value: 'survivor-value-7777', purpose: 'surv', scope: 'all', createdAt: 5, updatedAt: 5 },
+        ],
+      }, null, 2))
+      fs.renameSync(tmp, secretsPath2)
+      rt2.onStoreSync()
+      throw Object.assign(new Error('lease lost after reload'), { code: 'ELOCKLOST' })
+    }
+    return origAssert2()
+  }
+  triggerSyncAndFail = true
+  failOnAssertCall = 0
+  await assert.rejects(
+    rt2.secretEndpoint('secret-set', { name: 'KEPT_KEY', value: 'attempted-update-9999' }),
+    /lease lost after reload/,
+  )
+  assert.equal(rt2.secretsView().some(item => item.name === 'KEPT_KEY'), false, 'rollback must not resurrect externally revoked KEPT_KEY')
+  assert.equal(rt2.secretsView().some(item => item.name === 'SURVIVOR_KEY'), true)
+  readOnly2 = undefined
+  const envAfterRollback = shellEnv2.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_KEPT_KEY $DSH_SECRET_SURVIVOR_KEY' },
+  })
+  assert.equal(envAfterRollback.DSH_SECRET_KEPT_KEY, undefined)
+  assert.equal(envAfterRollback.DSH_SECRET_SURVIVOR_KEY, 'survivor-value-7777')
+
+  // Case 5: External deletion (ENOENT) between own rename and continuation must NOT collide
+  // with seenStamp sentinel (null vs ''), so the next read clears deleted keys.
+  readOnlyReason = undefined
+  holdNextRename = true
+  const published5 = new Promise((resolve) => { renamePublishedResolve = resolve })
+  const write5 = rt.secretEndpoint('secret-set', { name: 'TOKEN_DEL', value: 'delete-me-5555' })
+  await published5
+  unlinkSync(secretsPath)
+  releaseRenameResolve()
+  await write5
+  const envAfterDelete = registeredShellEnv.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_TOKEN_DEL $DSH_SECRET_TOKEN_EXT' },
+  })
+  assert.equal(envAfterDelete.DSH_SECRET_TOKEN_DEL, undefined, 'deleted secrets.json must invalidate cached keys')
+  assert.equal(envAfterDelete.DSH_SECRET_TOKEN_EXT, undefined)
+  assert.equal(rt.secretsView().length, 0)
+
+  // Case 6: Pre-write lease loss (call 1) while rt.readOnly() is still undefined but
+  // rt.teamWriteAccess() is undefined must set syncPending and NOT clear it early before
+  // write access returns.
+  let writeAccess2 = { epoch: 1 }
+  rt2.teamWriteAccess = () => writeAccess2
+  rt2.assertTeamWriteLease = () => {
+    if (writeAccess2 === undefined) throw Object.assign(new Error('pre-write lease lost'), { code: 'ELOCKLOST' })
+  }
+  await rt2.secretEndpoint('secret-set', { name: 'PRE_FAIL_KEY', value: 'pre-fail-value-6666' })
+  writeAccess2 = undefined
+  // Reject synchronously at the first assertTeamWriteLease before any file write starts.
+  await assert.rejects(
+    rt2.secretEndpoint('secret-set', { name: 'ANOTHER_KEY', value: 'another-value-6666' }),
+    /pre-write lease lost/,
+  )
+  // Resolve while another host holds the lock but has not yet written secrets.json: syncPending must stay sticky.
+  assert.equal(
+    shellEnv2.resolve({ agent: { id: 'a' }, arguments: { command: 'echo $DSH_SECRET_PRE_FAIL_KEY' } }).DSH_SECRET_PRE_FAIL_KEY,
+    'pre-fail-value-6666',
+  )
+  // External host now revokes PRE_FAIL_KEY, and this host regains write access without any onStoreSync call.
+  const revTmp = `${secretsPath2}.rev6.${Date.now()}.tmp`
+  writeFileSync(revTmp, JSON.stringify({
+    version: 1,
+    secrets: [{ name: 'STAY_KEY', value: 'stay-value-6666', purpose: 'stay', scope: 'all', createdAt: 6, updatedAt: 6 }],
+  }, null, 2))
+  fs.renameSync(revTmp, secretsPath2)
+  writeAccess2 = { epoch: 2 }
+  const envAfterPreFail = shellEnv2.resolve({
+    agent: { id: 'a' },
+    arguments: { command: 'echo $DSH_SECRET_PRE_FAIL_KEY' },
+  })
+  assert.equal(envAfterPreFail.DSH_SECRET_PRE_FAIL_KEY, undefined, 'pre-write lease loss must keep syncPending sticky until write access returns')
+  assert.equal(rt2.secretsView().some(item => item.name === 'STAY_KEY'), true)
 })
 
 test('channel.js forwards AbortSignal to computerEndpoint and bounds staged images with cleanup on dispose', async (t) => {
@@ -1686,8 +1964,9 @@ test('mobile.js bounds string-only avatarRef cache with dispose cleanup and cach
   await ctx.dispose()
 })
 
-test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live turns, evicts orphans, and clears taps on dispose', async (t) => {
+test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live turns, evicts orphans with an end frame, and clears taps on dispose', async (t) => {
   const ctx = fakeContext()
+  const released = []
   const rt = {
     ctx,
     state: seedState(),
@@ -1696,6 +1975,7 @@ test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live tu
     selfOf: id => id,
     onSaved: () => () => {},
     displayItems: () => [],
+    onSessionReleased: listener => { released.push(listener); return () => {} },
   }
   installFeed(rt)
   t.after(() => ctx.dispose())
@@ -1703,6 +1983,11 @@ test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live tu
   const [onStream] = ctx.listeners.get('agent/assistant-stream')
   const [onStatus] = ctx.listeners.get('agent/status')
   const [onDisposed] = ctx.listeners.get('agent/disposed')
+
+  // An attempt that goes away without its own `end` frame still tells a subscriber that has it.
+  const told = []
+  rt.feedTap((ev, data) => { if (ev === 'stream' && data.phase === 'end') told.push(data) })
+  const endsOf = attemptId => told.filter(item => item.attemptId === attemptId)
 
   const replayedStreams = () => {
     const out = []
@@ -1715,14 +2000,23 @@ test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live tu
   onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'att-1', turn: 1 } })
   onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'att-1', chunk: { type: 'text-delta', text: 'hi' } } })
   onStatus({ agent: { id: 'a' }, status: 'idle' })
+  assert.deepEqual(endsOf('att-1'), [{ botId: 'a', sessionId: 'a', attemptId: 'att-1', phase: 'end' }])
   assert.deepEqual(replayedStreams(), [])
 
   // 2. Evict on agent/disposed.
   onStream({ agent: { id: 'b' }, frame: { type: 'start', attemptId: 'att-2', turn: 1 } })
   onDisposed({ agent: { id: 'b' } })
+  assert.deepEqual(endsOf('att-2'), [{ botId: 'b', sessionId: 'b', attemptId: 'att-2', phase: 'end' }])
   assert.deepEqual(replayedStreams(), [])
 
-  // 3. thinking-delta refreshes updatedAt so entry survives past original 5-min window.
+  // 3. Evict when the Session is released.
+  assert.equal(released.length, 1)
+  onStream({ agent: { id: 'b' }, frame: { type: 'start', attemptId: 'att-3', turn: 2 } })
+  released[0]('b')
+  assert.deepEqual(endsOf('att-3'), [{ botId: 'b', sessionId: 'b', attemptId: 'att-3', phase: 'end' }])
+  assert.deepEqual(replayedStreams(), [])
+
+  // 4. thinking-delta refreshes updatedAt so entry survives past original 5-min window.
   t.mock.timers.enable({ apis: ['Date'] })
   onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'att-think', turn: 2 } })
   t.mock.timers.tick(4 * 60_000)
@@ -1730,21 +2024,168 @@ test('feed.js refreshes updatedAt on non-text chunks, protects active rt.live tu
   t.mock.timers.tick(2 * 60_000) // 6 min since start, only 2 min since thinking-delta!
   assert.equal(replayedStreams().some(item => item.attemptId === 'att-think'), true, 'thinking-delta must refresh updatedAt')
 
-  // 4. Active rt.live turn is NOT evicted even after >5 min of total silence!
+  // 5. Active rt.live turn is NOT evicted even after >5 min of total silence!
   rt.live.set('a', { turn: 2 })
   t.mock.timers.tick(6 * 60_000)
   assert.equal(replayedStreams().some(item => item.attemptId === 'att-think'), true, 'active rt.live turn must not be evicted past WRITING_TTL_MS')
+  assert.deepEqual(endsOf('att-think'), [])
 
-  // 5. Once rt.live turn clears, truly orphaned entry past 5 min IS evicted.
+  // 6. Once rt.live turn clears, truly orphaned entry past 5 min IS evicted: the subscriber
+  // that had it is told, and a new one has nothing to replay.
   rt.live.delete('a')
   assert.deepEqual(replayedStreams(), [])
+  assert.deepEqual(endsOf('att-think'), [{ botId: 'a', sessionId: 'a', attemptId: 'att-think', phase: 'end' }])
 
-  // 6. Taps cleared on dispose.
+  // 7. Taps cleared on dispose.
   const tapEvents = []
   rt.feedTap((ev, data) => tapEvents.push([ev, data]))
   await ctx.dispose()
   rt.publishFeed('live', {})
   assert.equal(tapEvents.length, 0)
+})
+
+test('feed.js opens a subscriber at hello, with no eviction frame before it', async (t) => {
+  const ctx = fakeContext()
+  const rt = {
+    ctx,
+    state: seedState(),
+    live: new Map(),
+    chatOwners: new Map([['a', 'a']]),
+    selfOf: id => id,
+    onSaved: () => () => {},
+    displayItems: () => [],
+  }
+  installFeed(rt)
+  t.after(() => ctx.dispose())
+  const [onStream] = ctx.listeners.get('agent/assistant-stream')
+  t.mock.timers.enable({ apis: ['Date'] })
+  onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'stale', turn: 1 } })
+  onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'stale', chunk: { type: 'text-delta', text: 'old' } } })
+  t.mock.timers.tick(6 * 60_000)
+  const told = []
+  rt.feedTap((ev, data) => { if (ev === 'stream') told.push(data) })
+  const seen = []
+  const off = rt.subscribeFeed((event, data) => { seen.push([event, data]) })
+  off()
+  // The eviction still reaches the subscriber that had the attempt; this one starts at hello.
+  assert.deepEqual(told, [{ botId: 'a', sessionId: 'a', attemptId: 'stale', phase: 'end' }])
+  assert.equal(seen[0][0], 'hello')
+  assert.equal(seen.some(([event]) => event === 'stream'), false)
+})
+
+test('feed.js holds live events that arrive while it replays a snapshot, so none is lost or precedes hello', async (t) => {
+  const ctx = fakeContext()
+  const rt = {
+    ctx,
+    state: seedState(),
+    live: new Map(),
+    chatOwners: new Map([['a', 'a']]),
+    selfOf: id => id,
+    onSaved: () => () => {},
+    displayItems: () => [],
+  }
+  installFeed(rt)
+  t.after(() => ctx.dispose())
+  const [onStream] = ctx.listeners.get('agent/assistant-stream')
+  onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'writing', turn: 1 } })
+  onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'writing', chunk: { type: 'text-delta', text: 'half' } } })
+  const seen = []
+  const off = rt.subscribeFeed((event, data) => {
+    seen.push([event, data])
+    // An event of its own arrives while the snapshot is still being replayed.
+    if (event === 'hello') rt.publishFeed('live', {})
+  })
+  off()
+  assert.deepEqual(seen.map(([event]) => event), ['hello', 'stream', 'stream', 'live'])
+  assert.deepEqual(seen[1][1], { botId: 'a', sessionId: 'a', attemptId: 'writing', phase: 'start' })
+  assert.deepEqual(seen[2][1], { botId: 'a', sessionId: 'a', attemptId: 'writing', text: 'half' })
+})
+
+test('feed.js sends a chunk that arrives during hello once: it is a live event, not part of the snapshot', async (t) => {
+  const ctx = fakeContext()
+  const rt = {
+    ctx,
+    state: seedState(),
+    live: new Map(),
+    chatOwners: new Map([['a', 'a']]),
+    selfOf: id => id,
+    onSaved: () => () => {},
+    displayItems: () => [],
+  }
+  installFeed(rt)
+  t.after(() => ctx.dispose())
+  const [onStream] = ctx.listeners.get('agent/assistant-stream')
+  onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'writing', turn: 1 } })
+  onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'writing', chunk: { type: 'text-delta', text: 'half' } } })
+  const seen = []
+  const off = rt.subscribeFeed((event, data) => {
+    seen.push([event, data])
+    if (event !== 'hello') return
+    // The reply keeps coming while the handshake is delivered.
+    onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'writing', chunk: { type: 'text-delta', text: ' and more' } } })
+  })
+  off()
+  const texts = seen.filter(([event]) => event === 'stream').map(([, data]) => data.text).filter(Boolean)
+  assert.deepEqual(texts, ['half', ' and more'])
+  assert.deepEqual(seen.map(([event]) => event), ['hello', 'stream', 'stream', 'stream'])
+})
+
+test('feed.js subscribeFeed drains held events in strict FIFO order even when draining publishes synchronously', async (t) => {
+  const ctx = fakeContext()
+  const rt = {
+    ctx,
+    state: seedState(),
+    live: new Map(),
+    chatOwners: new Map([['a', 'a']]),
+    selfOf: id => id,
+    onSaved: () => () => {},
+    displayItems: () => [],
+  }
+  installFeed(rt)
+  t.after(() => ctx.dispose())
+  const seen = []
+  const off = rt.subscribeFeed((event, data) => {
+    seen.push(event === 'hello' ? 'hello' : data?.tag)
+    if (event === 'hello') {
+      rt.publishFeed('live', { tag: 'first' })
+      rt.publishFeed('live', { tag: 'second' })
+    } else if (data?.tag === 'first') {
+      // Must queue behind already-held `second` instead of overtaking it.
+      rt.publishFeed('live', { tag: 'third' })
+    }
+  })
+  off()
+  assert.deepEqual(seen, ['hello', 'first', 'second', 'third'])
+})
+
+test('feed.js replayFeed prunes stale attempts and replays live writing attempts', async (t) => {
+  const ctx = fakeContext()
+  const rt = {
+    ctx,
+    state: seedState(),
+    live: new Map(),
+    chatOwners: new Map([['a', 'a']]),
+    selfOf: id => id,
+    onSaved: () => () => {},
+    displayItems: () => [],
+  }
+  installFeed(rt)
+  t.after(() => ctx.dispose())
+  const [onStream] = ctx.listeners.get('agent/assistant-stream')
+  t.mock.timers.enable({ apis: ['Date'] })
+  onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'stale', turn: 1 } })
+  onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'stale', chunk: { type: 'text-delta', text: 'old' } } })
+  t.mock.timers.tick(6 * 60_000)
+  onStream({ agent: { id: 'a' }, frame: { type: 'start', attemptId: 'fresh', turn: 2 } })
+  onStream({ agent: { id: 'a' }, frame: { type: 'chunk', attemptId: 'fresh', chunk: { type: 'text-delta', text: 'live' } } })
+
+  const replayed = []
+  rt.replayFeed((event, data) => replayed.push([event, data]))
+  assert.equal(replayed[0][0], 'hello')
+  assert.deepEqual(replayed.slice(1), [
+    ['stream', { botId: 'a', sessionId: 'a', attemptId: 'fresh', phase: 'start' }],
+    ['stream', { botId: 'a', sessionId: 'a', attemptId: 'fresh', text: 'live' }],
+  ])
 })
 
 test('approvals.js removes abort listeners on normal settle and cleans up pending/listeners on dispose', async () => {

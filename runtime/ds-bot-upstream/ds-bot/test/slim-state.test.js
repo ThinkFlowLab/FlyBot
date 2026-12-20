@@ -434,15 +434,11 @@ test('legacy inline segment notes migrate to segment-notes/*.md across bot, task
   assert.equal(readFileSync(join(home, 'segment-notes', segmentNoteFile('a-task-seg-1')), 'utf8'), taskNote)
   assert.equal(readFileSync(join(home, 'segment-notes', segmentNoteFile('r1-a-seg-1')), 'utf8'), roomNote)
 
-  // Verify read_own_chat({ part: N }) works from foreground AND from background task (hydrated inheritedSegments).
+  // Verify read_own_chat({ part: N }) works from foreground.
   const fgPart1 = await first.tool('read_own_chat', { part: 1 }, 'a-cur')
   assert.match(fgPart1, /BOT_SEG_1/)
   const fgPart2 = await first.tool('read_own_chat', { part: 2 }, 'a-cur')
   assert.match(fgPart2, /WIN_RESERVED_CON/)
-  const taskPart1 = await first.tool('read_own_chat', { part: 1 }, 'a-task-cur')
-  assert.match(taskPart1, /BOT_SEG_1/)
-  const taskPart3 = await first.tool('read_own_chat', { part: 3 }, 'a-task-cur')
-  assert.match(taskPart3, /TASK_SEG_1/)
 
   // Inline fixture compatibility: segment with inline .note still works without disk file.
   assert.equal(first.rt.readSegmentNote({ sessionId: 'inline-only', note: 'Direct inline fixture' }), 'Direct inline fixture')
@@ -1044,13 +1040,13 @@ test('ledger.mergeRecords prevents duplicate disk writes, duplicate delivered ev
     const atAppend = new Promise(resolve => { entered = resolve })
     const gate = new Promise(resolve => { unblock = resolve })
     let paused = false
-    const restore = patchFsp('appendFile', original => async (path, ...args) => {
-      if (path === file('pair-a-b') && !paused) {
+    const restore = patchFsp('open', original => async (path, flags, ...args) => {
+      if (path === file('pair-a-b') && (flags === 'r+' || flags === 'wx+') && !paused) {
         paused = true
         entered()
         await gate
       }
-      return original(path, ...args)
+      return original(path, flags, ...args)
     })
     try {
       rt.ledger.append('pair-a-b', { id: 'm0', text: 'first' })

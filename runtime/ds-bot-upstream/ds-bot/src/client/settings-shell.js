@@ -25,8 +25,23 @@ import { settingsPreferences } from './settings-preferences.js'
 import { callServiceMethod, readServiceMember } from './host-service.js'
 
 // The child slots of the seat, as ui-settings declares their types.
+// The row that holds the settings trigger. `bt-host-triggerRow` is an external anchor,
+// not styling: third-party sidebar entries find DSH's settings trigger row by
+// `[class*="settingsArea"] [class*="triggerRow"]` (the class DSH's ui-settings-general
+// used). This shell replaces that row, so without the marker those entries silently
+// fall back (#1238). DS Bot's own CSS keys off `bt-settings-row` only.
+export const SETTINGS_ROW_CLASS = 'bt-settings-row bt-host-triggerRow'
+export const GENERAL_ITEM_SLOTS = [
+  'settings.general.item',
+  'settings.general.group.display.item',
+  'settings.general.group.interaction.item',
+  'settings.general.group.notifications.item',
+  'settings.general.group.data.item',
+  'settings.general.group.updates.item',
+]
 export const SETTINGS_CHILDREN = {
   'settings.launcher': { kind: 'single', scope: 'root' },
+  'settings.notice': { kind: 'single', scope: 'root' },
   'settings.trigger': { kind: 'single', scope: 'root' },
   'settings.header': { kind: 'single', scope: 'root' },
   'settings.action': { kind: 'list', scope: 'root' },
@@ -34,7 +49,8 @@ export const SETTINGS_CHILDREN = {
   'settings.section': { kind: 'list', scope: 'root' },
   'settings.section.icon': { kind: 'list', scope: 'root', inline: true },
   'settings.onboarding': { kind: 'list', scope: 'root' },
-  'settings.general.item': { kind: 'list', scope: 'root' },
+  'settings.general.group': { kind: 'list', scope: 'root' },
+  ...Object.fromEntries(GENERAL_ITEM_SLOTS.map(name => [name, { kind: 'list', scope: 'root' }])),
 }
 
 // DSH's preview notice keeps its acknowledgement in ui-settings-general's own settings,
@@ -228,7 +244,7 @@ export function SettingsShell(props) {
   useEffect(() => {
     const appeared = seen.current === undefined && step !== undefined
     seen.current = step
-    if (appeared && settings) actions.closeSettings()
+    if (appeared && settings) actions?.closeSettings?.()
   }, [step, settings])
   const complete = (id) => {
     finishOnboarding()
@@ -243,9 +259,10 @@ export function SettingsShell(props) {
   // A layout effect, so the Settings dialog changes hands before the next paint.
   useLayoutEffect(() => holdSeat?.(), [])
   const open = settings !== null && settings !== undefined
-  const openSettings = () => actions.openSettings('overview')
+  const openSettings = sectionId => actions?.openSettings?.(typeof sectionId === 'string' && sectionId !== '' ? sectionId : 'overview')
   return h(Fragment, null,
-    h('div', { className: 'bt-settings-row', 'data-rail': wide ? undefined : '' },
+    h('div', { className: SETTINGS_ROW_CLASS, 'data-rail': wide ? undefined : '' },
+      wide ? renderSlot('settings.notice', { openSettings }) : null,
       renderSlot('settings.launcher', {
         wide, settingsOpen: open, openSettings, openOnboarding,
         ...(shortcut?.keys?.length ? { settingsShortcut: { keys: shortcut.keys, aria: shortcut.aria } } : {}),
@@ -283,20 +300,140 @@ export function SettingsShell(props) {
       current: rnKept.current ?? roster.releaseNotes?.current ?? null,
       notesUrl: rnKept.notesUrl ?? updateNotesUrl,
       leaving: rnLeaving,
+      readOnly: Boolean(roster.readOnly),
+      actions,
       onClose: () => actions.closeReleaseNotes?.(),
     }), document.body)) : null,
     step !== undefined ? renderSlot('settings.onboarding', {
       stepId: step.id, explicit: requested !== undefined, complete: () => complete(step.id),
-      openSection: (id) => { finishOnboarding(); actions.openSettings(...settingsPlace(id)) },
+      openSection: (id) => { finishOnboarding(); actions?.openSettings?.(...settingsPlace(id)) },
     }, { only: step.id }) : null)
 }
 
-// Where one of DSH's section ids opens in DS Bot's Settings.
+// Where one of DSH's section ids opens in DS Bot's Settings. Sections whose content
+// DS Bot's own pages carry open those pages; Web search drops the legacy dsh deep link
+// for its canonical route; engine diagnostics lives one level into Plugins.
 export function settingsPlace(id) {
   if (id === 'general') return ['general']
   if (id === 'models') return ['models']
   if (id === 'account') return ['account']
+  if (id === 'web-search') return ['web-search']
+  if (id === 'engine-diagnostics') return ['plugins', 'diagnostics']
   return ['dsh', id]
+}
+
+// Section ids whose content DS Bot's own pages carry (MERGED_SECTIONS in settings.js).
+const MERGED_SETTINGS_SECTIONS = new Set(['general', 'models', 'plugins', 'web-search', 'engine-diagnostics', 'account'])
+// One level into engine diagnostics (DIAGNOSTIC_TARGETS in settings.js).
+const DIAGNOSTIC_SUBTARGETS = new Set(['shell', 'agent-loop', 'subagent', 'inventory'])
+
+// The settings.section id an open dialog route shows, mirroring how SettingsDialog
+// resolves its route (settings.js): legacy deep links first (only when their target
+// section is registered), then the merged pages that stand in for a section, then a
+// registered dsh page's own section. Every other page is a place of DS Bot's own
+// settings (or a fallback to Overview), so it reads as no section at all.
+export function sectionOfRoute(page, id, registered) {
+  const has = name => registered === undefined || registered === null || registered.has(name)
+  if (page !== 'dsh' && page !== 'plugins') {
+    if (page === 'general' || page === 'models') return page
+    if (page === 'account' || page === 'web-search') return has(page) ? page : undefined
+    return undefined
+  }
+  const [sectionId, subTarget] = typeof id === 'string' ? id.split(':', 2) : [undefined, undefined]
+  if (sectionId === undefined || sectionId === '') return undefined
+  if (has('account') && page === 'dsh' && sectionId === 'account') return 'account'
+  if (has('web-search') && (
+    (page === 'dsh' && (sectionId === 'web-search' || (sectionId === 'plugins' && subTarget === 'web-search')))
+    || (page === 'plugins' && sectionId === 'dsh' && subTarget === 'web-search')
+  )) return 'web-search'
+  if (has('engine-diagnostics') && (
+    (page === 'plugins' && sectionId === 'diagnostics')
+    || (page === 'plugins' && sectionId === 'dsh' && DIAGNOSTIC_SUBTARGETS.has(subTarget))
+    || (page === 'dsh' && sectionId === 'plugins' && DIAGNOSTIC_SUBTARGETS.has(subTarget))
+  )) return 'engine-diagnostics'
+  if (has('plugins') && ((page === 'dsh' && sectionId === 'plugins') || (page === 'plugins' && sectionId === 'dsh'))) return 'plugins'
+  if (page === 'dsh' && !MERGED_SETTINGS_SECTIONS.has(sectionId) && has(sectionId)) return sectionId
+  return undefined
+}
+
+// The live store the seat publishes, mirroring the shell store DSH's own shell publishes
+// (createSettingsShellStore in dsh-client-ui-settings-general): a singleton instance whose
+// actions a plugin outside the seat uses to open Settings on its own section. Where that
+// store is the dialog's state, this one mirrors it instead — DS Bot's Settings opens from
+// many places, so `open` and `activeId` follow the `ui` and `sections` sources and the
+// actions write through `actions`. `activeId` is the registered settings.section id of
+// what the dialog shows, or undefined on a page of DS Bot's own; a `select` while the
+// dialog is closed stages the id for the next `open` without drawing anything.
+export function settingsShellMirror({ actions, ui, sections }) {
+  const listeners = new Set()
+  let live = true
+  let staged
+  let mirror
+  const readSettings = () => ui.getSnapshot()?.settings ?? null
+  const readRegistered = () => {
+    if (typeof sections?.getSnapshot !== 'function') return null
+    return new Set(sections.getSnapshot().map(row => row.id).filter(Boolean))
+  }
+  const derive = () => {
+    const settings = readSettings()
+    if (settings === null || settings === undefined) {
+      return { open: false, activeId: staged }
+    }
+    return { open: true, activeId: sectionOfRoute(settings.page, settings.id, readRegistered()) }
+  }
+  const recompute = () => {
+    if (!live) return
+    const settings = readSettings()
+    // Closing the dialog clears the selection everywhere, the staged one included.
+    if (mirror?.open === true && (settings === null || settings === undefined)) staged = undefined
+    const next = derive()
+    if (mirror !== undefined && next.open === mirror.open && next.activeId === mirror.activeId) return
+    mirror = next
+    for (const listener of Array.from(listeners)) {
+      try { listener() } catch { /* isolate third-party subscriber errors from the shell ui source */ }
+    }
+  }
+  // The first snapshot mirrors reality; listeners join before any change.
+  mirror = derive()
+  const offUi = typeof ui.subscribe === 'function' ? ui.subscribe(recompute) : () => {}
+  const offSections = typeof sections?.subscribe === 'function' ? sections.subscribe(recompute) : () => {}
+  const valid = id => typeof id === 'string' && id !== ''
+  const openPlace = (id) => { actions.openSettings(...settingsPlace(id)) }
+  const mirrorActions = {
+    // Already open stays put: DSH's open() only raises the dialog, it never reselects.
+    open: () => {
+      if (!live) return
+      if (mirror.open) return
+      if (valid(staged)) openPlace(staged)
+      else actions.openSettings('overview')
+    },
+    close: () => {
+      if (!live) return
+      staged = undefined
+      actions.closeSettings()
+      recompute()
+    },
+    select: (id) => {
+      if (!live || !valid(id)) return
+      if (mirror.open) {
+        if (mirror.activeId !== id) openPlace(id)
+        return
+      }
+      staged = id
+      recompute()
+    },
+    openSection: (id) => {
+      if (!live || !valid(id)) return
+      if (mirror.open && mirror.activeId === id) return
+      openPlace(id)
+    },
+  }
+  return {
+    getSnapshot: () => mirror,
+    subscribe: (listener) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+    actions: mirrorActions,
+    dispose: () => { live = false; offUi(); offSections(); listeners.clear() },
+  }
 }
 
 // The Host now runs another release than this page: reload, or keep the page.
@@ -436,13 +573,39 @@ export function installSettingsShell(ctx, { face, actions, ui, held }) {
     subscribe: listener => readServiceMember(ctx, 'shortcuts', 'catalog')?.subscribe(listener) ?? (() => {}),
   }
   const sections = ledgerSource(slots, locale, 'settings.section', sectionRows)
-  const items = ledgerSource(slots, locale, 'settings.general.item', itemRows)
+  const itemSources = GENERAL_ITEM_SLOTS.map(name => ledgerSource(slots, locale, name, entries =>
+    itemRows(entries).map(row => ({ ...row, slot: name }))))
+  let itemSnapshots = []
+  let itemList = []
+  const items = {
+    getSnapshot() {
+      const snapshots = itemSources.map(source => source.getSnapshot())
+      if (snapshots.some((rows, i) => rows !== itemSnapshots[i])) {
+        itemSnapshots = snapshots
+        const named = new Map()
+        for (const row of snapshots.flat()) if (row.id !== '') named.set(row.id, row)
+        itemList = [...named.values()].sort(byOrder)
+      }
+      return itemList
+    },
+    subscribe(listener) {
+      const offs = itemSources.map(source => source.subscribe(listener))
+      return () => { for (const off of offs) off() }
+    },
+  }
   const steps = ledgerSource(slots, locale, 'settings.onboarding', stepRows)
   const seat = seatHold(held)
+  const resolveActions = (incoming) => {
+    const faceActions = face()?.actions
+    if (typeof faceActions?.openSettings === 'function') return faceActions
+    if (typeof actions?.openSettings === 'function') return actions
+    return incoming ?? faceActions ?? actions
+  }
   const shellFace = () => {
     const base = face()
     return {
       ...base,
+      actions: resolveActions(base?.actions),
       preferences: settingsPreferences(ctx),
       reconnect: () => callServiceMethod(ctx, 'connection', 'reconnect'),
       openDesktopUpdate: () => update.open(),
@@ -456,21 +619,41 @@ export function installSettingsShell(ctx, { face, actions, ui, held }) {
       },
     }
   }
+  // Pin DS Bot's action bag on the seat wrapper: `sidebar.settings` also publishes
+  // DSH's mirror `store` whose `actions` ({ open, close, select, openSection }) uses
+  // the same prop name, and outer slot wrappers can pass an `actions` prop too (#2278).
+  const BoundSettingsShell = props => h(SettingsShell, { ...props, actions: resolveActions(props.actions) })
+  BoundSettingsShell.displayName = 'DsBot(SettingsShell)'
   const disposers = [
     () => update.dispose(),
     // A profile that turned DSH's shell back on keeps it: the seat's child slots are then
     // declared already, and DS Bot's dialog stays on its own pages.
     // SettingsShell holds the seat itself while it is mounted (`holdSeat`).
     slots.inject('sidebar.settings', () => {
+      // DSH's own shell publishes its live shell store on the seat so a plugin outside it
+      // can deep-link into its settings section (`entries('sidebar.settings')[0].store`).
+      // Holding the seat in its place means publishing the same handle (#2637).
+      const mirror = settingsShellMirror({ actions, ui, sections })
       let off
       try {
-        off = slots.register({ name: 'sidebar.settings', inject: shellFace, children: SETTINGS_CHILDREN }, SettingsShell)
+        off = slots.register({
+          name: 'sidebar.settings', inject: shellFace, children: SETTINGS_CHILDREN,
+          store: { create: () => mirror },
+        }, BoundSettingsShell)
       } catch (error) {
+        mirror.dispose()
         console.warn('[ds-bot] DSH settings shell is on; DS Bot settings show its own pages only', error)
         return () => {}
       }
-      const trigger = slots.inject('settings.trigger', () => slots.register({ name: 'settings.trigger' }, TriggerContent))
-      return () => { trigger(); off() }
+      let trigger
+      try {
+        trigger = slots.inject('settings.trigger', () => slots.register({ name: 'settings.trigger' }, TriggerContent))
+      } catch (error) {
+        off()
+        mirror.dispose()
+        throw error
+      }
+      return () => { trigger(); off(); mirror.dispose() }
     }),
   ]
   if (carrier?.protocolVersion === 1) {
@@ -512,13 +695,27 @@ export function installSettingsShell(ctx, { face, actions, ui, held }) {
       }, HostReleasePrompt)), 'ds-bot: host release prompt')
     }),
     // Notifications are this window's own switches, so the row registers without a form.
-    ctx.effect(() => slots.inject('settings.general.item', () => slots.register({
-      name: 'settings.general.item', id: 'notifications', order: 5,
-    }, NotificationsRow)), 'ds-bot: notifications row'),
+    // Register reactively on both legacy `settings.general.item` (DSH 0.2.2) and the 0.3.0
+    // group slot instead of snapshotting `slots.spec(...)` once: native 0.2.2 / 0.3.0 shells
+    // each declare only their own generation's slot, while DS Bot's shell (`items`) and
+    // desktop bridge (`useDshSettingsBridge`) deduplicate by `id` in `GENERAL_ITEM_SLOTS` order.
+    ctx.effect(() => {
+      const offs = []
+      try {
+        for (const name of ['settings.general.item', 'settings.general.group.notifications.item']) {
+          offs.push(slots.inject(name, () => slots.register({
+            name, id: 'notifications', order: 5,
+          }, NotificationsRow)))
+        }
+      } catch (error) {
+        for (const off of offs.reverse()) off()
+        throw error
+      }
+      return () => { for (const off of offs.reverse()) off() }
+    }, 'ds-bot: notifications row'),
     ctx.inject(['configForms'], (scope) => {
-      scope.effect(() => slots.inject('settings.general.item', () => slots.register({
-        name: 'settings.general.item', id: 'developer-tools', order: 15,
-        inject: () => ({
+      scope.effect(() => {
+        const injectDev = () => ({
           hooks: { developerTools: scope.configForms.developerTools.enabled },
           setEnabled: async (enabled) => {
             const form = scope.configForms.get('ui-settings')
@@ -529,8 +726,20 @@ export function installSettingsShell(ctx, { face, actions, ui, held }) {
               callServiceMethod(ctx, 'productAnalytics', 'track', 'code_work_view_toggle', { is_enabled: enabled }, timestamp)
             }
           },
-        }),
-      }, DeveloperToolsRow)), 'ds-bot: code work view row')
+        })
+        const offs = []
+        try {
+          for (const name of ['settings.general.item', 'settings.general.group.display.item']) {
+            offs.push(slots.inject(name, () => slots.register({
+              name, id: 'developer-tools', order: 15, inject: injectDev,
+            }, DeveloperToolsRow)))
+          }
+        } catch (error) {
+          for (const off of offs.reverse()) off()
+          throw error
+        }
+        return () => { for (const off of offs.reverse()) off() }
+      }, 'ds-bot: code work view row')
     }),
     ctx.inject(['remote', 'remote.settings', 'configForms'], (scope) => {
       if (!scope.remote.$host?.isLoopback) return

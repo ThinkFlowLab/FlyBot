@@ -12,7 +12,7 @@ const { JSDOM } = createRequire(join(process.env.DSH_HARNESS ?? join(PLUGIN, '..
 
 const { outputFiles } = await build({
   stdin: {
-    contents: "export { QueueDock } from './src/client/queue-dock.js'",
+    contents: "export * from './src/client/queue-dock.js'",
     resolveDir: PLUGIN,
   },
   bundle: true, format: 'cjs', platform: 'browser', write: false, logLevel: 'silent',
@@ -88,4 +88,106 @@ test('a user send still in flight shows as sending', () => {
   const { rows, texts } = collect(tree)
   assert.equal(rows.length, 1)
   assert.ok(texts.includes('Sending…'))
+})
+
+test('the session dock only draws host-projected group rows, never native rows or pending echoes', () => {
+  const SessionQueueDock = module.exports.SessionQueueDock ?? QueueDock
+  const group = { id: 'room', sessionId: 'relay', ownParts: ['old-relay'], parts: ['member', 'old-member'] }
+  const roster = { ready: true, rooms: [group], byId: {}, agentOf: {} }
+  const raw = row('reminder', 'schedule', 'private reminder purpose')
+  let nativeReads = 0
+  const render = (sessionId, queues, snapshot = roster, pendingSubmissions = [], subagent = null) => collect(SessionQueueDock({
+    sessionId,
+    useProjection: () => { nativeReads++; return { 'next-turn': [raw] } },
+    useSession: selector => selector({ running: true, pendingSubmissions, subagent }),
+    useRoster: selector => selector(snapshot),
+    useSessionQueues: selector => selector(queues),
+    updateQueue: async () => ({ ok: true }),
+    actions: { reportError: () => {} },
+  }))
+
+  for (const sessionId of ['relay', 'old-relay', 'member', 'old-member']) {
+    assert.deepEqual(render(sessionId, undefined).texts, [])
+    assert.deepEqual(render(sessionId, {}).texts, [])
+    assert.deepEqual(render(sessionId, { [sessionId]: [row('reminder', 'schedule', '[hidden until vault unlocks]')] }).texts, ['[hidden until vault unlocks]'])
+    const masked = render(sessionId, { [sessionId]: [row('reminder', 'schedule', '[secret]')] })
+    assert.deepEqual(masked.texts, ['[secret]'])
+    assert.equal(masked.rows[0].props.key, raw.id)
+    assert.deepEqual(render(sessionId, undefined, roster, [{ placement: 'queued', requestId: 'pending', text: 'private pending echo' }]).texts, [])
+  }
+  assert.deepEqual(render('member', undefined, { ready: false }).texts, [])
+  assert.deepEqual(render('child', undefined, { ...roster, agentOf: { child: 'agent' } }, [], { address: { parentSessionId: 'member' } }).texts, [])
+  assert.equal(nativeReads, 0)
+  assert.deepEqual(render('private', {}, { ...roster, byId: { private: { id: 'private' } } }).texts, [raw.content[0].text])
+  assert.equal(nativeReads, 1)
+})
+
+test('idle queued row enables the send button and dispatches kind=send instead of trapping the user', async () => {
+  const calls = []
+  const findButtons = (node, out = []) => {
+    if (!node || typeof node !== 'object') return out
+    if (Array.isArray(node)) { for (const item of node) findButtons(item, out); return out }
+    if (typeof node.type === 'function') return findButtons(node.type(node.props), out)
+    if (node.type === 'button') out.push(node)
+    return findButtons(node.props?.children, out)
+  }
+
+  const idleTree = QueueDock({
+    useSession: selector => selector({ running: false, pendingSubmissions: [], subagent: null }),
+    useProjection: () => ({ 'next-turn': [row('u1', 'user', 'stuck while idle')] }),
+    updateQueue: async (itemId, action) => { calls.push({ itemId, action }); return { ok: true } },
+    loadImage: async () => 'about:blank',
+    actions: { reportError: () => {} },
+  })
+  const idleSendBtn = findButtons(idleTree).find(btn => btn.props['aria-label'] === 'Send queued message')
+  assert.ok(idleSendBtn, 'idle queued row renders an enabled Send queued message button')
+  assert.equal(idleSendBtn.props.disabled, false, 'send button must NOT be disabled while idle')
+  assert.notEqual(idleSendBtn.props.title, 'Only while a turn is running')
+  idleSendBtn.props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ itemId: 'u1', action: { kind: 'send' } }])
+
+  const runningTree = QueueDock({
+    useSession: selector => selector({ running: true, pendingSubmissions: [], subagent: null }),
+    useProjection: () => ({ 'next-turn': [row('u2', 'user', 'while running')] }),
+    updateQueue: async (itemId, action) => { calls.push({ itemId, action }); return { ok: true } },
+    loadImage: async () => 'about:blank',
+    actions: { reportError: () => {} },
+  })
+  const runningSteerBtn = findButtons(runningTree).find(btn => btn.props['aria-label'] === 'Steer queued message')
+  assert.ok(runningSteerBtn, 'running queued row keeps Steer queued message label')
+  assert.equal(runningSteerBtn.props.disabled, false)
+  runningSteerBtn.props.onClick()
+  await Promise.resolve()
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])), { itemId: 'u2', action: { kind: 'steer' } })
+
+  // Idle send returning session/steer-unavailable surfaces the failure notice instead of swallowing it.
+  const reported = []
+  const blockedTree = QueueDock({
+    useSession: selector => selector({ running: false, pendingSubmissions: [], subagent: null }),
+    useProjection: () => ({ 'next-turn': [row('u3', 'user', 'blocked by switch')] }),
+    updateQueue: async () => ({ ok: false, error: { code: 'session/steer-unavailable' } }),
+    loadImage: async () => 'about:blank',
+    actions: { reportError: err => reported.push(err.message) },
+  })
+  findButtons(blockedTree).find(btn => btn.props['aria-label'] === 'Send queued message').props.onClick()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(reported.length, 1, 'idle send steer-unavailable must report an error notice')
+
+  // Group room dock keeps arrow-up disabled while idle (`canSendIdle: false`).
+  const SessionQueueDock = module.exports.SessionQueueDock
+  const roomRoster = { ready: true, rooms: [{ id: 'room', sessionId: 'relay', ownParts: [], parts: [] }], byId: {}, agentOf: {} }
+  const roomTree = SessionQueueDock({
+    sessionId: 'relay',
+    useProjection: () => ({ 'next-turn': [] }),
+    useSession: selector => selector({ running: false, pendingSubmissions: [], subagent: null }),
+    useRoster: selector => selector(roomRoster),
+    useSessionQueues: selector => selector({ relay: [row('r1', 'user', 'group queued')] }),
+    updateQueue: async () => ({ ok: true }),
+    actions: { reportError: () => {} },
+  })
+  const roomBtn = findButtons(roomTree).find(btn => btn.props['aria-label'] === 'Steer queued message')
+  assert.ok(roomBtn, 'group room keeps Steer queued message label while idle')
+  assert.equal(roomBtn.props.disabled, true, 'group room keeps steer button disabled while idle')
+  assert.equal(roomBtn.props.title, 'Only while a turn is running')
 })

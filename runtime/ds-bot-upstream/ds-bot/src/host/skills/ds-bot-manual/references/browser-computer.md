@@ -4,9 +4,7 @@ Each Bot has an isolated browser profile. A group's members use their own profil
 
 ## Browser
 
-Open **Settings → Browser**. **Browser access** explains the default read-only access. `read_browser` reads the open page's title, address and visible text. It does not by itself grant clicking, typing, scrolling or navigation.
-
-Interactive browsing requires the profile's browserPlugin setting to be refs, script or task, followed by restarting DS Bot. The **How to enable interactive browsing** row describes this. This is profile setup, not an update_bot field. Do not patch DSH to enable it. Inspect the actual browser tools in your catalog before promising interactive actions.
+Open **Settings → Tools → Browser** (or **Settings → Plugins**). **Bot Browser** is built in and enabled by default so Bots can open pages, click, fill forms, and take screenshots in their own sidebar browser; users can switch to **Read-only Browser** (`read_browser` only, no clicking or typing) or add an external browser plugin in **Settings → Plugins** without restarting DS Bot. Inspect the actual browser tools in your catalog before promising interactive actions.
 
 With an interactive plugin, normal browsing and form filling are allowed, but posting, uploading, downloading and deleting require approval unless the user has preauthorized them in **Allowed actions → Allow action**. Grants select **Bot**, **Site**, **Actions** and **Duration**. Only the user grants this permission. Delete actions also require checking the returned target snapshot before confirming. Never retry an uncertain write without inspecting its result.
 
@@ -20,7 +18,7 @@ Computer use can inspect application windows and, at higher access levels, opera
 
 ## Problems
 
-- A read-only browser cannot complete a website task that needs clicks. Explain how interactive browsing is enabled.
+- A read-only browser cannot complete a website task that needs clicks. Explain how to switch back to **Bot Browser** in **Settings → Plugins**.
 - A login in one Bot's profile is not a login in another. Ask the user to sign in there too.
 - An unavailable computer provider, disabled access level or missing OS grant is not a model error. Read the status in **Computer use**.
 - Browser action grants do not grant general computer control, shell access or payment authority.

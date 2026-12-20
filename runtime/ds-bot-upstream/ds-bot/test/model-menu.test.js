@@ -6,7 +6,7 @@ import { build } from 'esbuild'
 
 const bundle = await build({
   stdin: {
-    contents: "export * from './src/client/model-menu.js'\nexport { stepMenuFocus } from './src/client/motion.js'",
+    contents: "export * from './src/client/model-menu.js'\nexport { stepMenuFocus } from './src/client/motion.js'\nexport { makeTailContext } from './src/client/request-registry.js'",
     resolveDir: fileURLToPath(new URL('..', import.meta.url)),
   },
   bundle: true, format: 'cjs', platform: 'node', write: false,
@@ -32,10 +32,15 @@ const sandbox = {
   },
 }
 runInNewContext(bundle.outputFiles[0].text, sandbox)
-const { groupModels, ModelChoiceDock, ModelKeyCard, effortStops, EffortBar, stepMenuFocus, ModelRows, ModelGroupList, groupOpen, toggledGroup, manualFor } = module.exports
+const { groupModels, ModelChoiceTail, ModelKeyCard, effortStops, EffortBar, stepMenuFocus, ModelRows, ModelGroupList, groupOpen, toggledGroup, manualFor, makeTailContext } = module.exports
 
+const EXPAND_NAMES = new Set(['Slider', 'DeepView', 'PendingFrame', 'SettledFrame', 'DeepViewOptions', 'DeepViewFields', 'DeepViewActions'])
 function nodes(tree, match) {
+  if (Array.isArray(tree)) return tree.flatMap(child => nodes(child, match))
   if (!tree || typeof tree !== 'object') return []
+  if (typeof tree.type === 'function' && EXPAND_NAMES.has(tree.type.name)) {
+    return nodes(tree.type({ ...tree.props, children: tree.children }), match)
+  }
   return [...(match(tree) ? [tree] : []), ...(tree.children ?? []).flatMap(child => nodes(child, match))]
 }
 
@@ -44,15 +49,26 @@ function dock(models, { model, ready = true, harness = true } = {}) {
   const picked = []
   const bot = { id: 'chief', name: 'Chief', model }
   const roster = { ready, byId: { chief: bot }, models, defaultModel: models[0]?.ref }
-  const tree = ModelChoiceDock({
-    sessionId: bot.id, useRoster: select => select(roster),
-    actions: {
-      updateBot: (id, patch) => { picked.push([id, patch.model]); return Promise.resolve() },
-      ...(harness ? { openSettings: () => {}, openHarnessOnboarding: () => {} } : {}),
-    },
+  const tree = ModelChoiceTail({
+    ctx: makeTailContext({
+      sessionId: bot.id,
+      hooks: { useRoster: select => select(roster) },
+      actions: {
+        updateBot: (id, patch) => { picked.push([id, patch.model]); return Promise.resolve() },
+        ...(harness ? { openSettings: () => {}, openHarnessOnboarding: () => {} } : {}),
+      },
+    }),
   })
   return { tree, picked }
 }
+
+const textOf = node => (Array.isArray(node)
+  ? node.map(textOf).join('')
+  : typeof node === 'string' || typeof node === 'number'
+    ? String(node)
+    : node && typeof node === 'object'
+      ? (node.children ?? []).map(textOf).join('')
+      : '')
 
 const models = [
   { ref: 'official/flash', provider: 'official', providerName: 'DeepSeek', name: 'DeepSeek Flash' },
@@ -62,16 +78,16 @@ const models = [
 
 test('the first model choice shows provider groups and keeps each model route', () => {
   const { tree, picked } = dock(models)
-  const groups = nodes(tree, node => node.props.className === 'bt-model-choice-group')
+  const groups = nodes(tree, node => node.props.className === 'bt-q-group')
   assert.deepEqual(groups.map(group => group.props['aria-label']), ['DeepSeek', 'Ollama'])
-  assert.deepEqual(groups.map(group => nodes(group, node => node.props.className === 'bt-model-choice-provider')[0].children[0]), ['DeepSeek', 'Ollama'])
+  assert.deepEqual(groups.map(group => textOf(nodes(group, node => node.props.className === 'bt-q-group-label')[0])), ['DeepSeek', 'Ollama'])
   const buttons = groups.map(group => nodes(group, node => node.type === 'button'))
-  assert.deepEqual(buttons.map(list => list.map(button => button.children[0])), [['DeepSeek Flash', 'DeepSeek Pro'], ['DeepSeek Flash']])
+  assert.deepEqual(buttons.map(list => list.map(button => textOf(nodes(button, n => n.props.className === 'bt-q-label')[0]))), [['DeepSeek Flash', 'DeepSeek Pro'], ['DeepSeek Flash']])
   assert.match(buttons[0][0].props.title, /official\/flash.*Harness default/)
   buttons[1][0].props.onClick()
   buttons[0][0].props.onClick()
   assert.deepEqual(picked, [['chief', 'local/flash'], ['chief', 'official/flash']])
-  assert.equal(nodes(tree, node => node.type === 'button' && node.children.includes('Manage models')).length, 1)
+  assert.equal(nodes(tree, node => node.type === 'button' && textOf(node).includes('Manage models')).length, 1)
 })
 
 test('providers with the same display name stay distinct, and unnamed providers use their id', () => {
@@ -90,13 +106,13 @@ test('providers with the same display name stay distinct, and unnamed providers 
 
 test('an unavailable model offers the same provider groups', () => {
   const { tree } = dock(models, { model: 'gone/flash' })
-  assert.deepEqual(nodes(tree, node => node.props.className === 'bt-model-choice-group').map(group => group.props['aria-label']), ['DeepSeek', 'Ollama'])
-  assert.ok(nodes(tree, node => node.props.className === 'bt-bubble')[0].children[0].includes('not available anymore'))
+  assert.deepEqual(nodes(tree, node => node.props.className === 'bt-q-group').map(group => group.props['aria-label']), ['DeepSeek', 'Ollama'])
+  assert.ok(textOf(nodes(tree, node => node.props.className === 'bt-q-title')[0]).includes('not available anymore'))
 })
 
 test('an empty catalog offers setup choices, and a ready model needs no choice dock', () => {
   const { tree } = dock([])
-  assert.deepEqual(nodes(tree, node => node.type === 'button').map(button => button.children[0]), [
+  assert.deepEqual(nodes(tree, node => node.type === 'button').map(button => textOf(nodes(button, n => n.props.className === 'bt-q-label')[0] ?? button)), [
     'Enter a DeepSeek API key', 'Open settings to set up a custom model',
   ])
   assert.equal(dock(models, { model: models[0].ref }).tree, null)
@@ -104,7 +120,7 @@ test('an empty catalog offers setup choices, and a ready model needs no choice d
 })
 
 test('without DSH\'s own settings, the choice offers no way into them', () => {
-  const buttons = tree => nodes(tree, node => node.type === 'button').map(button => button.children[0])
+  const buttons = tree => nodes(tree, node => node.type === 'button').map(button => textOf(nodes(button, n => n.props.className === 'bt-q-label')[0] ?? button))
   assert.deepEqual(buttons(dock(models, { harness: false }).tree), ['DeepSeek Flash', 'DeepSeek Pro', 'DeepSeek Flash'])
   assert.deepEqual(buttons(dock([], { harness: false }).tree), [])
 })
@@ -215,7 +231,7 @@ const keyless = [
 ]
 
 test('models that need an API key are no choice', () => {
-  const buttons = tree => nodes(tree, node => node.type === 'button').map(button => button.children[0])
+  const buttons = tree => nodes(tree, node => node.type === 'button').map(button => textOf(nodes(button, n => n.props.className === 'bt-q-label')[0] ?? button))
   assert.deepEqual(buttons(dock([...keyless, models[1]], { harness: false }).tree), ['DeepSeek Flash'])
   // Without the host's key endpoint, DSH's own settings take the key.
   assert.deepEqual(buttons(dock(keyless).tree), ['Enter a DeepSeek API key', 'Open settings to set up a custom model'])
@@ -224,14 +240,16 @@ test('models that need an API key are no choice', () => {
 test('the first choice asks for the missing API key through the host', () => {
   const saved = []
   const bot = { id: 'chief', name: 'Chief' }
-  const tree = ModelChoiceDock({
-    sessionId: bot.id,
-    useRoster: select => select({ ready: true, byId: { chief: bot }, models: keyless }),
-    actions: { setProviderKey: (provider, value) => { saved.push([provider, value]) } },
+  const tree = ModelChoiceTail({
+    ctx: makeTailContext({
+      sessionId: bot.id,
+      hooks: { useRoster: select => select({ ready: true, byId: { chief: bot }, models: keyless }) },
+      actions: { setProviderKey: (provider, value) => { saved.push([provider, value]) } },
+    }),
   })
-  assert.match(nodes(tree, node => node.props.className === 'bt-bubble')[0].children[0], /need a DeepSeek API key/)
   const [card] = nodes(tree, node => node.props.model !== undefined)
   assert.equal(card.props.model.provider, 'official')
+  assert.match(String(card.props.detail ?? ''), /need a DeepSeek API key/)
   assert.equal(nodes(tree, node => node.props.className === 'bt-model-chips').length, 0)
 })
 
@@ -251,10 +269,14 @@ test('the DeepSeek API key card links to the key page and says the API is billed
 
 test('setting up a custom model opens the Models page of Settings', () => {
   const opened = []
-  const choices = actions => nodes(ModelChoiceDock({
-    sessionId: 'chief', useRoster: select => select({ ready: true, byId: { chief: { id: 'chief', name: 'Chief' } }, models: [] }), actions,
+  const choices = actions => nodes(ModelChoiceTail({
+    ctx: makeTailContext({
+      sessionId: 'chief',
+      hooks: { useRoster: select => select({ ready: true, byId: { chief: { id: 'chief', name: 'Chief' } }, models: [] }) },
+      actions,
+    }),
   }), node => node.type === 'button')
-  const custom = list => list.find(button => button.children[0] === 'Open settings to set up a custom model')
+  const custom = list => list.find(button => textOf(button).includes('Open settings to set up a custom model'))
   custom(choices({ openModels: () => opened.push('models'), openSettings: page => opened.push(`settings:${page}`) })).props.onClick()
   custom(choices({ openSettings: page => opened.push(`settings:${page}`) })).props.onClick()
   assert.deepEqual(opened, ['models', 'settings:models'])

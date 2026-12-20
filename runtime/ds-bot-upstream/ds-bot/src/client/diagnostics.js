@@ -1,6 +1,14 @@
 // What went wrong in this browser, for Settings → Feedback and the report it builds.
 // Calls whose failures the interface swallows (polls, previews) still land here.
-import { t, language } from './i18n.js'
+import { localAgentHostText, t, language } from './i18n.js'
+import {
+  FAILURE_SHORT_LABELS as FAILURES,
+  LOCAL_AGENT_HOST_REASON_CODES,
+  PROVIDER_REASON_MAX as PROVIDER_REASON_MAX_CLIENT,
+  extractFailureReason,
+  isAuthLikeFailure,
+  shouldShowProviderReason,
+} from '../shared/failure-reason.js'
 
 const MAX = 30
 // The same failure again within this window bumps a count instead of a new line.
@@ -41,44 +49,46 @@ export const clientErrors = () => entries.map(entry => (entry.count > 1 ? { ...e
 
 export function clientFacts() {
   return {
-    surface: globalThis.dsBotApp ? 'DS Bot Desktop' : window.dshDesktop ? 'DSH Desktop' : 'DSH Web',
+    surface: globalThis.dsBotApp ? 'DS Bot Desktop' : globalThis.dsBotPlugins ? 'DS Bot Web' : window.dshDesktop ? 'DSH Desktop' : 'DSH Web',
     language: language(),
     userAgent: navigator.userAgent,
   }
 }
 
-// Short words for the provider-neutral failure codes of DSH's LLM layer.
-const FAILURES = {
-  MISSING_CREDENTIAL: 'The model has no API key',
-  INVALID_CREDENTIAL: 'The API key is not in the right format',
-  AUTH: 'The API key was rejected',
-  CONTENT_POLICY: 'The model service blocked the content',
-  CONTENT_REFUSED: 'The model service refused the content',
-  QUOTA: 'The account is out of quota',
-  ACCOUNT_QUOTA: 'The account is out of quota',
-  ACCOUNT_SIGN_IN_REQUIRED: 'The DeepSeek account needs a sign-in',
-  ACCOUNT_SIGNED_OUT: 'The DeepSeek account is signed out',
-  ACCOUNT_TOKEN_INVALID: 'The DeepSeek account sign-in has expired',
-  RATE_LIMIT: 'Too many requests to the model',
-  CONTEXT_WINDOW_EXCEEDED: 'The conversation is too long for the model',
-  LOCAL_AGENT_SESSION_LOST: 'The local agent session could not be resumed',
-  INVALID_REQUEST: 'The model service refused the request',
-  SERVER: 'The model service failed',
-  NO_ADAPTER: 'The model service this Bot is set to no longer exists',
-  TIMEOUT: 'The model took too long to answer',
-  TRANSPORT: 'Could not reach the model service',
-  MODEL_SWITCH_COMPACTION_FAILED: "The conversation could not be compacted for the model switch",
-  TURN_PAUSED_LOOP: 'Paused to prevent a repeating loop',
-  TURN_PAUSED_SWITCH_LIMIT: 'Paused after repeated automatic part switches',
-  SESSION: 'Its group conversation could not open',
-  SESSION_RESET: 'Its group conversation could not open, so it starts a new one next time',
+// Codes whose raw messages are constructed by DS Bot's own local-agent host layer
+// (never external HTTP provider error bodies), so localAgentHostText() can safely localize
+// them using only local-agent rules without colliding with UI labels or form-validation rules.
+const HOST_REASON_CODES = LOCAL_AGENT_HOST_REASON_CODES
+
+export { isAuthLikeFailure, shouldShowProviderReason }
+
+// Extracts a concise, human-readable reason from a raw provider error message
+// (unwrapping JSON bodies, HTML gateway pages, and leading status prefixes).
+// Returns '' for auth-shaped errors (providers may echo API keys) and uninformative noise.
+export function extractProviderReason(raw, code, status) {
+  if (isAuthLikeFailure(code, status) || typeof raw !== 'string') return ''
+  const extracted = extractFailureReason(raw, { code, max: false })
+  if (extracted === '') return ''
+  const text = HOST_REASON_CODES.has(code) ? localAgentHostText(extracted) : extracted
+  return text.length > PROVIDER_REASON_MAX_CLIENT ? `${text.slice(0, PROVIDER_REASON_MAX_CLIENT - 1).trimEnd()}…` : text
 }
 
 // The short words for a known code, or undefined.
 export const knownFailure = code => (Object.hasOwn(FAILURES, code ?? '') ? t(FAILURES[code]) : undefined)
 
-export function failureLabel(code, message) {
+export function failureLabel(code, message, status) {
+  if (isAuthLikeFailure(code, status)) return knownFailure('AUTH')
   return knownFailure(code) ?? (message || code || t('Unknown error'))
+}
+
+export function failureLabelWithStatus(code, status, message) {
+  const authLike = isAuthLikeFailure(code, status)
+  const base = authLike
+    ? knownFailure('AUTH')
+    : (knownFailure(code) ?? (extractProviderReason(message, code, status) || message || code || t('Unknown error')))
+  if (status === undefined || status === null || status === '') return base
+  const codeText = String(status)
+  return base.includes(`(${codeText})`) ? base : `${base} (${codeText})`
 }
 
 // GitHub refuses very long addresses; past this the diagnostics go by the clipboard.

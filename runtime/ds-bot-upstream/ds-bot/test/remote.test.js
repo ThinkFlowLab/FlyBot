@@ -764,6 +764,25 @@ test('dsBot Remote RPC refuses Always allow and subagent parent image reads, str
   assert.equal(allowOnce.ok, true)
   assert.equal(allowOnce.value.ok, true)
 
+  // 1b. `computer-app-answer` with answer: 'full' is refused before reaching channelCall.
+  const deniedComputerFull = await gateway.dispatchRpc(
+    `${RPC_NAMESPACE}/call`,
+    { args: { endpoint: 'computer-app-answer', payload: { id: 'ca-1', answer: 'full' } } },
+    new AbortController().signal,
+    ownerPeer(),
+  )
+  assert.equal(deniedComputerFull.ok, true)
+  assert.equal(deniedComputerFull.value.ok, false)
+  assert.equal(deniedComputerFull.value.error.code, 'bot/refused')
+  const allowComputerOnce = await gateway.dispatchRpc(
+    `${RPC_NAMESPACE}/call`,
+    { args: { endpoint: 'computer-app-answer', payload: { id: 'ca-1', answer: 'once' } } },
+    new AbortController().signal,
+    ownerPeer(),
+  )
+  assert.equal(allowComputerOnce.ok, true)
+  assert.equal(allowComputerOnce.value.ok, true)
+
   // 2. `image` with non-empty `parent` (subagent child session read) is refused; plain `image` is allowed.
   const deniedParentImg = await gateway.dispatchRpc(
     `${RPC_NAMESPACE}/call`,

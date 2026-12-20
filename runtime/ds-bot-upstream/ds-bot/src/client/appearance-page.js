@@ -9,13 +9,14 @@ import { ArrowUpIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, S
 import { BotAvatar } from './mark.js'
 import { accentIn, BACKGROUND_STARTS, deriveThemeMode, moveBasics, themesOf, effectsOf, flatWidthOf, layoutOf, thinkingShown, widthOf, MESSAGE_WIDTH } from './themes.js'
 import { parseVscodeTheme } from './vscode-theme-import.js'
-import { backgroundPaint, DEFAULT_APPEARANCE_CHANGE, leaveSafeAppearance, onSafeAppearance, pictureUrl, safeAppearance, triggerColorMorph } from './appearance.js'
+import { backgroundPaint, DEFAULT_APPEARANCE_CHANGE, leaveSafeAppearance, onSafeAppearance, pictureUrl, safeAppearance, setPinnedPicture, triggerColorMorph } from './appearance.js'
 import { call } from './api.js'
 import { BLUR, contrast, DENSITIES, DIM, FONT_SIZE, fontStack, LINE_HEIGHT, MAX_BACKGROUND_BYTES, MAX_CSS, MAX_FONT, READABLE, readAppearance, readThemeFile, SURFACE, themeFile, utf8Length } from '../shared/appearance.js'
 import { Segmented, useLinger } from './motion.js'
 import { registerPopupOwner } from './popup-ownership.js'
 import { ESCAPE_PRIORITY, useEscape } from './overlay-hooks.js'
 import { measureSelectPlace } from './select-menu.js'
+import { Slider as UiSlider } from './ui/slider.js'
 import { hostText, t } from './i18n.js'
 
 const capitalize = word => word[0].toUpperCase() + word.slice(1)
@@ -94,10 +95,7 @@ function useResting(value, save, delay = 350, scope = undefined) {
 }
 
 export function Slider({ label, value, min, max, step, format = String, save, disabled = false }) {
-  const [shown, pick] = useResting(value, save)
-  return h('div', { className: 'bt-range', style: { '--bt-fill': `${((shown - min) / (max - min)) * 100}%` } },
-    h('input', { type: 'range', min, max, step, value: shown, disabled, 'aria-label': label, 'aria-valuetext': format(shown), onChange: event => { if (!disabled) pick(Number(event.target.value)) } }),
-    h('output', null, format(shown)))
+  return h(UiSlider, { label, value, min, max, step, format, delay: 350, disabled, onCommit: save })
 }
 
 function ColorField({ label, value, save, hint, disabled = false }) {
@@ -132,6 +130,12 @@ function ColorInput({ label, value, save, hint, scope, disabled = false }) {
 // reads the live theme and background.
 function LookPreview({ roster, prefs, background }) {
   const [, setLoaded] = useState(0)
+  const owner = useId()
+  const pinnedPicture = background?.kind === 'image' ? background.image : undefined
+  useLayoutEffect(() => {
+    setPinnedPicture(owner, pinnedPicture)
+    return () => setPinnedPicture(owner, undefined)
+  }, [owner, pinnedPicture])
   const paint = background === undefined ? undefined : backgroundPaint(background, id => pictureUrl(id, call, () => setLoaded(count => count + 1)))
   const bots = roster.bots ?? []
   const main = roster.byId?.[roster.mainBotIds?.[0]] ?? bots[0]
@@ -273,16 +277,16 @@ function ThemeSection({ prefs, actions, run, Section, Row, Choice, ownWindow, ds
   const [accent, pickAccent, dropAccent] = useResting(prefs.accent ?? themes.deepseek.light.accent, (value) => { triggerColorMorph(); return run(actions.setPrefs({ accent: value })) })
   const custom = Boolean(prefs.accent) && !ACCENT_INKS.some(ink => INKS[ink][0] === prefs.accent)
   return h(Section, { title: t('Theme') },
-    ownWindow ? h(Row, { label: t('Color mode') }, h(Choice, { label: t('Color mode'), value: appearance.mode ?? 'system', options: MODES, disabled: readOnly, pick: (id) => { triggerColorMorph(); return run(actions.setPrefs({ appearance: { mode: id } })) } })) : null,
+    ownWindow ? h(Row, { label: t('Color mode'), settingId: 'color-mode' }, h(Choice, { label: t('Color mode'), value: appearance.mode ?? 'system', options: MODES, disabled: readOnly, pick: (id) => { triggerColorMorph(); return run(actions.setPrefs({ appearance: { mode: id } })) } })) : null,
     ownWindow ? null : dshRows.filter(row => dshRowId(row) === 'appearance'),
-    h('div', { className: 'bt-look-themes', 'data-tour': 'theme-grid' },
+    h('div', { className: 'bt-look-themes', 'data-tour': 'theme-grid', 'data-setting': 'theme-picker' },
       Object.entries(themes).map(([id, theme]) => h(ThemeCard, { key: id, id, theme, current, dark, pick, disabled: readOnly },
         theme.own ? h(OwnThemeActions, { id, theme, prefs, actions, run, disabled: readOnly }) : null)),
       h('div', { className: 'bt-look-theme bt-look-new' },
         h('button', { type: 'button', className: 'bt-look-tact', disabled: readOnly, onClick: create }, t('New theme')),
         h('label', { className: 'bt-look-tact', 'data-disabled': readOnly ? '' : undefined }, t('Import…'),
           h('input', { type: 'file', accept: 'application/json,.json,.jsonc', hidden: true, disabled: readOnly, onChange: (event) => { const file = event.target.files?.[0]; event.target.value = ''; if (!readOnly && file) void run(importFile(file)) } })))),
-    h(Row, { label: t('Accent'), tour: 'accent' },
+    h(Row, { label: t('Accent'), tour: 'accent', settingId: 'accent' },
       h('div', { className: 'bt-swatches' },
         h('button', { type: 'button', className: 'bt-swatch bt-swatch-default', disabled: readOnly, title: t('Theme accent'), 'aria-label': t('Theme accent'), 'aria-pressed': !prefs.accent, onClick: () => { if (readOnly) return undefined; dropAccent(); triggerColorMorph(); return run(actions.setPrefs({ accent: null })) } }),
         ACCENT_INKS.map(ink => h('button', {
@@ -297,14 +301,15 @@ function ThemeSection({ prefs, actions, run, Section, Row, Choice, ownWindow, ds
 // other surfaces following them (themes.js moveBasics); "More colors" sets each one. A
 // built-in theme is copied into a theme of your own on the first change, so the built-in
 // one stays as it is.
-export function ColorsSection({ prefs, actions, run, Section, Row, Choice, readOnly = false }) {
+export function ColorsSection({ prefs, actions, run, Section, Row, Choice, readOnly = false, openMore = 0 }) {
   const dark = useDarkMode()
   const themes = themesOf(prefs)
   const current = themes[prefs.theme] ? prefs.theme : 'deepseek'
   const theme = themes[current]
   const [mode, setMode] = useState(() => (dark ? 'dark' : 'light'))
   useEffect(() => { setMode(dark ? 'dark' : 'light') }, [dark])
-  const [more, setMore] = useState(false)
+  const [more, setMore] = useState(() => Boolean(openMore))
+  useEffect(() => { if (openMore) setMore(true) }, [openMore])
   // The copy a built-in theme's first change saves into, while that theme stays in use.
   const target = useRef(null)
   const live = useRef(current)
@@ -345,7 +350,7 @@ export function ColorsSection({ prefs, actions, run, Section, Row, Choice, readO
     const hint = ratio !== undefined && ratio < READABLE ? t('Hard to read · {ratio}:1', { ratio: ratio.toFixed(1) }) : undefined
     // Keyed by the color alone: the first change copies a built-in theme into your own, and
     // the fields must stay as they are then, or a color being typed in another one is lost.
-    return h(Row, { key: `${mode}-${key}`, label: t(label) }, h(ColorInput, { label: t(label), value, disabled: readOnly, scope: target.current?.id === current ? target.current.from : current, save: color => save(colors => change(colors, color), extra), hint }))
+    return h(Row, { key: `${mode}-${key}`, label: t(label), settingId: `color-${key}` }, h(ColorInput, { label: t(label), value, disabled: readOnly, scope: target.current?.id === current ? target.current.from : current, save: color => save(colors => change(colors, color), extra), hint }))
   }
   return h(Section, { title: theme.own ? t('Colors · {name}', { name: theme.label }) : t('Colors'), action: h(Choice, { label: t('Colors'), value: mode, options: [['light', 'Light mode'], ['dark', 'Dark mode']], pick: setMode }) },
     // The accent here is the theme's; the team's accent above gives way to it.
@@ -359,7 +364,7 @@ export function ColorsSection({ prefs, actions, run, Section, Row, Choice, readO
         h('span', null, more ? t('Fewer settings') : t('More settings')),
         more || folded === undefined ? null : h('span', { className: 'bt-look-warn' }, t('Hard to read · {ratio}:1', { ratio: folded.toFixed(1) }))),
       h('span', { className: 'bt-chevron bt-collapse-chevron', 'data-open': more || undefined }, h(ChevronDownIcon))),
-    h(Row, { key: `${mode}-derive`, label: t('Derive from 2 colors') },
+    h(Row, { key: `${mode}-derive`, label: t('Derive from 2 colors'), settingId: 'colors-derive' },
       h(DeriveColors, {
         colors, teamAccent: accentIn(theme, mode, prefs.accent), mode, disabled: readOnly,
         save: derived => save(() => derived, { accent: null }),
@@ -615,10 +620,10 @@ function TextSection({ prefs, actions, run, Section, Row, ownWindow, dshRows, re
   const [fonts, load] = useLocalFonts()
   const set = change => run(actions.setPrefs({ appearance: change }))
   return h(Section, { title: t('Text') },
-    h(Row, { label: t('Interface font') }, h(FontField, { label: t('Interface font'), kind: 'ui', value: appearance.uiFont, disabled: readOnly, save: uiFont => set({ uiFont }), fonts, load })),
-    h(Row, { label: t('Code font') }, h(FontField, { label: t('Code font'), kind: 'code', value: appearance.codeFont, disabled: readOnly, save: codeFont => set({ codeFont }), fonts, load })),
-    ownWindow ? h(Row, { label: t('Font size') }, h(Slider, { label: t('Font size'), value: appearance.fontSize ?? FONT_SIZE.initial, min: FONT_SIZE.min, max: FONT_SIZE.max, step: 1, disabled: readOnly, save: fontSize => set({ fontSize }) })) : null,
-    ownWindow ? h(Row, { label: t('Line height') }, h(Slider, { label: t('Line height'), value: appearance.lineHeight ?? LINE_HEIGHT.initial, min: LINE_HEIGHT.min, max: LINE_HEIGHT.max, step: 0.05, format: value => value.toFixed(2), disabled: readOnly, save: lineHeight => set({ lineHeight }) })) : null,
+    h(Row, { label: t('Interface font'), settingId: 'ui-font' }, h(FontField, { label: t('Interface font'), kind: 'ui', value: appearance.uiFont, disabled: readOnly, save: uiFont => set({ uiFont }), fonts, load })),
+    h(Row, { label: t('Code font'), settingId: 'code-font' }, h(FontField, { label: t('Code font'), kind: 'code', value: appearance.codeFont, disabled: readOnly, save: codeFont => set({ codeFont }), fonts, load })),
+    ownWindow ? h(Row, { label: t('Font size'), settingId: 'font-size' }, h(Slider, { label: t('Font size'), value: appearance.fontSize ?? FONT_SIZE.initial, min: FONT_SIZE.min, max: FONT_SIZE.max, step: 1, disabled: readOnly, save: fontSize => set({ fontSize }) })) : null,
+    ownWindow ? h(Row, { label: t('Line height'), settingId: 'line-height' }, h(Slider, { label: t('Line height'), value: appearance.lineHeight ?? LINE_HEIGHT.initial, min: LINE_HEIGHT.min, max: LINE_HEIGHT.max, step: 0.05, format: value => value.toFixed(2), disabled: readOnly, save: lineHeight => set({ lineHeight }) })) : null,
     ownWindow ? null : dshRows.filter(row => dshRowId(row) !== 'appearance'))
 }
 
@@ -681,7 +686,7 @@ export function BackgroundEditor({ value, save, actions, run, Row, Choice, disab
     kind === 'gradient' ? h(Fragment, null,
       h(Row, { label: t('Colors') }, h('span', { className: 'bt-look-pair' }, h(ColorField, { label: t('Start color'), value: value.from, disabled, save: from => set({ from }) }), h(ColorField, { label: t('End color'), value: value.to, disabled, save: to => set({ to }) }))),
       h(Row, { label: t('Angle') }, h(Slider, { label: t('Angle'), value: value.angle ?? 180, min: 0, max: 359, step: 1, disabled, format: angle => `${angle}°`, save: angle => set({ angle }) }))) : null,
-    kind === 'image' ? h(Row, { label: t('Fit') }, h(Choice, { label: t('Fit'), value: value.fit ?? 'cover', options: FITS, disabled, pick: fit => set({ fit }) })) : null,
+    kind === 'image' ? h(Row, { label: t('Image layout') }, h(Choice, { label: t('Image layout'), value: value.fit ?? 'cover', options: FITS, disabled, pick: fit => set({ fit }) })) : null,
     kind === 'image' ? h(Row, { label: t('Blur') }, h(Slider, { label: t('Blur'), value: value.blur ?? 0, min: BLUR.min, max: BLUR.max, step: 1, disabled, format: blur => `${blur} px`, save: blur => set({ blur }) })) : null,
     kind === 'none' ? null : h(Row, { label: t('Dim') }, h(Slider, { label: t('Dim'), value: value.dim ?? 0, min: DIM.min, max: DIM.max, step: 5, disabled, format: dim => `${dim}%`, save: dim => set({ dim }) })),
     kind === 'none' ? null : h(Row, { label: t('Surface opacity') }, h(Slider, { label: t('Surface opacity'), value: value.surface ?? SURFACE.initial, min: SURFACE.min, max: SURFACE.max, step: 2, disabled, format: surface => `${surface}%`, save: surface => set({ surface }) })))
@@ -704,7 +709,7 @@ function StylesheetField({ value, save, disabled = false }) {
   const [text, setText] = useState(value ?? '')
   useEffect(() => setText(value ?? ''), [value])
   const size = utf8Length(text)
-  return h('div', { className: 'bt-set-row bt-look-css-row' },
+  return h('div', { className: 'bt-set-row bt-look-css-row', 'data-setting': 'custom-css' },
     h('div', { className: 'bt-set-copy' },
       h('span', null, t('Your stylesheet')),
       h('span', { className: 'bt-set-hint' }, t('Loaded last, after every other style. Hold Shift while the window opens to start without it.'))),
@@ -718,7 +723,7 @@ function StylesheetField({ value, save, disabled = false }) {
  * @param {boolean} props.ownWindow - the desktop app's own window: it owns light or dark, fonts and window material
  * @param {Array<import('react').ReactElement>} props.dshRows - DSH's own appearance rows (light or dark, font size), keyed by id; DSH only
  */
-export function AppearancePage({ roster, actions, run, Section, Row, Choice, Switch, ownWindow, dshRows = [] }) {
+export function AppearancePage({ roster, actions, run, Section, Row, Choice, Switch, ownWindow, dshRows = [], openMoreColors = 0 }) {
   const readOnly = Boolean(roster?.readOnly)
   const prefs = roster.prefs ?? {}
   const appearance = readAppearance(prefs.appearance)
@@ -739,13 +744,13 @@ export function AppearancePage({ roster, actions, run, Section, Row, Choice, Swi
       h('button', { type: 'button', className: 'bt-soft bt-soft-sm', onClick: leaveSafeAppearance }, t('Turn them back on'))) : null,
     h(LookPreview, { key: 'preview', roster, prefs, background: safe ? undefined : appearance.background }),
     h(ThemeSection, { key: 'theme', prefs, actions, run, Section, Row, Choice, ownWindow, dshRows, readOnly }),
-    h(ColorsSection, { key: 'colors', prefs, actions, run, Section, Row, Choice, readOnly }),
+    h(ColorsSection, { key: 'colors', prefs, actions, run, Section, Row, Choice, readOnly, openMore: openMoreColors }),
     h(TextSection, { key: 'text', prefs, actions, run, Section, Row, ownWindow, dshRows, readOnly }),
     h(Section, { key: 'density' },
-      h(Row, { label: t('Density') }, h(Choice, { label: t('Density'), value: appearance.density ?? 'standard', disabled: readOnly, options: DENSITIES.map(id => [id, DENSITY_LABELS[id]]), pick: density => set({ density }) }))),
-    h(Section, { key: 'background', title: t('Window background') },
+      h(Row, { label: t('Density'), settingId: 'density' }, h(Choice, { label: t('Density'), value: appearance.density ?? 'standard', disabled: readOnly, options: DENSITIES.map(id => [id, DENSITY_LABELS[id]]), pick: density => set({ density }) }))),
+    h(Section, { key: 'background', title: t('Window background'), settingId: 'window-background' },
       h(BackgroundEditor, { value: appearance.background, disabled: readOnly, save: background => set({ background }), actions, run, Row, Choice }),
-      ownWindow ? h(Row, { label: t('Window material') },
+      ownWindow ? h(Row, { label: t('Window material'), settingId: 'window-material' },
         h(Switch, {
           label: t('Window material'),
           on: appearance.background === undefined && appearance.material !== false,
@@ -754,16 +759,16 @@ export function AppearancePage({ roster, actions, run, Section, Row, Choice, Swi
         })) : null,
     ),
     h(Section, { key: 'messages', title: t('Messages'), tour: 'layout' },
-      h(Row, { label: t('Message layout') }, h(Choice, { label: t('Message layout'), value: layoutOf(prefs), disabled: readOnly, options: LAYOUTS, pick: id => run(actions.setPrefs({ layout: id })) })),
-      layoutOf(prefs) === 'flat' ? h(Row, { label: t('Text width') }, h(Slider, { label: t('Text width'), value: flatWidthOf(prefs), ...MESSAGE_WIDTH, disabled: readOnly, format: width => `${width}%`, save: flatWidth => run(actions.setPrefs({ flatWidth })) })) : null,
-      h(Row, { label: t('Bubble width') }, h(Slider, { label: t('Bubble width'), value: widthOf(prefs), ...MESSAGE_WIDTH, disabled: readOnly, format: width => `${width}%`, save: width => run(actions.setPrefs({ width })) })),
-      h(Row, { label: t('Show thinking') }, h(Switch, { label: t('Show thinking'), on: thinkingShown(prefs), disabled: readOnly, onChange: thinking => run(actions.setPrefs({ thinking })) }))),
-    h(Section, { key: 'motion', title: t('Motion'), tour: 'motion' },
-      h(Row, { label: t('Interface motion') }, h(Choice, { label: t('Interface motion'), value: effectsOf(prefs), disabled: readOnly, options: EFFECTS, pick: id => run(actions.setPrefs({ effects: id })) })),
-      h(Row, { label: t('Bot animation') }, h(Choice, { label: t('Bot animation'), value: motion, disabled: readOnly, options: MOTIONS, className: 'bt-motion-seg', pick: id => run(actions.setPrefs({ motion: id })) }))),
+      h(Row, { label: t('Message layout'), settingId: 'message-layout' }, h(Choice, { label: t('Message layout'), value: layoutOf(prefs), disabled: readOnly, options: LAYOUTS, pick: id => run(actions.setPrefs({ layout: id })) })),
+      layoutOf(prefs) === 'flat' ? h(Row, { label: t('Text width'), settingId: 'text-width' }, h(Slider, { label: t('Text width'), value: flatWidthOf(prefs), ...MESSAGE_WIDTH, disabled: readOnly, format: width => `${width}%`, save: flatWidth => run(actions.setPrefs({ flatWidth })) })) : null,
+      h(Row, { label: t('Bubble width'), settingId: 'bubble-width' }, h(Slider, { label: t('Bubble width'), value: widthOf(prefs), ...MESSAGE_WIDTH, disabled: readOnly, format: width => `${width}%`, save: width => run(actions.setPrefs({ width })) })),
+      h(Row, { label: t('Show thinking'), settingId: 'show-thinking' }, h(Switch, { label: t('Show thinking'), on: thinkingShown(prefs), disabled: readOnly, onChange: thinking => run(actions.setPrefs({ thinking })) }))),
+    h(Section, { key: 'motion', title: t('Motion'), tour: 'motion', settingId: 'motion-section' },
+      h(Row, { label: t('Interface motion'), settingId: 'interface-motion' }, h(Choice, { label: t('Interface motion'), value: effectsOf(prefs), disabled: readOnly, options: EFFECTS, pick: id => run(actions.setPrefs({ effects: id })) })),
+      h(Row, { label: t('Bot animation'), settingId: 'bot-animation' }, h(Choice, { label: t('Bot animation'), value: motion, disabled: readOnly, options: MOTIONS, className: 'bt-motion-seg', pick: id => run(actions.setPrefs({ motion: id })) }))),
     h(Section, { key: 'advanced', title: t('Advanced') },
       h(StylesheetField, { value: appearance.css, disabled: readOnly, save: css => set({ css }) }),
-      h(Row, { label: t('Restore default appearance'), hint: t('Your own themes stay.') }, h(RestoreButton, { disabled: readOnly, restore: () => { triggerColorMorph(); return run(actions.setPrefs(DEFAULT_APPEARANCE_CHANGE)) } }))),
+      h(Row, { label: t('Restore default appearance'), hint: t('Your own themes stay.'), settingId: 'restore-appearance' }, h(RestoreButton, { disabled: readOnly, restore: () => { triggerColorMorph(); return run(actions.setPrefs(DEFAULT_APPEARANCE_CHANGE)) } }))),
   ]
 }
 
@@ -785,7 +790,6 @@ function PlainChoice({ label, value, options, pick, disabled = false }) {
 export function ChatBackgroundSection({ owner, ownerKind, actions, run, Section, Row = PlainRow, Choice = PlainChoice, disabled = false }) {
   const save = background => run(actions.setChatBackground({ [ownerKind === 'room' ? 'roomId' : 'botId']: owner.id, background }))
   return h(Section, { title: t('Chat background') },
-    h('div', { className: 'bt-look-note' }, owner.background ? t('While this chat is open, its background takes the place of the team background.') : t('This chat uses the team background.')),
     h(BackgroundEditor, { value: readAppearance({ background: owner.background }).background, disabled, save, actions, run, Row, Choice }))
 }
 
@@ -822,7 +826,7 @@ button.bt-look-theme:active,.bt-look-theme-pick:active{transform:scale(.98)}
 .bt-swatch:active{transform:scale(.92)}
 @keyframes bt-swatch-pop{0%{transform:scale(.84)}60%{transform:scale(1.14)}100%{transform:scale(1)}}
 .bt-swatch[aria-pressed=true],.bt-swatch[data-on=true]{animation:bt-swatch-pop .24s cubic-bezier(.22,1,.36,1)}
-body[data-bt-color-morph]:not([data-bt-effects=off]) :is(.bt-settings,.bt-settings-rail,.bt-settings-main,.bt-settings-item,.bt-settings-nav>.bt-thumb,.bt-set-card,.bt-send,.bt-voice,.bt-switch,.bt-look,.bt-look-side,.bt-look-chat,.bt-look-user,.bt-look-bot,.bt-look-think,.bt-look-composer,.bt-look-send,.bt-look-theme,.bt-look-kind,.bt-main-pill,.bt-range input,.bt-anchor,.bt-seg,.bt-seg>.bt-thumb,.bt-sel-tick){transition:background-color .22s cubic-bezier(.22,1,.36,1),color .22s cubic-bezier(.22,1,.36,1),border-color .22s cubic-bezier(.22,1,.36,1),box-shadow .22s cubic-bezier(.22,1,.36,1),fill .22s cubic-bezier(.22,1,.36,1),stroke .22s cubic-bezier(.22,1,.36,1)}
+body[data-bt-color-morph]:not([data-bt-effects=off]) :is(.bt-settings,.bt-settings-rail,.bt-settings-main,.bt-settings-item,.bt-settings-nav>.bt-thumb,.bt-set-card,.bt-send,.bt-voice,.bt-switch,.bt-look,.bt-look-side,.bt-look-chat,.bt-look-user,.bt-look-bot,.bt-look-think,.bt-look-composer,.bt-look-send,.bt-look-theme,.bt-look-kind,.bt-main-pill,.bt-slider-track-slim,.bt-anchor,.bt-seg,.bt-seg>.bt-thumb,.bt-sel-tick){transition:background-color .22s cubic-bezier(.22,1,.36,1),color .22s cubic-bezier(.22,1,.36,1),border-color .22s cubic-bezier(.22,1,.36,1),box-shadow .22s cubic-bezier(.22,1,.36,1),fill .22s cubic-bezier(.22,1,.36,1),stroke .22s cubic-bezier(.22,1,.36,1)}
 body[data-bt-effects=off] :is(.bt-swatch,.bt-look-theme){animation:none;transition:none}
 @media (prefers-reduced-motion:reduce){.bt-swatch,.bt-look-theme{animation:none;transition:none}body[data-bt-color-morph] *{transition:none!important}}
 .bt-look-theme-pick{display:flex;flex-direction:column;width:100%;padding:0;margin:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
@@ -845,7 +849,7 @@ body[data-bt-effects=off] :is(.bt-swatch,.bt-look-theme){animation:none;transiti
 .bt-look-color input{width:28px;height:28px;padding:0;border:.5px solid var(--bt-line-2);border-radius:6px;background:none;cursor:pointer}
 .bt-look-color input::-webkit-color-swatch-wrapper{padding:0}
 .bt-look-color input::-webkit-color-swatch{border:0;border-radius:6px}
-.bt-look-warn{flex-basis:100%;padding-left:32px;color:var(--bt-warn);font-size:11px}
+.bt-look-warn{flex-basis:100%;box-sizing:border-box;padding-left:32px;color:var(--bt-warn);font-size:11px}
 .bt-look-pair{display:flex;gap:16px}
 .bt-look-cin{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .bt-look-derive{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}

@@ -41,3 +41,39 @@ test('the suggested name skips taken names', () => {
   assert.equal(freshBotName(roster, 'Kimi'), 'Kimi 2')
   assert.equal(freshBotName(roster, 'Writer'), 'Writer')
 })
+
+test('the payload carries a trimmed label and instructions, and leaves blank ones out', () => {
+  const look = { shape: 'star', color: 'blue' }
+  assert.deepEqual(createPayload({ name: 'A', look, model: 'cloud/qwen-max', role: '  Research ', instructions: '\n Find sources.  ' }),
+    { name: 'A', color: 'blue', avatar: { shape: 'star' }, model: 'cloud/qwen-max', role: 'Research', instructions: 'Find sources.' })
+  const blank = createPayload({ name: 'A', look, model: 'cloud/qwen-max', role: '   ', instructions: '' })
+  assert.equal('role' in blank, false)
+  assert.equal('instructions' in blank, false)
+})
+
+test('the payload carries trimmed working folders and deduplicated extra folders, leaving blanks out', () => {
+  const look = { shape: 'star', color: 'blue' }
+  assert.deepEqual(
+    createPayload({
+      name: 'A',
+      look,
+      model: 'cloud/qwen-max',
+      workDir: '  /repo/main ',
+      extraDirs: [' /repo/shared ', '/repo/main', '', '  ', '/repo/shared', '/repo/docs'],
+    }),
+    {
+      name: 'A',
+      color: 'blue',
+      avatar: { shape: 'star' },
+      model: 'cloud/qwen-max',
+      workDir: '/repo/main',
+      extraDirs: ['/repo/shared', '/repo/docs'],
+    },
+  )
+  const teamOnly = createPayload({ name: 'A', look, model: 'cloud/qwen-max', workDir: '   ', extraDirs: [''] })
+  assert.equal('workDir' in teamOnly, false)
+  assert.equal('extraDirs' in teamOnly, false)
+  const extraOnly = createPayload({ name: 'A', look, model: 'cloud/qwen-max', workDir: '', extraDirs: ['/repo/docs'] })
+  assert.equal('workDir' in extraOnly, false)
+  assert.deepEqual(extraOnly.extraDirs, ['/repo/docs'])
+})

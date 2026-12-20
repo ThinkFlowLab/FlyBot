@@ -149,3 +149,22 @@ test('a private Bot stays closed to other Bots when it is asked for by name', as
   assert.match(own, /- Diary \(Notes, private, you\) — Keep the diary of the user\./)
   assert.doesNotMatch(await list({ group: 'Desk' }, 'b'), /Diary/)
 })
+
+test('list_bots shows attached capabilities and catalog packs for visible Bots, never leaking private Bots', async (t) => {
+  const { list, rt, stop } = await start()
+  t.after(stop)
+  await rt.capabilitySave({ name: 'echo', kind: 'mcp', description: 'Echo MCP', transport: 'stdio', command: 'node', args: [], env: {} }, { ui: true })
+  await rt.capabilitySave({ name: 'guide', kind: 'skill', description: 'Style guide', content: 'Keep it brief.' }, { ui: true })
+  await rt.capabilitySave({ name: 'secret-skill', kind: 'skill', description: 'Diary skill', content: 'Private.' }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'echo', bot: 'Writer' }, 'a')
+  await rt.changeCapabilityAttachment('attach', { name: 'guide', bot: 'Writer' }, 'a')
+  await rt.changeCapabilityAttachment('attach', { name: 'verified-work', bot: 'Writer', mode: 'catalog' }, 'a')
+  await rt.changeCapabilityAttachment('attach', { name: 'secret-skill' }, 'd')
+
+  const fromChief = await list({}, 'a')
+  assert.match(fromChief, /- Writer \(Write\)\n {2}now: idle\n {2}capabilities: echo \(mcp\), guide \(skill\); catalog: verified-work \(pack\)/)
+  assert.doesNotMatch(fromChief, /secret-skill/)
+
+  const fromDiary = await list({ bot: 'Diary' }, 'd')
+  assert.match(fromDiary, /- Diary \(Notes, private, you\) — Keep the diary of the user\.\n {2}capabilities: secret-skill \(skill\)/)
+})

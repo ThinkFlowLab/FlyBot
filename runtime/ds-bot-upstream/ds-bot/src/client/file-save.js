@@ -8,9 +8,11 @@ import { call } from './api.js'
 import { t } from './i18n.js'
 import { presentedFileTarget } from './file-target.js'
 
-// The slot's action area on one delivered-file card. `available` is DSH's answer to
-// whether the Host can read the file; `pending` is its own action running.
-export function SaveFileAction({ actionUrl, available = true, pending = false }) {
+// The slot's action area on one delivered-file card. DSH's `available` prop reports
+// Host desktop availability for native open/reveal actions, not browser download
+// capability, so Save stays enabled on headless hosts and only disables while a
+// download (`busy`) or native action (`pending`) is running.
+export function SaveFileAction({ actionUrl, pending = false }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
   const target = presentedFileTarget(actionUrl)
@@ -31,7 +33,7 @@ export function SaveFileAction({ actionUrl, available = true, pending = false })
     })().catch(failure => setError(failure?.message ?? t('Could not save this file'))).finally(() => setBusy(false))
   }
   return h('span', { className: 'bt-file-save' },
-    h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || pending || available !== true, onClick: save },
+    h('button', { type: 'button', className: 'bt-soft bt-soft-sm', disabled: busy || pending, onClick: save },
       busy ? t('Saving…') : t('Save')),
     error === null ? null : h('span', { className: 'bt-set-hint', role: 'alert' }, error))
 }

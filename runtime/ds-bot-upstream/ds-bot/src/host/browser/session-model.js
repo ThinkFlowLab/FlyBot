@@ -1,13 +1,16 @@
+import { randomUUID } from 'node:crypto'
 import {
   createAssistantMessage,
   createSystemMessage,
   createToolResultMessage,
   createUserMessage,
 } from '@deepseek-ai/dsh-llm'
+import { stableCacheKey } from '../cache-key.js'
 import { serviceOf } from '../services.js'
 import { assembleLlmStream } from '../models.js'
 
 const NO_SESSION_MODEL = 'browser_task needs a Bot session model'
+
 const OMITTED_IMAGE = '[Browser screenshot omitted.]'
 
 function routeOf(exec) {
@@ -39,11 +42,7 @@ function imageInput(part) {
 }
 
 function attachmentsOf(ctx) {
-  try {
-    return ctx.get?.('attachments') ?? ctx.attachments
-  } catch {
-    return ctx.attachments
-  }
+  return serviceOf(ctx, 'attachments')
 }
 
 async function userContent(content, attachments, readsImages) {
@@ -163,6 +162,7 @@ async function routeReadsImages(ctx, config, rt) {
 }
 
 export function sessionComplete(ctx, exec, rt) {
+  const cacheSessionId = stableCacheKey('browser-task', typeof exec?.callId === 'string' && exec.callId !== '' ? exec.callId : randomUUID())
   return async ({ messages, tools }) => {
     const { header, sessionId } = routeOf(exec)
     const hasImages = (messages ?? []).some(message => (
@@ -177,7 +177,7 @@ export function sessionComplete(ctx, exec, rt) {
       ...header.config,
       messages: requestMessages,
       tools: driverTools(tools),
-      sessionId,
+      sessionId: cacheSessionId,
       signal: exec.signal,
     }
     const assembler = await (rt?.assembleLlm ? rt.assembleLlm(callOptions) : assembleLlmStream(ctx, callOptions, { backoff: rt?.config?.llmRetryBackoff }))
