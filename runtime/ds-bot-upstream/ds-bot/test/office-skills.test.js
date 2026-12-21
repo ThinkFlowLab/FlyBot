@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { sep } from 'node:path'
 import { describe, test } from 'node:test'
 import assert from 'node:assert'
-import { officeProvider, officeNode, cliPath } from '../src/host/office-skills.js'
+import { officeProvider, officeNode, cliPath, hasSingleSkillDshOffice } from '../src/host/office-skills.js'
 
 describe('office skill provider', () => {
   test('lists office and office-tools with bundled metadata', async () => {
@@ -18,11 +18,11 @@ describe('office skill provider', () => {
       assert.ok(existsSync(skill.locator))
       assert.ok(skill.description.length > 0)
     }
-    assert.equal(list[0].rank, 550)
+    assert.equal(list[0].rank, hasSingleSkillDshOffice() ? 650 : 550)
     assert.equal(list[1].rank, 600)
   })
 
-  test('office beats a rank-600 office from another provider in the same registry', async () => {
+  test('office rank beats 0.2.2 rank-600 office and yields to 0.3.0 single-skill office', async () => {
     // A registry shaped like the real one: lowest rank wins within a source layer.
     const fakeDsh = {
       name: 'dsh-office',
@@ -31,7 +31,7 @@ describe('office skill provider', () => {
     const providers = [officeProvider(), fakeDsh]
     const all = (await Promise.all(providers.map(p => p.list()))).flat()
     const offices = all.filter(s => s.name === 'office').sort((a, b) => a.rank - b.rank)
-    assert.equal(offices[0].provider, 'ds-bot-office')
+    assert.equal(offices[0].provider, hasSingleSkillDshOffice() ? 'dsh-office' : 'ds-bot-office')
   })
 
   test('office-tools content carries the runtime block', async () => {

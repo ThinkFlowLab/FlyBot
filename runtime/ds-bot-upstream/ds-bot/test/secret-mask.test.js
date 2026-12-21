@@ -125,6 +125,6 @@ test('diagnostics cleanText shares the secret-mask source of truth', () => {
   const wh = join('whsec_', '1234567890abcdef1234567890')
   const url = 'https://alice:hunter2pw@api.example.com/hook'
   const out = cleanText(`${gl} ${npm} ${wh} ${url}`, { home: '' })
-  assert.equal(out, '[hidden] [hidden] [hidden] https://alice:[hidden]@api.example.com/hook')
+  assert.equal(out, '[hidden] [hidden] [hidden] https://[hidden]@api.example.com/hook')
   assert.equal(redactSecretsForLog(join('sk-', '1234567890abcdefghijkl')), 'sk-[hidden]')
 })

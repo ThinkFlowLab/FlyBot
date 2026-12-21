@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { sessionComplete } from '../src/host/browser/session-model.js'
+import { stableCacheKey } from '../src/host/cache-key.js'
 
 const header = {
   config: { provider: 'mock-provider', model: 'session-model', temperature: 0.25 },
@@ -35,7 +36,7 @@ function fixture(chunks, { attachments, inputModalities, textOnlyModels } = {}) 
       return messages
     },
   }
-  return { ctx, exec: { agent: { session }, signal: new AbortController().signal }, rt, requests, tags, modelInfoCalls: () => modelInfoCalls }
+  return { ctx, exec: { agent: { session }, callId: 'call-browser-task', signal: new AbortController().signal }, rt, requests, tags, modelInfoCalls: () => modelInfoCalls }
 }
 
 const stop = { type: 'finish', reason: { kind: 'stop' } }
@@ -118,7 +119,7 @@ test('follow-up assistant tool call and tool result are converted to DSH message
   }])
   assert.equal(request.model, 'session-model')
   assert.equal(request.provider, 'mock-provider')
-  assert.equal(request.sessionId, 'session-browser-task')
+  assert.equal(request.sessionId, stableCacheKey('browser-task', 'call-browser-task'))
   assert.deepEqual(setup.tags, [{ sessionId: 'session-browser-task', kind: 'browser-task' }])
 })
 

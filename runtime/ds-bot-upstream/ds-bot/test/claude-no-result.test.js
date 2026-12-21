@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -103,7 +104,7 @@ process.stdin.on('data', (chunk) => {
   // Turn 1: normal round-trip with result.
   const t1 = await collect(adapter.stream(options('s1', [user('m1', 'first')])))
   assert.equal(t1.finish?.kind, 'stop')
-  assert.match(t1.text, /reply:[\s\S]*first:resume=none/)
+  assert.match(t1.text, /reply:[\s\S]*User: first\n\n\[Current input\][\s\S]*:resume=none/)
   const firstSession = adapter.engines.get('local-claude-code').sessions.get('s1')
   const savedId = records.s1.cliSessionId
   assert.match(savedId, /^claude-2382-/)
@@ -303,13 +304,9 @@ process.stdin.on('data', (chunk) => {
         process.exit(0)
       }, 150)
     } else if (text.includes('exit-before-drain-success') || text.includes('exit-before-drain-error')) {
-      // Write the closing result synchronously and exit 0 immediately; the test pauses child.stdout
-      // until after the 'exit' event fires so exit deterministically precedes stdout drain on all OSes.
-      const payload = text.includes('exit-before-drain-error')
+      process.stdin.once('end', () => send(text.includes('exit-before-drain-error')
         ? { type: 'result', subtype: 'error_during_execution', is_error: true, session_id: 'claude-late-' + process.pid, result: 'late drain failure' }
-        : { type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } }
-      send(payload)
-      process.exit(0)
+        : { type: 'result', subtype: 'success', session_id: 'claude-late-' + process.pid, result: 'ok', usage: { input_tokens: 77, output_tokens: 11 } }))
     }
   }
 })
@@ -340,35 +337,27 @@ process.stdin.on('data', (chunk) => {
 
   const drainEvents = async (sessionId, promptText) => {
     const session = await engine.open(sessionId, { cwd: dir, mode: 'default', model: 'claude-sonnet' })
-    let sawExitBeforeDrain = false
-    const exited = new Promise((resolve) => {
-      session.child.once('exit', () => {
-        // Runs right after ClaudeEngine's own 'exit' listener and before Node flushes paused stdio.
-        sawExitBeforeDrain = session.dead === true && session.events.length === 0
-        resolve()
-      })
+    const { child } = session
+    const closed = once(child, 'close', { signal: AbortSignal.timeout(5_000) })
+    const terminalEvents = () => session.events.filter(event => event.type === 'done' || event.type === 'error')
+    let terminalAtExit
+    child.once('exit', () => {
+      terminalAtExit = terminalEvents()
+      child.stdout.resume()
     })
-    const closed = new Promise(resolve => session.child.once('close', resolve))
-    // Hold stdout paused until the child process has exited so exit precedes stdout drain on every platform.
-    session.child.stdout.pause()
-    await engine.prompt(session, [{ type: 'text', text: promptText }])
-    await Promise.race([
-      exited,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('child did not exit in time')), 5_000)),
-    ])
-    assert.equal(sawExitBeforeDrain, true, 'exit must mark session dead before stdout drains any events')
-    session.child.stdout.resume()
-    await Promise.race([
-      closed,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('child did not close in time')), 5_000)),
-    ])
-    await new Promise(resolve => setImmediate(resolve))
-    const terminal = []
-    while (session.events.length > 0) {
-      const event = session.events.shift()
-      if (event.type === 'done' || event.type === 'error') terminal.push(event)
+    const pauseAfterMessage = () => {
+      if (!session.messageStopped) return
+      child.stdout.off('data', pauseAfterMessage)
+      // Hold the result in the direct child's pipe until exit, without passing stdout to a grandchild.
+      child.stdout.pause()
+      child.stdin.end()
     }
-    return terminal
+    child.stdout.on('data', pauseAfterMessage)
+    await engine.prompt(session, [{ type: 'text', text: promptText }])
+    assert.deepEqual(await closed, [0, null])
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(terminalAtExit, [], 'the turn must still be pending when the child exits')
+    return terminalEvents()
   }
 
   const okDrain = await drainEvents('d-ok', 'exit-before-drain-success')
@@ -536,4 +525,62 @@ process.stdin.on('data', (chunk) => {
   t.after(() => maintAdapter.dispose())
   const noteReply = await maintAdapter.note('s-maint', 'Write handoff', AbortSignal.timeout(5_000))
   assert.equal(noteReply, 'old-cli-ok')
+})
+
+test('claude: finishWithoutResult({ retireChild: true }) tracks child exit in closingChildren so dispose() awaits exit', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-claude-retire-track-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const fixture = join(dir, 'fake-claude-slow-term.mjs')
+  writeFileSync(fixture, `
+process.on('SIGTERM', () => {
+  setTimeout(() => process.exit(0), 140)
+})
+const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n')
+let buf = ''
+process.stdin.setEncoding('utf8')
+process.stdin.on('data', (chunk) => {
+  buf += chunk
+  let nl
+  while ((nl = buf.indexOf('\\n')) !== -1) {
+    const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1)
+    if (!line) continue
+    let msg
+    try { msg = JSON.parse(line) } catch { continue }
+    if (msg.type !== 'user') continue
+    send({ type: 'system', subtype: 'init', session_id: 'claude-retire-' + process.pid, model: 'claude-sonnet' })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_start', message: { id: 'mr1', usage: { input_tokens: 5, output_tokens: 1 } } } })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'done-without-result' } } })
+    send({ type: 'assistant', parent_tool_use_id: null, message: { id: 'mr1', content: [{ type: 'text', text: 'done-without-result' }], stop_reason: null, usage: { input_tokens: 5, output_tokens: 2 } } })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_stop', index: 0 } })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 2 } } })
+    send({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'message_stop' } })
+  }
+})
+`)
+  const adapter = makeClaudeAdapter({ claude: fixture, claudeOpts: { resultGraceMs: 40, resultFallbackMs: 80 } })
+  t.after(() => adapter.dispose())
+
+  let capturedChild
+  const stream = adapter.stream(options('s-retire', [user('m1', 'hello')]))
+  let out = ''
+  let finish
+  for await (const chunk of stream) {
+    if (capturedChild === undefined) {
+      capturedChild = adapter.engines.get('local-claude-code')?.sessions.get('s-retire')?.child
+    }
+    if (chunk.type === 'text-delta') out += chunk.text
+    else if (chunk.type === 'finish') finish = chunk.reason
+  }
+  assert.equal(finish?.kind, 'stop')
+  assert.equal(out, 'done-without-result')
+  assert.ok(capturedChild, 'captured Claude child before finishWithoutResult cleared session.child')
+  const engine = adapter.engines.get('local-claude-code')
+  if (process.platform !== 'win32') {
+    assert.equal(capturedChild.exitCode, null, 'child delays exit after SIGTERM')
+    assert.ok(engine.closingChildren.size > 0, 'retired child termination is tracked in closingChildren')
+  }
+
+  await adapter.dispose()
+  assert.ok(capturedChild.exitCode !== null || capturedChild.signalCode !== null, 'dispose() deterministically waited for retired Claude child exit')
 })

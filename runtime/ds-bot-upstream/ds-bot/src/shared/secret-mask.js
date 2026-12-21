@@ -144,32 +144,15 @@ export function detectSecrets(text) {
 }
 
 /**
- * Projects secret spans detected on `fullText` onto a folded/truncated slice `shownText`.
- * Guarantees folding never unmasks a credential crossing the fold boundary (including
- * truncated tokens, URL passwords cut before `@host`, and PEM keys cut before `-----END`)
- * and keeps each span's full-text `key` intact so reveal-then-copy always agrees.
+ * Projects secret spans detected on `source` onto the exact range `[sliceStart, sliceEnd)`.
+ * Uses per-kind code-point masking for clipped spans so non-BMP characters never skew offsets.
  */
-export function projectSecretsToSlice(fullText, shownText, fullSpans = null) {
-  if (typeof shownText !== 'string' || shownText === '') return []
-  const source = typeof fullText === 'string' ? fullText : shownText
-  const spans = Array.isArray(fullSpans) ? fullSpans : detectSecrets(source)
-  if (spans.length === 0) return []
-
-  let sliceStart = 0
-  if (shownText !== source) {
-    const strippedOffset = source.length - source.replace(/^(\s*\n)+/, '').length
-    if (source.startsWith(shownText, strippedOffset)) {
-      sliceStart = strippedOffset
-    } else {
-      const idx = source.indexOf(shownText)
-      if (idx === -1) return detectSecrets(shownText)
-      sliceStart = idx
-    }
+export function projectSecretsToRange(source, fullSpans, sliceStart, sliceEnd) {
+  if (typeof source !== 'string' || !Array.isArray(fullSpans) || fullSpans.length === 0 || sliceEnd <= sliceStart) {
+    return []
   }
-  const sliceEnd = sliceStart + shownText.length
   const projected = []
-
-  for (const span of spans) {
+  for (const span of fullSpans) {
     if (span.end <= sliceStart || span.start >= sliceEnd) continue
     const visStart = Math.max(span.start, sliceStart)
     const visEnd = Math.min(span.end, sliceEnd)
@@ -201,6 +184,32 @@ export function projectSecretsToSlice(fullText, shownText, fullSpans = null) {
     })
   }
   return projected
+}
+
+/**
+ * Projects secret spans detected on `fullText` onto a folded/truncated slice `shownText`.
+ * Guarantees folding never unmasks a credential crossing the fold boundary (including
+ * truncated tokens, URL passwords cut before `@host`, and PEM keys cut before `-----END`)
+ * and keeps each span's full-text `key` intact so reveal-then-copy always agrees.
+ */
+export function projectSecretsToSlice(fullText, shownText, fullSpans = null) {
+  if (typeof shownText !== 'string' || shownText === '') return []
+  const source = typeof fullText === 'string' ? fullText : shownText
+  const spans = Array.isArray(fullSpans) ? fullSpans : detectSecrets(source)
+  if (spans.length === 0) return []
+
+  let sliceStart = 0
+  if (shownText !== source) {
+    const strippedOffset = source.length - source.replace(/^(\s*\n)+/, '').length
+    if (source.startsWith(shownText, strippedOffset)) {
+      sliceStart = strippedOffset
+    } else {
+      const idx = source.indexOf(shownText)
+      if (idx === -1) return detectSecrets(shownText)
+      sliceStart = idx
+    }
+  }
+  return projectSecretsToRange(source, spans, sliceStart, sliceStart + shownText.length)
 }
 
 /**

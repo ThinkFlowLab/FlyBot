@@ -36,6 +36,8 @@ export const DESKTOP_UNSUPPORTED_UI_BUNDLES = new Set([
   '@deepseek-ai/dsh-experimental-forge-bundle',
   '@deepseek-ai/dsh-personalized-recommendations',
   '@deepseek-ai/dsh-deepseek-chat-import',
+  '@deepseek-ai/dsh-read-aloud-bundle',
+  '@deepseek-ai/dsh-session-auto-resume',
 ])
 
 const OFFICIAL_SUBAGENT_BUNDLE_RE = /^@deepseek-ai\/dsh-(?:experimental-)?subagent(?:$|-)/i

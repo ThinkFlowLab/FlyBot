@@ -40,6 +40,10 @@ export function insertComposerNewline(event, inputActions) {
   if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey
     || isImeComposing(event) || event.getModifierState?.('AltGraph')) return false
   const target = event.target
+  // Native <textarea> (DS Bot desktop composer) already inserts newlines on plain Enter
+  // when enterToSend is off; letting it handle Enter natively preserves Undo/Redo history
+  // and avoids IME double-newlines.
+  if (typeof target?.tagName === 'string' && target.tagName.toUpperCase() === 'TEXTAREA') return false
   if (typeof target?.closest !== 'function' || !target.closest('[data-bt-composer] [data-bt-composer-input]')) return false
   if (target.closest('[data-bt-composing]')) return false
   if (target.ownerDocument?.querySelector('[role="listbox"]')) return false

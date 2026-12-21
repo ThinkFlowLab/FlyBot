@@ -1,12 +1,13 @@
 // Shared cookie import flow (hook + UI views) used by both the Bot browser panel
 // (`browser-pane.js`) and Settings → Browser (`browser-settings.js`).
 import { createElement as h, useEffect, useRef, useState } from 'react'
+import { Switch } from './ui/controls.js'
 import { STORAGE } from './storage.js'
 import { Segmented, stepMenuFocus } from './motion.js'
 import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, CloseIcon, CopyIcon, InfoIcon, SearchIcon } from './icons.js'
 import { BrowserMark } from './browser-marks.js'
 import { t } from './i18n.js'
-import { useEscape } from './overlay-hooks.js'
+import { useCloseLayer, useEscape } from './overlay-hooks.js'
 import { writeClipboard } from './dsh-primitives.js'
 
 const icon = paths => function CookieImportIcon() {
@@ -281,6 +282,7 @@ function ImportHeader({ title, subtitle, mark, onBack, onClose, busy }) {
 export function ImportMenu({ sources, lastSourceId, loading, busy, canPaste, inline = false, onFile, onPaste, onSource, onClose }) {
   const menuRef = useRef(null)
   useEscape(() => { if (!busy) onClose?.() }, !inline && typeof onClose === 'function')
+  useCloseLayer(() => { if (!busy) onClose?.() }, !inline && typeof onClose === 'function')
   useEffect(() => {
     const onKey = (event) => { stepMenuFocus(menuRef.current, event) }
     window.addEventListener('keydown', onKey)
@@ -625,12 +627,11 @@ export function PreviewCard({ flow, page = { url: '' }, busy, canApply = true, i
         })) : null,
     hasSession ? h('div', { className: 'bt-import-opt-row' },
       h('span', { className: 'bt-import-opt-label' }, t('Keep session logins after app restart')),
-      h('button', {
-        type: 'button', role: 'switch', className: 'bt-switch',
-        'aria-checked': persistSession,
-        'aria-label': t('Keep session logins after app restart'),
-        onClick: () => setPersistSession((value) => !value),
-      }, h('span', { className: 'bt-switch-knob', 'aria-hidden': true }))) : null,
+      h(Switch, {
+        on: persistSession,
+        label: t('Keep session logins after app restart'),
+        onChange: next => setPersistSession(next),
+      })) : null,
     preview.skipped.length || preview.warnings.length ? h('div', { className: 'bt-import-meta-group' },
       preview.skipped.length ? h('details', { className: 'bt-import-disclosure' },
         h('summary', null,
@@ -664,6 +665,10 @@ export function ImportCard({ flow, page = { url: '' }, busy, canApply = true, im
     if (stage === 'result') onDone()
     else if (!busy || stage === 'connecting' || stage === 'running') onCancel()
   })
+  useCloseLayer(() => {
+    if (stage === 'result') onDone()
+    else if (!busy || stage === 'connecting' || stage === 'running') onCancel()
+  }, !inline)
   if (stage === 'connecting') {
     return h('div', { className: 'bt-import-stage bt-import-status' },
       h('div', { className: 'bt-import-status-orbit', 'aria-hidden': true },

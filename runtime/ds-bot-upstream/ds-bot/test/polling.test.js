@@ -28,4 +28,5 @@ test('the OS idle time is read while a Bot has foreground control or waits for i
   assert.equal(needsIdleSample({ bots: { a: { waitingFor: 'user-idle' } } }), true)
   assert.equal(needsIdleSample({ bots: { a: {}, b: { waitingFor: 'user-idle' } } }), true)
   assert.equal(needsIdleSample({ bots: {} }, { bots: { a: { level: 'background' }, b: { level: 'foreground' } } }), true)
+  assert.equal(needsIdleSample({ bots: {} }, { bots: { a: { level: 'background' }, b: { level: 'full' } } }), true)
 })

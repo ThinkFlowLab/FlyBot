@@ -49,10 +49,11 @@ async function bootBot(t, { provider, model, contextWindow, defaultMaxTokens, on
 
   const calls = []
   let partCounter = 0
+  let rt
 
   class MockAdapter extends LlmAdapter {
     providerInfo() { return { id: provider, name: provider } }
-    async listModels() { return [{ id: model, name: model, inputModalities: ['text'] }] }
+    async listModels() { return [{ provider, id: model, name: model, inputModalities: ['text'] }] }
     async resolveModel(p, id) {
       return {
         provider: p,
@@ -65,11 +66,12 @@ async function bootBot(t, { provider, model, contextWindow, defaultMaxTokens, on
     }
     async *stream(req) {
       const sys = req.system ?? ''
-      if (req.purpose === 'compaction') {
+      const logicalSessionId = String(rt?.originalSessionId?.(req) ?? req.sessionId)
+      if (['compaction', 'handoff', 'steward'].includes(req.purpose)) {
         const isSteward = sys.includes('context steward')
         const isNote = sys.includes('handoff') || (req.messages ?? []).some(m => JSON.stringify(m).includes('## Goals'))
         const kind = isSteward ? 'steward' : isNote ? 'note' : 'checkpoint'
-        calls.push({ kind, sessionId: String(req.sessionId) })
+        calls.push({ kind, sessionId: logicalSessionId })
         const text = isSteward
           ? JSON.stringify({ action: stewardAction(calls.filter(c => c.kind === 'steward').length), reason: 'test' })
           : isNote ? GOOD_NOTE : CHECKPOINT_TEXT
@@ -80,7 +82,7 @@ async function bootBot(t, { provider, model, contextWindow, defaultMaxTokens, on
         return
       }
       const turnCalls = calls.filter(c => c.kind === 'turn').length + 1
-      calls.push({ kind: 'turn', step: turnCalls, sessionId: String(req.sessionId) })
+      calls.push({ kind: 'turn', step: turnCalls, sessionId: logicalSessionId })
       const plan = onTurn(turnCalls, req)
       if (plan.toolCall) {
         yield {
@@ -161,7 +163,7 @@ async function bootBot(t, { provider, model, contextWindow, defaultMaxTokens, on
   }))
 
   const warnings = []
-  const rt = createRuntime(root, { home })
+  rt = createRuntime(root, { home })
   rt.warn = (...args) => warnings.push(args.join(' '))
   await rt.load()
   const { agent } = await agents.create({

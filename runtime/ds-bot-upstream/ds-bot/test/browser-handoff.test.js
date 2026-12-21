@@ -387,3 +387,51 @@ test('a handoff answer is an answer in the history pages, with its outcome', () 
   assert.deepEqual(items[0].handoff, { callId: 'call-1', reason: 'login', note: 'Sign in to the shop.', outcome: 'skipped' })
   assert.equal(items[0].time, 9)
 })
+
+test('browser handoff preserves PTC rootCallId only on card-allowed holds and carries it through takeover and give-back', async (t) => {
+  const { rt, call, sent, stop } = start()
+  t.after(stop)
+  await rt.load()
+
+  const ptcHold = {
+    by: 'bot',
+    reason: 'login',
+    note: 'Sign in to continue.',
+    callId: 'dsbot-mcp-1:ptc:1',
+    rootCallId: 'dsbot-mcp-1',
+    sessionId: 'b2',
+  }
+
+  // Own chat allows a handoff card: handoffHold keeps callId, rootCallId, and sessionId.
+  const ownHold = handoffHold(rt, 'b2', ptcHold)
+  assert.deepEqual(ownHold, ptcHold)
+
+  // Group chat and background task turns have no handoff card: handoffHold strips
+  // callId, sessionId, AND rootCallId.
+  const groupHold = handoffHold(rt, 'b2', { ...ptcHold, sessionId: 'room-1' })
+  assert.equal(groupHold.callId, undefined)
+  assert.equal(groupHold.rootCallId, undefined)
+  assert.equal(groupHold.sessionId, undefined)
+
+  rt.taskOwners.set('task-sess', 'b2')
+  rt.chatOwners.set('task-sess', 'b2')
+  const taskHold = handoffHold(rt, 'b2', { ...ptcHold, sessionId: 'task-sess' })
+  assert.equal(taskHold.callId, undefined)
+  assert.equal(taskHold.rootCallId, undefined)
+  assert.equal(taskHold.sessionId, undefined)
+
+  // setHold saves rootCallId ONLY for card-bearing holds (callId present), never without callId.
+  rt.browserChannel.setHold('b2', { by: 'user', reason: 'takeover', note: 'manual', rootCallId: 'dsbot-mcp-1' })
+  assert.equal(rt.browserChannel.holdOf('b2')?.rootCallId, undefined, 'setHold must not keep rootCallId when callId is absent')
+
+  rt.browserChannel.setHold('b2', ownHold)
+  assert.equal(rt.browserChannel.holdOf('b2')?.rootCallId, 'dsbot-mcp-1', 'setHold preserves rootCallId on card-bearing holds')
+
+  // browser-takeover keeps rootCallId intact, and browser-give-back includes it on reply.source.
+  assert.equal((await call('browser-takeover', { botId: 'b2' })).value, true)
+  assert.equal(rt.browserChannel.holdOf('b2')?.rootCallId, 'dsbot-mcp-1')
+  assert.equal((await call('browser-give-back', { botId: 'b2', callId: 'dsbot-mcp-1:ptc:1', outcome: 'done' })).value, true)
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].message.source.callId, 'dsbot-mcp-1:ptc:1')
+  assert.equal(sent[0].message.source.rootCallId, 'dsbot-mcp-1')
+})

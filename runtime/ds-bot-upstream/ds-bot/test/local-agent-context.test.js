@@ -157,7 +157,7 @@ test('cancelling an ACP compaction after its prompt ended still cancels the nati
 test('Codex compaction cancellation uses the compaction item turn, including cancellation before it starts', async () => {
   const message = recorded('codex-app-server-0.166.json').find(message => message.method === 'item/started' && message.params.item.type === 'contextCompaction')
   for (const beforeStart of [false, true]) {
-    const engine = new CodexEngine('local-codex-cli', { name: 'Codex' }, { findExecutable: () => undefined })
+    const engine = new CodexEngine('local-codex-cli', { name: 'Codex' }, { findExecutable: () => undefined, cancelAckTimeoutMs: 20 })
     const thread = engine.threadFor('s1')
     thread.threadId = message.params.threadId
     thread.turnId = 'previous-turn'

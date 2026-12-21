@@ -4,10 +4,35 @@
 // adapters publish, so an older DSH (or one without a schema) still gets a usable page.
 
 export const PROTOCOLS = ['openai-completions', 'openai-responses', 'anthropic-messages']
+export const COMPACTION_HEADROOM_TOKENS = 65_536
+export const COMPACTION_THRESHOLD_RATIO = 0.8
+export const COMPACTION_RETAIN_RATIO = 0.16
+export const DSH_PI_AI_DEFAULT_CONTEXT_WINDOW = 1_000_000
+const MIN_DEFAULT_HEADROOM_WINDOW = 78_020
+
+// Matches DSH compaction-basic defaults (65,536 headroom, 0.8 threshold, 0.16 retain);
+// small windows below 78,020 cannot satisfy the 65k headroom even at zero reserve, so only
+// require maxTokens < contextWindow there to preserve small-window configs.
+export function maxTokensFitsWindow(contextWindow, maxTokens) {
+  if (!Number.isInteger(maxTokens) || maxTokens <= 0) return false
+  const W = Number.isInteger(contextWindow) && contextWindow > 0 ? contextWindow : DSH_PI_AI_DEFAULT_CONTEXT_WINDOW
+  if (maxTokens >= W) return false
+  if (W < MIN_DEFAULT_HEADROOM_WINDOW) return true
+  const M = W - maxTokens
+  const P = M - COMPACTION_HEADROOM_TOKENS
+  if (P <= 0) return false
+  const threshold = Math.floor(Math.min(W * COMPACTION_THRESHOLD_RATIO, P))
+  const retain = Math.floor(M * COMPACTION_RETAIN_RATIO)
+  return retain < threshold
+}
+
+export function sanitizeMaxTokens(contextWindow, maxTokens) {
+  return maxTokensFitsWindow(contextWindow, maxTokens) ? maxTokens : undefined
+}
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 export const RETRY_FALLBACK = {
   modes: ['normal', 'always'],
-  codes: ['EMPTY_RESPONSE', 'MALFORMED_RESPONSE', 'QUOTA', 'RATE_LIMIT', 'SERVER', 'STREAM_CLOSED', 'TIMEOUT', 'TRANSPORT'],
+  codes: ['EMPTY_RESPONSE', 'INVALID_TOOL_ARGUMENTS', 'MALFORMED_RESPONSE', 'QUOTA', 'RATE_LIMIT', 'SERVER', 'STREAM_CLOSED', 'TIMEOUT', 'TRANSPORT'],
   defaults: {
     mode: 'normal',
     maxRetries: 5,
@@ -56,6 +81,17 @@ export function reasoningLevelsOf(section) {
   const keys = walk.consts(dict?.sKey)
   if (keys.length === 0) return THINKING_LEVELS
   return [...THINKING_LEVELS.filter(level => keys.includes(level)), ...keys.filter(level => !THINKING_LEVELS.includes(level))]
+}
+
+// DSH 0.3.0 accepts `xhigh` on Gemini (`google-generative-ai`) routes alongside the new
+// pi-ai compat switches (`promptCacheKeyMode` / `supportsMessageThreads`); 0.2.2 accepts
+// only minimal..high. Detect from the live pi-ai schema so both versions stay exact.
+export function geminiLevelsOf(section) {
+  const walk = schemaOf(section)
+  const item = walk.at(walk.at(walk.nodeAt(['providers', '_', 'models']))?.inner)
+  const compat = walk.at(item?.dict?.compat)
+  const supportsXhigh = compat?.dict?.promptCacheKeyMode !== undefined || compat?.dict?.supportsMessageThreads !== undefined
+  return supportsXhigh ? ['minimal', 'low', 'medium', 'high', 'xhigh'] : ['minimal', 'low', 'medium', 'high']
 }
 
 // The modes, the failure codes a transient policy may name, and the defaults an empty

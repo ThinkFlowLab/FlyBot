@@ -91,6 +91,9 @@ test('normalizeServices keeps only known values', () => {
   assert.deepEqual(normalizeServices(undefined), {})
   assert.deepEqual(normalizeServices({ ocr: true, tts: 'deepseek', voice: 'tide', junk: 1 }), { ocr: true, tts: 'deepseek', voice: 'tide' })
   assert.deepEqual(normalizeServices({ ocr: 'yes', tts: 'other', voice: 'me' }), {})
+  assert.deepEqual(normalizeServices({ asr: false }), { asr: false })
+  assert.deepEqual(normalizeServices({ asr: true }), { asr: true })
+  assert.deepEqual(normalizeServices({ asr: 'off' }), {})
 })
 
 test('key route: a non-official route with a custom ref leaves DEEPSEEK_API_KEY alone', async () => {
@@ -213,6 +216,62 @@ test('config patch: absent keeps, null resets, invalid refuses', async () => {
   await assert.rejects(() => rt.deepseekEndpoint('deepseek-services-config', { tts: 'google' }), /"deepseek"/)
   await assert.rejects(() => rt.deepseekEndpoint('deepseek-services-config', { voice: 'me' }), /voice must be/)
   assert.ok(saved() >= 3)
+})
+
+test('asr flag: patch round-trips, null resets to the enabled default, invalid refuses', async () => {
+  const { rt } = setup({ keys: { DEEPSEEK_API_KEY: 'sk-x' } })
+  const initial = await rt.servicesStatus()
+  assert.equal(initial.speech.enabled, true, 'an absent preference reads as enabled')
+  const off = await rt.deepseekEndpoint('deepseek-services-config', { asr: false })
+  assert.equal(off.speech.enabled, false)
+  assert.deepEqual(rt.state.prefs.deepseekServices, { asr: false })
+  const on = await rt.deepseekEndpoint('deepseek-services-config', { asr: true })
+  assert.equal(on.speech.enabled, true)
+  assert.deepEqual(rt.state.prefs.deepseekServices, { asr: true })
+  const reset = await rt.deepseekEndpoint('deepseek-services-config', { asr: null })
+  assert.equal(reset.speech.enabled, true)
+  assert.equal(rt.state.prefs.deepseekServices, undefined, 'null deletes the key and the empty object with it')
+  await assert.rejects(() => rt.deepseekEndpoint('deepseek-services-config', { asr: 'off' }), /asr must be true, false or null/)
+  await assert.rejects(() => rt.deepseekEndpoint('deepseek-services-config', { asr: 0 }), /asr must be true, false or null/)
+})
+
+test('asr off fails closed: transcribe refuses before any fetch, even while selected and keyed', async (t) => {
+  const registered = []
+  const inject = (_deps, fn) => fn({ effect: execute => execute() })
+  const speechToText = { register(p) { registered.push(p); return () => {} } }
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { rt } = setup({ keys: { DEEPSEEK_API_KEY: 'sk-1' }, speechToText, inject })
+  const provider = registered[0]
+  t.mock.timers.tick(100)
+  t.mock.timers.reset()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(provider.preparation.snapshot().phase, 'ready')
+  const calls = stubFetch(t, () => json({ text: 'paid transcription' }))
+  await rt.deepseekEndpoint('deepseek-services-config', { asr: false })
+  await assert.rejects(() => provider.transcribe({ audio: wav16() }), /is off/)
+  assert.equal(calls.length, 0, 'no paid request leaves while the flag is off')
+  await rt.deepseekEndpoint('deepseek-services-config', { asr: true })
+  const result = await provider.transcribe({ audio: wav16() })
+  assert.equal(result.text, 'paid transcription')
+  assert.equal(calls.length, 1, 'turning the flag back on restores the path')
+})
+
+test('asr off loads saved prefs on a cold start before transcribing', async (t) => {
+  const registered = []
+  const inject = (_deps, fn) => fn({ effect: execute => execute() })
+  const speechToText = { register(p) { registered.push(p); return () => {} } }
+  const { rt } = setup({ keys: { DEEPSEEK_API_KEY: 'sk-1' }, speechToText, inject })
+  let loads = 0
+  rt.load = async () => {
+    loads += 1
+    rt.state.prefs.deepseekServices = { asr: false }
+  }
+  const provider = registered[0]
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const calls = stubFetch(t, () => json({ text: 'no' }))
+  await assert.rejects(() => provider.transcribe({ audio: wav16() }), /is off/)
+  assert.ok(loads >= 1, 'transcribe loads prefs before reading the flag')
+  assert.equal(calls.length, 0)
 })
 
 // --- TTS -------------------------------------------------------------------
@@ -361,6 +420,29 @@ test('read_document reads a workspace path through ctx.fs and spills a long resu
   assert.ok(out.includes('"/tmp/dsh-spill-abc123/session-0123abcd/a1b2c3-scan.ocr.txt"'), 'the locator is named in the answer')
   assert.ok(out.includes('Use read with offset/limit, or grep this path to search within it.'), 'the backend hint is kept')
   assert.match(out, /more characters in the saved result/)
+})
+
+test('read_document projects group OCR text before it creates a spill', async (t) => {
+  const spills = []
+  const fs = {
+    resolve: async () => ({ targetKey: '/work/POST_KEY.pdf', displayPath: '/work/POST_KEY.pdf' }),
+    stat: async () => ({ type: 'file', size: 3, version: 'v' }),
+    processPath: target => target.displayPath,
+    readBytes: async () => new Uint8Array([37, 80, 68, 70]),
+  }
+  const spillStore = { saveText: async input => { spills.push(input); return { locator: input.suggestedName, bytes: input.content.length } } }
+  const { rt } = setup({ keys: { DEEPSEEK_API_KEY: 'sk-1' }, fs, spillStore, sessions: { bot1: 'bot1' }, prefs: { deepseekServices: { ocr: true } } })
+  let locked = false
+  rt.redactGroupVault = (id, text) => id !== 'bot1' ? text : locked ? '[hidden until vault unlocks]' : text.replaceAll('POST_KEY', '[secret]')
+  stubFetch(t, () => json({ pages: [{ index: 0, text: 'POST_KEY '.repeat(3000) }] }))
+  const input = { path: 'POST_KEY.pdf', purpose: 'rich_layout_recognition' }
+  await readTool(rt).execute(input, exec(sessionWithFile('x')))
+  assert.equal(spills.length, 1)
+  assert.equal(spills[0].content, `[page 0]\n${'[secret] '.repeat(3000)}`)
+  assert.doesNotMatch(spills[0].suggestedName, /POST_KEY/)
+  locked = true
+  assert.match(await readTool(rt).execute(input, exec(sessionWithFile('x'))), /hidden until vault unlocks/)
+  assert.equal(spills.length, 1)
 })
 
 test('read_document keeps a long result inline when there is no spill store', async (t) => {
@@ -601,6 +683,9 @@ test('ASR transcribes when a scheduled key check overtakes its own lookup', asyn
   const calls = stubFetch(t, () => json({ text: 'hello there' }))
 
   const result = provider.transcribe({ audio: wav16() })
+  // transcribe loads preferences before its own key lookup, so the first
+  // describe lands a microtask later rather than synchronously.
+  await new Promise(resolve => setImmediate(resolve))
   assert.equal(describes, 1)
   t.mock.timers.tick(100)
   assert.equal(describes, 2)

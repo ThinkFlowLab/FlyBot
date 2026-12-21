@@ -15,6 +15,7 @@ import { ToolCardShell, compact, errorLineOf, readArgText, readArgValue, safeWeb
 
 export const BROWSER_TOOL_NAMES = [
   'read_browser',
+  'open_browser',
   'browser_open',
   'browser_snapshot',
   'browser_click',
@@ -33,6 +34,7 @@ export const BROWSER_TOOL_NAMES = [
 
 const BROWSER_LABELS = {
   read_browser: 'Read page',
+  open_browser: 'Open in browser panel',
   browser_open: 'Open page',
   browser_snapshot: 'Page snapshot',
   browser_click: 'Click',
@@ -76,6 +78,7 @@ const COMPUTER_ACTIONS = {
   getScreenSize: 'Screen size',
   get_screen_size: 'Screen size',
   getCapabilities: 'Capabilities',
+  getActionSchema: 'Action schema',
   listApps: 'List apps',
   list_apps: 'List apps',
   findApps: 'Find apps',
@@ -83,6 +86,11 @@ const COMPUTER_ACTIONS = {
   listWindows: 'List windows',
   list_windows: 'List windows',
   getState: 'Read state',
+  listActions: 'List actions',
+  permissionStatus: 'Permission status',
+  applicationIcons: 'App icons',
+  requestPermission: 'Request permission',
+  openPermissionSettings: 'Open permission settings',
   getWindowState: 'Window state',
   get_window_state: 'Window state',
   getAccessibilityTree: 'Accessibility tree',
@@ -97,6 +105,7 @@ const COMPUTER_ACTIONS = {
   activate: 'Focus app',
   hover: 'Hover',
   mouseMove: 'Move pointer',
+  toggleMouse: 'Mouse button',
   invokeMenu: 'Invoke menu',
   invoke_menu: 'Invoke menu',
   invoke: 'Invoke',
@@ -110,6 +119,9 @@ const COMPUTER_ACTIONS = {
   clipboard_write: 'Write clipboard',
   get_desktop_state: 'Desktop state',
   get_cursor_position: 'Cursor position',
+  zoom: 'Zoom',
+  cua_run_code: 'Run computer script',
+  runCode: 'Run computer script',
 }
 
 const ACCESS_LABELS = {
@@ -326,6 +338,7 @@ export function BrowserToolView({
       key: item.attachment.attachmentId ?? index,
       attachment: item.attachment,
       loadImage,
+      sessionId,
       alt: `${t(BROWSER_LABELS[toolName] ?? 'Browser')}${target.summary ? ` · ${target.summary}` : ''}`,
     }))) : null,
   scriptArg !== '' ? h(CodeSection, { label: t('Script'), text: scriptArg }) : null,
@@ -344,10 +357,11 @@ export function BrowserToolView({
 
 function computerActionLabel(toolName, method) {
   if (toolName === 'computer_handoff') return t('Computer handoff')
-  const known = COMPUTER_ACTIONS[method]
-  if (known) return t(known)
-  const words = String(method ?? '').replace(/^cua_driver_native__/, '').replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').trim()
-  return words === '' ? t('Computer use') : words[0].toUpperCase() + words.slice(1)
+  const raw = String(method ?? '').replace(/^cua_driver_native__/, '').trim()
+  if (raw === '' || raw === 'cua') return t('Computer action')
+  if (Object.hasOwn(COMPUTER_ACTIONS, raw)) return t(COMPUTER_ACTIONS[raw])
+  const words = raw.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ').trim()
+  return words === '' ? t('Computer action') : words[0].toUpperCase() + words.slice(1)
 }
 
 function computerTargetDetail(toolName, method, args) {
@@ -355,6 +369,13 @@ function computerTargetDetail(toolName, method, args) {
     const reason = typeof args?.reason === 'string' && HANDOFF_REASONS[args.reason] ? t(HANDOFF_REASONS[args.reason]) : ''
     const note = typeof args?.note === 'string' ? args.note : ''
     return compact([reason, note].filter(Boolean).join(' · '))
+  }
+  if (toolName === 'cua_run_code') {
+    const desc = typeof args?.description === 'string' ? args.description.trim() : ''
+    if (desc !== '') return compact(desc, 48)
+    const script = typeof args?.code === 'string' ? args.code : (typeof args?.script === 'string' ? args.script : '')
+    const firstLine = script.split(/\r?\n/).map(line => line.trim()).find(line => line !== '' && !line.startsWith('//')) ?? ''
+    return firstLine ? compact(firstLine, 48) : ''
   }
   const params = args?.params && typeof args.params === 'object' ? args.params : args ?? {}
   if (typeof params.text === 'string' && params.text !== '') return compact(`"${params.text}"`, 48)
@@ -370,7 +391,7 @@ function computerTargetDetail(toolName, method, args) {
   return ''
 }
 
-export const isComputerToolName = name => name === 'cua' || name === 'computer_handoff' || String(name ?? '').startsWith('cua_driver_native__')
+export const isComputerToolName = name => name === 'cua' || name === 'cua_run_code' || name === 'computer_handoff' || String(name ?? '').startsWith('cua_driver_native__')
 
 /**
  * Tool card for Computer Use tools (`cua`, `cua_driver_native__*`, `computer_handoff`).
@@ -446,7 +467,7 @@ export function ComputerToolView({
   const summary = [appName, targetDetail].filter(Boolean).join(' · ')
 
   const badges = []
-  if (info?.kind && ACCESS_LABELS[info.kind]) {
+  if (toolName !== 'cua_run_code' && info?.kind && ACCESS_LABELS[info.kind]) {
     badges.push(h('span', {
       key: 'kind',
       className: 'dsb-tool-pill',
@@ -466,7 +487,10 @@ export function ComputerToolView({
     }, t('Computer'))
     : null
 
-  const hasBody = shotBlocks.length > 0 || argsText !== '' || rawResult !== '' || errLine !== ''
+  const scriptText = toolName === 'cua_run_code'
+    ? (typeof parsedArgs?.code === 'string' ? parsedArgs.code : (typeof parsedArgs?.script === 'string' ? parsedArgs.script : ''))
+    : ''
+  const hasBody = shotBlocks.length > 0 || scriptText !== '' || argsText !== '' || rawResult !== '' || errLine !== ''
 
   const card = h(ToolCardShell, {
     icon: MonitorIcon,
@@ -488,10 +512,13 @@ export function ComputerToolView({
       key: item.attachment.attachmentId ?? index,
       attachment: item.attachment,
       loadImage,
+      sessionId,
       fallbackLoader: fallbackShotLoader,
       alt: [appName, actionLabel].filter(Boolean).join(' · '),
     }))) : null,
-  argsText !== '' ? h(CodeSection, { label: t('Arguments'), text: argsText }) : null,
+  scriptText !== ''
+    ? h(CodeSection, { label: t('Script'), text: scriptText })
+    : (argsText !== '' ? h(CodeSection, { label: t('Arguments'), text: argsText }) : null),
   rawResult !== '' ? h(CodeSection, { label: isError ? t('Error') : t('Output'), text: rawResult, error: isError }) : null)
 
   if (isLiveAsk && roster) {

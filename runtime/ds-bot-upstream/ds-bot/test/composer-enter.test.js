@@ -67,6 +67,15 @@ test('other keys, other fields, and a missing input face stay untouched', () => 
   assert.equal(noActions.event.prevented, 0)
 })
 
+test('native <textarea> targets pass through untouched to preserve native undo/redo and IME', () => {
+  const { event, inputActions, inserted } = bench()
+  event.target.tagName = 'TEXTAREA'
+  assert.equal(insertComposerNewline(event, inputActions), false)
+  assert.deepEqual(inserted, [])
+  assert.equal(event.prevented, 0)
+  assert.equal(event.stopped, 0)
+})
+
 test('runningEnterMode defaults to queue and submitModeForKey maps running Enter and Cmd/Ctrl+Enter to opposite actions', () => {
   assert.equal(runningEnterMode(undefined), 'queue')
   assert.equal(runningEnterMode({}), 'queue')

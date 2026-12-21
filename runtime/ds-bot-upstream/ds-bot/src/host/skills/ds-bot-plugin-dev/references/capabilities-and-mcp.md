@@ -4,7 +4,7 @@ Use this reference when building or attaching live team extensions (`kind: 'mcp'
 
 ## Team Capability Tools
 
-- `list_capabilities` — Inspect existing team capabilities, types, approval status, runtime statuses (`ready`, `connecting`, `needs-approval`, `error`), and attachments.
+- `list_capabilities` — Inspect existing team capabilities, types, approval status, runtime statuses (`ready`, `connecting`, `needs-approval`, `error`), and attachments across visible Bots; pass `bot` to inspect one Bot's capabilities and session skills, or `name` to view details and skill instructions.
 - `save_capability` — Create or update a capability entry (`itemInput`). Capability `name` must pass `validateCapabilityName`:
   - Regex: `/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/` (lowercase kebab-case, max 32 chars).
   - Reserved names rejected: any identifier in `CONNECTOR_IDS` (e.g. `'github'`, `'mail'`, catalog and custom connector IDs).

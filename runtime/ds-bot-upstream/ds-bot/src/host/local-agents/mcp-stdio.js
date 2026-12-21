@@ -1,4 +1,4 @@
-// Bridges an ACP agent's stdio MCP transport to DS Bot's loopback Streamable HTTP MCP server.
+// Bridges a local agent's stdio MCP transport to DS Bot's loopback Streamable HTTP MCP server.
 // Keep zero relative imports so packaged builds can copy this single file out of app.asar.
 import { createInterface } from 'node:readline'
 
@@ -163,7 +163,8 @@ async function forward(raw) {
       for (const item of data) send(item)
     } else {
       send(data)
-      if (parsed?.method === 'initialize' && data?.result?.capabilities?.tools?.listChanged === true) {
+      // Codex refreshes cached tools by cold-resuming when no notification stream is open.
+      if (process.argv[2] !== '--no-notification-stream' && parsed?.method === 'initialize' && data?.result?.capabilities?.tools?.listChanged === true) {
         startNotificationStream()
       }
     }

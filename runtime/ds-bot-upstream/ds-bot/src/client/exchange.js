@@ -4,14 +4,11 @@ import { dayLabel } from './text.js'
 import { colorOf, BotMark } from './mark.js'
 import { Bubbles } from './cells.js'
 import { stripLongNote } from './fold.js'
-import { useEscape } from './overlay-hooks.js'
+import { Dialog } from './ui/dialog.js'
 import { layoutOf } from './themes.js'
-import { WorkPauseCard } from './work-pause-card.js'
 import { t } from './i18n.js'
 
 const SHEET_EXIT_MS = 220
-const EMPTY = []
-const useNullWork = () => EMPTY
 
 const roleTagOf = (role) => {
   switch (role) {
@@ -23,25 +20,20 @@ const roleTagOf = (role) => {
   }
 }
 
-export function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
+export function ExchangeDialog({ pair, paneLeft, roster, actions }) {
   const [entries, setEntries] = useState(null)
   const [leaving, setLeaving] = useState(false)
-  const useReadWork = useWork ?? useNullWork
-  const pausedAll = useReadWork(state => state.paused ?? EMPTY)
-  const pausedHere = pausedAll.filter(item =>
-    (item.from === pair[0] && item.to === pair[1]) || (item.from === pair[1] && item.to === pair[0]))
   const log = useRef(null)
   const atEnd = useRef(true)
   useLayoutEffect(() => {
     if (entries !== null && atEnd.current && log.current) log.current.scrollTop = log.current.scrollHeight
-  }, [entries, pausedHere.length])
+  }, [entries])
   // The sheet slides back down before it unmounts.
   const close = () => {
     if (leaving) return
     setLeaving(true)
     setTimeout(() => actions.closeOverlay(), SHEET_EXIT_MS)
   }
-  useEscape(close)
   useEffect(() => {
     let stop = false
     let timer
@@ -63,7 +55,7 @@ export function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
   const flat = layoutOf(roster.prefs) === 'flat'
   let lastDay = 0
   return h('div', { className: 'bt-pane bt-exchange', style: { left: paneLeft }, 'data-leaving': leaving || undefined },
-    h('div', { className: 'bt-dialog', role: 'dialog', 'aria-label': t('Bot exchange') },
+    h(Dialog, { variant: 'sheet', label: t('Bot exchange'), onClose: close, className: 'bt-dialog' },
       h('div', { className: 'bt-head' }, h('span', { className: 'bt-pill', style: { cursor: 'default' } },
         left ? h(BotMark, { bot: left, size: 22 }) : null, left?.name ?? '?',
         h('span', { className: 'bt-swap' }, '⇄'),
@@ -73,9 +65,8 @@ export function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
         atEnd.current = node.scrollHeight - node.scrollTop - node.clientHeight < 2
       } },
         entries === null ? h('div', { className: 'bt-hint' }, t('Loading…'))
-          : entries.length === 0 && pausedHere.length === 0 ? h('div', { className: 'bt-hint' }, t('No messages yet'))
-            : h(Fragment, null,
-              entries.map((entry) => {
+          : entries.length === 0 ? h('div', { className: 'bt-hint' }, t('No messages yet'))
+            : entries.map((entry) => {
                 const bot = roster.byId[entry.from] ?? { id: entry.from, name: t('You'), color: 'gray' }
                 const showDay = entry.time - lastDay > 30 * 60 * 1000
                 lastDay = entry.time
@@ -89,9 +80,15 @@ export function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
                     h('div', { className: 'bt-event' }, label))
                 }
                 // A long message comes with its start only; the rest is read on request.
-                const whole = entry.length === undefined ? undefined : { length: entry.length, load: () => actions.exchangeText(entry.id, entry.from, entry.to) }
+                const whole = entry.length === undefined ? undefined : {
+                  length: entry.length,
+                  ...(Number.isFinite(entry.displayLength) ? { displayLength: entry.displayLength } : {}),
+                  load: () => actions.exchangeText(entry.id, entry.from, entry.to),
+                }
                 const lead = h('span', { className: 'bt-lead' }, h(BotMark, { bot: bot, size: 22 }))
                 const tag = roleTagOf(entry.role)
+                const knownBot = roster.byId[entry.from]
+                const exchangeSessionId = knownBot?.sessionId ?? knownBot?.id
                 return h(Fragment, { key: entry.id },
                   showDay ? h('time', { className: 'bt-time' }, dayLabel(entry.time)) : null,
                   h('div', { className: 'bt-group-msg' },
@@ -100,8 +97,7 @@ export function ExchangeDialog({ pair, paneLeft, roster, actions, useWork }) {
                       bot.name,
                       entry.workRef ? h('span', { className: 'bt-tag', style: { marginLeft: '6px' } }, `#${entry.workRef}`) : null,
                       tag ? h('span', { className: 'bt-tag', style: { marginLeft: '4px' } }, tag) : null),
-                    h(Bubbles, { texts: [stripLongNote(entry.text)], roster, selfId: bot.id, actions, whole, lead: flat ? null : lead })))
-              }),
-              pausedHere.map(item => h(WorkPauseCard, { key: item.id, work: item, roster, actions, inline: true })))),
+                    h(Bubbles, { texts: [stripLongNote(entry.text)], roster, selfId: bot.id, actions, ...(exchangeSessionId ? { sessionId: exchangeSessionId } : {}), whole, lead: flat ? null : lead })))
+              })),
       h('div', { className: 'bt-dialog-foot' }, h('button', { type: 'button', className: 'bt-soft', onClick: close }, t('Close Chat')))))
 }

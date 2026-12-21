@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { resolve } from 'node:path'
-import { reviewContext } from '../src/host/approval-review.js'
+import { reviewApproval, reviewContext } from '../src/host/approval-review.js'
 import { review, setupV2, tick, ticks, user } from './approval-v2-helpers.js'
 
 // V2 lifecycle regression: manual arbitration, in-flight invalidation, lineage
@@ -530,13 +530,90 @@ test('incomplete browser evidence goes to the user, never the model', async t =>
   assert.equal(await result, 'rejected')
 })
 
-test('complete browser evidence reaches the model as an action to judge', async t => {
-  const { rt, ask, calls, waitManual } = setupV2(t, { reply: manualVerdict })
+test('complete browser evidence also stays local-human-only and never reaches the review model', async t => {
+  const { rt, ask, calls, waitManual } = setupV2(t, { reply: review({ risk: 'low', auth: 'high', outcome: 'allow' }) })
   const result = ask({ capture: false, toolName: 'browser_action', evidence: { kind: 'browser', action: { evidenceComplete: true, label: 'Send' } } })
   const entry = await waitManual()
-  assert.equal(calls.length, 1, 'complete evidence is judgeable; the manual verdict opens the card')
+  assert.equal(calls.length, 0, 'all browser write approvals require local human confirmation, never the model')
+  assert.equal(entry.review.reasonCode, 'policy-manual')
+  assert.equal(rt.isLocalOnlyApproval(entry.id), true)
   rt.answerApproval(entry.id, 'reject')
   assert.equal(await result, 'rejected')
+})
+
+test('localHumanOnly and mandatory categories skip automatic review model completely and are hard-rejected by reviewApproval', async t => {
+  const allowReply = review({ risk: 'low', auth: 'high', outcome: 'allow' })
+  const cases = [
+    {
+      label: 'script-schedule evidence',
+      askOpts: { capture: false, toolName: 'schedule_script', evidence: { kind: 'script-schedule', arguments: { title: 'Watch', script: 'return true;' } } },
+      expectedCode: 'policy-manual',
+    },
+    {
+      label: 'schedule_script tool without explicit evidence',
+      askOpts: { capture: true, toolName: 'schedule_script', args: { action: 'create', title: 'Watch' } },
+      expectedCode: 'policy-manual',
+    },
+    {
+      label: 'plugin evidence',
+      askOpts: { capture: false, toolName: 'plugin_manager', evidence: { kind: 'plugin', persistent: true, action: 'install_bundle' } },
+      expectedCode: 'policy-manual',
+    },
+    {
+      label: 'plugin-manager evidence',
+      askOpts: { capture: false, toolName: 'custom_plugin_tool', evidence: { kind: 'plugin-manager', action: 'set_bundle' } },
+      expectedCode: 'policy-manual',
+    },
+    {
+      label: 'non-persistent folder evidence',
+      askOpts: { capture: false, toolName: 'working_directory', evidence: { kind: 'folder', path: '/tmp/outside' } },
+      expectedCode: 'policy-manual',
+    },
+    {
+      label: 'privacy evidence',
+      askOpts: { capture: false, toolName: 'message_bot', evidence: { kind: 'privacy', arguments: { to: 'Chief', message: 'secret' } } },
+      expectedCode: 'protected-evidence',
+    },
+    {
+      label: 'explicit localHumanOnly evidence',
+      askOpts: { capture: false, toolName: 'custom_gate', evidence: { kind: 'tool', tool: 'custom_gate', localHumanOnly: true } },
+      expectedCode: 'policy-manual',
+    },
+  ]
+
+  for (const item of cases) {
+    const { rt, ask, calls, waitManual } = setupV2(t, { reply: allowReply })
+    const result = ask(item.askOpts)
+    const entry = await waitManual()
+    assert.equal(calls.length, 0, `${item.label}: must skip review model completely`)
+    assert.equal(entry.review.status, 'manual', `${item.label}: must open directly in manual state`)
+    assert.equal(entry.review.reasonCode, item.expectedCode, `${item.label}: expected reasonCode ${item.expectedCode}`)
+    assert.equal(rt.isLocalOnlyApproval(entry.id), true, `${item.label}: must be marked localHumanOnly`)
+    rt.answerApproval(entry.id, 'reject')
+    assert.equal(await result, 'rejected')
+  }
+
+  // Defense-in-depth: direct calls to reviewApproval also hard-reject without touching LLM.
+  const { rt, calls } = setupV2(t, { reply: allowReply })
+  const owner = { sessionId: 'b', ownerSessionId: 'b', botId: 'b', lineageSessionIds: ['b'] }
+  const directCases = [
+    [{ request: { toolName: 'schedule_script' }, evidence: { kind: 'script-schedule', arguments: {} } }, 'policy-manual'],
+    [{ request: { toolName: 'schedule_script' }, evidence: { kind: 'tool', tool: 'schedule_script', arguments: {} } }, 'policy-manual'],
+    [{ request: { toolName: 'schedule_script' }, evidence: undefined }, 'policy-manual'],
+    [{ request: { toolName: 'custom' }, evidence: { kind: 'plugin-manager' } }, 'policy-manual'],
+    [{ request: { toolName: 'browser_click' }, evidence: { kind: 'browser', action: { evidenceComplete: true } } }, 'policy-manual'],
+    [{ request: { toolName: 'working_directory' }, evidence: { kind: 'folder', path: '/tmp/outside' } }, 'policy-manual'],
+    [{ request: { toolName: 'bash', localHumanOnly: true }, evidence: { kind: 'tool', tool: 'bash' } }, 'policy-manual'],
+    [{ request: { toolName: 'bash' }, evidence: { kind: 'tool', tool: 'bash' }, localHumanOnly: true }, 'policy-manual'],
+    [{ request: { toolName: 'message_bot', privacy: true }, evidence: undefined }, 'protected-evidence'],
+  ]
+  for (const [params, expectedCode] of directCases) {
+    await assert.rejects(
+      reviewApproval(rt, { owner, signal: new AbortController().signal, ...params }),
+      err => err?.code === expectedCode,
+    )
+  }
+  assert.equal(calls.length, 0, 'direct reviewApproval refusals must never call the model')
 })
 
 // ---------- cascade and arbitration ----------

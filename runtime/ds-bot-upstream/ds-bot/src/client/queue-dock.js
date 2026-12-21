@@ -116,6 +116,7 @@ export function QueueDockPresenter({
   queue,
   pendingQueue = EMPTY_QUEUE,
   running = false,
+  canSendIdle = true,
   queueMutable = true,
   updateQueue,
   loadImage,
@@ -143,13 +144,16 @@ export function QueueDockPresenter({
     try {
       const result = await updateQueue(itemId, action)
       // A row the Agent already claimed converges by itself — it left the queue,
-      // or goes with the next turn either way.
+      // or goes with the next turn either way. For explicit idle sends (`kind: 'send'`),
+      // surface `steer-unavailable` (e.g., blocked by a part switch or hidden work) so
+      // the click never silently does nothing.
       if (result && result.ok === false) {
-        if (result.error?.code !== 'session/queue-item-not-found'
-          && result.error?.code !== 'session/steer-unavailable') {
+        const silent = result.error?.code === 'session/queue-item-not-found'
+          || (action?.kind !== 'send' && result.error?.code === 'session/steer-unavailable')
+        if (!silent) {
           actions?.reportError?.(new Error(failure), 'queue')
         }
-        return { settled: result.error?.code === 'session/queue-item-not-found' || result.error?.code === 'session/steer-unavailable', accepted: false }
+        return { settled: silent, accepted: false }
       }
       return { settled: true, accepted: result?.accepted !== false }
     } catch {
@@ -201,7 +205,18 @@ export function QueueDockPresenter({
                   typeof onWithdraw === 'function' && h(RowButton, { label: t('Withdraw to input'), title: canWithdraw ? t('Withdraw to input') : t('Contains non-text content'), disabled: busy !== null || !canWithdraw, onClick: () => { void withdrawRow(row) } }, h(WithdrawIcon)),
                   h(RowButton, { label: t('Edit queued message'), title: text === null ? t('Contains non-text content, so editing is not supported yet') : undefined, disabled: busy !== null || text === null, onClick: () => { if (text !== null) setEditing({ id: row.id, text }) } }, h(PencilIcon)),
                   h(RowButton, { label: t('Delete queued message'), disabled: busy !== null, onClick: () => { void applyAction(row.id, { kind: 'remove' }, t('Couldn’t delete the queued message — it may have started already.')) } }, h(TrashIcon)),
-                  h(RowButton, { label: t('Steer queued message'), title: running ? undefined : t('Only while a turn is running'), disabled: busy !== null || !running, onClick: () => { void applyAction(row.id, { kind: 'steer' }, t('Couldn’t steer the queued message. Try again.')) } }, h(ArrowUpIcon)))))
+                  h(RowButton, {
+                    label: running || !canSendIdle ? t('Steer queued message') : t('Send queued message'),
+                    title: running || canSendIdle ? undefined : t('Only while a turn is running'),
+                    disabled: busy !== null || (!running && !canSendIdle),
+                    onClick: () => {
+                      void applyAction(
+                        row.id,
+                        { kind: running ? 'steer' : 'send' },
+                        running ? t('Couldn’t steer the queued message. Try again.') : t('Couldn’t send the queued message. Try again.'),
+                      )
+                    },
+                  }, h(ArrowUpIcon)))))
         }),
         listVisible && pendingQueue.map(submission => h('li', { key: submission.requestId, className: 'bt-queue-row bt-queue-pending' },
           rowCount === 1 && h('span', { className: 'bt-queue-lead', 'aria-hidden': true }, h(QueueIcon)),
@@ -215,13 +230,13 @@ export function QueueDockPresenter({
             typeof onWithdraw === 'function' && h(RowButton, { label: t('Withdraw to input'), title: t('Sending…'), disabled: true }, h(WithdrawIcon)),
             h(RowButton, { label: t('Edit queued message'), title: t('Sending…'), disabled: true }, h(PencilIcon)),
             h(RowButton, { label: t('Delete queued message'), title: t('Sending…'), disabled: true }, h(TrashIcon)),
-            h(RowButton, { label: t('Steer queued message'), title: t('Sending…'), disabled: true }, h(ArrowUpIcon))))))))
+            h(RowButton, { label: running || !canSendIdle ? t('Steer queued message') : t('Send queued message'), title: t('Sending…'), disabled: true }, h(ArrowUpIcon))))))))
 }
 
 // One item renders directly; several default to a collapsible count header; an
 // empty queue renders nothing. Rows still in flight show a sending state with
 // disabled actions until their queue rows arrive.
-export function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions }) {
+export function QueueDock({ useSession, useProjection, updateQueue, loadImage, renderFactorySlot, actions, canSendIdle }) {
   const inbox = useProjection?.('inbox')
   const pendingSubmissions = useSession?.((s) => s.pendingSubmissions) ?? EMPTY_QUEUE
   const queue = useMemo(() => {
@@ -234,18 +249,53 @@ export function QueueDock({ useSession, useProjection, updateQueue, loadImage, r
     return pendingSubmissions.filter(submission => submission.placement === 'queued' && !admitted.has(submission.requestId))
   }, [pendingSubmissions, queue])
   const running = useSession?.((s) => s.running) === true
+  const isSubagent = useSession?.((s) => s.subagent !== null && s.subagent !== undefined) === true
   const queueMutable = useSession?.((s) => s.subagent === null || s.subagent === undefined || s.subagent.address?.mode === 'continuable') ?? true
   if (queue.length + pendingQueue.length === 0) return null
   return h(QueueDockPresenter, {
     queue,
     pendingQueue,
     running,
+    canSendIdle: canSendIdle ?? !isSubagent,
     queueMutable,
     updateQueue,
     loadImage,
     renderFactorySlot,
     actions,
   })
+}
+
+function isTaskSession(bot, sessionId) {
+  return Boolean(bot?.tasks?.some(task => task.sessionId === sessionId || task.parts?.includes(sessionId)))
+}
+
+function isPrivateQueue(roster, sessionId) {
+  if (!roster.ready || !sessionId) return false
+  if (roster.rooms?.some(room => room.id === sessionId || room.sessionId === sessionId
+    || room.ownParts?.includes(sessionId) || room.parts?.includes(sessionId))) return false
+  const bot = roster.byId?.[sessionId]
+  if (bot?.tasks?.some(task => task.roomId != null
+    && (task.sessionId === sessionId || task.parts?.includes(sessionId)))) return false
+  return bot !== undefined || roster.agentOf?.[sessionId] !== undefined
+}
+
+export function SessionQueueDock(props) {
+  const { sessionId, useRoster, useSessionQueues, useSession, updateQueue, loadImage, renderFactorySlot, actions } = props
+  const parent = useSession(s => s.subagent?.address?.parentSessionId)
+  const privateQueue = useRoster(roster => isPrivateQueue(roster, parent ?? sessionId))
+  const canSendIdle = useRoster((roster) => {
+    if (parent != null || !roster.ready || !sessionId) return false
+    if (roster.agentOf?.[sessionId] !== undefined) return true
+    const bot = roster.byId?.[sessionId]
+    if (bot === undefined || isTaskSession(bot, sessionId)) return false
+    return (bot.sessionId ?? bot.id) === sessionId
+  })
+  const queue = useSessionQueues(queues => queues?.[sessionId]) ?? EMPTY_QUEUE
+  const running = useSession(s => s.running) === true
+  const queueMutable = useSession(s => s.subagent == null || s.subagent.address?.mode === 'continuable')
+  if (privateQueue) return h(QueueDock, { ...props, canSendIdle })
+  if (queue.length === 0) return null
+  return h(QueueDockPresenter, { queue, running, canSendIdle: false, queueMutable, updateQueue, loadImage, renderFactorySlot, actions })
 }
 
 export const QUEUE_CSS = `

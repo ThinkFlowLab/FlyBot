@@ -60,20 +60,51 @@ export function revokeBlobUrl(url, revokeObjectURL) {
 export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), revokeObjectURL } = {}) {
   const entries = new Map()
   const byUrl = new Map()
+  // Map<url, Map<key, entry>> so multiple keys sharing one URL keep independent deferred ownership.
   const deferred = new Map()
   let totalBytes = 0
 
+  const touch = (k, e) => { entries.delete(k); entries.set(k, e) }
+  const addDeferred = (entry) => {
+    let bucket = deferred.get(entry.url)
+    if (!bucket) { bucket = new Map(); deferred.set(entry.url, bucket) }
+    bucket.set(entry.key, entry)
+  }
+  const getDeferred = (url, key) => deferred.get(url)?.get(key) ?? null
+  const anyDeferredForUrl = (url) => {
+    const bucket = deferred.get(url)
+    if (!bucket || bucket.size === 0) return null
+    return bucket.values().next().value ?? null
+  }
+  const removeDeferred = (entry) => {
+    const bucket = deferred.get(entry.url)
+    if (!bucket || bucket.get(entry.key) !== entry) return
+    bucket.delete(entry.key)
+    if (bucket.size === 0) deferred.delete(entry.url)
+  }
+  const findLiveByUrl = (url) => {
+    for (const candidate of entries.values()) {
+      if (candidate.url === url) return candidate
+    }
+    return null
+  }
   const revokeEntry = (entry) => {
-    if (entry.isBlob) revokeBlobUrl(entry.url, revokeObjectURL)
+    if (!entry.isBlob) return
+    if (byUrl.has(entry.url) || deferred.has(entry.url)) return
+    revokeBlobUrl(entry.url, revokeObjectURL)
   }
 
   const retire = (entry) => {
     entry.evicted = true
-    if (byUrl.get(entry.url) === entry) byUrl.delete(entry.url)
+    if (byUrl.get(entry.url) === entry) {
+      const replacement = findLiveByUrl(entry.url)
+      if (replacement) byUrl.set(entry.url, replacement)
+      else byUrl.delete(entry.url)
+    }
     if (entry.refs <= 0) {
       revokeEntry(entry)
     } else {
-      deferred.set(entry.url, entry)
+      addDeferred(entry)
     }
   }
 
@@ -99,7 +130,7 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       released = true
       entry.refs = Math.max(0, entry.refs - 1)
       if (entry.evicted && entry.refs === 0) {
-        deferred.delete(entry.url)
+        removeDeferred(entry)
         revokeEntry(entry)
       }
     }
@@ -111,24 +142,32 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
     get size() { return entries.size },
     has(key) { return entries.has(key) },
     peek(key) { return entries.get(key)?.url ?? null },
+    peekRev(key, url = null) {
+      const entry = entries.get(key)
+      if (url !== null) {
+        if (entry && entry.url === url) return entry.rev ?? null
+        return getDeferred(url, key)?.rev ?? null
+      }
+      return entry?.rev ?? null
+    },
     get(key) {
       const entry = entries.get(key)
       if (!entry) return null
-      entries.delete(key)
-      entries.set(key, entry)
+      touch(key, entry)
       return entry.url
     },
-    set(key, { url, bytes, isBlob = false }) {
+    set(key, { url, bytes, isBlob = false, rev = null }) {
       const cost = Math.max(1, Number.isFinite(bytes) ? bytes : 1)
+      const nextRev = typeof rev === 'string' && rev !== '' ? rev : null
       const existing = entries.get(key)
       if (existing && existing.url === url) {
-        entries.delete(key)
         totalBytes += cost - existing.bytes
         existing.bytes = cost
         existing.isBlob = isBlob
+        existing.rev = nextRev
         existing.evicted = false
-        deferred.delete(url)
-        entries.set(key, existing)
+        removeDeferred(existing)
+        touch(key, existing)
         byUrl.set(url, existing)
         evictIfNeeded(key)
         return existing.url
@@ -138,16 +177,17 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
         totalBytes -= existing.bytes
         retire(existing)
       }
-      const revived = deferred.get(url)
+      const revived = getDeferred(url, key)
       let entry
       if (revived) {
-        deferred.delete(url)
+        removeDeferred(revived)
         revived.bytes = cost
         revived.isBlob = isBlob
+        revived.rev = nextRev
         revived.evicted = false
         entry = revived
       } else {
-        entry = { url, bytes: cost, isBlob, refs: 0, evicted: false }
+        entry = { key, url, bytes: cost, isBlob, rev: nextRev, refs: 0, evicted: false }
       }
       entries.set(key, entry)
       byUrl.set(url, entry)
@@ -155,30 +195,98 @@ export function createImageCache({ maxBytes = computeImageCacheBudgetBytes(), re
       evictIfNeeded(key)
       return entry.url
     },
-    acquire(key, url) {
+    tryAcquire(key, url) {
+      if (!key || typeof url !== 'string' || url === '') return null
       const entry = entries.get(key)
       if (entry && entry.url === url) {
-        entries.delete(key)
-        entries.set(key, entry)
+        touch(key, entry)
         return acquireEntry(entry)
       }
-      const byValue = byUrl.get(url) ?? deferred.get(url)
-      return byValue ? acquireEntry(byValue) : () => {}
+      const pending = getDeferred(url, key)
+      return pending ? acquireEntry(pending) : null
+    },
+    acquire(key, url) {
+      return this.tryAcquire(key, url) ?? this.acquireUrl(url)
     },
     acquireUrl(url) {
       if (typeof url !== 'string' || url === '') return () => {}
-      const entry = byUrl.get(url) ?? deferred.get(url)
+      const entry = byUrl.get(url) ?? anyDeferredForUrl(url)
       return entry ? acquireEntry(entry) : () => {}
     },
+    delete(key) {
+      const entry = entries.get(key)
+      if (!entry) return false
+      entries.delete(key)
+      totalBytes -= entry.bytes
+      retire(entry)
+      return true
+    },
     clear() {
-      for (const entry of entries.values()) retire(entry)
+      const stale = [...entries.values()]
       entries.clear()
       totalBytes = 0
+      for (const entry of stale) retire(entry)
     },
   }
 }
 
 export const previewImageCache = createImageCache()
+
+const DEFAULT_IMAGE_SIZE_CACHE_MAX = 512
+const validDims = (w, h) => Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0
+
+/**
+ * Bounded LRU cache remembering intrinsic `{ width, height }` for loaded transcript images
+ * so virtualized remounts reserve the exact rendered box before decode completes.
+ */
+export function createImageSizeCache({ maxEntries = DEFAULT_IMAGE_SIZE_CACHE_MAX } = {}) {
+  const entries = new Map()
+  return {
+    get size() { return entries.size },
+    peek(key) { return key ? (entries.get(key) ?? null) : null },
+    get(key) {
+      if (!key) return null
+      const value = entries.get(key)
+      if (!value) return null
+      entries.delete(key)
+      entries.set(key, value)
+      return value
+    },
+    set(key, width, height) {
+      if (!key || !validDims(width, height)) return null
+      const dims = { width: Math.round(width), height: Math.round(height) }
+      if (entries.has(key)) entries.delete(key)
+      entries.set(key, dims)
+      if (entries.size > maxEntries) {
+        const oldest = entries.keys().next().value
+        if (oldest !== undefined) entries.delete(oldest)
+      }
+      return dims
+    },
+    delete(key) { if (key) entries.delete(key) },
+    clear() { entries.clear() },
+  }
+}
+
+export const imageSizeCache = createImageSizeCache()
+
+export const isInlineImageUrl = (url) => typeof url === 'string' && (url.startsWith('data:') || url.startsWith('blob:'))
+
+/**
+ * Computes an inline `{ width, aspectRatio }` style that reserves an image's exact
+ * rendered box before decode even when author CSS specifies `width: auto; height: auto`.
+ * Avoids `%` inside `width` so shrink-to-fit `<button>` / flex parents resolve a
+ * definite intrinsic width; responsive clamping comes from author `max-width`.
+ */
+export function reservedImageStyle(dims, maxHeightCss, maxWidthCss) {
+  if (!dims || !validDims(dims.width, dims.height)) return undefined
+  const ratio = dims.width / dims.height
+  const limits = [`${dims.width}px`]
+  if (maxWidthCss) limits.push(maxWidthCss)
+  if (maxHeightCss) limits.push(`calc((${maxHeightCss}) * ${ratio})`)
+  const width = limits.length > 1 ? `min(${limits.join(', ')})` : limits[0]
+  return { width, aspectRatio: `${dims.width} / ${dims.height}` }
+}
 
 const SIZE_UNITS = ['B', 'KB', 'MB', 'GB']
 export function fileSizeText(bytes) {

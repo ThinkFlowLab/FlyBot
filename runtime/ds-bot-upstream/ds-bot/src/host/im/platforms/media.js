@@ -21,6 +21,33 @@ export function mediaSignal(signal, timeoutMs = MEDIA_TIMEOUT_MS) {
 // send is retried and, when retries run out, kept for Try again.
 export const FETCH_TIMEOUT_MS = 60_000
 
+export function fetchTimeoutOf(env, fallback = FETCH_TIMEOUT_MS) {
+  const configured = Number(env?.config?.fetchTimeoutMs)
+  return Number.isFinite(configured) && configured > 0 ? configured : fallback
+}
+
+function raceSignal(promise, signal) {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
+    promise.catch(() => {})
+    return Promise.reject(signal.reason)
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(signal.aborted ? signal.reason : error)
+      },
+    )
+  })
+}
+
 export function boundedFetch(fetchImpl = (...args) => globalThis.fetch(...args), timeoutMs = FETCH_TIMEOUT_MS) {
   return async (url, init) => {
     if (init?.signal != null) return fetchImpl(url, init)
@@ -32,6 +59,81 @@ export function boundedFetch(fetchImpl = (...args) => globalThis.fetch(...args),
     } finally {
       clearTimeout(timer)
     }
+  }
+}
+
+// Full-lifecycle HTTP deadline helper: keeps the timeout timer armed across
+// BOTH response headers and body consumption inside `consume(response, signal)`,
+// and always clears the timer in `finally` once consumption finishes or fails.
+// Preserves `AbortSignal.any([parent, controller.signal])` so caller stop and
+// outer deadline signals still abort headers and stalled body reads immediately.
+export async function fetchWithDeadline(fetchImpl, url, init, consume, timeoutMs = FETCH_TIMEOUT_MS) {
+  const parent = init?.signal ?? undefined
+  const controller = new AbortController()
+  const signal = parent === undefined ? controller.signal : AbortSignal.any([parent, controller.signal])
+  const timer = setTimeout(() => controller.abort(new DOMException('The request timed out', 'TimeoutError')), timeoutMs)
+  timer.unref?.()
+  let response
+  let failed = false
+  try {
+    response = await fetchImpl(url, { ...init, signal })
+    return await consume(response, signal)
+  } catch (error) {
+    failed = true
+    throw error
+  } finally {
+    try {
+      if (response !== undefined && (failed || response.bodyUsed !== true)) {
+        await raceSignal(discardBody(response), signal).catch(() => {})
+      }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+}
+
+// Reads and parses a JSON response body while keeping transport/abort/timeout
+// errors distinct from JSON syntax errors: a TimeoutError or AbortError from a
+// stalled body read is NEVER swallowed into `{}` even when `allowInvalid` is
+// true (e.g. for HTML 502 error pages).
+export async function readJson(response, { allowInvalid = false, signal } = {}) {
+  const raw = typeof response.text === 'function'
+    ? await raceSignal(response.text(), signal)
+    : undefined
+  if (signal?.aborted) throw signal.reason
+  if (raw === undefined) {
+    try {
+      const value = await raceSignal(response.json(), signal)
+      if (signal?.aborted) throw signal.reason
+      return { ok: true, value }
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason
+      if (allowInvalid && error instanceof SyntaxError) return { ok: false, value: {} }
+      throw error
+    }
+  }
+  try {
+    return { ok: true, value: JSON.parse(raw), raw }
+  } catch (error) {
+    if (allowInvalid) return { ok: false, value: {}, raw }
+    throw error
+  }
+}
+
+// Legacy head-only helper kept for callers that need a raw Response; when a
+// `consume` callback is provided, delegates to `fetchWithDeadline` so the
+// deadline covers both headers and body consumption.
+export async function timedFetch(fetchImpl, url, init, timeoutMs = FETCH_TIMEOUT_MS, consume) {
+  if (typeof consume === 'function') return fetchWithDeadline(fetchImpl, url, init, consume, timeoutMs)
+  const parent = init?.signal ?? undefined
+  const controller = new AbortController()
+  const signal = parent === undefined ? controller.signal : AbortSignal.any([parent, controller.signal])
+  const timer = setTimeout(() => controller.abort(new DOMException('The request timed out', 'TimeoutError')), timeoutMs)
+  timer.unref?.()
+  try {
+    return await fetchImpl(url, { ...init, signal })
+  } finally {
+    clearTimeout(timer)
   }
 }
 

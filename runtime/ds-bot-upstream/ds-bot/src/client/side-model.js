@@ -138,9 +138,10 @@ export async function submitSide({ call, roster, sessionId, args, attachments, o
   return { kind: 'success' }
 }
 
-// The strip shows whenever there is at least one browser tab, side chat, open task viewer, or workspace tab.
-export const panelHasStrip = (canBrowse, tabCount, sideCount, hasTask = false, workspaceCount = 0) =>
-  (canBrowse === true && tabCount > 0) || sideCount > 0 || hasTask === true || workspaceCount > 0
+// The strip shows whenever there is at least one browser tab, side chat, open task
+// viewer, workspace tab or file tab (Canvas, Reader).
+export const panelHasStrip = (canBrowse, tabCount, sideCount, hasTask = false, fileCount = 0, workspaceCount = 0) =>
+  (canBrowse === true && tabCount > 0) || sideCount > 0 || hasTask === true || fileCount > 0 || workspaceCount > 0
 
 // The strip `···` menu keys, in order. 'sep' joins the two groups only when
 // both have entries.
@@ -157,7 +158,7 @@ export function stripMenuKeys({ canBrowse, canSide = true, canTerminal, canFiles
 
 // The details `···` menu keys, in order. A group gets only the tail group; a
 // non-team surface gets nothing, and the button hides.
-export function drawerMenuKeys({ bot, room, canBrowse, canTerminal, canFiles }) {
+export function drawerMenuKeys({ bot, room, canBrowse, canTerminal, canFiles, canStart }) {
   const keys = []
   if (bot === true && canBrowse === true) keys.push('browser')
   if (bot === true) keys.push('side')
@@ -165,6 +166,7 @@ export function drawerMenuKeys({ bot, room, canBrowse, canTerminal, canFiles }) 
   if (bot === true || room === true) {
     if (canTerminal === true) tail.push('terminal')
     if (canFiles === true) tail.push('files')
+    if (canStart === true) tail.push('start')
   }
   if (keys.length > 0 && tail.length > 0) keys.push('sep')
   return [...keys, ...tail]

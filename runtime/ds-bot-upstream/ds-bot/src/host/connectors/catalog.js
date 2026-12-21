@@ -9,14 +9,20 @@
 //           `clientSetup` marks a service where the user brings a client of
 //           their own: `appUrl` is where they configure it, `kind` picks the
 //           steps the client form explains before they paste it.
+//           `allowlist` marks a remote server restricted to approved clients
+//           (DCR returns 403 and custom OAuth apps cannot request its MCP
+//           scope); optional `localUrl` and `docsUrl` guide the user to its
+//           official local server until a pre-registered `client.id` exists.
 //   key   — an API key in a header (`header`, optional `prefix`) or a query
 //           parameter (`query`); `keyUrl` is where the user gets one.
+//   cli   — backed by a local CLI (such as Grok CLI for X public search).
 // `headers` are extra static headers; `whoami` reads the account name after
 // sign-in for the row.
 
 // The OAuth client id DS Bot is registered as on GitHub. Filled in at release;
 // overridable for development. Empty keeps the pasted-token form only.
 export const GITHUB_CLIENT_ID = process.env.DS_BOT_GITHUB_OAUTH_CLIENT_ID ?? 'Ov23liin4waZGLSJJgn5'
+export const FIGMA_CLIENT_ID = process.env.DS_BOT_FIGMA_OAUTH_CLIENT_ID ?? ''
 
 const oauth = (url, clientSetup) => ({ remote: { url }, auth: { kind: 'oauth', ...(clientSetup ? { clientSetup } : {}) } })
 
@@ -40,7 +46,20 @@ export const CATALOG = [
   { id: 'vercel', name: 'Vercel', category: 'dev', about: 'Projects, deployments, and logs', ...oauth('https://mcp.vercel.com') },
   { id: 'supabase', name: 'Supabase', category: 'data', about: 'Databases, tables, and project settings', ...oauth('https://mcp.supabase.com/mcp') },
   { id: 'neon', name: 'Neon', category: 'data', about: 'Postgres databases and branches', ...oauth('https://mcp.neon.tech/mcp') },
-  { id: 'figma', name: 'Figma', category: 'design', about: 'Design files, components, and comments', ...oauth('https://mcp.figma.com/mcp') },
+  {
+    id: 'figma', name: 'Figma', category: 'design',
+    about: 'Design files, components, and comments',
+    remote: { url: 'https://mcp.figma.com/mcp' },
+    auth: {
+      kind: 'oauth',
+      ...(FIGMA_CLIENT_ID ? { client: { id: FIGMA_CLIENT_ID } } : {
+        allowlist: {
+          localUrl: 'http://127.0.0.1:3845/mcp',
+          docsUrl: 'https://developers.figma.com/docs/figma-mcp-server/local-server-installation/',
+        },
+      }),
+    },
+  },
   { id: 'canva', name: 'Canva', category: 'design', about: 'Designs, folders, and exports', ...oauth('https://mcp.canva.com/mcp') },
   { id: 'intercom', name: 'Intercom', category: 'work', about: 'Conversations, contacts, and articles', ...oauth('https://mcp.intercom.com/mcp') },
   { id: 'monday', name: 'monday.com', category: 'work', about: 'Boards, items, and workflows', ...oauth('https://mcp.monday.com/mcp') },
@@ -69,6 +88,11 @@ export const CATALOG = [
     id: 'amap', name: 'Amap', category: 'search', about: 'Maps, places, and routes in China',
     remote: { url: 'https://mcp.amap.com/mcp' },
     auth: { kind: 'key', query: 'key', keyUrl: 'https://lbs.amap.com/api/mcp-server/create' },
+  },
+  {
+    id: 'x', name: 'X', category: 'search',
+    about: 'Search, read, and post on X',
+    auth: { kind: 'cli', cli: 'grok' },
   },
   { id: 'mail', name: 'Mailbox', category: 'mail', about: 'Read and send email over IMAP and SMTP', auth: { kind: 'none' } },
 ]

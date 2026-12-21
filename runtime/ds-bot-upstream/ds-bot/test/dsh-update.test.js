@@ -64,7 +64,10 @@ test('the newest released bot declares the verified DSH, offered to an older npm
   assert.equal(view.available, true)
   assert.equal(rt.dshUpdateStart().phase, 'installing')
   await flush()
-  assert.deepEqual(spawns.map(([, argv]) => argv), [['install', '-g', '@deepseek-ai/dsh@9.9.9']])
+  assert.deepEqual(
+    spawns.map(([, argv]) => argv),
+    [process.platform === 'win32' ? ['/d', '/s', '/c', '"npm.cmd install -g @deepseek-ai/dsh@9.9.9"'] : ['install', '-g', '@deepseek-ai/dsh@9.9.9']],
+  )
   assert.equal((await rt.dshUpdateCheck()).phase, 'installed')
   assert.equal((await rt.dshUpdateCheck()).installed, '9.9.9')
 })

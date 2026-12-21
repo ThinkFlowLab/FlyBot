@@ -34,6 +34,12 @@ const react = {
   useMemo: make => make(),
   useCallback: fn => fn,
 }
+const storageMap = new Map()
+const fakeLocalStorage = {
+  getItem: key => (storageMap.has(key) ? storageMap.get(key) : null),
+  setItem: (key, val) => { storageMap.set(key, String(val)) },
+  removeItem: key => { storageMap.delete(key) },
+}
 const module = { exports: {} }
 runInNewContext(outputFiles[0].text, {
   module, exports: module.exports,
@@ -45,6 +51,8 @@ runInNewContext(outputFiles[0].text, {
   },
   window: { addEventListener() {}, removeEventListener() {} },
   document: { querySelector: () => null, documentElement: { addEventListener() {}, removeEventListener() {} } },
+  localStorage: fakeLocalStorage,
+  setTimeout, clearTimeout,
   requestAnimationFrame: () => 0, cancelAnimationFrame() {}, performance: { now: () => 0 },
   fetch: () => { throw new Error('no fetch in test') },
 })
@@ -161,4 +169,76 @@ test('while an answer runs, Enter and the send button stay quiet', async () => {
   assert.equal(event.prevented, true)
   assert.deepEqual(plain(asked), [])
   assert.equal(sendButton(instance.render()).props.disabled, true)
+})
+
+test('Cmd/Ctrl+Enter asks when enterToSend is off, stray modifiers stay quiet, and IME 50ms guard blocks post-composition Enter', async () => {
+  // Cmd+Enter and Ctrl+Enter both submit when enterToSend === false.
+  for (const mod of [{ metaKey: true }, { ctrlKey: true }]) {
+    const { asked, tree } = view({ enterToSend: false })
+    const event = enter(mod)
+    textarea(tree()).props.onKeyDown(event)
+    await tick()
+    assert.equal(event.prevented, true)
+    assert.deepEqual(plain(asked), [['b1', 'c1', 'and then?']])
+    assert.equal(textarea(tree()).props.value, '')
+  }
+
+  // Stray modifier combos (Alt+Enter, Shift+Cmd+Enter, Ctrl+Alt+Enter) must NOT submit.
+  for (const extra of [{ altKey: true }, { metaKey: true, shiftKey: true }, { ctrlKey: true, altKey: true }]) {
+    const { asked, tree } = view({ enterToSend: true })
+    const event = enter(extra)
+    textarea(tree()).props.onKeyDown(event)
+    await tick()
+    assert.equal(event.prevented, false)
+    assert.deepEqual(plain(asked), [])
+  }
+
+  // IME compositionStart/End + 50ms guard blocks Enter immediately after compositionEnd.
+  const { asked, tree } = view({ enterToSend: true })
+  const ta = textarea(tree())
+  ta.props.onCompositionStart()
+  const during = enter()
+  textarea(tree()).props.onKeyDown(during)
+  await tick()
+  assert.equal(during.prevented, false)
+  assert.deepEqual(plain(asked), [])
+
+  ta.props.onCompositionEnd()
+  const rightAfter = enter()
+  textarea(tree()).props.onKeyDown(rightAfter)
+  await tick()
+  assert.equal(rightAfter.prevented, false)
+  assert.deepEqual(plain(asked), [])
+})
+
+test('SideChatView persists drafts per side chat id and auto-resizes textarea up to 160px', async () => {
+  const chatA = { id: 'side-draft-a', entries: [] }
+  const chatB = { id: 'side-draft-b', entries: [] }
+  const instA = mount({
+    subject: 'b1', chat: chatA,
+    roster: { ready: true, prefs: { enterToSend: true } },
+    actions: { askSide: async () => {} },
+  })
+  const taNode = { style: { height: '' }, scrollHeight: 220 }
+  let treeA = instA.render()
+  textarea(treeA).props.ref.current = taNode
+  textarea(treeA).props.onChange({ target: { value: 'draft for A' } })
+  treeA = instA.render()
+  assert.equal(textarea(treeA).props.value, 'draft for A')
+  assert.equal(taNode.style.height, '160px', 'auto-resize clamps height at 160px')
+
+  // Switching to chat B shows empty draft; switching back to chat A restores its persisted draft!
+  const instB = mount({
+    subject: 'b1', chat: chatB,
+    roster: { ready: true, prefs: { enterToSend: true } },
+    actions: { askSide: async () => {} },
+  })
+  assert.equal(textarea(instB.render()).props.value, '')
+
+  const instA2 = mount({
+    subject: 'b1', chat: chatA,
+    roster: { ready: true, prefs: { enterToSend: true } },
+    actions: { askSide: async () => {} },
+  })
+  assert.equal(textarea(instA2.render()).props.value, 'draft for A')
 })

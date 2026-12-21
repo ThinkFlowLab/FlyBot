@@ -9,7 +9,7 @@ A goal runs for a long time. A wrong guess at the start costs every stage after 
 
 ## 1. Find the facts yourself
 
-Facts are your job; decisions are the user's. Before you ask anything, look it up: read the files, the code, the earlier chat and the records you can reach, or ask a member of the group with @Name to check. Never ask the user something you could look up.
+Find out what you can from files, code, earlier chats and records. In the goal group, use `delegate_work` when a member can answer a specific question. From another chat, use `post_to_group` with `intent: "request"` and address the member with `@Name` in that tool's message. Ask the user only for decisions or facts you cannot look up.
 
 ## 2. Map what is still open
 
@@ -30,8 +30,10 @@ Call group_goal start with:
 - constraints: the rules every member keeps, including what the user ruled out;
 - stages in order: each small enough to check on its own, with its own acceptance and its tasks, each task for one member by name. Give review work to a member who did not do the work.
 
-Then hand out the tasks of stage 1 with @Name in the same reply.
+Then assign the tasks of stage 1. In the goal group, call `delegate_work` with the member's exact name and a self-contained task. From another chat, send the assignments to the goal group with `post_to_group` and `intent: "request"`. Use `@Name` for each assignee in that tool's message. Mentions in your group reply are for display only.
 
 ## While the goal runs
 
 When the user corrects the direction, write it into the goal with group_goal revise before you go on, and tell the group what changed.
+
+Apply the same dispatch rules when advancing a stage or assigning rework. When a completed delegation opens your turn, pass its work reference as `follow_up_to` when using `delegate_work` for a distinct new task.

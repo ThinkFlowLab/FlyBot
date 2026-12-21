@@ -24,16 +24,60 @@ import { createReadStream } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 export const CONTENT_HASH_LIMITS = Object.freeze({
-  maxFiles: 2000,
-  maxBytes: 50 * 1024 * 1024,
+  maxFiles: 5000,
+  maxBytes: 256 * 1024 * 1024,
 })
 
+export function formatByteLimit(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return `${bytes} byte`
+  const units = [
+    { size: 1024 * 1024 * 1024, label: 'GB' },
+    { size: 1024 * 1024, label: 'MB' },
+    { size: 1024, label: 'KB' },
+  ]
+  for (const { size, label } of units) {
+    if (bytes >= size) {
+      const value = bytes / size
+      return `${Number.isInteger(value) ? value : Number(value.toFixed(1))} ${label}`
+    }
+  }
+  return `${bytes} byte`
+}
+
 export class ContentHashError extends Error {
-  constructor(code, message) {
-    super(message)
+  constructor(code, message, options = undefined) {
+    super(message, options)
     this.name = 'ContentHashError'
     this.code = code
   }
+}
+
+export function isOversizedHashError(error) {
+  return error?.code === 'too-large' || error?.code === 'too-many-files'
+}
+
+// Electron's `app.asar` is a virtual filesystem: while the archive is being
+// unpacked or replaced, a tree inside it can be unreadable for a moment and then
+// readable again. Those raw fs errors are the only ones worth one bounded retry —
+// a security verdict (ContentHashError) is deterministic, and a plain plugin
+// directory has no such window.
+const TRANSIENT_HASH_READ_CODES = new Set(['ENOENT', 'EBUSY', 'EACCES', 'EPERM'])
+
+export function isAsarPath(dir) {
+  if (typeof dir !== 'string' || !dir) return false
+  return dir.split(/[\\/]+/).some((part) => /\.asar(?:\.unpacked)?$/i.test(part))
+}
+
+export function isTransientHashReadError(error) {
+  if (!error) return false
+  // A ContentHashError is normally a deterministic verdict (symlink escape, size caps)
+  // and must never be retried. `unreadable` is the one exception: the root probe wraps
+  // the raw fs error as `cause`, and that raw code is what separates a transient
+  // archive swap from a real permission problem.
+  const code = error instanceof ContentHashError
+    ? (error.code === 'unreadable' ? error.cause?.code : undefined)
+    : error.code
+  return TRANSIENT_HASH_READ_CODES.has(code)
 }
 
 function updateField(hash, value) {
@@ -54,7 +98,7 @@ async function hashFileDigest(filePath, remaining) {
       remaining.bytes -= chunk.byteLength
       if (remaining.bytes < 0) {
         stream.destroy()
-        reject(new ContentHashError('too-large', `Plugin directory exceeds the ${CONTENT_HASH_LIMITS.maxBytes} byte content hash limit.`))
+        reject(new ContentHashError('too-large', `Plugin directory exceeds the ${formatByteLimit(remaining.limit)} content hash limit.`))
         return
       }
       bytes += chunk.byteLength
@@ -63,6 +107,39 @@ async function hashFileDigest(filePath, remaining) {
     stream.on('end', resolvePromise)
   })
   return { digest: fileHash.digest(), bytes }
+}
+
+/**
+ * Resolve the plugin root and prove it is a readable directory.
+ *
+ * These are the first reads of a hash, and during an `app.asar` replacement they are
+ * the first ones to fail — so both keep the raw fs error as `cause`: a security
+ * verdict must stay deterministic, but a transient read has to stay classifiable.
+ * The fs calls are injectable so tests can exercise that failure without racing a
+ * real archive swap.
+ *
+ * @param {string} dir - absolute path of the installed plugin directory
+ * @returns {Promise<string>} the resolved directory
+ * @throws {ContentHashError} `unreadable` (raw fs error as `cause`) or `not-directory`
+ */
+export async function resolvePluginRoot(dir, { realpath: realpathOf = realpath, lstat: lstatOf = lstat } = {}) {
+  const root = resolve(dir)
+  let rootReal
+  try {
+    rootReal = await realpathOf(root)
+  } catch (error) {
+    throw new ContentHashError('unreadable', `Plugin directory "${root}" cannot be read.`, { cause: error })
+  }
+  let rootStat
+  try {
+    rootStat = await lstatOf(rootReal)
+  } catch (error) {
+    throw new ContentHashError('unreadable', `Plugin directory "${root}" cannot be read.`, { cause: error })
+  }
+  if (!rootStat.isDirectory()) {
+    throw new ContentHashError('not-directory', `Plugin path "${root}" is not a directory.`)
+  }
+  return rootReal
 }
 
 /**
@@ -77,25 +154,17 @@ async function hashFileDigest(filePath, remaining) {
 export async function hashPluginTree(dir, { maxFiles = CONTENT_HASH_LIMITS.maxFiles, maxBytes = CONTENT_HASH_LIMITS.maxBytes } = {}) {
   if (!dir || typeof dir !== 'string') throw new TypeError('hashPluginTree requires a directory path.')
   const root = resolve(dir)
-  let rootReal
-  try {
-    rootReal = await realpath(root)
-  } catch {
-    throw new ContentHashError('unreadable', `Plugin directory "${root}" cannot be read.`)
-  }
   // The entry point itself may be a symlink: pnpm's isolated layout links
   // `<profile>/node_modules/<pkg>` into `.pnpm/`, and `link:` installs link the
   // development folder, so validating `lstat(root)` would reject every real
   // installation. The tree being hashed is the RESOLVED directory — validate that.
   // Symlink escapes are still caught strictly INSIDE the resolved tree below.
-  const rootStat = await lstat(rootReal).catch(() => null)
-  if (!rootStat?.isDirectory()) {
-    throw new ContentHashError('not-directory', `Plugin path "${root}" is not a directory.`)
-  }
+  const rootReal = await resolvePluginRoot(root)
 
   const hash = createHash('sha256')
-  const remaining = { bytes: maxBytes }
+  const remaining = { bytes: maxBytes, limit: maxBytes }
   let files = 0
+  let totalBytes = 0
 
   // Directory names whose contents are excluded from the hash (see module header).
   const SKIP_DIR_CONTENTS = new Set(['node_modules', '.git'])
@@ -156,6 +225,7 @@ export async function hashPluginTree(dir, { maxFiles = CONTENT_HASH_LIMITS.maxFi
           throw new ContentHashError('too-many-files', `Plugin directory exceeds the ${maxFiles} file content hash limit.`)
         }
         const { digest, bytes } = await hashFileDigest(full, remaining)
+        totalBytes += bytes
         updateField(hash, 'file')
         updateField(hash, rel)
         updateField(hash, String(bytes))
@@ -173,7 +243,23 @@ export async function hashPluginTree(dir, { maxFiles = CONTENT_HASH_LIMITS.maxFi
   }
 
   await walk(rootReal)
-  return { hash: hash.digest('hex'), files, bytes: maxBytes - remaining.bytes }
+  return { hash: hash.digest('hex'), files, bytes: totalBytes }
+}
+
+/**
+ * `hashPluginTree` with at most one extra attempt, and only for a transient raw fs
+ * read error on a path inside an `app.asar` archive. Every other tree keeps a single
+ * attempt, and the second failure is rethrown unchanged so the caller still fails
+ * closed with the real error.
+ */
+export async function hashPluginTreeWithRetry(dir, limits, { hash = hashPluginTree, delayMs = 50 } = {}) {
+  try {
+    return await hash(dir, limits)
+  } catch (error) {
+    if (!isAsarPath(dir) || !isTransientHashReadError(error)) throw error
+    await new Promise((resolvePromise) => { setTimeout(resolvePromise, delayMs) })
+    return hash(dir, limits)
+  }
 }
 
 /**

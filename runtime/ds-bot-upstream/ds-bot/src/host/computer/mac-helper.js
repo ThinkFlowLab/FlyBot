@@ -9,7 +9,12 @@ import { join } from 'node:path'
 import { promisify } from 'node:util'
 
 const run = promisify(execFile)
-const HELPER_PACKAGE = ['node_modules', '@deepseek-ai', 'dsh-experimental-cua-macos']
+// DSH 0.3.0 renamed `@deepseek-ai/dsh-experimental-cua-macos` to `@deepseek-ai/dsh-cua-macos`.
+// Probe both layouts so packaged runtimes work on DSH 0.3.x and 0.2.x alike.
+const HELPER_PACKAGES = [
+  ['node_modules', '@deepseek-ai', 'dsh-cua-macos'],
+  ['node_modules', '@deepseek-ai', 'dsh-experimental-cua-macos'],
+]
 const HELPER_APP = 'DSH Computer Use.app'
 const HELPER_EXECUTABLE = join(HELPER_APP, 'Contents', 'MacOS', 'dsh-cua-native')
 
@@ -57,8 +62,19 @@ const pruneOthers = async (home, bundle) => {
   }
 }
 
-export async function prepareComputerHelper({ runtimeDir, home, arch = process.arch, copy = copyApplication, verify = verifyApplication }) {
-  const directory = join(runtimeDir, 'app.asar.unpacked', ...HELPER_PACKAGE, 'native', 'bin', `darwin-${arch}`)
+export function resolveHelperDirectory({ runtimeDir, arch = process.arch, packageName } = {}) {
+  const ordered = typeof packageName === 'string' && packageName.startsWith('@deepseek-ai/')
+    ? [
+        ['node_modules', '@deepseek-ai', packageName.slice('@deepseek-ai/'.length)],
+        ...HELPER_PACKAGES.filter(pkg => pkg[2] !== packageName.slice('@deepseek-ai/'.length)),
+      ]
+    : HELPER_PACKAGES
+  const candidates = ordered.map(pkg => join(runtimeDir, 'app.asar.unpacked', ...pkg, 'native', 'bin', `darwin-${arch}`))
+  return candidates.find(dir => existsSync(join(dir, 'current.json'))) ?? candidates[0]
+}
+
+export async function prepareComputerHelper({ runtimeDir, home, arch = process.arch, packageName, copy = copyApplication, verify = verifyApplication }) {
+  const directory = resolveHelperDirectory({ runtimeDir, arch, packageName })
   const receipt = join(directory, 'current.json')
   const { bundle } = JSON.parse(await readFile(receipt, 'utf8'))
   if (typeof bundle !== 'string' || !/^[a-f0-9]{64}$/u.test(bundle)) throw new Error(`Invalid computer-use helper receipt: ${receipt}`)

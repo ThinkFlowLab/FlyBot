@@ -18,6 +18,7 @@ import {
 import {
   cleanSemver,
   compareSemver,
+  getReleaseEntry,
   pendingReleaseVersions,
   RELEASE_NOTES,
   selectReleaseNotes,
@@ -62,6 +63,54 @@ test('validateReleaseNotes accepts string[] and { intro, items, outro } and reje
   assert.throws(() => validateReleaseNotes([
     { version: '0.3.10', date: '2026-11-22', notes: { en: [] } },
   ]), /non-empty/)
+})
+
+test('validateReleaseNotes enforces plain, scannable user-facing copy for v0.4.7+ while keeping older entries untouched', () => {
+  // Valid v0.4.7+ entry passes.
+  const ok = validateReleaseNotes([
+    {
+      version: '0.4.7',
+      date: '2026-12-04',
+      notes: {
+        zh: { intro: '更稳更快，新增托盘状态与多项改进。', items: ['系统托盘直接显示近期 Bot 状态与快捷操作'] },
+        en: { intro: 'Faster and steadier with tray Bot status.', items: ['System tray now shows recent Bot status and quick actions'] },
+      },
+    },
+  ])
+  assert.equal(ok[0].version, '0.4.7')
+
+  // Rejects internal technical jargon on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['收口客户端 Blob/ObjectURL 内存并改走 kernel32 API'] } },
+  ]), /internal technical jargon/)
+
+  // Rejects semicolon-stacked multi-clause items on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['新增托盘状态；升级排版并修复报错'] } },
+  ]), /semicolons/)
+
+  // Rejects overly long items or intros on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: ['这是一条明显过长塞满太多信息的面向用户更新日志条目导致用户在弹窗里一屏看不完还要一直往下翻页滚动才能读完'] } },
+  ]), /too long/)
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.7', date: '2026-12-04', notes: { zh: { intro: '这是一段过长的开场介绍文字写了一大堆东西已经超过弹窗一屏简洁导语的上限了', items: ['短句'] } } },
+  ]), /intro is too long/)
+
+  // Rejects more than 20 items on v0.4.7+.
+  assert.throws(() => validateReleaseNotes([
+    {
+      version: '0.4.7',
+      date: '2026-12-04',
+      notes: { zh: Array.from({ length: 21 }, (_, idx) => `条目 ${idx + 1}`) },
+    },
+  ]), /max 20/)
+
+  // Historical entries <= 0.4.6 remain accepted without rewriting history.
+  const legacy = validateReleaseNotes([
+    { version: '0.4.6', date: '2026-12-03', notes: { zh: ['历史条目含分号；以及 SQLite 等技术词'] } },
+  ])
+  assert.equal(legacy[0].version, '0.4.6')
 })
 
 test('parseChangelog skips [Unreleased], strips download blocks/HTML/PR citations, and preserves angle-bracket tokens inside backticks', () => {
@@ -124,12 +173,79 @@ test('SemVer comparison, current-only pending version selection, and locale fall
   assert.deepEqual(pendingReleaseVersions({ current: '0.3.10+meta', lastSeenVersion: '0.3.10', releases: sample }), [])
   assert.deepEqual(pendingReleaseVersions({ current: '0.3.8', lastSeenVersion: '0.3.10', releases: sample }), [])
 
+  // Prerelease lookup falls back to base release when no exact prerelease entry exists,
+  // shows once when upgrading into the cycle, stays quiet across consecutive fallback alphas,
+  // still shows for an exact prerelease entry or promotion to stable, and ignores downgrades.
+  assert.equal(getReleaseEntry('0.3.10-alpha.4', sample)?.version, '0.3.10')
+  assert.equal(getReleaseEntry('0.3.11-alpha.1', sample), null)
+  assert.deepEqual(pendingReleaseVersions({ current: '0.3.10-alpha.4', lastSeenVersion: '0.3.9', releases: sample }), ['0.3.10-alpha.4'])
+  assert.deepEqual(pendingReleaseVersions({ current: '0.3.10-alpha.5', lastSeenVersion: '0.3.10-alpha.4', releases: sample }), [])
+  assert.deepEqual(pendingReleaseVersions({ current: '0.3.10', lastSeenVersion: '0.3.10-alpha.4', releases: sample }), ['0.3.10'])
+  assert.deepEqual(pendingReleaseVersions({ current: '0.3.10-alpha.4', lastSeenVersion: '0.3.10', releases: sample }), [])
+  const withExactAlpha = [
+    { version: '0.3.10-alpha.5', date: '2026-11-22', notes: { en: { items: ['alpha 5 only'] } } },
+    ...sample,
+  ]
+  assert.equal(getReleaseEntry('0.3.10-alpha.5', withExactAlpha)?.version, '0.3.10-alpha.5')
+  assert.deepEqual(pendingReleaseVersions({ current: '0.3.10-alpha.5', lastSeenVersion: '0.3.10-alpha.4', releases: withExactAlpha }), ['0.3.10-alpha.5'])
+
   // Locale fallback: zh-TW -> zh -> en; unknown -> en.
   assert.equal(selectReleaseNotes(sample[0], 'zh-TW').locale, 'zh')
   assert.equal(selectReleaseNotes(sample[2], 'zh-TW').locale, 'en')
   assert.equal(selectReleaseNotes(sample[0], 'ja').locale, 'en')
   assert.equal(selectReleaseNotes(sample[0], 'zh-CN').locale, 'zh')
   assert.ok(RELEASE_NOTES.some(entry => entry.version === '0.3.10'))
+  assert.equal(getReleaseEntry('0.4.10-alpha.4')?.version, '0.4.10')
+})
+
+test('host: upgrading from stable to prerelease alpha claims and persists the alpha version cleanly', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-rn-alpha-'))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
+  const prevEnv = process.env.DS_BOT_APP_VERSION
+  delete process.env.DS_BOT_APP_VERSION
+  t.after(() => { if (prevEnv === undefined) delete process.env.DS_BOT_APP_VERSION; else process.env.DS_BOT_APP_VERSION = prevEnv })
+
+  mkdirSync(dir, { recursive: true })
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({
+    version: 1,
+    lastSeenVersion: '0.4.9',
+    mainBotIds: ['bot-1'],
+    bots: { 'bot-1': { id: 'bot-1', name: 'Chief', role: '', instructions: '', capabilities: [], packs: [] } },
+    rooms: {},
+    agents: {},
+    sections: [],
+    capabilities: { items: {} },
+    exchanges: [],
+    exchangeTurns: {},
+    prefs: {},
+    revision: 3,
+  }))
+
+  const started = startHost({ home: dir, appVersion: '0.4.10-alpha.4' })
+  ctx = started.ctx
+  const { rt } = started
+  const before = await rt.channelCall('state', {})
+  assert.equal(before.ok, true)
+  assert.deepEqual(before.value.releaseNotes, {
+    current: '0.4.10-alpha.4',
+    lastSeenVersion: '0.4.9',
+    pending: ['0.4.10-alpha.4'],
+  })
+
+  const claimed = await rt.channelCall('release-notes-claim', { version: '0.4.10-alpha.4' })
+  assert.equal(claimed.ok, true)
+  assert.deepEqual(claimed.value, { claimed: true, version: '0.4.10-alpha.4' })
+
+  const after = await rt.channelCall('state', {})
+  assert.deepEqual(after.value.releaseNotes, {
+    current: '0.4.10-alpha.4',
+    lastSeenVersion: '0.4.10-alpha.4',
+    pending: [],
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -172,13 +288,18 @@ function startHost({ home, appVersion = '0.3.10' }) {
 
 test('host: fresh install records lastSeenVersion silently without pending release notes', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-rn-fresh-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   const prevEnv = process.env.DS_BOT_APP_VERSION
   delete process.env.DS_BOT_APP_VERSION
   t.after(() => { if (prevEnv === undefined) delete process.env.DS_BOT_APP_VERSION; else process.env.DS_BOT_APP_VERSION = prevEnv })
 
-  const { ctx, rt } = startHost({ home: dir, appVersion: '0.3.10' })
-  t.after(() => ctx.dispose())
+  const started = startHost({ home: dir, appVersion: '0.3.10' })
+  ctx = started.ctx
+  const { rt } = started
   const res = await rt.channelCall('state', {})
   assert.equal(res.ok, true)
   assert.deepEqual(res.value.releaseNotes, { current: '0.3.10', lastSeenVersion: '0.3.10', pending: [] })
@@ -188,7 +309,11 @@ test('host: fresh install records lastSeenVersion silently without pending relea
 
 test('host: legacy team without lastSeenVersion shows only current release and claims once across concurrent calls', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-rn-legacy-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   mkdirSync(dir, { recursive: true })
   writeFileSync(join(dir, 'state.json'), JSON.stringify({
     version: 1,
@@ -204,8 +329,9 @@ test('host: legacy team without lastSeenVersion shows only current release and c
     revision: 3,
   }))
 
-  const { ctx, rt } = startHost({ home: dir, appVersion: '0.3.10' })
-  t.after(() => ctx.dispose())
+  const started = startHost({ home: dir, appVersion: '0.3.10' })
+  ctx = started.ctx
+  const { rt } = started
   const stateRes = await rt.channelCall('state', {})
   assert.equal(stateRes.ok, true)
   assert.deepEqual(stateRes.value.releaseNotes, { current: '0.3.10', lastSeenVersion: null, pending: ['0.3.10'] })
@@ -234,7 +360,13 @@ test('host: legacy team without lastSeenVersion shows only current release and c
 
 test('host: multi-version upgrade reports only current release; downgrade stays silent and preserves lastSeenVersion', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-rn-multi-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  let down
+  t.after(async () => {
+    await down?.ctx.dispose()
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(dir, 'state.json'), JSON.stringify({
     version: 1,
     lastSeenVersion: '0.3.8',
@@ -254,7 +386,9 @@ test('host: multi-version upgrade reports only current release; downgrade stays 
   process.env.DS_BOT_APP_VERSION = '0.3.10'
   t.after(() => { if (prevEnv === undefined) delete process.env.DS_BOT_APP_VERSION; else process.env.DS_BOT_APP_VERSION = prevEnv })
 
-  const { ctx, rt } = startHost({ home: dir, appVersion: '0.3.9' })
+  const started = startHost({ home: dir, appVersion: '0.3.9' })
+  ctx = started.ctx
+  const { rt } = started
   const res = await rt.channelCall('state', {})
   assert.equal(res.ok, true)
   // DS_BOT_APP_VERSION takes precedence over package fallback, and pending holds only current.
@@ -281,8 +415,7 @@ test('host: multi-version upgrade reports only current release; downgrade stays 
     revision: 4,
   }))
   process.env.DS_BOT_APP_VERSION = '0.3.9'
-  const down = startHost({ home: dir, appVersion: '0.3.9' })
-  t.after(() => down.ctx.dispose())
+  down = startHost({ home: dir, appVersion: '0.3.9' })
   const downRes = await down.rt.channelCall('state', {})
   assert.deepEqual(downRes.value.releaseNotes, { current: '0.3.9', lastSeenVersion: '0.3.10', pending: [] })
   const downClaim = await down.rt.channelCall('release-notes-claim', { version: '0.3.9' })
@@ -293,7 +426,11 @@ test('host: multi-version upgrade reports only current release; downgrade stays 
 
 test('host: save failure rolls back lastSeenVersion, ELOCKLOST preserves disk value, read-only rejects claim', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-rn-fail-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(dir, 'state.json'), JSON.stringify({
     version: 1,
     lastSeenVersion: '0.3.9',
@@ -309,8 +446,9 @@ test('host: save failure rolls back lastSeenVersion, ELOCKLOST preserves disk va
     revision: 1,
   }))
 
-  const { ctx, rt } = startHost({ home: dir, appVersion: '0.3.10' })
-  t.after(() => ctx.dispose())
+  const started = startHost({ home: dir, appVersion: '0.3.10' })
+  ctx = started.ctx
+  const { rt } = started
   await rt.load()
 
   const realSave = rt.save
@@ -340,7 +478,11 @@ test('host: save failure rolls back lastSeenVersion, ELOCKLOST preserves disk va
 
   // A host against a home locked by another live process is read-only and blocked from claiming.
   const roDir = mkdtempSync(join(tmpdir(), 'dsb-rn-ro-'))
-  t.after(() => rmSync(roDir, { recursive: true, force: true }))
+  let ro
+  t.after(async () => {
+    await ro?.ctx.dispose()
+    rmSync(roDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   writeFileSync(join(roDir, 'state.json'), JSON.stringify({
     version: 1,
     lastSeenVersion: '0.3.9',
@@ -361,8 +503,7 @@ test('host: save failure rolls back lastSeenVersion, ELOCKLOST preserves disk va
     token: 'other-live-host',
     since: Date.now(),
   }))
-  const ro = startHost({ home: roDir, appVersion: '0.3.10' })
-  t.after(() => ro.ctx.dispose())
+  ro = startHost({ home: roDir, appVersion: '0.3.10' })
   const roClaim = await ro.rt.channelCall('release-notes-claim', { version: '0.3.10' })
   assert.equal(roClaim.ok, false)
   assert.equal(roClaim.error.code, 'bot/read-only')
@@ -586,6 +727,13 @@ test('ReleaseNotesDialog shows only current version (never older ones), renders 
   assert.match(dialog.textContent, /Thanks!/)
   assert.doesNotMatch(dialog.textContent, /Earlier B|Earlier versions|Hide earlier/)
   assert.ok(dialog.querySelector('a.bt-rn-link'))
+  const scrim = dom.window.document.querySelector('[data-bt-dialog-mask]')
+  assert.ok(scrim, 'ReleaseNotesDialog renders backdrop mask')
+  assert.equal(Boolean(scrim.inert), false, 'scrim inside Dialog mask must stay non-inert so backdrop click-to-close works')
+  assert.equal(prevBtn.inert, true, 'background sibling outside Dialog mask is isolated with inert')
+  await act(async () => { scrim.click() })
+  assert.deepEqual(closed, ['release-notes'])
+  closed.length = 0
 
   // Escape closes only ReleaseNotesDialog, not underlying Settings layer.
   await act(async () => {
@@ -891,4 +1039,466 @@ test('SettingsShell renders manual ReleaseNotesDialog in Classic Agent mode (wit
   })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
   assert.equal(lookReleases, 1, 'holdSettingsLook releases once both Settings and ReleaseNotesDialog close')
+}))
+
+test('validateReleaseNotes and selectReleaseNotes validate and sanitize optional sponsor blocks', () => {
+  const valid = validateReleaseNotes([
+    {
+      version: '0.4.10',
+      date: '2026-12-11',
+      notes: {
+        zh: {
+          intro: '新增热门服务商预设。',
+          items: ['设置 → 模型新增热门服务商预设'],
+          sponsor: {
+            provider: 'modelgo',
+            title: 'ModelGo 已内置',
+            body: '一个 API Key 畅用主流顶尖模型，首充最高赠 $25。',
+            url: 'https://modelgo.ai/?utm_source=dsbot&utm_content=release_notes',
+          },
+        },
+        en: {
+          intro: 'Built-in popular provider presets.',
+          items: ['Settings → Models now includes popular provider presets'],
+          sponsor: {
+            provider: 'modelgo',
+            title: 'ModelGo built in',
+            body: 'One API key for leading models. Up to $25 bonus on first top-up.',
+            url: 'https://modelgo.ai/?utm_source=dsbot&utm_content=release_notes',
+          },
+        },
+      },
+    },
+  ])
+  assert.equal(valid[0].notes.zh.sponsor.provider, 'modelgo')
+  assert.equal(valid[0].notes.en.sponsor.title, 'ModelGo built in')
+
+  // Reject invalid sponsor structures at build validation time.
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.10', date: '2026-12-11', notes: { en: { items: ['a'], sponsor: { title: 'Only title' } } } },
+  ]), /sponsor\.body/)
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.10', date: '2026-12-11', notes: { en: { items: ['a'], sponsor: { title: 'A', body: 'B', url: 'javascript:alert(1)' } } } },
+  ]), /https:\/\//)
+  for (const rejectedUrl of [
+    'https:modelgo.ai',
+    'https:///modelgo.ai',
+    'https://user:pass@modelgo.ai/',
+    'https://modelgo.ai:broken/',
+    'https://modelgo.ai:99999/',
+    'https://modelgo.ai:0/',
+    'https://modelgo.ai:/',
+    'https://[:::]',
+    'https://999.999.999.999/',
+    'https://\u0301example.com/',
+    'https://\u212a.example/',
+    'https://\u017f.example/',
+    'http\u017f://modelgo.ai/',
+    'https://modelgo.ai/a\\b',
+    'https://modelgo.ai/\r\nx',
+    'https://modelgo.ai/\r\n',
+    '\nhttps://modelgo.ai/',
+  ]) {
+    assert.throws(() => validateReleaseNotes([
+      { version: '0.4.10', date: '2026-12-11', notes: { en: { items: ['a'], sponsor: { title: 'A', body: 'B', url: rejectedUrl } } } },
+    ]), /https:\/\//, `validateReleaseNotes must reject ${JSON.stringify(rejectedUrl)}`)
+  }
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.10', date: '2026-12-11', notes: { en: { items: ['a'], sponsor: { title: 'A', body: 'B', provider: '../bad' } } } },
+  ]), /provider/)
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.10', date: '2026-12-11', notes: { en: { items: ['a'], sponsor: { title: 'A', body: 'B', provider: 'foo--bar' } } } },
+  ]), /provider/)
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.10', date: '2026-12-11', notes: { en: { items: ['a'], sponsor: { title: 'A', body: 'B', extra: 'nope' } } } },
+  ]), /unknown field/)
+  assert.throws(() => validateReleaseNotes([
+    { version: '0.4.10', date: '2026-12-11', notes: { zh: { items: ['短句'], sponsor: { title: 'A', body: '含分号；以及 SQLite' } } } },
+  ]), /semicolons/)
+
+  // Runtime selectReleaseNotes normalizes valid URLs to parsed.href and drops unsafe URLs fail-closed.
+  const canonical = selectReleaseNotes({
+    version: '0.4.10',
+    notes: {
+      en: {
+        items: ['Highlight'],
+        sponsor: { provider: 'modelgo', title: 'ModelGo', body: 'One key.', url: 'https://modelgo.ai' },
+      },
+    },
+  }, 'en')
+  assert.equal(canonical.sponsor.url, 'https://modelgo.ai/')
+
+  for (const badUrl of [
+    'http://insecure.example',
+    'https:modelgo.ai',
+    'https:///modelgo.ai',
+    'https://user:pass@modelgo.ai/',
+    'https://modelgo.ai:broken/',
+    'https://modelgo.ai:99999/',
+    'https://modelgo.ai:0/',
+    'https://modelgo.ai:/',
+    'https://[:::]',
+    'https://999.999.999.999/',
+    'https://\u0301example.com/',
+    'https://\u212a.example/',
+    'https://\u017f.example/',
+    'http\u017f://modelgo.ai/',
+    'https://\\modelgo.ai',
+    'https://modelgo.ai/a\\b',
+    'https://modelgo.ai/\nfoo',
+    'https://modelgo.ai/\r\n',
+    '\nhttps://modelgo.ai/',
+  ]) {
+    const picked = selectReleaseNotes({
+      version: '0.4.10',
+      notes: {
+        en: {
+          items: ['Highlight'],
+          sponsor: { provider: 'modelgo', title: 'ModelGo', body: 'One key.', url: badUrl },
+        },
+      },
+    }, 'en')
+    assert.equal(picked.sponsor.title, 'ModelGo')
+    assert.equal(picked.sponsor.url, undefined, `expected ${JSON.stringify(badUrl)} to be rejected`)
+  }
+
+  // Parity with React Native 0.88 URL shim: path `@`, query+hash preservation, and invalid hosts/ports.
+  const atInPath = selectReleaseNotes({
+    version: '0.4.10',
+    notes: {
+      en: {
+        items: ['Highlight'],
+        sponsor: { provider: 'modelgo', title: 'ModelGo', body: 'One key.', url: 'https://modelgo.ai/a@b' },
+      },
+    },
+  }, 'en')
+  assert.equal(atInPath.sponsor.url, 'https://modelgo.ai/a@b')
+
+  const queryHash = selectReleaseNotes({
+    version: '0.4.10',
+    notes: {
+      en: {
+        items: ['Highlight'],
+        sponsor: { provider: 'modelgo', title: 'ModelGo', body: 'One key.', url: 'https://modelgo.ai?ref=dsbot#pricing' },
+      },
+    },
+  }, 'en')
+  assert.equal(queryHash.sponsor.url, 'https://modelgo.ai/?ref=dsbot#pricing')
+
+  const RealURL = globalThis.URL
+  globalThis.URL = class RnLikeURL {
+    constructor(input) {
+      const m = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)(.*)$/i.exec(input)
+      if (!m) throw new TypeError('invalid url')
+      this.protocol = `${m[1].toLowerCase()}:`
+      const atIdx = input.indexOf('@')
+      if (atIdx >= 0) {
+        this.username = input.slice(m[1].length + 3, atIdx)
+        this.password = ''
+        this.hostname = input.slice(atIdx + 1)
+      } else {
+        this.username = ''
+        this.password = ''
+        this.hostname = m[2].split(':')[0]
+      }
+      // Mirror React Native 0.88 URL.js quirk: replaces `#` with `/#` when there is no `/` after `://` before `#`.
+      const afterScheme = input.slice(m[1].length + 3)
+      const rawHashIdx = afterScheme.indexOf('#')
+      const mangled = rawHashIdx >= 0 && !afterScheme.slice(0, rawHashIdx).includes('/')
+        ? `${input.slice(0, m[1].length + 3)}${afterScheme.replaceAll('#', '/#')}`
+        : input
+      const hIdx = mangled.indexOf('#')
+      const beforeH = hIdx >= 0 ? mangled.slice(0, hIdx) : mangled
+      const qIdx = beforeH.indexOf('?')
+      this.search = qIdx >= 0 ? beforeH.slice(qIdx) : ''
+      this.hash = hIdx >= 0 ? mangled.slice(hIdx) : ''
+      this.href = mangled
+    }
+  }
+  try {
+    const rnAt = selectReleaseNotes({
+      version: '0.4.10',
+      notes: { en: { items: ['Highlight'], sponsor: { title: 'ModelGo', body: 'One key.', url: 'https://modelgo.ai/a@b' } } },
+    }, 'en')
+    assert.equal(rnAt.sponsor.url, 'https://modelgo.ai/a@b', 'RN URL shim must not misclassify @ in path as credentials')
+    const rnQueryHash = selectReleaseNotes({
+      version: '0.4.10',
+      notes: { en: { items: ['Highlight'], sponsor: { title: 'ModelGo', body: 'One key.', url: 'https://modelgo.ai?ref=dsbot#pricing' } } },
+    }, 'en')
+    assert.equal(rnQueryHash.sponsor.url, 'https://modelgo.ai/?ref=dsbot#pricing', 'RN URL shim must not corrupt ?ref=dsbot#pricing into ?ref=dsbot/#pricing')
+    for (const invalidOnRn of ['https://modelgo.ai:broken/', 'https://[:::]', 'https://999.999.999.999/', 'https://\u0301example.com/', 'https://\u212a.example/', 'https://\u017f.example/', 'http\u017f://modelgo.ai/']) {
+      const rnBad = selectReleaseNotes({
+        version: '0.4.10',
+        notes: { en: { items: ['Highlight'], sponsor: { title: 'ModelGo', body: 'One key.', url: invalidOnRn } } },
+      }, 'en')
+      assert.equal(rnBad.sponsor.url, undefined, `RN URL shim must reject ${invalidOnRn}`)
+    }
+  } finally {
+    globalThis.URL = RealURL
+  }
+})
+
+test('ReleaseNotesDialog renders embedded sponsor block with logo, Sponsored badge, Configure route, and safe https link', withDom(async ({ dom, root }) => {
+  const { ReleaseNotesDialog } = loadWithRealReact(await getUiBundleCode())
+  const sampleReleases = [
+    {
+      version: '0.4.10',
+      date: '2026-12-11',
+      notes: {
+        en: {
+          intro: 'Built-in provider presets.',
+          items: ['Highlight A'],
+          sponsor: {
+            provider: 'modelgo',
+            title: 'ModelGo built in',
+            body: 'One API key for leading models. Up to $25 bonus on first top-up.',
+            url: 'https://modelgo.ai/?utm_source=dsbot&utm_content=release_notes',
+          },
+        },
+      },
+    },
+    {
+      version: '0.4.9',
+      date: '2026-12-09',
+      notes: { en: { items: ['Hotfix only'] } },
+    },
+  ]
+
+  const setupCalls = []
+  await act(async () => {
+    root.render(React.createElement(ReleaseNotesDialog, {
+      current: '0.4.10',
+      releases: sampleReleases,
+      onClose: () => {},
+      onSetupProvider: id => setupCalls.push(id),
+    }))
+  })
+
+  const sponsor = dom.window.document.querySelector('.bt-rn-sponsor')
+  assert.ok(sponsor, 'renders sponsor block when configured on the current version')
+  // Pinned structure (#3713): sponsor must live OUTSIDE the scrollable body and
+  // directly above the footer — if release-notes-dialog.js moves it back inside
+  // .bt-rn-body (the origin/dev layout), these assertions must go red.
+  assert.equal(sponsor.closest('.bt-rn-body'), null, 'sponsor must sit outside the scrollable .bt-rn-body')
+  const foot = dom.window.document.querySelector('.bt-rn-dialog .bt-rn-foot')
+  assert.ok(foot, 'dialog renders footer')
+  assert.equal(sponsor.nextElementSibling, foot, 'sponsor is the element immediately above .bt-rn-foot')
+  assert.equal(foot.parentElement, sponsor.parentElement, 'sponsor and footer share the dialog as parent')
+  assert.ok(sponsor.querySelector('.bt-rn-sponsor-logo svg'), 'renders built-in ModelGo vector logo')
+  assert.match(sponsor.querySelector('.bt-rn-sponsor-tag').textContent, /Sponsored/)
+  assert.match(sponsor.textContent, /ModelGo built in/)
+  assert.match(sponsor.textContent, /Up to \$25 bonus/)
+
+  const setupBtn = sponsor.querySelector('.bt-rn-sponsor-setup')
+  assert.ok(setupBtn, 'renders Configure button when provider and onSetupProvider are present')
+  await act(async () => { setupBtn.click() })
+  assert.deepEqual(setupCalls, ['modelgo'])
+
+  const extLink = sponsor.querySelector('a.bt-rn-sponsor-link')
+  assert.ok(extLink, 'renders external https link')
+  assert.equal(extLink.getAttribute('href'), 'https://modelgo.ai/?utm_source=dsbot&utm_content=release_notes')
+  assert.equal(extLink.getAttribute('rel'), 'noopener noreferrer')
+  assert.match(extLink.textContent, /Get API key/)
+
+  // Version without sponsor omits the sponsor block entirely.
+  await act(async () => {
+    root.render(React.createElement(ReleaseNotesDialog, {
+      current: '0.4.9',
+      releases: sampleReleases,
+      onClose: () => {},
+      onSetupProvider: id => setupCalls.push(id),
+    }))
+  })
+  assert.equal(dom.window.document.querySelector('.bt-rn-sponsor'), null, 'omits sponsor block on versions without sponsor')
+}))
+
+test('Overlays sponsor Configure verifies official preset via providerDetail, hides on custom collision/readOnly/missing providers, and routes new vs configured', withDom(async ({ dom, root }) => {
+  const { Overlays } = loadWithRealReact(await getUiBundleCode())
+  const makeHarness = ({ readOnly = false, detailResult = { id: 'modelgo', preset: true, isNew: true }, includeProviders = true } = {}) => {
+    const opened = []
+    const detailCalls = []
+    const rosterStore = makeStore({
+      ready: true,
+      readOnly,
+      telemetryPrompt: false,
+      releaseNotes: { current: '0.4.10', lastSeenVersion: '0.4.10', pending: [] },
+      bots: [],
+      rooms: [],
+      models: [],
+      byId: {},
+      roomsById: {},
+      prefs: {},
+    })
+    const uiStore = makeStore({ releaseNotes: { mode: 'manual', current: '0.4.10', notesUrl: null }, settings: null, memory: null, menu: null })
+    const emptyStore = makeStore({})
+    const sessionsStore = makeStore({ byId: {} })
+    const statusStore = makeStore(new Map())
+    const updateStore = makeStore({})
+    const shellHeldStore = makeStore(false)
+    const actions = {
+      closeReleaseNotes: () => uiStore.set(s => ({ ...s, releaseNotes: null })),
+      openSettings: (page, id) => { opened.push([page, id]); uiStore.set(s => ({ ...s, settings: { page, id } })) },
+      claimReleaseNotes: async () => ({ claimed: false }),
+      ...(includeProviders ? {
+        providers: async () => ({ available: true, providers: [], addable: [] }),
+        providerDetail: async (id) => { detailCalls.push(id); return detailResult },
+      } : {}),
+    }
+    return {
+      opened,
+      detailCalls,
+      uiStore,
+      props: {
+        useRoster: rosterStore.use,
+        useUi: uiStore.use,
+        useSessions: sessionsStore.use,
+        useSessionStatus: statusStore.use,
+        useActivity: emptyStore.use,
+        useWork: emptyStore.use,
+        useComputer: emptyStore.use,
+        useRegistry: emptyStore.use,
+        useBrowserPages: emptyStore.use,
+        useBrowserTabs: emptyStore.use,
+        useBrowserHolds: emptyStore.use,
+        useBotCompletions: emptyStore.use,
+        useUpdate: updateStore.use,
+        useSettingsShellHeld: shellHeldStore.use,
+        actions,
+      },
+    }
+  }
+
+  // 1. Unconfigured official preset -> opens models / new:modelgo.
+  const fresh = makeHarness({ detailResult: { id: 'modelgo', preset: true, isNew: true } })
+  await act(async () => { root.render(React.createElement(Overlays, fresh.props)) })
+  await act(async () => { await Promise.resolve() })
+  assert.deepEqual(fresh.detailCalls, ['modelgo'])
+  const btnFresh = dom.window.document.querySelector('.bt-rn-sponsor-setup')
+  assert.ok(btnFresh, 'Configure button renders for verified official preset')
+  await act(async () => { btnFresh.click() })
+  assert.deepEqual(fresh.opened, [['models', 'new:modelgo']])
+  assert.equal(fresh.uiStore.getSnapshot().releaseNotes, null)
+
+  // 2. Already configured official preset -> opens models / provider:modelgo.
+  await act(async () => { root.render(null) })
+  const existing = makeHarness({ detailResult: { id: 'modelgo', preset: true } })
+  await act(async () => { root.render(React.createElement(Overlays, existing.props)) })
+  await act(async () => { await Promise.resolve() })
+  const btnExisting = dom.window.document.querySelector('.bt-rn-sponsor-setup')
+  assert.ok(btnExisting)
+  await act(async () => { btnExisting.click() })
+  assert.deepEqual(existing.opened, [['models', 'provider:modelgo']])
+  assert.equal(existing.uiStore.getSnapshot().releaseNotes, null)
+
+  // 3. Custom gateway colliding with provider id "modelgo" (no preset: true) -> hides Configure, keeps link.
+  await act(async () => { root.render(null) })
+  const collision = makeHarness({ detailResult: { id: 'modelgo', declared: true } })
+  await act(async () => { root.render(React.createElement(Overlays, collision.props)) })
+  await act(async () => { await Promise.resolve() })
+  assert.equal(dom.window.document.querySelector('.bt-rn-sponsor-setup'), null, 'Configure hidden on custom provider ID collision')
+  assert.ok(dom.window.document.querySelector('a.bt-rn-sponsor-link'), 'external sponsor link stays visible')
+
+  // 4. Read-only window -> hides Configure without probing, keeps link.
+  await act(async () => { root.render(null) })
+  const ro = makeHarness({ readOnly: true })
+  await act(async () => { root.render(React.createElement(Overlays, ro.props)) })
+  await act(async () => { await Promise.resolve() })
+  assert.deepEqual(ro.detailCalls, [])
+  assert.equal(dom.window.document.querySelector('.bt-rn-sponsor-setup'), null, 'Configure hidden in read-only mode')
+  assert.ok(dom.window.document.querySelector('a.bt-rn-sponsor-link'), 'external sponsor link stays visible in read-only mode')
+
+  // 5. Missing provider API -> hides Configure, keeps link.
+  await act(async () => { root.render(null) })
+  const noProviders = makeHarness({ includeProviders: false })
+  await act(async () => { root.render(React.createElement(Overlays, noProviders.props)) })
+  await act(async () => { await Promise.resolve() })
+  assert.equal(dom.window.document.querySelector('.bt-rn-sponsor-setup'), null, 'Configure hidden when providers API is unavailable')
+  assert.ok(dom.window.document.querySelector('a.bt-rn-sponsor-link'))
+}))
+
+test('SettingsShell keeps keyboard focus inside Settings dialog after sponsor Configure navigates from About to configured provider', withDom(async ({ dom, root }) => {
+  const { SettingsShell } = loadWithRealReact(await getUiBundleCode())
+  const uiStore = makeStore({ settings: { page: 'about', id: null }, releaseNotes: null })
+  const rosterStore = makeStore({
+    ready: true,
+    readOnly: false,
+    bots: [],
+    rooms: [],
+    models: [],
+    byId: {},
+    roomsById: {},
+    prefs: {},
+    releaseNotes: { current: '0.4.10', lastSeenVersion: '0.4.10', pending: [] },
+  })
+  const updateStore = makeStore({ current: '0.4.10', notesUrl: null })
+  const emptyList = makeStore([])
+  const sessionsStore = makeStore({ phase: 'ready', byId: {} })
+  const undefStore = makeStore(undefined)
+  const connStore = makeStore('connected')
+  const deskUpdateStore = makeStore({})
+  const opened = []
+  const configuredDetail = {
+    id: 'modelgo', name: 'ModelGo', family: 'pi-ai', declared: true, preset: true, sponsored: true,
+    writable: true, removable: true,
+    key: { ref: 'MODELGO_API_KEY', configured: true, writable: true, masked: 'mgk_••••' },
+    env: [], fields: ['displayName', 'baseURL', 'api', 'models', 'retryPolicy'],
+    displayName: { value: 'ModelGo', placeholder: 'ModelGo' },
+    baseURL: { value: 'https://api.modelgo.ai/v1', placeholder: 'https://api.modelgo.ai/v1' },
+    api: { value: 'openai-completions', choices: ['openai-completions', 'anthropic-messages'] },
+    models: { user: [{ id: 'claude-sonnet-4-5' }], overrides: null, inherited: [], installed: [], served: [{ id: 'claude-sonnet-4-5', ref: 'modelgo/claude-sonnet-4-5', name: 'Claude Sonnet 4.5' }], defaults: { contextWindow: 128000, maxTokens: 16384, input: ['text'] }, reasoningLevels: [], listable: true },
+    retry: null,
+  }
+  const actions = {
+    openSettings: (page, id) => { opened.push([page, id]); uiStore.set(s => ({ ...s, settings: { page, id } })) },
+    closeSettings: () => uiStore.set(s => ({ ...s, settings: null })),
+    openReleaseNotes: opts => uiStore.set(s => ({ ...s, releaseNotes: { mode: 'manual', ...opts } })),
+    closeReleaseNotes: () => uiStore.set(s => ({ ...s, releaseNotes: null })),
+    holdSettingsLook: () => () => {},
+    providers: async () => ({ available: true, providers: [{ id: 'modelgo', name: 'ModelGo', preset: true, sponsored: true, models: configuredDetail.models.served, key: configuredDetail.key }], addable: [] }),
+    providerDetail: async () => configuredDetail,
+    repoStars: async () => null,
+    diagnostics: async () => ({}),
+    surfaceMode: () => 'bot',
+  }
+  const props = {
+    wide: true,
+    renderSlot: () => null,
+    actions,
+    useUi: uiStore.use,
+    useRoster: rosterStore.use,
+    useUpdate: updateStore.use,
+    useSessions: sessionsStore.use,
+    useSections: emptyList.use,
+    useGeneralItems: emptyList.use,
+    useOnboardingSteps: emptyList.use,
+    useOnboardingRequest: undefStore.use,
+    useConnectionState: connStore.use,
+    useDesktopUpdate: deskUpdateStore.use,
+    useSettingsShortcut: undefStore.use,
+    reconnect: () => {},
+    openDesktopUpdate: () => {},
+    openOnboarding: () => {},
+    finishOnboarding: () => {},
+    holdSeat: () => () => {},
+  }
+
+  await act(async () => { root.render(React.createElement(SettingsShell, props)) })
+  // Focus the About page's "Open" button for Release notes, then click it.
+  const aboutButtons = [...dom.window.document.querySelectorAll('.bt-settings button')]
+  const rnTrigger = aboutButtons.find(b => b.closest('.bt-set-row')?.textContent?.includes('Release notes'))
+  assert.ok(rnTrigger, 'About page renders Release notes trigger')
+  rnTrigger.focus()
+  await act(async () => { rnTrigger.click() })
+  await act(async () => { await Promise.resolve() })
+
+  const setupBtn = dom.window.document.querySelector('.bt-rn-sponsor-setup')
+  assert.ok(setupBtn, 'Configure button renders in SettingsShell ReleaseNotesDialog')
+  await act(async () => { setupBtn.click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+
+  assert.deepEqual(opened, [['models', 'provider:modelgo']])
+  const settingsDialog = dom.window.document.querySelector('.bt-settings[role="dialog"]')
+  assert.ok(settingsDialog, 'Settings dialog remains open')
+  assert.notEqual(dom.window.document.activeElement, dom.window.document.body, 'focus must not drop to document.body')
+  assert.ok(settingsDialog.contains(dom.window.document.activeElement), 'focus moves inside the underlying Settings dialog')
 }))

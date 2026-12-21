@@ -38,7 +38,7 @@ Use this reference before upgrading any deployment, repairing a broken install w
 2. Pull the intended branch/tag and rebuild in `ds-bot/`:
    - `npm ci && npm run harness && npm run build`
    - Refresh profile/workspace links if using `install-links` (never hand-edit `ds-bot/client.js` or `ds-bot/link.js`).
-3. Run unit checks (`npm test`, `node scripts/build-client.mjs --check`, `npm run lint`) before restarting `.ds-bot-local` or `start.ps1`.
+3. Run unit checks (`npm test`, `node scripts/build-client.mjs --check`, `npm run lint`) before restarting `.ds-bot-local` or the source launcher (`start.cmd`, `start.command`, `start.sh`, `start.ps1`, `scripts/start.mjs`).
 
 ### 4. Docker Compose
 

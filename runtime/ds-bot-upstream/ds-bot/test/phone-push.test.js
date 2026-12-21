@@ -228,6 +228,107 @@ test('offline phone receives host-authenticated E2E sealed UnifiedPush notices a
   await until(() => desk.call('state', {}), state => state.value.phone.phones[0].push === undefined)
 })
 
+test('stale 404/410 from a rotated-away endpoint does not evict the newer push registration', async (t) => {
+  // Every push request is held until the test resolves it, so delivery responses can be
+  // interleaved deterministically with re-registration.
+  const received = []
+  const pushServer = createServer((req, res) => {
+    const chunks = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      received.push({
+        url: req.url,
+        body: Buffer.concat(chunks),
+        respond: (status) => { res.writeHead(status).end() },
+      })
+    })
+  })
+  await new Promise(resolve => pushServer.listen(0, '127.0.0.1', resolve))
+  const pushPort = pushServer.address().port
+  const endpointA = `http://127.0.0.1:${pushPort}/up-a`
+  const endpointB = `http://127.0.0.1:${pushPort}/up-b`
+  const endpointC = `http://127.0.0.1:${pushPort}/up-c`
+  t.after(() => new Promise(resolve => pushServer.close(resolve)))
+
+  const home = mkdtempSync(join(tmpdir(), 'dsb-push-stale-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))
+  const desk = openHost(home, { allowLoopbackHttp: true })
+  t.after(async () => { await desk.ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) })
+
+  await desk.call('phone-set', { server: server.url, on: true })
+  await until(() => desk.call('state', {}), state => state.value.phone.status === 'online')
+
+  const paired = await desk.call('phone-pair', {})
+  const offer = parsePairingUri(paired.value.pairing.uri)
+  const hello = { pairingCode: offer.code, name: 'Android' }
+  const phone = createPhone(offer, hello)
+  t.after(() => phone.client.close())
+  await phone.client.connect()
+
+  const requestTo = (endpoint, count = 1) => received.filter(entry => entry.url === new URL(endpoint).pathname)[count - 1]
+  const waitForPush = (url, count = 1) => until(() => requestTo(url, count), entry => entry !== undefined)
+  const pushState = async () => (await desk.call('state', {})).value.phone.phones[0]
+  const noticeText = (entry) => {
+    const env = parsePushEnvelope(entry.body)
+    assert.ok(env)
+    return openPushEnvelope(phone.keys.privateKey, phone.keys.publicKey, offer.hostKey, env).payload.notice.text
+  }
+  const reconnectAndRegister = async (endpoint) => {
+    const rejoined = createPhone(offer, hello, phone.keys, phone.token)
+    await rejoined.client.connect()
+    const reg = await rejoined.client.rpc('bot', { endpoint: 'push-register', payload: { kind: 'unifiedpush', endpoint } })
+    assert.equal(reg.ok, true)
+    await rejoined.client.close()
+    await until(pushState, entry => entry.connected === false)
+  }
+  const notice = (text) => desk.rt.addNotice({ botId: 'm1', name: 'Chief', kind: 'approval', sessionId: 'm1', text })
+
+  // Register endpoint A, go offline, and hold the first offline delivery to A in flight.
+  const regA = await phone.client.rpc('bot', { endpoint: 'push-register', payload: { kind: 'unifiedpush', endpoint: endpointA } })
+  assert.equal(regA.ok, true)
+  await phone.client.close()
+  await until(pushState, entry => entry.connected === false)
+
+  notice('first on A')
+  const heldA = await waitForPush(endpointA)
+
+  // The phone rotates its UnifiedPush subscription to endpoint B while the push to A is
+  // still unanswered, then goes offline again before the stale response arrives.
+  await reconnectAndRegister(endpointB)
+  heldA.respond(410)
+
+  // The stale 410 must not evict endpoint B, and the next offline notice must reach B.
+  notice('second on B')
+  const toB1 = await waitForPush(endpointB)
+  assert.equal(noticeText(toB1), 'second on B')
+  assert.notEqual((await pushState()).push, undefined)
+  toB1.respond(201)
+
+  // Same rotation again, this time the stale delivery to B answers 404.
+  notice('third on B')
+  const heldB = await waitForPush(endpointB, 2)
+  await reconnectAndRegister(endpointC)
+  heldB.respond(404)
+
+  notice('fourth on C')
+  const toC1 = await waitForPush(endpointC)
+  assert.equal(noticeText(toC1), 'fourth on C')
+  assert.notEqual((await pushState()).push, undefined)
+  toC1.respond(201)
+
+  // A 410 from the registration that is still current must evict it as before.
+  notice('fifth on C')
+  const toC2 = await waitForPush(endpointC, 2)
+  toC2.respond(410)
+  await until(pushState, entry => entry.push === undefined)
+
+  // With the subscription evicted, further offline notices produce no push traffic.
+  const pushesSoFar = received.length
+  notice('never delivered')
+  await new Promise(resolve => setTimeout(resolve, 200))
+  assert.equal(received.length, pushesSoFar)
+})
+
 test('browser client cannot register push subscriptions', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dsb-push-browser-'))
   writeFileSync(join(home, 'state.json'), JSON.stringify(TEAM))

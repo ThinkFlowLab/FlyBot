@@ -46,6 +46,10 @@ const NON_PLUGIN_LIBS = new Set([
 export const KNOWN_RETIRED_BUNDLES = new Set([
   '@deepseek-ai/dsh-experimental-schedule-bundle',
   '@deepseek-ai/dsh-experimental-agent-team-profile',
+  '@deepseek-ai/dsh-personalized-recommendations',
+  '@deepseek-ai/dsh-deepseek-chat-import',
+  '@deepseek-ai/dsh-cua-bundle',
+  '@deepseek-ai/dsh-client-ui-rewind',
 ])
 
 // Fallback allowlist of always-bundled core DSH runtime, bundle, and built-in plugin packages
@@ -62,6 +66,8 @@ const KNOWN_BUNDLED = new Set([
   'dsh-authorization', 'dsh-base', 'dsh-bash-local', 'dsh-bash-sandbox', 'dsh-client-connection',
   'dsh-command-compact', 'dsh-command-goal', 'dsh-compaction-basic',
   'dsh-compaction-tool-result-pruner', 'dsh-cordis-client-runner', 'dsh-cordis-host-runner',
+  'dsh-cua', 'dsh-cua-macos', 'dsh-cua-windows', 'dsh-read-aloud-bundle', 'dsh-session-auto-resume',
+  'dsh-session-store', 'dsh-speech-to-text-deepseek', 'dsh-tool-registry-ptc',
   'dsh-fs-local', 'dsh-goal', 'dsh-goal-round-driver', 'dsh-harness-dev-context', 'dsh-headless',
   'dsh-hmr', 'dsh-host-frontend-static', 'dsh-host-plugin-inventory', 'dsh-host-webserver',
   'dsh-jobs-local', 'dsh-llm', 'dsh-mcp-client', 'dsh-persona', 'dsh-plan-mode',

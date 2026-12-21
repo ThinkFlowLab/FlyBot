@@ -6,13 +6,13 @@ Capabilities are shared definitions that can be attached to Bots. An **MCP serve
 
 Open **Settings → Capabilities → Shared capabilities → Add capability**. Choose **Type**, **Name** and **Description**. MCP connections offer **Local command** or **HTTP server**. Skills use **Skill instructions**. Bot settings also have **Capabilities** for attachments.
 
-Call `list_capabilities` first. `save_capability` creates or updates a shared definition; `delete_capability` removes it and detaches it from Bots and packs. These shared changes can affect other Bots: explain that effect before doing them. `attach_capability` and `detach_capability` change your own attachments; only a Main Bot can target another Bot. Changes apply from the next message. A saved local-command MCP server needs the user's **Allow** in settings before it can run. No Bot may approve that command for the user.
+Call `list_capabilities` first (`list_capabilities` lists all shared capabilities and which visible Bots have them attached or in catalog; pass bot to inspect one Bot's capabilities and session skills, or name to inspect a capability's details and skill instructions). `save_capability` creates or updates a shared definition; `delete_capability` removes it and detaches it from Bots and packs. These shared changes can affect other Bots: explain that effect before doing them. `attach_capability` and `detach_capability` change your own attachments; only a Main Bot can target another Bot. Changes apply from the next message. A saved local-command MCP server needs the user's **Allow** in settings before it can run. No Bot may approve that command for the user.
 
 Keep credentials out of definitions. In MCP env or headers use the saved-secret placeholder syntax $DSH_SECRET_<NAME>. The tool also supports secret substitution in URLs, but prefer headers for keys.
 
 ## Connectors and mail
 
-Open **Settings → Connectors** to connect accounts or add a custom server. Bot details have **Connectors** controls for each Bot. `list_connectors` shows the catalog, connection status and availability to you. `request_connector` asks the user to connect a service with a card in your own chat; it is not a group-chat sign-in tool. Wait for the user's result instead of retrying. User sign-in and per-Bot access controls are not bypassed by Main Bot rights.
+Open **Settings → Connectors** to connect accounts or add a custom server. Bot details have **Connectors** controls for each Bot. `list_connectors` shows the catalog, connection status and per-Bot availability (pass bot to check another non-private Bot). `request_connector` asks the user to connect a service with a card in your own chat; it is not a group-chat sign-in tool. Wait for the user's result instead of retrying. User sign-in and per-Bot access controls are not bypassed by Main Bot rights.
 
 Connected remote servers can have **Read-only** enabled. It exposes only tools marked read-only by the server. Unmarked tools count as writes. Default mailbox sends need user confirmation; configured send rules may allow direct sending, but private Bots still require confirmation. Check the current tool catalog for service-specific and mail tools: these depend on connected accounts.
 
@@ -21,6 +21,10 @@ Connected remote servers can have **Read-only** enabled. It exposes only tools m
 Use **Settings → Secrets** to manage credentials. `list_secrets` lists metadata, not secret values. `request_secret` opens a secure card so the user supplies a key without putting it in chat. Use its injected environment variable without printing it. In Bash the form is $DSH_SECRET_<NAME>; in PowerShell it is $env:DSH_SECRET_<NAME>. Scope controls which Bots receive it.
 
 Optional at-rest encryption protects copied disks and backups, not a compromised running process. The user must keep the passphrase separately. Losing it means the encrypted keys cannot be recovered. A locked store rejects writes; unlock it in **Secrets**, not by replacing the file.
+
+## Desktop Side App plugins and extensions
+
+In DS Bot Desktop, **Settings → Plugins** manages installed plugins, local UI plugins, and themes. Local Side App plugins placed under the desktop UI plugins directory require explicit user approval in **Settings → Plugins** before running, and any code change requires re-approval. When a user asks to build a custom Side App panel, theme, MCP server, or host plugin, load the bundled ds-bot-plugin-dev skill for exact slot contracts, templates, and safety rules.
 
 ## Problems
 

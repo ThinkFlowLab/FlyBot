@@ -45,7 +45,7 @@ function team({ group = false } = {}) {
 
 // The plugin in a home of its own, with a stand-in DSH around it. The seed is written the
 // first time; a later boot keeps the state the first run saved.
-async function boot(home, seed) {
+async function boot(home, seed, runtimeOverrides) {
   if (seed !== undefined) writeFileSync(join(home, 'state.json'), JSON.stringify(seed))
   const ctx = fakeContext()
   const agents = new Map()
@@ -96,6 +96,7 @@ async function boot(home, seed) {
     sessions: { flush: async () => {} },
   })
   rt = createRuntime(ctx, { home })
+  if (runtimeOverrides) Object.assign(rt, runtimeOverrides)
   let seq = 0
   const emit = (id, type, data) => {
     for (const listener of ctx.listeners.get('session/event') ?? []) {
@@ -140,8 +141,10 @@ test('the same request id with other content is refused, and nothing goes out', 
   await assert.rejects(tool('delegate_work', { to: 'Writer', goal: 'do another thing', request_id: 'r-1' }, 'a'), /request_id "r-1" was already used for a different request/)
   assert.equal(agents.get('b').calls.length, 1)
   // Another target under the same name is another request, and is refused as well.
-  await tool('delegate_work', { to: 'Writer', goal: 'do the thing', request_id: 'r-2' }, 'c')
-  await assert.rejects(tool('delegate_work', { to: 'Chief', goal: 'do the thing', request_id: 'r-2' }, 'c'), /request_id "r-2" was already used for a different request/)
+  // (The goals differ on purpose: since #2551 an identical goal for the same Bot is a
+  // duplicate of the running work, not a new request, so it cannot exercise request ids.)
+  await tool('delegate_work', { to: 'Writer', goal: 'do the third thing', request_id: 'r-2' }, 'c')
+  await assert.rejects(tool('delegate_work', { to: 'Chief', goal: 'do the other thing', request_id: 'r-2' }, 'c'), /request_id "r-2" was already used for a different request/)
   assert.equal(agents.get('a')?.calls.length ?? 0, 0)
 })
 
@@ -258,7 +261,14 @@ test('separate request IDs get separate assignments; retrying one does not enque
 
 test('a request with an id that queues, or that answers the user, goes out once', async (t) => {
   const home = tempHome()
-  const { rt, agents, emit, tool, stop } = await boot(home, team())
+  // Push background retry well past the 10s wait and disable periodic reconcile
+  // so secondSent can only resolve from the turn/end immediate auto-dequeue path,
+  // never from the default 2s retry timer (#3771).
+  const { rt, agents, emit, tool, stop } = await boot(home, team(), {
+    schedulerRetryInitialMs: 60_000,
+    schedulerRetryMaxMs: 60_000,
+    schedulerReconcileIntervalMs: 0,
+  })
   t.after(async () => { await stop(); cleanup(home) })
 
   // Writer runs queued work #W1 first; a second deliver_to 'user' request queues in SQLite `fg:b` until #W1 settles.
@@ -273,10 +283,33 @@ test('a request with an id that queues, or that answers the user, goes out once'
   assert.equal(rt.coordDb.listInbox('fg:b', { unreadOnly: true, includeNotes: false }).length, 1)
 
   const firstMsg = agents.get('b').calls[0][1]
-  emit('b', 'turn/start', { turn: 1 })
-  emit('b', 'user/message', { content: firstMsg.content, source: firstMsg.source })
-  emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
-  for (let count = 0; count < 200 && agents.get('b').calls.length < 2; count += 1) await delay(5)
+  // Wait for the second send's own signal, not a polling window: on a slow
+  // runner the scheduler can pump fg:b again inside a poll window and land a
+  // third call before the count is read (#3771). With background retry pushed
+  // to 60s and periodic reconcile disabled, only the turn/end immediate
+  // auto-dequeue path can resolve secondSent within the 10s wait: a timeout
+  // fails before any kickScheduler call, so neither a timer nor the final kick
+  // can mask a broken auto path. Only after the automatic send is proven do we
+  // kick once more to drain any in-flight pump, so a real double dispatch still
+  // fails the === 2 below.
+  const writer = agents.get('b')
+  const realFollowup = writer.followup
+  let resolveSecond
+  const secondSent = new Promise(resolve => { resolveSecond = resolve })
+  writer.followup = (message, opts) => { realFollowup(message, opts); if (writer.calls.length === 2) resolveSecond() }
+  let timeoutId
+  try {
+    emit('b', 'turn/start', { turn: 1 })
+    emit('b', 'user/message', { content: firstMsg.content, source: firstMsg.source })
+    emit('b', 'turn/end', { turn: 1, reason: { kind: 'completed' } })
+    const timedOut = new Promise(resolve => { timeoutId = setTimeout(() => resolve('timeout'), 10_000) })
+    const winner = await Promise.race([secondSent.then(() => 'sent'), timedOut])
+    assert.equal(winner, 'sent', 'second send never arrived via the turn/end auto path')
+  } finally {
+    clearTimeout(timeoutId)
+    writer.followup = realFollowup
+  }
+  await rt.kickScheduler({ botId: 'b' })
   assert.equal(agents.get('b').calls.length, 2)
 })
 

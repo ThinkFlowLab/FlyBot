@@ -70,6 +70,7 @@ test('the page unifies batch toolbar and Bot list in one Section, hiding local-a
   assert.equal(boxOf('Claude').props.disabled, true)
   assert.equal(boxOf('Chief').props.disabled, false)
   assert.equal(boxOf('Claude').props.checked, false)
+  assert.equal(hasText(rowOf('Claude'), "Change it in the Bot's settings."), false, 'omits repeated per-row local-agent boilerplate')
 
   const cloudOnly = { ...roster, bots: [chiefs[0], chiefs[2]] }
   const cloudTree = BotModelsPage({ roster: cloudOnly, actions, run: promise => promise, Section })

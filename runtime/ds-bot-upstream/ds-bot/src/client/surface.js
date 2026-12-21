@@ -8,6 +8,28 @@ export function groupsFor({ mode, plain = false }) {
   return { shell: mode === 'bot', conversation: mode === 'bot' && !plain }
 }
 
+export function watchPluginSurface(surface, call, reportError) {
+  let mode
+  let pending = Promise.resolve()
+  let stopped = false
+  const sync = () => {
+    const next = surface.getSnapshot().mode
+    if (mode === next) return
+    mode = next
+    pending = pending.then(async () => {
+      if (stopped || mode !== next) return
+      try {
+        await call('plugins-surface', { mode: next })
+      } catch (error) {
+        if (!stopped && error?.code !== 'bot/read-only') reportError(error)
+      }
+    })
+  }
+  sync()
+  const off = surface.subscribe(sync)
+  return () => { stopped = true; off() }
+}
+
 const GROUPS = ['shell', 'conversation']
 
 // Runs every disposer even when one throws, last installed first: later entries

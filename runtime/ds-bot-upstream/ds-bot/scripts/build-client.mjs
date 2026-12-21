@@ -15,6 +15,8 @@ import { generateReleaseNotesModule, RELEASE_NOTES_OUTPUT } from './build-releas
 
 const PLUGIN = dirname(dirname(fileURLToPath(import.meta.url)))
 const OUTPUT = join(PLUGIN, 'client.js')
+const DEEP_VIEW_RICH_OUTPUT = join(PLUGIN, 'assets', 'deep-view-rich.js')
+const RICH_LAZY_PLUGIN = join(PLUGIN, 'src', 'deep-view', 'react', 'rich-lazy-plugin.jsx')
 const PLATFORM_MODULES = ['react', 'react-dom', '@deepseek-ai/dsh-client-ui-primitives']
 
 export function bundleReleaseNotes() {
@@ -25,6 +27,7 @@ export async function bundleClient() {
   const result = await build({
     // Region comments name sources relative to the plugin, wherever the script runs from.
     absWorkingDir: PLUGIN,
+    preserveSymlinks: true,
     entryPoints: ['src/client/index.js'],
     bundle: true,
     format: 'cjs',
@@ -37,8 +40,22 @@ export async function bundleClient() {
     charset: 'utf8',
     write: false,
     logLevel: 'silent',
+    // Keep heavy visual vendors (Flow/Math/Map) out of eager `client.js`; they load on
+    // demand from `/api/bot/deep-view-rich.js` built by `bundleDeepViewRich()`.
+    plugins: [{
+      name: 'ds-bot-deep-view-rich-split',
+      setup(bundler) {
+        bundler.onResolve({ filter: /^\.\/rich-lazy\.jsx$/ }, (args) => {
+          if (args.importer.replaceAll('\\', '/').includes('/src/deep-view/')) {
+            return { path: RICH_LAZY_PLUGIN }
+          }
+          return null
+        })
+      },
+    }],
   })
   if (result.warnings.length > 0) throw new Error(`esbuild warnings:\n${result.warnings.map(warning => warning.text).join('\n')}`)
+  if (result.outputFiles.length !== 1) throw new Error(`bundleClient expected 1 output file, got ${result.outputFiles.length}`)
   return [
     '// Generated from src/client by `npm run build` (scripts/build-client.mjs). Do not edit by hand.',
     'window.__ModuleLoader__.load({',
@@ -57,9 +74,39 @@ export async function bundleClient() {
 
 const OFFICE_OUTPUT = join(PLUGIN, 'office.js')
 
+export async function bundleDeepViewRich() {
+  const result = await build({
+    absWorkingDir: PLUGIN,
+    preserveSymlinks: true,
+    entryPoints: ['src/deep-view/react/rich-bundle.js'],
+    bundle: true,
+    format: 'cjs',
+    platform: 'browser',
+    target: 'es2022',
+    external: ['react', 'react-dom'],
+    minify: true,
+    treeShaking: true,
+    charset: 'utf8',
+    write: false,
+    logLevel: 'silent',
+  })
+  if (result.warnings.length > 0) throw new Error(`esbuild warnings:\n${result.warnings.map(warning => warning.text).join('\n')}`)
+  if (result.outputFiles.length !== 1) throw new Error(`bundleDeepViewRich expected 1 output file, got ${result.outputFiles.length}`)
+  return [
+    '// Generated from src/deep-view/react/rich-bundle.js by `npm run build` (scripts/build-client.mjs). Do not edit by hand.',
+    'globalThis.__dsBotDeepViewRich__ = (require) => {',
+    'const module = { exports: {} }',
+    result.outputFiles[0].text.trimEnd(),
+    'return module.exports',
+    '}',
+    '',
+  ].join('\n')
+}
+
 export async function bundleOffice() {
   const result = await build({
     absWorkingDir: PLUGIN,
+    preserveSymlinks: true,
     entryPoints: ['src/office/cli.js'],
     bundle: true,
     format: 'esm',
@@ -73,6 +120,7 @@ export async function bundleOffice() {
     },
   })
   if (result.warnings.length > 0) throw new Error(`esbuild warnings:\n${result.warnings.map(warning => warning.text).join('\n')}`)
+  if (result.outputFiles.length !== 1) throw new Error(`bundleOffice expected 1 output file, got ${result.outputFiles.length}`)
   return result.outputFiles[0].text
 }
 
@@ -86,21 +134,25 @@ function writeIfChanged(path, content) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const releaseNotes = bundleReleaseNotes()
   if (process.argv.includes('--check')) {
-    let currentNotes = null, current = null, currentOffice = null
+    let currentNotes = null, current = null, currentRich = null, currentOffice = null
     try { currentNotes = readFileSync(RELEASE_NOTES_OUTPUT, 'utf8') } catch { /* missing counts as stale */ }
     const next = await bundleClient()
+    const rich = await bundleDeepViewRich()
     const office = await bundleOffice()
     try { current = readFileSync(OUTPUT, 'utf8') } catch { /* missing counts as stale */ }
+    try { currentRich = readFileSync(DEEP_VIEW_RICH_OUTPUT, 'utf8') } catch { /* missing counts as stale */ }
     try { currentOffice = readFileSync(OFFICE_OUTPUT, 'utf8') } catch { /* missing counts as stale */ }
-    if (currentNotes !== releaseNotes || current !== next || currentOffice !== office) {
-      console.error('release-notes-generated.js, client.js or office.js is stale: run `npm run build` in ds-bot and commit the result')
+    if (currentNotes !== releaseNotes || current !== next || currentRich !== rich || currentOffice !== office) {
+      console.error('release-notes-generated.js, client.js, assets/deep-view-rich.js or office.js is stale: run `npm run build` in ds-bot and commit the result')
       process.exit(1)
     }
   } else {
     writeIfChanged(RELEASE_NOTES_OUTPUT, releaseNotes)
     const next = await bundleClient()
+    const rich = await bundleDeepViewRich()
     const office = await bundleOffice()
     writeIfChanged(OUTPUT, next)
+    writeIfChanged(DEEP_VIEW_RICH_OUTPUT, rich)
     writeIfChanged(OFFICE_OUTPUT, office)
   }
 }

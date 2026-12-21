@@ -32,7 +32,7 @@ export function SubagentLineageBar({ stack, rootLabel, running = false, onBack, 
       if (event.isComposing || event.keyCode === 229) return
       if (hasEscapeLayer()) return
       if (isEditableElement(event.target) || isEditableElement(typeof document !== 'undefined' ? document.activeElement : null)) return
-      if (typeof document !== 'undefined' && document.querySelector?.('[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], [data-approval-dock]')) return
+      if (typeof document !== 'undefined' && document.querySelector?.('[aria-modal="true"], [role="dialog"], [role="alertdialog"], [role="menu"], [data-approval-card]')) return
       event.preventDefault()
       onBack()
     }
@@ -77,7 +77,7 @@ export function SubagentLineageBar({ stack, rootLabel, running = false, onBack, 
       current?.mode && current.mode !== 'unknown'
         ? h('span', { className: 'dsb-tool-pill' }, subagentModeLabel(current.mode))
         : null,
-      h('span', { className: 'dsb-tool-pill' }, t('Read-only'))))
+      current?.mode !== 'continuable' ? h('span', { className: 'dsb-tool-pill' }, t('Read-only')) : null))
 }
 
 /**
@@ -85,7 +85,7 @@ export function SubagentLineageBar({ stack, rootLabel, running = false, onBack, 
  */
 export function SubagentReadOnlyBar({ onBack }) {
   return h('div', { className: 'dsb-sub-readonly', role: 'status' },
-    h('span', { className: 'dsb-sub-readonly-text' }, t('Viewing subagent session (read-only)')),
+    h('span', { className: 'dsb-sub-readonly-text' }, t('Viewing read-only subagent session')),
     h('button', {
       type: 'button',
       className: 'bt-soft bt-soft-sm',

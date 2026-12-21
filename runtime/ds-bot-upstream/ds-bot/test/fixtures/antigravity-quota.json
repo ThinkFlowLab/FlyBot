@@ -1,0 +1,30 @@
+{
+  "conversation_id": "",
+  "num_turns": 0,
+  "command": {
+    "data": {
+      "groups": [
+        {
+          "label": "Gemini Pro",
+          "window": "weekly",
+          "remaining_fraction": 0,
+          "reset_time": "2026-12-08T08:00:00Z"
+        },
+        {
+          "label": "Gemini Flash",
+          "description": "Flash models",
+          "window": "5h",
+          "remaining_fraction": 0.75
+        },
+        {
+          "label": "Gemini Pro",
+          "description": "Pro models",
+          "window": "5h",
+          "remaining_fraction": 0.5,
+          "disabled": true,
+          "reset_time": "1970-01-01T00:00:00Z"
+        }
+      ]
+    }
+  }
+}

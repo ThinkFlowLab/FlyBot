@@ -16,21 +16,71 @@ export function headerNavigation(entries, face) {
   }
 }
 
-export function installHeaderNavigation(slots, face, component, priority) {
+const DEFAULT_WINDOW_MS = 1000
+const DEFAULT_MAX_REGISTRATIONS = 10
+
+export function installHeaderNavigation(slots, face, component, priority, {
+  windowMs = DEFAULT_WINDOW_MS,
+  maxRegistrations = DEFAULT_MAX_REGISTRATIONS,
+  now = () => Date.now(),
+  warn = message => console.warn(message),
+} = {}) {
   const name = 'conversation.session.header'
   let source
   let dispose
+  let disposed = false
+  let refreshing = false
+  let pending = false
+  let tripped = false
+  const timestamps = []
+
   const refresh = () => {
-    const entries = slots.entries(name).filter(entry => entry.component !== component)
-    const next = navigationEntry(entries)
-    if (dispose && source === next) return
-    dispose?.()
-    source = next
-    dispose = slots.register({ name, priority: freePriority(entries, { priority }), ...headerNavigation(entries, face) }, component)
+    if (disposed || tripped) return
+    if (refreshing) { pending = true; return }
+    refreshing = true
+    try {
+      for (;;) {
+        pending = false
+        if (disposed || tripped) return
+        const entries = slots.entries(name).filter(entry => entry.component !== component)
+        const next = navigationEntry(entries)
+        if (dispose && source === next) return
+        if (dispose) {
+          const t = now()
+          while (timestamps.length > 0 && t - timestamps[0] >= windowMs) timestamps.shift()
+          if (timestamps.length >= maxRegistrations) {
+            tripped = true
+            warn(`ds-bot: header navigation slot "${name}" exceeded ${maxRegistrations} re-registrations in ${windowMs}ms; circuit breaker tripped`)
+            return
+          }
+          timestamps.push(t)
+        }
+        const previous = dispose
+        dispose = undefined
+        source = next
+        previous?.()
+        dispose = slots.register({ name, priority: freePriority(entries, { priority }), ...headerNavigation(entries, face) }, component)
+        if (!pending) return
+      }
+    } finally {
+      refreshing = false
+      pending = false
+    }
   }
   // Slot declaration precedes the owner's registration. Follow that arrival,
   // and later host reloads, without treating our own registration as a source.
   const unsubscribe = slots.subscribe(name, refresh)
-  try { refresh() } catch (error) { unsubscribe(); throw error }
-  return () => { unsubscribe(); dispose?.() }
+  try { refresh() } catch (error) { disposed = true; unsubscribe(); throw error }
+  return () => {
+    disposed = true
+    tripped = false
+    refreshing = false
+    pending = false
+    source = undefined
+    timestamps.length = 0
+    unsubscribe()
+    const current = dispose
+    dispose = undefined
+    current?.()
+  }
 }

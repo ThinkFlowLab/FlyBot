@@ -17,6 +17,7 @@ export const LANGUAGES = [
 export const DICTIONARY = {}
 
 const HOST_ERROR_TABLE = {}
+const LOCAL_AGENT_HOST_ERROR_TABLE = {}
 const DSH_LOCALE_PACKS = {}
 
 const SUPPORTED_LOCALES = new Set(['zh', 'zh-TW', 'ja', 'ko', 'es', 'fr', 'de'])
@@ -88,17 +89,18 @@ function importLocaleChunk(chunkKey, defaultImport, attempt) {
 
 const LOCALE_LOADERS = {
   zh: async (attempt = 0) => {
-    const { ZH, HOST_ERRORS } = await importLocaleChunk('zh', () => import('./locales/zh.js'), attempt)
-    return { dict: ZH, hostErrors: HOST_ERRORS }
+    const { ZH, HOST_ERRORS, LOCAL_AGENT_HOST_ERRORS } = await importLocaleChunk('zh', () => import('./locales/zh.js'), attempt)
+    return { dict: ZH, hostErrors: HOST_ERRORS, localAgentHostErrors: LOCAL_AGENT_HOST_ERRORS }
   },
   'zh-TW': async (attempt = 0) => {
-    const [{ ZH, HOST_ERRORS }, { convertDict, convertHostErrors, toTraditional }] = await Promise.all([
+    const [{ ZH, HOST_ERRORS, LOCAL_AGENT_HOST_ERRORS }, { convertDict, convertHostErrors, toTraditional }] = await Promise.all([
       importLocaleChunk('zh', () => import('./locales/zh.js'), attempt),
       importLocaleChunk('zh-tw', () => import('./locales/zh-tw.js'), attempt),
     ])
     return {
       dict: convertDict(ZH),
       hostErrors: convertHostErrors(HOST_ERRORS),
+      localAgentHostErrors: convertHostErrors(LOCAL_AGENT_HOST_ERRORS),
       convertDict,
       toTraditional,
     }
@@ -140,6 +142,7 @@ export function setLocaleTestHooks(hooks) {
     lastFailedChunkUrls.delete(lang.toLowerCase())
     delete DICTIONARY[lang]
     delete HOST_ERROR_TABLE[lang]
+    delete LOCAL_AGENT_HOST_ERROR_TABLE[lang]
     delete DSH_LOCALE_PACKS[lang]
   }
 }
@@ -162,6 +165,7 @@ export function registerLocalePack(langId, pack) {
   loadedPacks.set(langId, pack)
   DICTIONARY[langId] = pack.dict
   if (pack.hostErrors) HOST_ERROR_TABLE[langId] = pack.hostErrors
+  if (pack.localAgentHostErrors) LOCAL_AGENT_HOST_ERROR_TABLE[langId] = pack.localAgentHostErrors
   if (pack.dsh) DSH_LOCALE_PACKS[langId] = pack.dsh
   if (pack.convertDict || pack.toTraditional) {
     zhTwTools = { convertDict: pack.convertDict, toTraditional: pack.toTraditional }
@@ -358,12 +362,42 @@ export function presetText(key) {
 
 // A message from the host, in the interface language.
 export function hostText(message) {
+  const normalized = message === 'session observation was aborted'
+    ? 'Reading session history timed out. Try again.'
+    : message
+  const lang = resolveLangKey(language())
+  if (lang === 'en') return normalized
+  const pack = loadedPacks.get(lang)
+  if (pack?.dict && Object.hasOwn(pack.dict, normalized)) return t(normalized)
+  for (const [pattern, template] of HOST_ERROR_TABLE[lang] ?? []) {
+    if (pattern.test(normalized)) return normalized.replace(pattern, template)
+  }
+  return normalized
+}
+
+// Normalizes only the seam where a localized template appends guidance ("。请" / "。請")
+// right after a captured detail that already ends in "." or "。", leaving punctuation
+// inside verbatim stderr or provider text untouched.
+function applyLocalAgentTemplate(message, pattern, template) {
+  return message.replace(pattern, (...args) => {
+    const captures = args.slice(1, -2)
+    return template.replace(/\$(\d+)(。(?=[请請]))?/g, (_match, idx, seam) => {
+      const value = captures[Number(idx) - 1] ?? ''
+      if (!seam) return value
+      return `${value.replace(/[.。]+$/, '')}${seam}`
+    })
+  })
+}
+
+// Local-agent host failure messages match only dedicated local-agent rules, never static UI
+// labels or generic form-validation HOST_ERRORS (e.g. "… is required"); unmatched text stays raw.
+export function localAgentHostText(message) {
+  if (typeof message !== 'string' || message === '') return message
   const lang = resolveLangKey(language())
   if (lang === 'en') return message
-  const pack = loadedPacks.get(lang)
-  if (pack?.dict && Object.hasOwn(pack.dict, message)) return t(message)
-  for (const [pattern, template] of HOST_ERROR_TABLE[lang] ?? []) {
-    if (pattern.test(message)) return message.replace(pattern, template)
+  const trimmed = message.trim()
+  for (const [pattern, template] of LOCAL_AGENT_HOST_ERROR_TABLE[lang] ?? []) {
+    if (pattern.test(trimmed)) return applyLocalAgentTemplate(trimmed, pattern, template)
   }
   return message
 }

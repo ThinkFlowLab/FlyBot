@@ -10,7 +10,7 @@ const bundle = await build({
 })
 
 // One window: the platform's Notification, whether the page shows, and the work source.
-function windowWith({ permission = 'granted', visibility = 'visible' } = {}) {
+function windowWith({ permission = 'granted', visibility = 'visible', focused = true } = {}) {
   const shown = []
   const opened = []
   function Notification(title, options) {
@@ -30,7 +30,7 @@ function windowWith({ permission = 'granted', visibility = 'visible' } = {}) {
   const module = { exports: {} }
   runInNewContext(bundle.outputFiles[0].text, {
     module, exports: module.exports, Notification,
-    document: { visibilityState: visibility },
+    document: { visibilityState: visibility, hasFocus: () => focused },
     window: { focus() {} },
   })
   return { ...module.exports, shown, opened, work, roster, openSession: id => opened.push(id) }
@@ -61,4 +61,16 @@ test('no notification for the conversation on screen, for approvals older than t
   denied.noticeApprovals({ work: denied.work, roster: denied.roster, shownSession: () => 'a', openSession: denied.openSession, since: 100 })
   denied.work.set({ bots: {}, approvals: [{ id: 'x1', botId: 'b', roomId: 'r1', tool: 'pwsh', at: 200 }] })
   assert.equal(denied.shown.length, 0)
+})
+
+test('a retained conversation can be covered or in an unfocused window', () => {
+  for (const { covered, focused } of [{ covered: true, focused: true }, { covered: false, focused: false }]) {
+    const page = windowWith({ focused })
+    page.noticeApprovals({
+      work: page.work, roster: page.roster, shownSession: () => 'r1', chatCovered: () => covered,
+      openSession: page.openSession, since: 100,
+    })
+    page.work.set({ bots: {}, approvals: [{ id: 'x1', botId: 'b', roomId: 'r1', tool: 'pwsh', at: 200 }] })
+    assert.equal(page.shown.length, 1, `covered=${covered}, focused=${focused}`)
+  }
 })

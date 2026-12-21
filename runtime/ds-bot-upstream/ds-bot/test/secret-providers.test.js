@@ -255,7 +255,11 @@ test('SecretResolver caches hits lock-free, deduplicates concurrent misses, cach
 
 test('readSecretsSync stays synchronous with mixed vault + external entries, and tools/execute resolves on-demand & rebuilds redactor', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-op-host-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   const vaultVal = fresh()
   const extVal = fresh()
   const fakeOp = createFakeOpBinary(dir, {
@@ -285,7 +289,7 @@ test('readSecretsSync stays synchronous with mixed vault + external entries, and
       return () => { entry.live = false }
     },
   }
-  const ctx = fakeContext({ services: { shellEnv } })
+  ctx = fakeContext({ services: { shellEnv } })
   const listeners = {}
   const on = ctx.on
   ctx.on = (name, listener, options) => {
@@ -317,13 +321,16 @@ test('readSecretsSync stays synchronous with mixed vault + external entries, and
     diagnosticsFile: false,
     secretProviders: { onepassword: { bin: fakeOp.bin, binArgs: fakeOp.binArgs } },
   })
-  t.after(async () => { await ctx.dispose() })
 
   const call = async (endpoint, payload) => {
     const response = await route.fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))
     return response.json()
   }
-  const env = (agentId) => contributors.filter(entry => entry.live).at(-1)?.resolve({ agent: { id: agentId, session: { header: { id: agentId } } }, arguments: {} }) ?? {}
+  const env = (agentId) => {
+    const entry = contributors.filter(item => item.live).at(-1)
+    const command = Object.keys(entry?.variables ?? {}).map(key => `$${key}`).join(' ')
+    return entry?.resolve({ agent: { id: agentId, session: { header: { id: agentId } } }, arguments: { command } }) ?? {}
+  }
 
   // Synchronous startup: VAULT_KEY is immediately available, OP_TOKEN did NOT spawn `op` on boot!
   assert.deepEqual(env('b2'), { DSH_SECRET_VAULT_KEY: vaultVal })
@@ -335,7 +342,7 @@ test('readSecretsSync stays synchronous with mixed vault + external entries, and
 
   // Calling pure host built-in or non-shell tools must NOT trigger `op` (0 spawns, no Touch ID prompt),
   // while still redacting already-known secrets!
-  const execute = listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack').at(-1)
+  const execute = listeners['tools/execute'].filter(listener => listener.name !== 'listOwnSchedules' && listener.name !== 'computerTrack' && listener.name !== 'bridgeBotPluginManager').at(-1)
   for (const toolName of ['list_secrets', 'request_secret', 'ask_user', 'show_view', 'read_own_chat', 'read_group_chat', 'save_capability', 'read_file']) {
     const builtinRes = await execute({ name: toolName, agent: { id: 'b2', session: { header: { id: 'b2' } } } }, async () => ({
       isError: false,
@@ -346,7 +353,7 @@ test('readSecretsSync stays synchronous with mixed vault + external entries, and
   assert.equal(fakeOp.readCalls().length, 0, 'non-shell host built-in tools must spawn op 0 times')
 
   // Executing a shell tool (`bash`) for b2 triggers 1 batched `op inject` using private `<home>/secret-files` tempDir AND rebuilds redactor!
-  const res = await execute({ name: 'bash', agent: { id: 'b2', session: { header: { id: 'b2' } } } }, async () => ({
+  const res = await execute({ name: 'bash', arguments: { command: 'echo "$DSH_SECRET_OP_TOKEN"' }, agent: { id: 'b2', session: { header: { id: 'b2' } } } }, async () => ({
     isError: false,
     value: { stdout: `vault=${vaultVal} ext=${extVal}` },
     content: [{ type: 'text', text: `ext=${extVal}` }],
@@ -408,7 +415,11 @@ test('readSecretsSync stays synchronous with mixed vault + external entries, and
 
 test('startup drains all async effects with zero op spawns when no connector or MCP references external secrets', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-op-boot-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   const vA = fresh()
   const vB = fresh()
   const fakeOp = createFakeOpBinary(dir, {
@@ -450,7 +461,7 @@ test('startup drains all async effects with zero op spawns when no connector or 
   const mountedConfigs = []
   const mcpPlugin = { name: 'mcp-client', apply() {} }
   const loader = { import: async () => ({ default: mcpPlugin }), unwrapExports: exports => exports.default }
-  const ctx = fakeContext({ services: { loader } })
+  ctx = fakeContext({ services: { loader } })
   const agent = {
     id: 'm1',
     session: { id: 'm1' },
@@ -474,7 +485,6 @@ test('startup drains all async effects with zero op spawns when no connector or 
     diagnosticsFile: false,
     secretProviders: { onepassword: { bin: fakeOp.bin, binArgs: fakeOp.binArgs, tempDir: dir } },
   })
-  t.after(async () => { await ctx.dispose() })
 
   // Drain all startup ctx.effect async chains (connectors sync, capabilities startup, secret loading).
   await rt.load()
@@ -497,6 +507,44 @@ test('startup drains all async effects with zero op spawns when no connector or 
   // Targeted invalidation in secret-set: updating OP_B must NOT invalidate cached OP_A!
   await rt.secretEndpoint('secret-set', { name: 'OP_B', reference: 'op://Prod/B/token', scope: 'all' })
   assert.equal(rt.secretValue('OP_A'), vA, 'secret-set on OP_B must not wipe cached OP_A')
+})
+
+test('Bot connector retry resolves an external credential after its cache is cleared', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dsb-op-connector-'))
+  const tokenName = 'CONNECTOR_NOTION_TOKEN'
+  const reference = 'op://Prod/Notion/token'
+  const value = fresh()
+  const fakeOp = createFakeOpBinary(home, { values: { [reference]: value } })
+  const mcpPlugin = { name: 'mcp-client', apply() {} }
+  const ctx = fakeContext({ services: { loader: { import: async () => mcpPlugin } } })
+  ctx.plugin = () => ({ await: async () => {}, dispose: () => {} })
+  t.after(async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true }) })
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1, mainBotIds: ['m1'], revision: 1,
+    bots: { m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Main', instructions: '', createdAt: 1 } },
+    rooms: {}, exchanges: [], exchangeTurns: {}, questions: {},
+    connectors: { notion: { connectedAt: 1 } },
+  }))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+    version: 1,
+    secrets: [{ name: tokenName, kind: 'external', providerId: 'onepassword', reference, scope: 'all', createdAt: 1, updatedAt: 1 }],
+  }))
+  const rt = createRuntime(ctx, {
+    home, github: false, diagnosticsFile: false,
+    secretProviders: { onepassword: { bin: fakeOp.bin, binArgs: fakeOp.binArgs, tempDir: home } },
+  })
+  await rt.load()
+  await rt.connectorEndpoint('connector-retry', { id: 'notion' })
+  const priorMount = rt.connectorsInternals.mounts.get('notion')
+  assert.ok(priorMount?.fiber)
+  assert.equal(rt.secretValue(tokenName), value)
+  await rt.secretEndpoint('secret-refresh-external', {})
+  assert.equal(rt.secretValue(tokenName), undefined)
+
+  const retry = rt.teamTools.find(tool => tool.name === 'retry_connector')
+  assert.equal(await retry.execute({ id: 'notion' }, { agent: { id: 'm1' } }), 'Notion reconnected.')
+  assert.notEqual(rt.connectorsInternals.mounts.get('notion'), priorMount)
+  assert.equal(rt.connectorsInternals.upstreamOf('notion')?.headers.Authorization, `Bearer ${value}`)
 })
 
 test('SecretResolver isolates per-caller AbortSignal from shared single-flight batches', async () => {
@@ -555,6 +603,83 @@ test('SecretResolver isolates per-caller AbortSignal from shared single-flight b
   assert.equal(resolver.getCached('mock', {}, item2.reference), undefined, 'aborted batch must not be cached')
 })
 
+test('SecretResolver invalidate detaches in-flight batches so post-refresh callers start fresh and populate cache', async () => {
+  const calls = []
+  const makeDriver = kind => ({
+    kind,
+    label: kind,
+    isReference: ref => ref.startsWith(`${kind}://`),
+    validateConfig: () => ({}),
+    readBatch: (_cfg, refs, signal) => {
+      const gate = Promise.withResolvers()
+      const record = { kind, refs: [...refs], signal, gate }
+      calls.push(record)
+      return gate.promise
+    },
+  })
+  const resolver = createSecretResolver({
+    registry: createProviderRegistry([makeDriver('mock'), makeDriver('other')]),
+  })
+  const item = { providerId: 'mock', config: {}, reference: 'mock://app/token' }
+  const otherItem = { providerId: 'other', config: {}, reference: 'other://app/token' }
+
+  // 1. Batch 1 starts and stays in flight; invalidate('mock') runs mid-flight.
+  const p1 = resolver.resolve([item])
+  const pOther = resolver.resolve([otherItem])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(calls.filter(c => c.kind === 'mock').length, 1)
+  assert.equal(calls.filter(c => c.kind === 'other').length, 1)
+
+  resolver.invalidate('mock')
+
+  // 2. Post-refresh callers start Batch 2 immediately (not coalesced or blocked behind Batch 1)
+  //    and coalesce with each other.
+  const p2 = resolver.resolve([item])
+  const p3 = resolver.resolve([item])
+  await new Promise(resolve => setImmediate(resolve))
+  const mockCalls = () => calls.filter(c => c.kind === 'mock')
+  assert.equal(mockCalls().length, 2, 'post-invalidate resolve must launch a fresh batch immediately')
+
+  // 3. Batch 1 finishing BEFORE Batch 2 must not poison cache or remove Batch 2 from inflight.
+  mockCalls()[0].gate.resolve(new Map([[item.reference, 'stale-v1']]))
+  assert.equal((await p1).get(item.reference).value, 'stale-v1')
+  assert.equal(resolver.getCached('mock', {}, item.reference), undefined, 'stale batch must not populate cache')
+
+  const p4 = resolver.resolve([item])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(mockCalls().length, 2, 'stale batch completion must not evict the new in-flight entry')
+
+  // 4. Batch 2 resolves fresh and populates cache; unrelated 'other' provider was untouched.
+  mockCalls()[1].gate.resolve(new Map([[item.reference, 'fresh-v2']]))
+  const [r2, r3, r4] = await Promise.all([p2, p3, p4])
+  assert.equal(r2.get(item.reference).value, 'fresh-v2')
+  assert.equal(r3.get(item.reference).value, 'fresh-v2')
+  assert.equal(r4.get(item.reference).value, 'fresh-v2')
+  assert.deepEqual(resolver.getCached('mock', {}, item.reference), { ok: true, value: 'fresh-v2' })
+  assert.equal((await resolver.resolve([item])).get(item.reference).value, 'fresh-v2')
+  assert.equal(mockCalls().length, 2, 'subsequent resolve must hit fresh cache')
+
+  calls.find(c => c.kind === 'other').gate.resolve(new Map([[otherItem.reference, 'other-v1']]))
+  assert.equal((await pOther).get(otherItem.reference).value, 'other-v1')
+  assert.deepEqual(resolver.getCached('other', {}, otherItem.reference), { ok: true, value: 'other-v1' })
+
+  // 5. Global invalidate() and invalidateRef() also detach in-flight batches, and a late stale
+  //    resolution (or rejection) arriving AFTER the fresh batch must never overwrite the fresh cache.
+  resolver.invalidate()
+  const g1 = resolver.resolve([item])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(mockCalls().length, 3)
+  resolver.invalidateRef('mock', {}, item.reference)
+  const g2 = resolver.resolve([item])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(mockCalls().length, 4)
+  mockCalls()[3].gate.resolve(new Map([[item.reference, 'fresh-v3']]))
+  assert.equal((await g2).get(item.reference).value, 'fresh-v3')
+  mockCalls()[2].gate.reject(new Error('late stale failure'))
+  assert.equal((await g1).get(item.reference).ok, false)
+  assert.deepEqual(resolver.getCached('mock', {}, item.reference), { ok: true, value: 'fresh-v3' })
+})
+
 test('1Password fallback isolates per-ref errors so one missing ref does not poison valid refs in the same batch', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-op-partial-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -601,7 +726,11 @@ test('1Password driver safely unwraps Windows .cmd shims without spawn EINVAL', 
 
 test('invalidateExternal keeps redacting previously resolved external values in tool results and LLM requests before and after rotation', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-op-retired-redact-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   const oldToken = `old-${fresh()}`
   const newToken = `new-${fresh()}`
   const fakeOp = createFakeOpBinary(dir, {
@@ -631,7 +760,7 @@ test('invalidateExternal keeps redacting previously resolved external values in 
     ],
   }))
 
-  const ctx = fakeContext()
+  ctx = fakeContext()
   const listeners = {}
   const on = ctx.on
   ctx.on = (name, listener, options) => {
@@ -654,13 +783,12 @@ test('invalidateExternal keeps redacting previously resolved external values in 
     diagnosticsFile: false,
     secretProviders: { onepassword: { bin: fakeOp.bin, binArgs: fakeOp.binArgs } },
   })
-  t.after(async () => { await ctx.dispose() })
 
   const call = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/bot', {
     method: 'POST', body: JSON.stringify({ endpoint, payload }),
   }))).json()
-  const execute = listeners['tools/execute'].filter(l => l.name !== 'listOwnSchedules' && l.name !== 'computerTrack').at(-1)
-  const streamHook = listeners['llm/stream'].find(listener => /redactDeep/.test(String(listener)))
+  const execute = listeners['tools/execute'].filter(l => l.name !== 'listOwnSchedules' && l.name !== 'computerTrack' && l.name !== 'bridgeBotPluginManager').at(-1)
+  const streamHook = listeners['llm/stream'].find(listener => listener.name === 'vaultStream')
 
   // 1. Initial resolution caches oldToken and redacts it.
   await rt.resolveExternalForBot('b2')
@@ -710,7 +838,11 @@ test('invalidateExternal keeps redacting previously resolved external values in 
 
 test('deleting or rebinding one external alias key keeps sibling alias cache and Shell File Mode file intact', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsb-op-shared-ref-'))
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  let ctx
+  t.after(async () => {
+    await ctx?.dispose()
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+  })
   const sharedVal = `shared-${fresh()}`
   const fakeOp = createFakeOpBinary(dir, {
     values: { 'op://Prod/Deploy/token': sharedVal },
@@ -748,7 +880,7 @@ test('deleting or rebinding one external alias key keeps sibling alias cache and
       return () => { entry.live = false }
     },
   }
-  const ctx = fakeContext({ services: { shellEnv } })
+  ctx = fakeContext({ services: { shellEnv } })
   ctx.sessionController = { resolveAgent: async () => ({ agent: { session: {}, followup: () => {} } }) }
   ctx.sessions = { flush: async () => {} }
   ctx.workspaceRegistry = { archiveSession: async () => {} }
@@ -761,12 +893,15 @@ test('deleting or rebinding one external alias key keeps sibling alias cache and
     diagnosticsFile: false,
     secretProviders: { onepassword: { bin: fakeOp.bin, binArgs: fakeOp.binArgs } },
   })
-  t.after(async () => { await ctx.dispose() })
 
   const call = async (endpoint, payload) => (await route.fetch(new Request('http://localhost/api/bot', {
     method: 'POST', body: JSON.stringify({ endpoint, payload }),
   }))).json()
-  const env = (agentId) => contributors.filter(entry => entry.live).at(-1)?.resolve({ agent: { id: agentId, session: { header: { id: agentId } } }, arguments: {} }) ?? {}
+  const env = (agentId) => {
+    const entry = contributors.filter(item => item.live).at(-1)
+    const command = Object.keys(entry?.variables ?? {}).map(key => `$${key}`).join(' ')
+    return entry?.resolve({ agent: { id: agentId, session: { header: { id: agentId } } }, arguments: { command } }) ?? {}
+  }
 
   // Resolve both aliases once (1 op call) and materialize both Shell File Mode files for b2.
   await rt.resolveExternalForBot('b2')
@@ -815,4 +950,78 @@ test('deleting or rebinding one external alias key keeps sibling alias cache and
   assert.equal(existsSync(ciFile), false)
   assert.equal(rt.secretValue('CI_TOKEN'), undefined)
   assert.equal(rt.redactSecrets(`leaked=${sharedVal}`), 'leaked=[secret:CI_TOKEN]')
+})
+
+
+test('shell execution resolves only referenced external secrets, and plain ls never spawns op', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsb-op-reference-gate-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const wanted = fresh()
+  const other = fresh()
+  const fakeOp = createFakeOpBinary(dir, {
+    values: {
+      'op://Prod/API/token': wanted,
+      'op://Prod/Other/token': other,
+    },
+  })
+  const home = join(dir, 'home')
+  const fs = await import('node:fs')
+  fs.mkdirSync(home, { recursive: true })
+  writeFileSync(join(home, 'state.json'), JSON.stringify({
+    version: 1,
+    mainBotIds: ['m1'],
+    revision: 1,
+    bots: {
+      m1: { id: 'm1', sessionId: 'm1', name: 'Chief', role: 'Main', instructions: '', createdAt: 1 },
+      b2: { id: 'b2', sessionId: 'b2', name: 'Writer', role: 'Writer', instructions: '', createdAt: 2 },
+    },
+    rooms: {},
+    exchanges: [],
+    exchangeTurns: {},
+    questions: {},
+    prefs: {},
+  }))
+  writeFileSync(join(home, 'secrets.json'), JSON.stringify({
+    version: 1,
+    secrets: [
+      { name: 'OP_TOKEN', kind: 'external', providerId: 'onepassword', reference: 'op://Prod/API/token', purpose: 'prod', scope: 'all', requestedBy: null, createdAt: 1, updatedAt: 1 },
+      { name: 'OP_OTHER', kind: 'external', providerId: 'onepassword', reference: 'op://Prod/Other/token', purpose: 'other', scope: 'all', requestedBy: null, createdAt: 2, updatedAt: 2 },
+    ],
+  }))
+
+  const ctx = fakeContext()
+  const listeners = {}
+  const on = ctx.on
+  ctx.on = (name, listener, options) => {
+    ;(listeners[name] ??= []).push(listener)
+    return on(name, listener, options)
+  }
+  ctx.sessionController = { resolveAgent: async () => ({ agent: { session: {}, followup: () => {} } }) }
+  ctx.sessions = { flush: async () => {} }
+  ctx.workspaceRegistry = { archiveSession: async () => {} }
+  ctx.llm.stream = () => (async function* () {})()
+  const rt = createRuntime(ctx, {
+    home,
+    github: false,
+    diagnosticsFile: false,
+    secretProviders: { onepassword: { bin: fakeOp.bin, binArgs: fakeOp.binArgs } },
+  })
+  t.after(async () => { await ctx.dispose() })
+  await rt.loadSecrets()
+  const execute = listeners['tools/execute'].filter(l => l.name !== 'listOwnSchedules' && l.name !== 'computerTrack' && l.name !== 'bridgeBotPluginManager').at(-1)
+  const run = command => execute({
+    name: 'bash',
+    arguments: { command },
+    agent: { id: 'b2', session: { header: { id: 'b2' } } },
+  }, async () => ({ isError: false, value: { stdout: 'ok' } }))
+
+  await run('ls')
+  assert.equal(fakeOp.readCalls().length, 0, 'plain ls must not resolve external secrets')
+  assert.equal(rt.secretValue('OP_TOKEN'), undefined)
+  assert.equal(rt.secretValue('OP_OTHER'), undefined)
+
+  await run('echo "$DSH_SECRET_OP_TOKEN"')
+  assert.equal(fakeOp.readCalls().length, 1, 'the referenced secret resolves once')
+  assert.equal(rt.secretValue('OP_TOKEN'), wanted)
+  assert.equal(rt.secretValue('OP_OTHER'), undefined, 'unreferenced external secrets stay unresolved')
 })

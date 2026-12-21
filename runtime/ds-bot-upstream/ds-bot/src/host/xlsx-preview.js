@@ -1,12 +1,13 @@
 // Bounded, streaming OOXML spreadsheet (.xlsx / .xlsm) parser for the desktop
-// previewer. Reads ZIP central-directory entries with strict zip-slip, ZIP64,
-// and byte caps, and parses XML with `saxes` (strict streaming XML 1.0/1.1) so
-// hostile or giant workbooks cannot stall the host, leak phonetic runs, inflate
+// previewer. Reads ZIP (including ZIP64) central-directory entries with strict
+// zip-slip and byte caps, and parses XML with `saxes` (strict streaming XML 1.0/1.1)
+// so hostile or giant workbooks cannot stall the host, leak phonetic runs, inflate
 // empty styled cells, or exceed JSON response budgets.
 import { posix } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import { createInflateRaw, inflateRawSync } from 'node:zlib'
 import { SaxesParser } from 'saxes'
+import { readZipDirectory } from './preview-archive.js'
 
 export const MAX_PREVIEW_SHEETS = 20
 export const MAX_PREVIEW_ROWS = 500
@@ -21,10 +22,6 @@ export const MAX_MERGES_PER_SHEET = 2_000
 export const MAX_CELL_TEXT_CHARS = 4_000
 export const MAX_WORKBOOK_TEXT_CHARS = 1_500_000
 const STREAM_CHUNK_BYTES = 64 * 1024
-
-const EOCD_SIG = 0x06054b50
-const CD_SIG = 0x02014b50
-const LFH_SIG = 0x04034b50
 
 // Standard OOXML built-in date/time numFmtIds (ECMA-376 §18.8.30).
 const BUILTIN_DATE_FMT_IDS = new Set([14, 15, 16, 17, 18, 19, 20, 21, 22, 45, 46, 47])
@@ -55,30 +52,6 @@ function relIdOf(attrs) {
   return bareId
 }
 
-function findEocd(buf) {
-  const minPos = Math.max(0, buf.length - 65557)
-  for (let i = buf.length - 22; i >= minPos; i -= 1) {
-    if (buf.readUInt32LE(i) !== EOCD_SIG) continue
-    const commentLen = buf.readUInt16LE(i + 20)
-    if (i + 22 + commentLen === buf.length) return i
-  }
-  return -1
-}
-
-function normalizeZipPath(rawName) {
-  const slashed = String(rawName ?? '').replace(/\\/g, '/')
-  if (slashed === '' || slashed.startsWith('/') || /^[A-Za-z]:/.test(slashed)) {
-    throw new Error(`Unsafe archive member path: ${rawName}`)
-  }
-  const parts = slashed.split('/')
-  if (parts.includes('..')) throw new Error(`Unsafe archive member path: ${rawName}`)
-  const norm = posix.normalize(slashed).replace(/^\.\//, '')
-  if (norm === '' || norm === '.' || norm.startsWith('..')) {
-    throw new Error(`Unsafe archive member path: ${rawName}`)
-  }
-  return norm
-}
-
 function resolveWorkbookTarget(target) {
   const clean = String(target ?? '').replace(/\\/g, '/').trim()
   if (clean === '') return ''
@@ -88,77 +61,13 @@ function resolveWorkbookTarget(target) {
   return norm
 }
 
-function readZipDirectory(buf, maxEntryBytes) {
-  if (!Buffer.isBuffer(buf) || buf.length < 22) throw new Error('Not a valid ZIP archive')
-  const eocd = findEocd(buf)
-  if (eocd < 0) throw new Error('ZIP end-of-central-directory record not found')
-  const diskNumber = buf.readUInt16LE(eocd + 4)
-  const cdDisk = buf.readUInt16LE(eocd + 6)
-  const entryCount = buf.readUInt16LE(eocd + 10)
-  const cdSize = buf.readUInt32LE(eocd + 12)
-  const cdOffset = buf.readUInt32LE(eocd + 16)
-  if (
-    diskNumber === 0xffff || cdDisk === 0xffff
-    || entryCount === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff
-  ) {
-    throw new Error('ZIP64 archives are not supported')
-  }
-  if (entryCount > MAX_ZIP_ENTRIES) {
-    throw new Error('Archive has too many entries to preview')
-  }
-  if (cdOffset + cdSize > eocd) throw new Error('Corrupt ZIP central directory')
-
-  const entries = new Map()
-  let pos = cdOffset
-  for (let i = 0; i < entryCount && pos + 46 <= cdOffset + cdSize; i += 1) {
-    if (buf.readUInt32LE(pos) !== CD_SIG) throw new Error('Corrupt ZIP central directory entry')
-    const method = buf.readUInt16LE(pos + 10)
-    const compSize = buf.readUInt32LE(pos + 20)
-    const uncompSize = buf.readUInt32LE(pos + 24)
-    const nameLen = buf.readUInt16LE(pos + 28)
-    const extraLen = buf.readUInt16LE(pos + 30)
-    const commentLen = buf.readUInt16LE(pos + 32)
-    const lfhOffset = buf.readUInt32LE(pos + 42)
-    if (compSize === 0xffffffff || uncompSize === 0xffffffff || lfhOffset === 0xffffffff) {
-      throw new Error('ZIP64 archives are not supported')
-    }
-    const headerEnd = pos + 46 + nameLen + extraLen + commentLen
-    if (headerEnd > cdOffset + cdSize) throw new Error('Truncated ZIP central directory entry')
-    const rawName = buf.subarray(pos + 46, pos + 46 + nameLen).toString('utf8')
-    pos = headerEnd
-    if (rawName.endsWith('/')) continue
-    const name = normalizeZipPath(rawName)
-
-    if (lfhOffset + 30 > buf.length || buf.readUInt32LE(lfhOffset) !== LFH_SIG) {
-      throw new Error(`Corrupt local file header for ${name}`)
-    }
-    const lfhNameLen = buf.readUInt16LE(lfhOffset + 26)
-    const lfhExtraLen = buf.readUInt16LE(lfhOffset + 28)
-    const dataStart = lfhOffset + 30 + lfhNameLen + lfhExtraLen
-    const dataEnd = dataStart + compSize
-    if (dataStart > buf.length || dataEnd > buf.length) {
-      throw new Error(`Truncated archive data for ${name}`)
-    }
-    if (method === 0 && compSize !== uncompSize) {
-      throw new Error(`Stored size mismatch for ${name}`)
-    }
-    if (method !== 0 && method !== 8) {
-      throw new Error(`Unsupported compression method ${method} for ${name}`)
-    }
-    entries.set(name, {
-      name,
-      method,
-      compSize,
-      uncompSize,
-      dataStart,
-      dataEnd,
-      oversized: uncompSize > maxEntryBytes,
-    })
-  }
-  return entries
-}
-
 function readExactEntryText(buf, entry, budget, maxEntryBytes) {
+  if (entry.encrypted) {
+    throw new Error(`Workbook part ${entry.name} is password protected / encrypted`)
+  }
+  if (entry.method !== 0 && entry.method !== 8) {
+    throw new Error(`Unsupported compression method ${entry.method} in ${entry.name}`)
+  }
   if (entry.oversized || entry.uncompSize > maxEntryBytes) {
     throw new Error(`Workbook part ${entry.name} exceeds preview size limit`)
   }
@@ -296,6 +205,12 @@ function parseStrictXml(xmlText, handlers) {
 // Streams a ZIP entry (stored or deflate) into a strict saxes parser chunk by chunk,
 // allowing worksheets to stop decompressing early once preview caps are exceeded.
 async function streamZipEntryXml(buf, entry, budget, maxEntryBytes, handlers) {
+  if (entry.encrypted) {
+    throw new Error(`Workbook part ${entry.name} is password protected / encrypted`)
+  }
+  if (entry.method !== 0 && entry.method !== 8) {
+    throw new Error(`Unsupported compression method ${entry.method} in ${entry.name}`)
+  }
   const runner = createStrictParser(handlers)
   const decoder = new StringDecoder('utf8')
   const raw = buf.subarray(entry.dataStart, entry.dataEnd)

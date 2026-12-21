@@ -9,7 +9,7 @@ Operational runbook for Main Bots diagnosing, inspecting, upgrading, backing up,
 
 ## Safety Red Lines
 
-- **Online vs. offline boundary:** While the host is running, limit actions to read-only Bot tools (`list_bots`, `list_bot_models`, `list_secrets`, `bot_recall`) and read-only checks on logs and configs.
+- **Online vs. offline boundary:** While the host is running, use read-only Bot tools (`list_bots`, `list_bot_models`, `list_secrets`, `bot_recall`) and read-only checks on logs and configs; install, remove, or toggle DSH plugin bundles through `plugin_manager` (which DS Bot gates with user approval and slot/consent sync) rather than editing profile files directly.
 - **No live state mutation:** NEVER create, edit, delete, or overwrite `<DSH_HOME>`, `bot/state.json`, `bot/secrets.json`, `bot/ledger/`, `sessions/*.jsonl`, `profiles/`, or `cordis.patch.yml` behind a running host.
 - **Lock awareness:** Respect `bot/state.lock` (15s heartbeat, 60s stale window). Damaged state files are quarantined as `state.json.broken-<ts>`.
 - **Zero secret exposure:** NEVER read, print, commit, or transmit `bot/secrets.json` (mode `0o600`, plaintext by default; at-rest encryption is opt-in, and `DS_BOT_SECRETS_PASSPHRASE` / `DS_BOT_SECRETS_PASSPHRASE_FILE` only unlock an already-encrypted store), `.env` keys, tokens, cookies, or `credentials/`. Use `list_secrets` for names and presence only.
@@ -25,7 +25,7 @@ Identify the active deployment from environment variables, process layout, and f
 |---|---|---|
 | **Desktop App** | `DS_BOT_APP=1`, packaged binary, `Settings > General > Locations` | `$DS_BOT_HOME`, `<root>/data`, or `~/.ds-bot` (`DSH_HOME`); `DS_BOT_SHELL_DATA` (`%APPDATA%\DS Bot`); `~/.dsh` read-only import |
 | **Docker Compose** | Container with `/data` mount and `/opt/ds-bot/ds-bot.tgz` payload | `/data` holds persistent `DSH_HOME`, `profiles/`, and `bot/` state |
-| **Source Checkout** | Git working tree with `.ds-bot-local`, `start.ps1`, or `ds-bot/dev/bench.sh` | `.ds-bot-local` (or bench `.dsh-test-<name>`), repo `ds-bot/` & `app/` |
+| **Source Checkout** | Git working tree with `.ds-bot-local`, the source launcher (`start.cmd`, `start.sh`, `start.command`, `start.ps1`, `scripts/start.mjs`), or `ds-bot/dev/bench.sh` | `.ds-bot-local` (or bench `.dsh-test-<name>`), repo `ds-bot/` & `app/` |
 | **DSH Plugin** | Host running `dsh` CLI/Web with `ds-bot` in a profile | `DSH_HOME` or default `~/.dsh` -> `profiles/<profile>/` |
 
 - **Workspace resolution:** `DS_BOT_WORKSPACE` overrides Bot workspace; defaults to `~/DS Bot`, `<root>/workspace`, or `<DSH_HOME>/bot/workspace` if `$DS_BOT_HOME` is set alone.

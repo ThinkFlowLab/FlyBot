@@ -2,9 +2,11 @@ import { createElement as h, Fragment, useEffect, useRef, useState } from 'react
 import { BotAvatar, BotMark, colorOf } from './mark.js'
 import { inkText } from './inks.js'
 import { CheckIcon, ChevronDownIcon } from './icons.js'
-import { useEscape } from './overlay-hooks.js'
-import { SPRING_SHAPE, SPRING_TAP, spring, useMorph } from './motion.js'
+import { SPRING_SHAPE, SPRING_TAP, spring } from './motion.js'
+import { DynamicIsland, useIslandExit } from './ui/island.js'
 import { t } from './i18n.js'
+import { canSetGoal, goalEventText, goalView, hasGoalAdmin, isGoalRunning, isTaskReported } from './goal-model.js'
+export { canSetGoal, goalEventText, goalView, hasGoalAdmin }
 
 // -------------------------------------------------------------------------
 // Group goal: the header island is the goal's status screen. One surface wraps
@@ -12,104 +14,7 @@ import { t } from './i18n.js'
 // a status bar while closed, the full plan while open, a draft form while the
 // user writes the brief. `goalView` derives everything shown as plain data.
 
-const REPORTED = new Set(['reported', 'done'])
-const RUNNING = new Set(['active', 'paused'])
 const FACES_MAX = 4
-
-// The admin runs a goal, so a goal needs one among the members.
-export const hasGoalAdmin = (room, roster) => room !== undefined
-  && room.members?.includes(room.admin) === true && roster.byId?.[room.admin] !== undefined
-
-// A draft is allowed while no goal is in flight; a finished one is archived away.
-export const canSetGoal = (room, roster) => hasGoalAdmin(room, roster)
-  && room.goal?.status !== 'active' && room.goal?.status !== 'paused'
-
-// What the island and panel draw, as plain data: goal + live room work in, the
-// capsule number, the bar's label, the stage segments, the faces and the
-// panel's stage rows out.
-export function goalView(goal, { roster = {}, roomWork = [] } = {}) {
-  if (goal === null || goal === undefined) return null
-  const stages = goal.stages ?? []
-  const count = stages.length
-  const at = goal.current
-  const current = RUNNING.has(goal.status) ? stages[at] : undefined
-  const checking = current !== undefined && (current.tasks ?? []).every(task => REPORTED.has(task.status))
-  // The capsule counts the stage the goal is at, not the stages done.
-  const number = goal.status === 'drafting' ? undefined
-    : goal.status === 'stopped' ? stages.filter(stage => stage.status === 'passed').length
-      : current !== undefined ? at + 1
-        : count
-  const barLabel =
-    goal.status === 'drafting' ? t('Aligning the goal with you')
-      : goal.status === 'stopped' ? t('Stopped')
-        : goal.status === 'complete' ? t('Goal reached')
-          : goal.status === 'paused' ? (current ? t('Paused · {title}', { title: current.title }) : t('Paused'))
-            : goal.idle === true ? (current ? t('Waiting for you · {title}', { title: current.title }) : t('Waiting for you'))
-              : current === undefined ? t('Final check')
-                : checking ? t('Checking · {title}', { title: current.title })
-                  : current.title
-  const segments = stages.map((stage, i) => (stage.status === 'passed' ? 'done'
-    : i === at && goal.status === 'paused' ? 'paused'
-      : i === at && goal.status === 'active' ? (checking ? 'checking' : 'current')
-        : 'todo'))
-  // A member at work in this room shows as working even before its task does.
-  const working = new Set((roomWork ?? []).map(entry => entry.botId))
-  const seen = new Set()
-  const faces = (current?.tasks ?? [])
-    .filter((task) => {
-      if (seen.has(task.botId) || roster.byId?.[task.botId] === undefined) return false
-      seen.add(task.botId)
-      return true
-    })
-    .map(task => ({ bot: roster.byId[task.botId], working: working.has(task.botId) || task.status === 'working' }))
-  const stageViews = stages.map((stage, i) => ({
-    n: i + 1,
-    title: stage.title,
-    acceptance: stage.acceptance,
-    status: stage.status,
-    kind: stage.status === 'passed' ? 'passed'
-      : i === at && RUNNING.has(goal.status) ? 'current'
-        : 'upcoming',
-    tasks: (stage.tasks ?? []).map(task => ({ bot: roster.byId?.[task.botId], task: task.task, status: task.status })),
-    evidence: stage.evidence,
-    reworks: stage.reworks ?? 0,
-    feedback: stage.feedback,
-  }))
-  return {
-    status: goal.status, idle: goal.idle === true, title: goal.title ?? '',
-    number, count, segments, barLabel, faces, stages: stageViews,
-  }
-}
-
-// The transcript's one event line per goal change.
-export function goalEventText(reply) {
-  switch (reply?.event) {
-    case 'draft': return t('Setting a goal')
-    case 'start': return t('Goal set: {title} · {count} stages', { title: reply.title, count: reply.count })
-    case 'pass': return reply.next === undefined
-      ? t('All {count} stages passed', { count: reply.count })
-      : t('Stage {n} passed · now stage {m}: {next}', { n: reply.stage, m: (reply.stage ?? 0) + 1, next: reply.next })
-    case 'rework': return t('Stage {n} sent back for rework', { n: reply.stage })
-    case 'revise': return t('Goal updated')
-    case 'pause': return t('Goal paused')
-    case 'resume': return t('Goal resumed')
-    case 'complete': return t('Goal reached: {title}', { title: reply.title })
-    case 'stop': return t('Goal stopped')
-    default: return reply?.title ?? ''
-  }
-}
-
-// Escape and outside clicks close the open panel; mounted only while it is open
-// so the shared Escape stack sees it as the newest layer.
-function GoalOutside({ island, close }) {
-  useEscape(close)
-  useEffect(() => {
-    const onDown = (event) => { if (island.current && !island.current.contains(event.target)) close() }
-    window.addEventListener('mousedown', onDown, true)
-    return () => window.removeEventListener('mousedown', onDown, true)
-  }, [close])
-  return null
-}
 
 // The pod's closed face: state dot or check, the bar label, one segment per
 // stage, the faces of the members the current stage is for, and the chevron.
@@ -132,7 +37,7 @@ function GoalBar({ view, open, room, actions }) {
 // works, a small check once reported or done, dimmed before it starts).
 function TaskRow({ task, working }) {
   const live = working.has(task.bot?.id) || task.status === 'working'
-  const returned = REPORTED.has(task.status)
+  const returned = isTaskReported(task.status)
   return h('div', { className: 'bt-goal-task', 'data-task': task.status === 'pending' ? 'pending' : undefined },
     h('span', { className: 'bt-goal-tav' },
       task.bot ? h(BotAvatar, { bot: task.bot, size: 20, state: live ? 'working' : 'idle' }) : null,
@@ -147,12 +52,12 @@ const STOP_ARM_MS = 3000
 // The open pod focuses one stage: a stepper across the top, the selected
 // stage's checks and tasks under it, and a bottom row with the rest.
 function GoalPanel({ goal, view, room, roster, actions, working }) {
-  const at = RUNNING.has(view.status) && goal.current < view.stages.length ? goal.current : -1
+  const at = isGoalRunning(view.status) && goal.current < view.stages.length ? goal.current : -1
   const [selected, setSelected] = useState(at)
   const [checks, setChecks] = useState(false)
   const [armed, setArmed] = useState(false)
   // The selected stage follows the goal's current one as stages pass.
-  useEffect(() => setSelected(RUNNING.has(view.status) && goal.current < view.stages.length ? goal.current : -1), [view.status, goal.current])
+  useEffect(() => setSelected(isGoalRunning(view.status) && goal.current < view.stages.length ? goal.current : -1), [view.status, goal.current])
   useEffect(() => {
     if (!armed) return undefined
     const timer = setTimeout(() => setArmed(false), STOP_ARM_MS)
@@ -270,67 +175,57 @@ function GoalCompose({ room, roster, actions }) {
       h('button', { type: 'button', className: 'bt-send bt-soft-sm', disabled: text.trim() === '' || sending, onClick: submit }, t('Start'))))
 }
 
-// The surface that wraps the pill: pod with pending group approvals and/or the
-// goal bar (or draft form) while closed, the active panel while open. For chats
-// with background tasks only (`taskHoverReveal`), the island stays a compact
-// single-row pill with an inline count chip until hovered or clicked open.
-export function GoalIsland({ room, goal, view, open, composing, approvalPod = null, approvalOpen = false, approvalsCount = 0, taskPod = null, taskOpen = false, taskCount = 0, taskHoverReveal = false, taskBadge = null, roomWork, roster, actions, pill }) {
-  const island = useRef(null)
-  const leaveTimer = useRef(null)
-  const [hovered, setHovered] = useState(false)
+// Goal pod rendered inside DynamicIsland: either the compose form or the status bar + panel.
+export function GoalIslandPod({ room, goal, view, open, composing, roomWork, roster, actions }) {
+  const working = new Set((roomWork ?? []).map(entry => entry.botId))
+  const panelSlot = useIslandExit(!composing && view !== null && open, view !== null ? h(GoalPanel, { goal, view, room, roster, actions, working }) : null)
+  if (composing) return h(GoalCompose, { room, roster, actions })
+  if (view === null) return null
+  return h(Fragment, null,
+    h(GoalBar, { view, open, room, actions }),
+    panelSlot)
+}
+
+// Backward-compatible wrapper delegating to the single canonical `DynamicIsland` carrier.
+export function GoalIsland({ room, goal, view, open, composing, approvalPod = null, approvalOpen = false, approvalsCount = 0, taskPod = null, taskOpen = false, taskCount = 0, taskHoverReveal = false, taskBadge = null, extraPods = [], extraOpen = false, onCloseExtra = null, roomWork, roster, actions, pill }) {
   const hasApprovals = approvalPod !== null
   const hasTasks = taskPod !== null
-  const apvExpanded = approvalOpen && hasApprovals
-  const taskExpanded = taskOpen && hasTasks && !apvExpanded
-  const goalExpanded = open && !apvExpanded && !taskExpanded
-  const expanded = goalExpanded || apvExpanded || taskExpanded
+  const apvExpanded = approvalOpen && hasApprovals && !extraOpen
+  const taskExpanded = taskOpen && hasTasks && !apvExpanded && !extraOpen
+  const goalExpanded = open && !apvExpanded && !taskExpanded && !extraOpen
   const hasGoalRow = composing || view !== null
-  const compactTasks = taskHoverReveal && hasTasks && !hasGoalRow && !hasApprovals && !expanded && !hovered
-  const morphKey = apvExpanded ? `apv:${approvalsCount}` : taskExpanded ? `task:${taskCount}` : goalExpanded ? 'goal' : composing ? 'compose' : compactTasks ? 'compact' : 'closed'
-  useMorph(island, morphKey, { width: true })
-  useEffect(() => () => { if (leaveTimer.current) clearTimeout(leaveTimer.current) }, [])
-  useEffect(() => {
-    if (!taskHoverReveal || !hasTasks) setHovered(false)
-  }, [taskHoverReveal, hasTasks])
-  const onEnter = taskHoverReveal ? () => {
-    if (leaveTimer.current) { clearTimeout(leaveTimer.current); leaveTimer.current = null }
-    setHovered(true)
-  } : undefined
-  const onLeave = taskHoverReveal ? () => {
-    if (leaveTimer.current) clearTimeout(leaveTimer.current)
-    leaveTimer.current = setTimeout(() => { leaveTimer.current = null; setHovered(false) }, 180)
-  } : undefined
-  const working = new Set((roomWork ?? []).map(entry => entry.botId))
-  // While any pod panel or the draft form is up, Escape and outside clicks close it.
+  const pods = [
+    ...extraPods.filter(p => p && p.placement !== 'after'),
+    hasApprovals ? { id: 'approvals', node: approvalPod, open: apvExpanded } : null,
+    hasTasks ? { id: 'tasks', node: taskPod, open: taskExpanded } : null,
+    hasGoalRow ? { id: 'goal', node: h(GoalIslandPod, { room, goal, view, open: goalExpanded, composing, roomWork, roster, actions }), open: goalExpanded || composing } : null,
+    ...extraPods.filter(p => p && p.placement === 'after'),
+  ].filter(Boolean)
+  const extraKey = extraPods.map(p => `${p.id}:${p.open ? `1:${p.count ?? ''}` : '0'}`).join(',')
+  const morphKey = apvExpanded ? `apv:${approvalsCount}` : taskExpanded ? `task:${taskCount}` : extraOpen ? `extra:${extraKey}` : goalExpanded ? 'goal' : composing ? 'compose' : `closed:${extraKey}`
   const close = () => {
     if (composing) actions.closeGoalCompose?.()
     if (open) actions.closeGoal?.()
     if (approvalOpen) actions.closeApproval?.()
     if (taskOpen) actions.closeTaskDeck?.()
+    onCloseExtra?.()
   }
-  return h('div', {
-    ref: island, className: 'bt-island',
-    'data-goal': view?.status ?? (composing ? 'compose' : undefined),
-    'data-idle': view?.idle || undefined,
-    'data-approval': hasApprovals || undefined,
-    'data-open': expanded || undefined,
-    'data-tasks-open': taskExpanded || undefined,
-    'data-compact': compactTasks || undefined,
-    onMouseEnter: onEnter,
-    onMouseLeave: onLeave,
-  },
-  expanded || composing ? h(GoalOutside, { island, close }) : null,
-  h('div', { className: 'bt-island-top' }, pill, compactTasks ? taskBadge : null),
-  compactTasks ? null : h('div', { className: 'bt-goal-pod' },
-    approvalPod,
-    hasApprovals && hasTasks ? h('span', { className: 'bt-island-sep', 'aria-hidden': true }) : null,
-    taskPod,
-    (hasApprovals || hasTasks) && hasGoalRow ? h('span', { className: 'bt-island-sep', 'aria-hidden': true }) : null,
-    composing ? h(GoalCompose, { room, roster, actions })
-      : view === null ? null
-        : h(Fragment, null,
-          h(GoalBar, { view, open: goalExpanded, room, actions }),
-          goalExpanded ? h(GoalPanel, { goal, view, room, roster, actions, working }) : null)))
+  return h(DynamicIsland, {
+    pill,
+    pods,
+    compactBadge: taskBadge,
+    hoverReveal: taskHoverReveal && hasTasks && !hasGoalRow && !hasApprovals && extraPods.length === 0,
+    expanded: goalExpanded || apvExpanded || taskExpanded || extraOpen,
+    dismissible: composing,
+    morphKey,
+    onClose: close,
+    dataAttrs: {
+      'data-goal': view?.status ?? (composing ? 'compose' : undefined),
+      'data-idle': view?.idle || undefined,
+      'data-approval': hasApprovals || undefined,
+      'data-tasks-open': taskExpanded || undefined,
+    },
+  })
 }
 
 export const GOAL_CSS = `
@@ -374,10 +269,13 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-island::before{disp
 .bt-pill-count{flex:none;font-size:12px;line-height:16px;color:var(--bt-ink-2);font-variant-numeric:tabular-nums}
 .bt-goal-pod{display:flex;flex-direction:column;min-width:0}
 .bt-goal-pod::before{content:"";flex:none;height:.5px;margin:0 12px;background:var(--bt-line)}
-.bt-goal-bar{display:flex;align-items:center;gap:8px;height:30px;padding:0 14px;border:0;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;cursor:pointer;text-align:left;transition:background-color .12s ease}
+.bt-island[data-no-pill] .bt-goal-pod::before{display:none}
+.bt-island[data-no-pill] .bt-goal-pod>*:first-child{border-radius:20px 20px 0 0}
+.bt-island[data-no-pill] .bt-goal-pod>*:only-child{border-radius:20px}
+.bt-goal-bar{position:relative;z-index:1;display:flex;align-items:center;gap:8px;height:30px;padding:0 14px;border:0;background:none;color:var(--bt-ink-2);font:inherit;font-size:12px;line-height:16px;cursor:pointer;text-align:left;transition:background-color .12s ease}
 .bt-goal-bar:hover{background:var(--bt-hover)}
 .bt-goal-bar:focus-visible,.bt-apv-bar:focus-visible{outline:2px solid var(--bt-accent);outline-offset:-2px}
-.bt-apv-bar{display:flex;align-items:center;gap:8px;height:30px;padding:0 14px;border:0;background:color-mix(in srgb,var(--bt-star) 7%,transparent);color:var(--bt-warn);font:inherit;font-size:12px;line-height:16px;font-weight:500;cursor:pointer;text-align:left;transition:background-color .12s ease}
+.bt-apv-bar{position:relative;z-index:1;display:flex;align-items:center;gap:8px;height:30px;padding:0 14px;border:0;background:color-mix(in srgb,var(--bt-star) 7%,transparent);color:var(--bt-warn);font:inherit;font-size:12px;line-height:16px;font-weight:500;cursor:pointer;text-align:left;transition:background-color .12s ease}
 .bt-apv-bar:hover{background:color-mix(in srgb,var(--bt-star) 13%,transparent)}
 .bt-apv-dot{flex:none;width:8px;height:8px;border-radius:50%;corner-shape:round;background:var(--bt-star)}
 .bt-apv-label{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -385,7 +283,7 @@ body:is([data-bt-effects=reduced],[data-bt-effects=off]) .bt-island::before{disp
 .bt-apv-bar[aria-expanded=true] .bt-goal-chev svg{transform:rotate(180deg)}
 .bt-apv-panel{display:flex;flex-direction:column;gap:8px;padding:8px 10px 10px;max-height:min(62vh,520px);overflow-y:auto;overflow-x:hidden;border-radius:0 0 18px 18px;animation:bt-veil-in .22s ease-out backwards}
 .bt-island-sep{flex:none;height:.5px;margin:0 12px;background:var(--bt-line)}
-.bt-island:not([data-open]) .bt-goal-pod>*:last-child{border-radius:0 0 20px 20px}
+.bt-island:not([data-open]):not([data-morph]) .bt-goal-pod>*:last-child{border-radius:0 0 20px 20px}
 .bt-island[data-open] .bt-goal-pod>*:last-child{border-radius:0 0 18px 18px}
 .bt-goal-dot{flex:none;width:8px;height:8px;border-radius:50%;corner-shape:round;background:var(--bt-green)}
 .bt-island[data-goal=drafting] .bt-goal-dot{background:var(--bt-accent)}

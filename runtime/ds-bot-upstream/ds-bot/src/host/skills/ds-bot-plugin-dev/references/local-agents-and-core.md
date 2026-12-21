@@ -13,7 +13,7 @@ DS Bot supports a set of built-in local agent engines (`ROUTE_PREFIX = 'local-'`
   - Engine properties like `cwdPerProcess` (per-process directory isolation) and `modes` (permission presets) belong to built-in engines in `engines.js` (such as `antigravity`).
 - Defaults & lifecycle (`acp.js` / `adapter.js`):
   - `DEFAULT_CONTEXT_WINDOW = 200_000`
-  - `IDLE_CLOSE_MS = 10 * 60_000` (closes idle ACP child processes after 10 minutes)
+  - `IDLE_CLOSE_MS = 10 * 60_000` (stalls silent running turns after 10 minutes), `IDLE_SESSION_CLOSE_MS = 45 * 60_000` (keeps finished idle CLI sessions warm for 45 minutes between turns)
   - Session replay caps when resuming: `REPLAY_MESSAGES = 12`, `REPLAY_BYTES = 24KB`
 
 ### Team MCP Bridge (`mcp.js`, `mcp-stdio.js`, `acp.js`)

@@ -295,9 +295,14 @@ export function install(rt) {
     let started = false
     let created = false
     try {
-      const agent = await rt.resolveAgent(sessionId)
+      const projections = ctx.get?.('sessionProjections')
+      const inspected = rt.inspectSession !== undefined
+        ? await rt.inspectSession(sessionId, session => snapshotOf(session, projections))
+        : undefined
+      const snapshot = inspected?.ok
+        ? inspected.value
+        : snapshotOf((await rt.resolveAgent(sessionId)).session, projections)
       if (abandoned(botId)) throw stopError(botId)
-      const snapshot = snapshotOf(agent.session, ctx.get?.('sessionProjections'))
       const route = snapshot.header?.config
       if (!route?.provider || !route?.model) throw new Error('This Bot has not called a model yet. Send a normal message first.')
       if (chat === undefined) {

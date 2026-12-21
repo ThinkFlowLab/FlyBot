@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { createRuntime } from '../index.js'
 import { fakeAttachments, fakeContext } from './fake-ctx.js'
 
-function start() {
+function start(config = {}) {
   const home = mkdtempSync(join(tmpdir(), 'ds-bot-frame-'))
   const ctx = fakeContext({ services: { attachments: fakeAttachments() } })
   const routes = {}
@@ -15,7 +15,7 @@ function start() {
     routes[options.path] = options
     return register(options)
   }
-  const rt = createRuntime(ctx, { home })
+  const rt = createRuntime(ctx, { home, ...config })
   const call = async (endpoint, payload) => {
     const response = await routes['/api/bot'].fetch(new Request('http://localhost/api/bot', { method: 'POST', body: JSON.stringify({ endpoint, payload }) }))
     return response.json()
@@ -43,7 +43,7 @@ test('browser-frame refuses when no Bot browser is open', async () => {
 })
 
 test('browser-frame refuses when browsers are off', async () => {
-  const { call, stop } = start()
+  const { call, stop } = start({ browserPlugin: false })
   const response = await call('browser-frame', { botId: 'b-1' })
   assert.equal(response.ok, false)
   assert.equal(response.error.code, 'bot/browser-off')

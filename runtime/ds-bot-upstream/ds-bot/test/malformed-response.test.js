@@ -54,6 +54,13 @@ async function boot(t, recover, provider = openAI, { retryPolicy } = {}) {
     req.setEncoding('utf8')
     let body = ''
     for await (const chunk of req) body += chunk
+    const error = provider.errors?.[attempts]
+    if (error) {
+      attempts += 1
+      res.writeHead(error.status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: error.body }))
+      return
+    }
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     provider.respond(++attempts, res, JSON.parse(body))
   })
@@ -213,6 +220,65 @@ function handler(providerPolicy) {
 
 const payload = () => ({ agent: { id: 'bot' }, turn: 1, step: 1, failure: { code: 'MALFORMED_RESPONSE' }, signal: new AbortController().signal })
 const next = async () => undefined
+
+const maasMessage = 'Upstream request failed: [400001] The request is invalid: the request was rejected by an internal MaaS component. Please check the request body, required fields, and request format.'
+
+const maasError = { status: 400, body: { type: 'invalid_request_error', message: maasMessage } }
+const busyError = { status: 503, body: { type: 'server_error', message: 'Unavailable' } }
+
+test('MaaS and HTTP 503 share one provider retry budget in either order', async t => {
+  for (const errors of [[maasError, busyError], [busyError, maasError]]) {
+    const retryPolicy = { mode: 'normal', maxRetries: 1, backoff: fastBackoff }
+    const result = await boot(t, true, { ...openAI, errors }, { retryPolicy })
+    assert.equal(result.attempts, 2, JSON.stringify(result.failures))
+    assert.equal(result.events.filter(event => event.type === 'llm/retry').length, 1)
+    assert.equal(result.events.findLast(event => event.type === 'turn/end').data.reason.kind, 'error')
+  }
+})
+
+test('a Bot retries the internal MaaS 400001 rejection under the provider SERVER policy', async t => {
+  const provider = { ...openAI, errors: [maasError] }
+  const retryPolicy = { mode: 'normal', maxRetries: 1, backoff: fastBackoff }
+  const result = await boot(t, true, provider, { retryPolicy })
+  assert.equal(result.attempts, 2, JSON.stringify(result.failures))
+  assert.equal(result.events.findLast(event => event.type === 'turn/end').data.reason.kind, 'completed')
+})
+
+test('MaaS normalization is scoped to eligible Bot attempts and preserves Retry-After', async () => {
+  const { run } = handler()
+  const failure = { code: 'INVALID_REQUEST', status: 400, message: maasMessage, providerRetryAfterMs: 100 }
+  const retryPolicy = resolveRetryPolicy({ mode: 'normal', maxRetries: 1, backoff: fastBackoff }, 'mock')
+  const p = { ...payload(), failure, retryPolicy }
+  for (const request of [
+    { ...p, retryPolicy: { mode: 'off' } },
+    { ...p, retryPolicy: { ...retryPolicy, retryableCodes: ['TIMEOUT'] } },
+    { ...p, agent: { id: 'human' } },
+    { ...p, signal: AbortSignal.abort() },
+  ]) {
+    assert.equal(await run(request, async () => { assert.equal(request.failure, failure) }), undefined)
+  }
+  await assert.rejects(run(p, async () => {
+    assert.deepEqual(p.failure, { ...failure, code: 'SERVER' })
+    throw new Error('downstream failed')
+  }), /downstream failed/)
+  assert.equal(p.failure, failure)
+})
+
+test('ordinary invalid requests and quoted MaaS errors remain terminal', async () => {
+  const { run } = handler()
+  const retryPolicy = resolveRetryPolicy({ mode: 'normal', backoff: fastBackoff }, 'mock')
+  for (const [status, message] of [
+    [400, 'Missing required field'],
+    [400, maasMessage.replace('400001', '400002')],
+    [400, 'Invalid input: ' + maasMessage],
+    [400, '400: ' + JSON.stringify({ type: 'permission_error', message: maasMessage })],
+    [413, maasMessage],
+  ]) {
+    const failure = { code: 'INVALID_REQUEST', status, message }
+    const request = { ...payload(), failure, retryPolicy }
+    assert.equal(await run(request, async () => { assert.equal(request.failure, failure) }), undefined)
+  }
+})
 
 test('malformed retries are bounded per agent, turn and step', async () => {
   const { run, warnings } = handler()

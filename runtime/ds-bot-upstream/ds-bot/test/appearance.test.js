@@ -178,6 +178,33 @@ test('a change refused after a wait leaves a save that landed during the wait', 
   assert.equal(prefs.defaultBotModel, undefined)
 })
 
+test('usageModelColors persists known inks and hex overrides, rejects invalid entries, and clears cleanly', async (t) => {
+  const { call } = team(t)
+  const saved = await call('set-prefs', { usageModelColors: { 'deepseek/deepseek-chat': 'rose', 'custom/gpt-5': '#12ab34' } })
+  assert.equal(saved.ok, true)
+  assert.deepEqual((await call('state', {})).value.prefs.usageModelColors, {
+    'deepseek/deepseek-chat': 'rose',
+    'custom/gpt-5': '#12ab34',
+  })
+  // Refused values leave existing entries untouched.
+  assert.equal((await call('set-prefs', { usageModelColors: { 'deepseek/deepseek-chat': 'not-a-color' } })).ok, false)
+  assert.equal((await call('set-prefs', { usageModelColors: { constructor: 'rose' } })).ok, false)
+  assert.equal((await call('set-prefs', { usageModelColors: ['rose'] })).ok, false)
+  assert.deepEqual((await call('state', {})).value.prefs.usageModelColors, {
+    'deepseek/deepseek-chat': 'rose',
+    'custom/gpt-5': '#12ab34',
+  })
+  // Single-key clear and full reset.
+  assert.equal((await call('set-prefs', { usageModelColors: { 'custom/gpt-5': null } })).ok, true)
+  assert.deepEqual((await call('state', {})).value.prefs.usageModelColors, { 'deepseek/deepseek-chat': 'rose' })
+  // Entry-count cap blocks unbounded payloads.
+  const oversized = Object.fromEntries(Array.from({ length: 501 }, (_, i) => [`m/model-${i}`, 'rose']))
+  assert.equal((await call('set-prefs', { usageModelColors: oversized })).ok, false)
+  assert.deepEqual((await call('state', {})).value.prefs.usageModelColors, { 'deepseek/deepseek-chat': 'rose' })
+  assert.equal((await call('set-prefs', { usageModelColors: null })).ok, true)
+  assert.equal((await call('state', {})).value.prefs.usageModelColors, undefined)
+})
+
 test('a background picture is checked, kept once and read back by its id', async (t) => {
   const { home, call } = team(t)
   const first = (await call('background-add', { image: PNG })).value
@@ -402,6 +429,122 @@ test('pictureUrl decodes data URLs into blob URLs without calling fetch and noti
   assert.equal(badLoaded, 0)
   assert.equal(pictureUrl('2'.repeat(64), badCall, () => { badLoaded += 1 }), undefined)
   assert.equal(badCalls, 1)
+})
+
+
+test('pictureUrl keeps a bounded LRU, revokes inactive object URLs, and protects pinned backgrounds', async (t) => {
+  const { pictureUrl, disposePictureCache, setPinnedPicture } = await import('../src/client/appearance.js')
+  disposePictureCache()
+  const origCreate = URL.createObjectURL
+  const origRevoke = URL.revokeObjectURL
+  let made = 0
+  const revoked = []
+  URL.createObjectURL = () => `blob:bounded-${++made}`
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  t.after(() => {
+    disposePictureCache()
+    URL.createObjectURL = origCreate
+    URL.revokeObjectURL = origRevoke
+  })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const call = async (endpoint, payload) => {
+    assert.equal(endpoint, 'background-picture')
+    return { id: payload.id, mime: 'image/png', image: PNG }
+  }
+  const load = async (id) => {
+    assert.equal(pictureUrl(id, call, () => {}), undefined)
+    await tick()
+    return pictureUrl(id, call)
+  }
+
+  const activeId = 'a'.repeat(64)
+  const firstOwner = {}
+  const secondOwner = {}
+  setPinnedPicture(firstOwner, activeId)
+  setPinnedPicture(secondOwner, activeId)
+  const activeUrl = await load(activeId)
+  for (let i = 1; i <= 20; i += 1) await load(`${i}`.padStart(64, 'b'))
+
+  assert.equal(made, 21)
+  assert.equal(revoked.length, 5, 'the cache holds at most 16 ready object URLs')
+  assert.ok(revoked.includes('blob:bounded-2'), 'the least recently used inactive picture is evicted')
+  assert.ok(!revoked.includes(activeUrl), 'a pinned background is never revoked by eviction')
+
+  setPinnedPicture(firstOwner, undefined)
+  await load('c'.repeat(64))
+  assert.equal(revoked.length, 6)
+  assert.ok(!revoked.includes(activeUrl), 'the second reference keeps the pinned background alive')
+
+  setPinnedPicture(secondOwner, undefined)
+  await load('d'.repeat(64))
+  assert.ok(revoked.includes(activeUrl), 'the background is revoked once unpinned and evicted')
+
+  disposePictureCache()
+  assert.equal(revoked.length, made, 'every created object URL is eventually revoked')
+})
+
+test('failed picture retries live outside the object URL cache cap', async (t) => {
+  const { pictureUrl, disposePictureCache } = await import('../src/client/appearance.js')
+  disposePictureCache()
+  const origCreate = URL.createObjectURL
+  const origRevoke = URL.revokeObjectURL
+  let made = 0
+  const revoked = []
+  URL.createObjectURL = () => `blob:valid-${++made}`
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  t.after(() => {
+    disposePictureCache()
+    URL.createObjectURL = origCreate
+    URL.revokeObjectURL = origRevoke
+  })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const call = async (endpoint, payload) => ({ id: payload.id, mime: 'image/png', image: PNG })
+  const load = async (id) => {
+    pictureUrl(id, call, () => {})
+    await tick()
+  }
+  for (let i = 0; i < 16; i += 1) await load(`${i}`.padStart(64, 'b'))
+  assert.equal(made, 16)
+  assert.deepEqual(revoked, [])
+
+  let badCalls = 0
+  const badCall = async () => { badCalls += 1; return { image: 'https://example.invalid/bg.png' } }
+  for (let i = 0; i < 6; i += 1) {
+    pictureUrl(`${i}`.padStart(64, 'f'), badCall, () => {})
+    await tick()
+  }
+  assert.equal(badCalls, 6)
+  pictureUrl('0'.padStart(64, 'f'), badCall, () => {})
+  assert.equal(badCalls, 6, 'a failed load is not retried inside its retry window')
+  assert.equal(made, 16)
+  assert.deepEqual(revoked, [], 'failed loads never evict valid cached blobs')
+})
+
+test('disposePictureCache leaves a late load undecoded and uncached', async (t) => {
+  const { pictureUrl, disposePictureCache } = await import('../src/client/appearance.js')
+  disposePictureCache()
+  const origCreate = URL.createObjectURL
+  const origRevoke = URL.revokeObjectURL
+  let created = 0
+  const revoked = []
+  URL.createObjectURL = () => { created += 1; return 'blob:late-picture' }
+  URL.revokeObjectURL = (url) => { revoked.push(url) }
+  t.after(() => {
+    disposePictureCache()
+    URL.createObjectURL = origCreate
+    URL.revokeObjectURL = origRevoke
+  })
+
+  let resolvePicture
+  let loaded = 0
+  const id = 'c'.repeat(64)
+  assert.equal(pictureUrl(id, () => new Promise((resolve) => { resolvePicture = resolve }), () => { loaded += 1 }), undefined)
+  disposePictureCache()
+  resolvePicture({ id, mime: 'image/png', image: PNG })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(created, 0, 'staleness is checked before decoding and creating an object URL')
+  assert.deepEqual(revoked, [])
+  assert.equal(loaded, 0, 'a disposed load has no live view to repaint')
 })
 
 test('font names are written quoted, one by one, and a comment opener is refused', async () => {

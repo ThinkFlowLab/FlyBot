@@ -34,7 +34,7 @@ registerHooks({
   },
 })
 
-const { ServicesForm, DeepSeekServicesPage, SERVICES_CSS } = await import('../src/client/services-settings.js')
+const { ServicesForm, DeepSeekServicesPage, SERVICES_CSS, alternativeRecognizer } = await import('../src/client/services-settings.js')
 
 const Section = function Section() {}
 const Row = function Row() {}
@@ -283,6 +283,139 @@ test('selecting DeepSeek dictation uses the existing speech.configure contract',
   } finally { restore() }
 })
 
+const SENSEVOICE = { id: 'sensevoice-local', name: 'SenseVoice', location: 'host-local', languages: ['auto', 'zh', 'en'] }
+const CLOUD = { id: 'deepseek-asr', name: 'DeepSeek', location: 'cloud', languages: ['auto'] }
+
+test('alternativeRecognizer prefers a local recognizer and never offers DeepSeek itself', () => {
+  assert.equal(alternativeRecognizer(null), null)
+  assert.equal(alternativeRecognizer([CLOUD]), null)
+  assert.deepEqual(alternativeRecognizer([CLOUD, SENSEVOICE]), { id: 'sensevoice-local', name: 'SenseVoice', language: 'auto' })
+  const other = { id: 'other-cloud', name: 'Other', location: 'cloud', languages: ['en'] }
+  assert.deepEqual(alternativeRecognizer([other, CLOUD, SENSEVOICE]).id, 'sensevoice-local')
+  assert.deepEqual(alternativeRecognizer([CLOUD, other]), { id: 'other-cloud', name: 'Other', language: 'en' })
+})
+
+test('selected dictation always offers a stop path, with or without another recognizer', () => {
+  const picked = { providerId: 'deepseek-asr', language: 'auto' }
+  const withStop = form({ selection: picked })
+  const stop = byText(withStop.tree(), 'Stop using DeepSeek')
+  assert.ok(stop)
+  assert.equal(stop.props.disabled, false)
+  assert.ok(textOf(withStop.tree()).includes('In use'))
+  assert.ok(byText(form({ selection: picked }).tree(), 'Stop using DeepSeek'))
+  assert.equal(byText(form({ selection: null }).tree(), 'Stop using DeepSeek'), undefined)
+  assert.equal(byText(form({ selection: picked, readOnly: true }).tree(), 'Stop using DeepSeek').props.disabled, true)
+  assert.equal(byText(form({ selection: picked, asrBusy: true }).tree(), 'Stop using DeepSeek').props.disabled, true)
+})
+
+test('stopping DeepSeek dictation saves dictation off first, then selects the other recognizer', async () => {
+  const configured = []
+  const speech = {
+    configure: patch => { configured.push(['configure', patch]); return { ok: true } },
+    catalog: () => ({ ok: true, value: { selection: { providerId: 'sensevoice-local', language: 'auto' }, providers: [CLOUD, SENSEVOICE] } }),
+  }
+  const actions = {
+    deepseekServices: () => status(), speech: () => speech,
+    setDeepseekServices: patch => { configured.push(['set', patch]); return status({ speech: { registered: true, configured: true, enabled: false } }) },
+    openModels: () => {}, openPlugins: () => {}, hasPlugins: () => true,
+  }
+  const restore = withState([status(), { providerId: 'deepseek-asr', language: 'auto' }, false, false, false, '', [CLOUD, SENSEVOICE]])
+  try {
+    const view = walk(DeepSeekServicesPage({ actions, run, Section, Row, Switch, Segmented })).find(node => node.type === ServicesForm)
+    view.props.stopAsr()
+    await flush()
+    assert.deepEqual(configured, [['set', { asr: false }], ['configure', { providerId: 'sensevoice-local', language: 'auto' }]])
+  } finally { restore() }
+})
+
+test('turning DeepSeek dictation back on selects it first and saves the flag last', async () => {
+  const calls = []
+  const speech = {
+    configure: patch => { calls.push(['configure', patch]); return { ok: true } },
+    catalog: () => ({ ok: true, value: { selection: { providerId: 'deepseek-asr', language: 'auto' }, providers: [CLOUD, SENSEVOICE] } }),
+  }
+  const actions = {
+    deepseekServices: () => status(), speech: () => speech,
+    setDeepseekServices: patch => { calls.push(['set', patch]); return status() },
+    hasPlugins: () => true,
+  }
+  const off = status({ speech: { registered: true, configured: true, ready: true, enabled: false } })
+  const restore = withState([off, { providerId: 'sensevoice-local' }, false, false, false, '', [CLOUD, SENSEVOICE]])
+  try {
+    const view = walk(DeepSeekServicesPage({ actions, run, Section, Row, Switch, Segmented })).find(node => node.type === ServicesForm)
+    view.props.selectAsr()
+    await flush()
+    assert.deepEqual(calls, [['configure', { providerId: 'deepseek-asr', language: 'auto' }], ['set', { asr: true }]])
+  } finally { restore() }
+})
+
+test('dictation turned off by the host is Off even while still selected, and offers the way back', () => {
+  const off = status({ speech: { registered: true, configured: true, ready: true, enabled: false } })
+  const tree = form({ status: off, selection: { providerId: 'deepseek-asr', language: 'auto' } }).tree()
+  assert.equal(textOf(tree).includes('In use'), false)
+  assert.equal(byText(tree, 'Stop using DeepSeek'), undefined)
+  assert.ok(byText(tree, 'Use DeepSeek for dictation'))
+  assert.equal(tree.some(node => node.props?.['data-state'] === 'off' && textOf(node) === 'Off'), true)
+  assert.equal(tree.some(node => node.props?.['data-state'] === 'missing'), false)
+})
+
+test('stopping without another recognizer still saves dictation off and never touches speech.configure', async () => {
+  const calls = []
+  const speech = { configure: patch => { calls.push(['configure', patch]); return { ok: true } }, catalog: () => ({ ok: true, value: { selection: {}, providers: [CLOUD] } }) }
+  const actions = {
+    deepseekServices: () => status(), speech: () => speech, hasPlugins: () => true,
+    setDeepseekServices: patch => { calls.push(['set', patch]); return status() },
+  }
+  const restore = withState([status(), { providerId: 'deepseek-asr' }, false, false, false, '', [CLOUD]])
+  try {
+    const view = walk(DeepSeekServicesPage({ actions, run, Section, Row, Switch, Segmented })).find(node => node.type === ServicesForm)
+    view.props.stopAsr()
+    await flush()
+    assert.deepEqual(calls, [['set', { asr: false }]])
+  } finally { restore() }
+})
+
+test('a refused recovery switch shows its reason but keeps dictation off', async () => {
+  const calls = []
+  const speech = {
+    configure: () => ({ ok: false, error: { message: 'Provider is not registered' } }),
+    catalog: () => { throw new Error('catalog must not be read after a refusal') },
+  }
+  const actions = {
+    deepseekServices: () => status(), speech: () => speech, hasPlugins: () => true,
+    setDeepseekServices: patch => { calls.push(['set', patch]); return status() },
+  }
+  const failures = []
+  const trackRun = promise => Promise.resolve(promise).then(() => true, error => { failures.push(error.message); return false })
+  const restore = withState([status(), { providerId: 'deepseek-asr' }, false, false, false, '', [CLOUD, SENSEVOICE]])
+  try {
+    const view = walk(DeepSeekServicesPage({ actions, run: trackRun, Section, Row, Switch, Segmented })).find(node => node.type === ServicesForm)
+    view.props.stopAsr()
+    await flush()
+    assert.deepEqual(calls, [['set', { asr: false }]])
+    assert.deepEqual(failures, ['Provider is not registered'])
+  } finally { restore() }
+})
+
+test('a refused switch back to DeepSeek never saves dictation on', async () => {
+  const calls = []
+  const speech = { configure: () => ({ ok: false, error: { message: 'Provider is not registered' } }), catalog: () => ({ ok: true, value: {} }) }
+  const actions = {
+    deepseekServices: () => status(), speech: () => speech, hasPlugins: () => true,
+    setDeepseekServices: patch => { calls.push(['set', patch]); return status() },
+  }
+  const failures = []
+  const trackRun = promise => Promise.resolve(promise).then(() => true, error => { failures.push(error.message); return false })
+  const off = status({ speech: { registered: true, configured: true, ready: true, enabled: false } })
+  const restore = withState([off, { providerId: 'sensevoice-local' }, false, false, false, '', [CLOUD, SENSEVOICE]])
+  try {
+    const view = walk(DeepSeekServicesPage({ actions, run: trackRun, Section, Row, Switch, Segmented })).find(node => node.type === ServicesForm)
+    view.props.selectAsr()
+    await flush()
+    assert.deepEqual(calls, [])
+    assert.deepEqual(failures, ['Provider is not registered'])
+  } finally { restore() }
+})
 test('the page ships its own CSS on --bt variables, with no hard-coded colors', () => {
   assert.ok(SERVICES_CSS.includes('--bt-ink-2'))
   assert.ok(!/#(?:[0-9a-f]{3}|[0-9a-f]{6})\b/i.test(SERVICES_CSS))

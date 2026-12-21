@@ -149,3 +149,97 @@ test('a private Bot stays closed to other Bots when it is asked for by name', as
   assert.match(own, /- Diary \(Notes, private, you\) — Keep the diary of the user\./)
   assert.doesNotMatch(await list({ group: 'Desk' }, 'b'), /Diary/)
 })
+
+// --- Sidebar sections in list_bots (Main Bot, unfiltered only) ---
+
+async function startFrom(teamData) {
+  const home = mkdtempSync(join(tmpdir(), 'ds-bot-list-bots-'))
+  writeFileSync(join(home, 'state.json'), JSON.stringify(teamData))
+  const ctx = fakeContext()
+  Object.assign(ctx, {
+    workspaceRegistry: { get: () => undefined, resolveByPath: async () => undefined, create: async path => ({ id: 'w1', path }), archiveSession: async () => {} },
+    sessionController: { create: async () => ({ sessionId: 's1' }), resolveAgent: async sessionId => ({ agent: { session: { id: sessionId }, followup() {} } }), selectModel: async () => {} },
+    sessionTitle: { rename: async () => {} },
+    sessions: { flush: async () => {} },
+  })
+  const runtime = createRuntime(ctx, { home })
+  const list = (args, sessionId) => runtime.teamTools.find(d => d.name === 'list_bots').execute(args, { agent: { id: sessionId } })
+  // Loading once fills the Session-owner indexes the tools look callers up in.
+  await list({}, 'a')
+  return { list, rt: runtime, stop: async () => { await ctx.dispose(); rmSync(home, { recursive: true, force: true, maxRetries: 5 }) } }
+}
+
+function teamWithSections() {
+  const t = team()
+  t.sections = [
+    { id: 'sec-empty', name: 'Empty Bin' },
+    { id: 'sec-single', name: 'Single Lane' },
+    { id: 'sec-ops', name: 'Ops Lane' },
+    { id: 'sec-main', name: 'Main Only' },
+  ]
+  t.bots.b.sectionId = 'sec-single' // Writer: one visible entry
+  t.bots.c.sectionId = 'sec-ops' // Editor: hidden, still counted
+  t.bots.c.hidden = true
+  t.bots.d.sectionId = 'sec-ops' // Diary: private, still counted, never disclosed
+  t.bots.a.sectionId = 'sec-main' // first Main Bot never counts toward a section
+  return t
+}
+
+test('a Main Bot’s unfiltered list_bots ends with an accurate Sidebar sections list, empty ones included', async (t) => {
+  const { list, stop } = await startFrom(teamWithSections())
+  t.after(stop)
+  const out = await list({}, 'a')
+  const at = out.indexOf('\nSidebar sections:')
+  assert.ok(at > 0, 'Main Bot unfiltered output must append Sidebar sections')
+  assert.equal(out.slice(at), [
+    '',
+    'Sidebar sections:',
+    '- "Empty Bin" [sec-empty] — 0 entries (empty)',
+    '- "Single Lane" [sec-single] — 1 entry',
+    '- "Ops Lane" [sec-ops] — 2 entries',
+    '- "Main Only" [sec-main] — 0 entries (empty)',
+  ].join('\n'))
+  // Counts include hidden and private entries, but the block never discloses them.
+  assert.doesNotMatch(out.slice(at), /Writer|Editor|Diary/)
+})
+
+test('list_bots omits the Sidebar sections block when the team has no sections', async (t) => {
+  const { list, stop } = await start()
+  t.after(stop)
+  assert.doesNotMatch(await list({}, 'a'), /Sidebar sections/)
+})
+
+test('only a Main Bot’s unfiltered list shows Sidebar sections; filtered and ordinary-Bot lists never do', async (t) => {
+  const { list, stop } = await startFrom(teamWithSections())
+  t.after(stop)
+  assert.doesNotMatch(await list({}, 'b'), /Sidebar sections/)
+  assert.doesNotMatch(await list({ bot: 'Writer' }, 'a'), /Sidebar sections/)
+  assert.doesNotMatch(await list({ group: 'Desk' }, 'a'), /Sidebar sections/)
+})
+
+test('empty-string bot and group filters still count as unfiltered for the Sidebar sections list', async (t) => {
+  const { list, stop } = await startFrom(teamWithSections())
+  t.after(stop)
+  for (const args of [{ bot: '' }, { group: '' }, { bot: '', group: '' }]) {
+    assert.match(await list(args, 'a'), /Sidebar sections:/, `unfiltered sections must stay visible for ${JSON.stringify(args)}`)
+  }
+})
+
+test('list_bots shows attached capabilities and catalog packs for visible Bots, never leaking private Bots', async (t) => {
+  const { list, rt, stop } = await start()
+  t.after(stop)
+  await rt.capabilitySave({ name: 'echo', kind: 'mcp', description: 'Echo MCP', transport: 'stdio', command: 'node', args: [], env: {} }, { ui: true })
+  await rt.capabilitySave({ name: 'guide', kind: 'skill', description: 'Style guide', content: 'Keep it brief.' }, { ui: true })
+  await rt.capabilitySave({ name: 'secret-skill', kind: 'skill', description: 'Diary skill', content: 'Private.' }, { ui: true })
+  await rt.changeCapabilityAttachment('attach', { name: 'echo', bot: 'Writer' }, 'a')
+  await rt.changeCapabilityAttachment('attach', { name: 'guide', bot: 'Writer' }, 'a')
+  await rt.changeCapabilityAttachment('attach', { name: 'verified-work', bot: 'Writer', mode: 'catalog' }, 'a')
+  await rt.changeCapabilityAttachment('attach', { name: 'secret-skill' }, 'd')
+
+  const fromChief = await list({}, 'a')
+  assert.match(fromChief, /- Writer \(Write\)\n {2}now: idle\n {2}capabilities: echo \(mcp\), guide \(skill\); catalog: verified-work \(pack\)/)
+  assert.doesNotMatch(fromChief, /secret-skill/)
+
+  const fromDiary = await list({ bot: 'Diary' }, 'd')
+  assert.match(fromDiary, /- Diary \(Notes, private, you\) — Keep the diary of the user\.\n {2}capabilities: secret-skill \(skill\)/)
+})

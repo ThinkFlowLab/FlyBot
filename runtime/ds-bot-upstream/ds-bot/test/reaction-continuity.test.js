@@ -313,7 +313,11 @@ test('P1-1: real DSH AssistantCell live reaction survives rollover through real 
   // Open reaction menu on bubble 0 and click 👍.
   const reactOpenBtn = all(liveTree, n => n.type === 'button' && n.props?.['aria-label'] === 'Add reaction')[0]
   assert.ok(reactOpenBtn, 'live settled plugin bubble must render Add reaction button')
-  reactOpenBtn.props.onClick({ currentTarget: { getBoundingClientRect: () => ({ left: 100, top: 100, width: 24, bottom: 124 }) } })
+  reactOpenBtn.props.onClick({ currentTarget: {
+    ownerDocument: { body: {} },
+    closest: () => null,
+    getBoundingClientRect: () => ({ left: 100, top: 100, width: 24, bottom: 124 }),
+  } })
   liveTree = liveInst.render()
   const thumbsUp = all(liveTree, n => n.type === 'button' && n.props?.['aria-label'] === '👍')[0]
   assert.ok(thumbsUp)
