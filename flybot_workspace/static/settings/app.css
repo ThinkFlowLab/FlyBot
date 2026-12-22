@@ -1041,3 +1041,71 @@ html[data-theme-resolved="dark"] .connector-status[data-state="failed"], html[da
 }
 
 #retry-model-api { min-height: 2.75rem; margin-block-start: .5rem; }
+
+/* Give app names, descriptions and connection state room on larger screens. */
+body.app-workspace > main > #settings-panel:has([data-settings-page="connectors"]:not([hidden])) {
+  max-width: 49rem;
+  padding-top: .75rem;
+}
+[data-settings-page="connectors"] {
+  max-width: none;
+  --ot-accent: var(--ot-ink);
+  --ot-accent-hover: var(--ot-ink);
+  --ot-accent-soft: var(--ot-bg-accent);
+}
+#connected-tool-approvals { gap: .4rem; font-size: .82rem; overflow-wrap: anywhere; }
+#connected-tool-approvals p { margin: 0; line-height: 1.5; }
+#settings-panel #connectors-filters button { min-height: 2.25rem; padding-inline: .5rem; box-shadow: none; }
+#composio-key-card:has([data-state="configured"]) .composio-key-lead { display: none; }
+#composio-key-card:has([data-state="configured"]) .composio-key-head {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+}
+#composio-key-card [data-state="configured"] { grid-column: auto; }
+#composio-key-form[hidden], #composio-key-manage[hidden] { display: none; }
+#composio-key-manage {
+  justify-self: start;
+  border: 0;
+  padding: .2rem;
+  background: transparent;
+  text-decoration: underline;
+  text-underline-offset: .2em;
+  box-shadow: none;
+  min-height: 1.75rem;
+  font-size: .82rem;
+}
+#composio-key-card:has(#composio-key-form[hidden]) { gap: .35rem; }
+#connectors-filters button span:first-child { margin: 0; color: inherit; }
+#connectors-catalog {
+  display: block;
+  border-radius: 1rem;
+  overflow: clip;
+  border: 1px solid var(--ot-line);
+}
+#connectors-catalog .connector-row:last-child { border-bottom: none; }
+#connectors-catalog .connector-copy { overflow-wrap: anywhere; }
+#connectors-catalog .connector-about {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+#connectors-catalog [data-category="composio"] .connector-mark {
+  background: var(--ot-ink);
+  color: var(--ot-surface);
+  font-size: 1rem;
+}
+#settings-panel #connector-search {
+  border: 1px solid var(--ot-line);
+  border-radius: 2rem;
+  padding-inline-start: 2.15rem;
+}
+#connectors-directory-note:not(:empty) { margin-bottom: .75rem; }
+@media (max-width: 540px) {
+  #connectors-filters:not([hidden]) { flex-wrap: nowrap; overflow-x: auto; padding-block: .2rem; }
+  .connectors-toolbar { gap: .4rem; }
+  .connector-search-field { flex-basis: 9rem; }
+  #settings-panel .connector-row { padding-inline: .6rem; gap: .5rem; }
+  .composio-key-form input { flex-basis: 100%; }
+  #connectors-catalog .connector-about { -webkit-line-clamp: 1; }
+}

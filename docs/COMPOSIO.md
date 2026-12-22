@@ -19,7 +19,7 @@ transport. It has **not yet been verified against a real Composio project**.
    key into the **Composio API key** card and press **保存**. The key is stored
    wrapped in the instance's private data directory and is never shown again;
    the page only shows a masked hint such as `••••abcd`.
-4. Press **+ 连接** on an app. A Composio authorization tab opens. After you
+4. FlyBot syncs apps already authorized for your FlyBot user in this project and shows them first, including apps outside the built-in catalog. No second selection is needed. The Composio directory supplies popular apps and matches for searches you type on this page. For a new app, press **+ 连接** on an app. A Composio authorization tab opens. After you
    approve, Composio sends the browser to `/v1/composio/callback`, which bounces
    back to the connectors page. The row changes 连接中… → 已连接 (or 连接失败 with
    Composio's reason). The page polls every 3 s while a connection is pending.
