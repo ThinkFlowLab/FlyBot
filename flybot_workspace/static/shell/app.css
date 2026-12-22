@@ -1,43 +1,42 @@
 /* Shared workspace surfaces, focus and status colors. */
 :root {
-  --ot-bg: #f3f0ee;
-  --ot-bg-accent: #efebf0;
-  --ot-surface: #fffdfb;
-  --ot-surface-2: #faf8f7;
-  --ot-surface-solid: #fffdfb;
-  --ot-ink: #292538;
-  --ot-muted: #665e71;
-  --ot-line: #e9e2ea;
-  --ot-line-strong: #d6ccd9;
-  --ot-accent: #613db0;
-  --ot-accent-2: #613db0;
-  --ot-accent-hover: #4d2c94;
-  --ot-accent-soft: #efe8fa;
+  --ot-bg: #fafafa;
+  --ot-bg-accent: #f0f0f0;
+  --ot-surface: #ffffff;
+  --ot-surface-2: #f7f7f7;
+  --ot-surface-solid: #ffffff;
+  --ot-ink: #141414;
+  --ot-muted: #666666;
+  --ot-line: #e6e6e6;
+  --ot-line-strong: #cccccc;
+  --ot-accent: #141414;
+  --ot-accent-2: #141414;
+  --ot-accent-hover: #343434;
+  --ot-accent-soft: #eeeeee;
   --ot-on-accent: #ffffff;
   --ot-ok: #156849;
   --ot-ok-bg: #e1f4eb;
   --ot-danger: #ad1d49;
   --ot-danger-bg: #fce6ee;
   --ot-warn-bg: #fff3de;
-  --ot-focus: #613db0;
-  --ot-shadow-sm: 0 1px 2px rgb(43 34 55 / .06);
-  --ot-shadow: 0 3px 8px rgb(43 34 55 / .06), 0 12px 36px rgb(43 34 55 / .08);
-  --ot-shadow-lg: 0 18px 48px rgb(43 34 55 / .17);
-  --ot-rail-bg: #f5f1f3;
-  --ot-rail-ink: #62596f;
-  --ot-grouped-bg: #f2f2f7;
-  --ot-grouped-fill: #eeedf3;
+  --ot-focus: #141414;
+  --ot-shadow-sm: 0 1px 2px rgb(0 0 0 / .06);
+  --ot-shadow: 0 3px 8px rgb(0 0 0 / .06), 0 12px 36px rgb(0 0 0 / .08);
+  --ot-shadow-lg: 0 18px 48px rgb(0 0 0 / .17);
+  --ot-rail-bg: #fafafa;
+  --ot-rail-ink: #555555;
+  --ot-grouped-bg: #f8f8f8;
+  --ot-grouped-fill: #f0f0f0;
   --ot-grouped-surface: #fff;
-  --ot-grouped-line: #e4e2e9;
-  --ot-segment-shadow: 0 1px 3px rgb(41 37 56 / .10), 0 0 0 1px rgb(41 37 56 / .04);
-  --ot-glass: rgb(255 253 255 / .82);
-  --ot-glass-line: rgb(117 100 151 / .19);
-  --ot-float-shadow: 0 20px 64px rgb(53 39 85 / .17), 0 3px 10px rgb(41 26 72 / .07);
-  --ot-card-shadow: 0 1px 2px rgb(48 34 79 / .045), 0 8px 24px rgb(52 38 85 / .055);
-  --ot-action-gradient: linear-gradient(150deg, #7652c7 0%, #5c36a4 68%, #523293 100%);
-  --ot-select-gradient: linear-gradient(154deg, #fcf8ff 0%, #eee7fa 100%);
-  --ot-canvas-wash: radial-gradient(85rem 48rem at 18% -18%, rgb(193 171 240 / .19), transparent 63%),
-    radial-gradient(68rem 52rem at 100% 112%, rgb(165 193 239 / .14), transparent 60%);
+  --ot-grouped-line: #e5e5e5;
+  --ot-segment-shadow: 0 1px 3px rgb(0 0 0 / .10), 0 0 0 1px rgb(0 0 0 / .04);
+  --ot-glass: rgb(255 255 255 / .94);
+  --ot-glass-line: var(--ot-line);
+  --ot-float-shadow: var(--ot-shadow-sm);
+  --ot-card-shadow: 0 1px 2px rgb(0 0 0 / .045), 0 8px 24px rgb(52 38 85 / .055);
+  --ot-action-gradient: linear-gradient(var(--ot-accent), var(--ot-accent));
+  --ot-select-gradient: linear-gradient(var(--ot-accent-soft), var(--ot-accent-soft));
+  --ot-canvas-wash: linear-gradient(var(--ot-bg), var(--ot-bg));
   --ot-overlay-shade: rgb(41 31 58 / .28);
   --ot-radius-sm: .55rem;
   --ot-radius: .9rem;
@@ -56,44 +55,43 @@
 }
 
 html[data-theme-resolved="dark"] {
-  --ot-bg: #17141e;
-  --ot-bg-accent: #282333;
-  --ot-surface: #211d2b;
-  --ot-surface-solid: #211d2b;
-  --ot-surface-2: #1b1824;
-  --ot-ink: #f3eef8;
-  --ot-muted: #bbb1c6;
-  --ot-line: #393145;
-  --ot-line-strong: #544961;
-  --ot-accent: #c6aafb;
-  --ot-accent-2: #c6aafb;
-  --ot-accent-hover: #ddc9ff;
-  --ot-accent-soft: #332747;
-  --ot-on-accent: #211632;
+  --ot-bg: #141414;
+  --ot-bg-accent: #2a2a2a;
+  --ot-surface: #1c1c1c;
+  --ot-surface-solid: #1c1c1c;
+  --ot-surface-2: #222222;
+  --ot-ink: #f5f5f5;
+  --ot-muted: #b4b4b4;
+  --ot-line: #373737;
+  --ot-line-strong: #555555;
+  --ot-accent: #f5f5f5;
+  --ot-accent-2: #f5f5f5;
+  --ot-accent-hover: #dddddd;
+  --ot-accent-soft: #303030;
+  --ot-on-accent: #141414;
   --ot-ok: #95d9b9;
   --ot-ok-bg: #1e3930;
   --ot-danger: #fda7bf;
   --ot-danger-bg: #442431;
   --ot-warn-bg: #392e20;
-  --ot-focus: #c6aafb;
+  --ot-focus: #f5f5f5;
   --ot-shadow-sm: 0 1px 2px rgb(0 0 0 / .4);
   --ot-shadow: 0 3px 8px rgb(0 0 0 / .25), 0 12px 36px rgb(0 0 0 / .22);
   --ot-shadow-lg: 0 18px 48px rgb(0 0 0 / .45);
-  --ot-rail-bg: #1a1622;
-  --ot-rail-ink: #bcb1ca;
-  --ot-grouped-bg: #17151d;
-  --ot-grouped-fill: #26232c;
-  --ot-grouped-surface: #211d2b;
-  --ot-grouped-line: #36313e;
+  --ot-rail-bg: #161616;
+  --ot-rail-ink: #bbbbbb;
+  --ot-grouped-bg: #181818;
+  --ot-grouped-fill: #292929;
+  --ot-grouped-surface: #1c1c1c;
+  --ot-grouped-line: #393939;
   --ot-segment-shadow: 0 1px 3px rgb(0 0 0 / .28), 0 0 0 1px rgb(255 255 255 / .10);
-  --ot-glass: rgb(36 31 50 / .88);
-  --ot-glass-line: rgb(192 170 234 / .24);
-  --ot-float-shadow: 0 20px 64px rgb(0 0 0 / .50), 0 3px 10px rgb(3 1 10 / .28);
+  --ot-glass: rgb(28 28 28 / .94);
+  --ot-glass-line: var(--ot-line);
+  --ot-float-shadow: var(--ot-shadow-sm);
   --ot-card-shadow: 0 1px 2px rgb(0 0 0 / .18), 0 8px 24px rgb(0 0 0 / .22);
-  --ot-action-gradient: linear-gradient(150deg, #ddc9ff 0%, #c4a6f2 68%, #b59ae3 100%);
-  --ot-select-gradient: linear-gradient(154deg, #382d4d 0%, #2d263c 100%);
-  --ot-canvas-wash: radial-gradient(85rem 48rem at 18% -18%, rgb(118 77 181 / .20), transparent 62%),
-    radial-gradient(68rem 52rem at 100% 112%, rgb(76 110 163 / .13), transparent 60%);
+  --ot-action-gradient: linear-gradient(var(--ot-accent), var(--ot-accent));
+  --ot-select-gradient: linear-gradient(var(--ot-accent-soft), var(--ot-accent-soft));
+  --ot-canvas-wash: linear-gradient(var(--ot-bg), var(--ot-bg));
   --ot-overlay-shade: rgb(9 6 16 / .51);
   color-scheme: dark;
 }
@@ -1225,15 +1223,7 @@ body.app-workspace .account-menu {
   box-shadow: var(--ot-shadow-lg);
 }
 
-/* ------------------------------------------------------------------
-html[data-theme-resolved="dark"] Aurora Glass: a deeper visual layer over the neutral token system.
-   Self-written; no external fonts, html[data-theme-resolved="dark"] images or brand assets.
-------------------------------------------------------------------- */
-@keyframes ot-aurora{
-  0%   { transform: translate3d(-3%, -2%, 0) scale(1); }
-  50%  { transform: translate3d(2%, 3%, 0) scale(1.08); }
-  100% { transform: translate3d(4%, -1%, 0) scale(1.03); }
-}
+/* Dark theme typography and controls. */
 @keyframes ot-rise {
   from { opacity: 0; transform: translateY(6px); }
   to   { opacity: 1; transform: translateY(0); }
@@ -1246,43 +1236,8 @@ html[data-theme-resolved="dark"] Aurora Glass: a deeper visual layer over the ne
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   background: var(--ot-bg);
-}html[data-theme-resolved="dark"] body::before{
-  content: '';
-  position: fixed;
-  inset: -18%;
-  z-index: -2;
-  pointer-events: none;
-  background:
-    radial-gradient(38% 42% at 12% 8%, rgba(109, 92, 255, 0.30), transparent 62%),
-    radial-gradient(34% 36% at 88% 12%, rgba(20, 200, 212, 0.24), transparent 62%),
-    radial-gradient(46% 46% at 72% 92%, rgba(255, 107, 213, 0.16), transparent 65%);
-  filter: blur(28px);
-  animation: ot-aurora 24s ease-in-out infinite alternate;
-}html[data-theme-resolved="dark"] body::before, html[data-theme-resolved="dark"] body.app-workspace::before{
-  background:
-    radial-gradient(42% 46% at 10% 6%, rgba(139, 124, 255, 0.38), transparent 62%),
-    radial-gradient(36% 38% at 90% 10%, rgba(46, 230, 233, 0.26), transparent 62%),
-    radial-gradient(50% 50% at 70% 94%, rgba(179, 136, 255, 0.24), transparent 65%);
 }
-@media (prefers-color-scheme: dark) {
-  html:not([data-theme-resolved="light"]) body::before {
-    background:
-      radial-gradient(42% 46% at 10% 6%, rgba(139, 124, 255, 0.38), transparent 62%),
-      radial-gradient(36% 38% at 90% 10%, rgba(46, 230, 233, 0.26), transparent 62%),
-      radial-gradient(50% 50% at 70% 94%, rgba(179, 136, 255, 0.24), transparent 65%);
-  }
-}html[data-theme-resolved="dark"] body::after{
-  content: '';
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  pointer-events: none;
-  background-image: radial-gradient(var(--ot-line-strong) 1px, transparent 1px);
-  background-size: 24px 24px;
-  opacity: 0.30;
-  mask-image: radial-gradient(circle at 50% 10%, #000 0%, transparent 78%);
-  -webkit-mask-image: radial-gradient(circle at 50% 10%, #000 0%, transparent 78%);
-}html[data-theme-resolved="dark"] h1, html[data-theme-resolved="dark"] h2, html[data-theme-resolved="dark"] h3{ letter-spacing: -0.015em; }html[data-theme-resolved="dark"] body.app-workspace .page-top h1, html[data-theme-resolved="dark"] #login-panel h2{
+html[data-theme-resolved="dark"] h1, html[data-theme-resolved="dark"] h2, html[data-theme-resolved="dark"] h3{ letter-spacing: -0.015em; }html[data-theme-resolved="dark"] body.app-workspace .page-top h1, html[data-theme-resolved="dark"] #login-panel h2{
   background: var(--ot-grad);
   -webkit-background-clip: text;
   background-clip: text;
@@ -1321,10 +1276,10 @@ html[data-theme-resolved="dark"] Aurora Glass: a deeper visual layer over the ne
   background: var(--ot-grad);
   border-color: transparent;
   color: var(--ot-on-accent);
-  box-shadow: 0 12px 30px color-mix(in srgb, var(--ot-accent) 35%, transparent);
+  box-shadow: var(--ot-shadow-sm);
 }html[data-theme-resolved="dark"] button[type="submit"]:hover, html[data-theme-resolved="dark"] button.primary:hover{
   background: var(--ot-grad);
-  box-shadow: 0 16px 40px color-mix(in srgb, var(--ot-accent) 48%, transparent);
+  box-shadow: var(--ot-shadow-sm);
 }html[data-theme-resolved="dark"] button.link{ background: none; border: 0; box-shadow: none; color: var(--ot-accent); }html[data-theme-resolved="dark"] button.link:hover{ background: none; box-shadow: none; transform: none; }html[data-theme-resolved="dark"] button.secondary{
   background: var(--ot-surface);
   border-color: var(--ot-line);
@@ -1390,7 +1345,7 @@ html[data-theme-resolved="dark"] Aurora Glass: a deeper visual layer over the ne
   background: var(--ot-surface-solid);
 }
 
-@media (prefers-reduced-motion: reduce) {html[data-theme-resolved="dark"] body::before{ animation: none; }html[data-theme-resolved="dark"] *, html[data-theme-resolved="dark"] *::before, html[data-theme-resolved="dark"] *::after{
+@media (prefers-reduced-motion: reduce) {html[data-theme-resolved="dark"] *, html[data-theme-resolved="dark"] *::before, html[data-theme-resolved="dark"] *::after{
     animation-duration: .001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: .001ms !important;
