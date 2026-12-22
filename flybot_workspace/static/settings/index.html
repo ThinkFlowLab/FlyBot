@@ -544,6 +544,7 @@
             </div>
             <span id="composio-key-state" class="connector-status" data-state="loading" data-ui-text="settings.connectors.key_state_loading">正在读取配置…</span>
           </div>
+          <button type="button" id="composio-key-manage" aria-controls="composio-key-form" aria-expanded="false" hidden></button>
           <form id="composio-key-form" class="composio-key-form" autocomplete="off">
             <label class="visually-hidden" for="composio-key-input">Composio API key</label>
             <input id="composio-key-input" name="api_key" type="password" maxlength="512" placeholder="粘贴你的 Composio API key" data-ui-placeholder="settings.connectors.key_placeholder" autocomplete="off" spellcheck="false" disabled>
@@ -583,6 +584,7 @@
           <button type="button" data-connector-group="search" aria-pressed="false"><span data-ui-text="settings.connectors.group_search">搜索与地图</span> <span data-count></span></button>
           <button type="button" data-connector-group="mail" aria-pressed="false"><span data-ui-text="settings.connectors.group_mail">邮件</span> <span data-count></span></button>
         </div>
+        <p id="connectors-directory-note" class="composio-key-message" role="status"></p>
         <ul id="connectors-catalog" class="connector-list">
           <li class="connector-row" data-connector-id="github" data-composio-toolkit="github" data-composio-managed="yes" data-category="dev">
             <span class="connector-mark" data-mark="github" aria-hidden="true"></span>

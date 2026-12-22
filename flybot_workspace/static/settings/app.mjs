@@ -291,10 +291,10 @@ export function filterConnectorCatalog(query, catalog = CONNECTOR_CATALOG, group
   ));
 }
 
-export function applyConnectorSearch(document, query, group = 'all') {
+export function applyConnectorSearch(document, query, group = 'all', catalog = CONNECTOR_CATALOG) {
   const list = document.getElementById('connectors-catalog');
   const empty = document.getElementById('connectors-empty');
-  const visible = filterConnectorCatalog(query, CONNECTOR_CATALOG, group);
+  const visible = filterConnectorCatalog(query, catalog, group);
   if (!list) {
     if (empty) empty.hidden = visible.length > 0;
     return visible;
@@ -321,6 +321,36 @@ export function pickConnection(items, toolkit) {
     }
   }
   return best;
+}
+
+// Account sync is authoritative even when the optional toolkit directory is
+// unavailable or the app is outside the first page of popular integrations.
+function extraApps(known, connections, directory) {
+  const apps = new Map();
+  function add(slug, info) {
+    if (typeof slug !== 'string' || !/^[a-z0-9_][a-z0-9_-]{0,63}$/.test(slug) || known.has(slug)) return;
+    const name = slug.split(/[-_]+/).map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ');
+    apps.set(slug, {id: 'composio-' + slug, slug, category: 'composio',
+      name: info?.name || name, about: info?.description || 'Composio',
+      managed: info?.composio_managed === false ? 'own' : 'yes'});
+  }
+  for (const item of connections) if (item?.status !== 'DELETED') add(item?.toolkit);
+  for (const info of directory) add(info?.slug, info);
+  return [...apps.values()];
+}
+
+function appRow(template, app) {
+  const node = template.cloneNode(true);
+  node.dataset.connectorId = app.id;
+  node.dataset.composioToolkit = app.slug;
+  node.dataset.composioManaged = app.managed;
+  node.dataset.category = app.category;
+  node.querySelector('.connector-name').textContent = app.name;
+  node.querySelector('.connector-about').textContent = app.about;
+  const mark = node.querySelector('.connector-mark');
+  mark.removeAttribute('data-mark');
+  mark.textContent = app.name.slice(0, 1).toUpperCase();
+  return node;
 }
 
 // Runtime strings for the connectors card. The rows carry data-ui-* markers that
@@ -389,6 +419,10 @@ const CONNECTORS_CHOICES = {
                                 'Opened the Composio authorization page. The status here updates once you finish.'],
   'connectors.disconnect_failed': ['无法断开连接。', "Couldn't disconnect."],
   'connectors.disconnected': ['已断开。', 'Disconnected.'],
+  'connectors.manage_key': ['管理密钥', 'Manage key'],
+  'connectors.synced': ['自动同步当前账号已授权的应用。新应用需要单独授权。', 'Authorized apps sync automatically. New apps need your permission.'],
+  'connectors.search_all': ['搜索应用和 Composio…', 'Search apps and Composio…'],
+  'connectors.directory_failed': ['Composio 目录暂不可用，仍可查看本地应用和已同步的连接。', 'Composio directory unavailable. Local apps and synced connections are still shown.'],
   'connectors.catalog_count': ['{apps} 个应用 · {categories} 个分类', '{apps} apps · {categories} categories'],
 };
 
@@ -1361,6 +1395,18 @@ export function mount(document, {fetcher = globalThis.fetch.bind(globalThis)} = 
     focusComposioKey();
   });
 
+  const keyForm = document.getElementById('composio-key-form');
+  const keyManager = document.getElementById('composio-key-manage');
+  function showKeyForm(show) {
+    if (!keyManager || !keyForm) return;
+    keyForm.hidden = !show;
+    keyManager.setAttribute('aria-expanded', String(show));
+  }
+  keyManager?.addEventListener('click', () => {
+    showKeyForm(keyForm.hidden);
+    if (!keyForm.hidden) focusComposioKey();
+  });
+
   function renderComposio(view, readState, message = '') {
     composioConfigured = view?.configured === true;
     composioReadState = readState;
@@ -1389,9 +1435,16 @@ export function mount(document, {fetcher = globalThis.fetch.bind(globalThis)} = 
     }
     if (save) save.disabled = !view;
     if (remove) remove.hidden = !composioConfigured;
+    if (keyManager) {
+      keyManager.hidden = !composioConfigured;
+      keyManager.textContent = text('connectors.manage_key');
+      showKeyForm(!composioConfigured || readState === 'error' || Boolean(input?.value));
+    }
     if (keyJump) keyJump.hidden = !view || composioConfigured;
     if (composioRetry) composioRetry.hidden = readState !== 'error';
-    applyComposioRows(document, composioConfigured, composioItems, readState);
+    directory = [];
+    refreshRows();
+    searchDirectory();
   }
 
   async function syncComposio({refresh = false} = {}) {
@@ -1421,7 +1474,7 @@ export function mount(document, {fetcher = globalThis.fetch.bind(globalThis)} = 
         composioItems = listed.body.items;
         if (listed.body.sync === 'failed') cached = text('connectors.cached_note');
       }
-      renderComposio(config, 'ready', cached);
+      renderComposio(config, 'ready', cached || (config.configured ? text('connectors.synced') : ''));
       if (cached && composioRetry) composioRetry.hidden = false;
       if (composioItems.some(item => item.state === 'connecting')) startComposioPoll();
     } catch {
@@ -1456,13 +1509,12 @@ export function mount(document, {fetcher = globalThis.fetch.bind(globalThis)} = 
           composioItems = composioItems.filter(old => old.id !== item.id);
         }
       }
-      applyComposioRows(document, composioConfigured, composioItems, composioReadState);
+      refreshRows();
     }, 3000);
   }
 
-  const composioForm = document.getElementById('composio-key-form');
-  if (composioForm) {
-    composioForm.addEventListener('submit', async event => {
+  if (keyForm) {
+    keyForm.addEventListener('submit', async event => {
       event.preventDefault();
       const input = document.getElementById('composio-key-input');
       if (input?.disabled) return;
@@ -1506,18 +1558,25 @@ export function mount(document, {fetcher = globalThis.fetch.bind(globalThis)} = 
       }
       const row = button.closest('[data-connector-id]');
       const toolkit = row ? row.getAttribute('data-composio-toolkit') : '';
-      if (action === 'connect' && toolkit) {
-        const popup = typeof globalThis.open === 'function' ? globalThis.open('', '_blank') : null;
+      if (!toolkit || busyApps.has(toolkit)) return;
+      async function change(path, body) {
+        busyApps.add(toolkit);
         button.disabled = true;
-        const result = await request('POST', '/v1/composio/connections', {toolkit});
+        try { return await request('POST', path, body); }
+        catch { return {status: 0, body: {}}; }
+        finally { busyApps.delete(toolkit); }
+      }
+      if (action === 'connect') {
+        const popup = typeof globalThis.open === 'function' ? globalThis.open('', '_blank') : null;
+        const result = await change('/v1/composio/connections', {toolkit});
         if (result.status !== 201) {
           if (popup) popup.close();
           composioNote('error', composioMessage(result.body.error, text('connectors.connect_failed'), text));
-          applyComposioRows(document, composioConfigured, composioItems, composioReadState);
+          refreshRows();
           return;
         }
         composioItems = composioItems.concat([result.body.connection]);
-        applyComposioRows(document, composioConfigured, composioItems, composioReadState);
+        refreshRows();
         composioNote('ok', text('connectors.connect_opened'));
         if (popup) {
           popup.opener = null;
@@ -1529,15 +1588,14 @@ export function mount(document, {fetcher = globalThis.fetch.bind(globalThis)} = 
       } else if (action === 'disconnect') {
         const id = button.getAttribute('data-connection-id');
         if (!id) return;
-        button.disabled = true;
-        const result = await request('POST', '/v1/composio/connections/' + id + '/disconnect', {});
+        const result = await change('/v1/composio/connections/' + id + '/disconnect', {});
         if (result.status !== 200 && result.status !== 404) {
           composioNote('error', composioMessage(result.body.error, text('connectors.disconnect_failed'), text));
-          applyComposioRows(document, composioConfigured, composioItems, composioReadState);
+          refreshRows();
           return;
         }
         composioItems = composioItems.filter(item => item.id !== id);
-        applyComposioRows(document, composioConfigured, composioItems, composioReadState);
+        refreshRows();
         composioNote('ok', text('connectors.disconnected'));
       }
     });
@@ -1547,37 +1605,92 @@ export function mount(document, {fetcher = globalThis.fetch.bind(globalThis)} = 
   }
 
   const connectorSearch = document.getElementById('connector-search');
-  if (connectorSearch) {
-    let group = 'all';
-    const applySearch = () => applyConnectorSearch(document, connectorSearch.value, group);
-    const filters = document.getElementById('connectors-filters');
-    if (filters) {
-      const groups = new Map();
-      for (const row of CONNECTOR_CATALOG) {
-        groups.set(row.category, (groups.get(row.category) || 0) + 1);
-      }
-      const overview = document.getElementById('connectors-catalog-count');
-      if (overview) overview.textContent = text('connectors.catalog_count',
-        {apps: CONNECTOR_CATALOG.length, categories: groups.size});
+  const filters = document.getElementById('connectors-filters');
+  const choices = [...(filters?.querySelectorAll('[data-connector-group]') || [])];
+  const busyApps = new Set();
+  const originalRows = [...(composioList?.querySelectorAll('[data-connector-id]') || [])];
+  const known = new Set(originalRows.map(row => row.dataset.composioToolkit));
+  const template = originalRows[0]?.cloneNode(true);
+  let group = 'all', catalog = CONNECTOR_CATALOG, directory = [];
+  let directoryTimer, directorySequence = 0;
+  const applySearch = () => applyConnectorSearch(document, connectorSearch?.value, group, catalog);
 
-      const choices = filters.querySelectorAll('[data-connector-group]');
-      for (const choice of choices) {
-        const category = choice.dataset.connectorGroup;
-        const count = category === 'all' ? CONNECTOR_CATALOG.length : (groups.get(category) || 0);
-        choice.querySelector('span').textContent = count;
-        choice.addEventListener('click', () => {
-          group = category;
-          for (const option of choices) {
-            option.setAttribute('aria-pressed', String(option === choice));
-          }
-          applySearch();
-        });
-      }
-      filters.hidden = false;
+  function refreshRows() {
+    if (!template) return;
+    const extra = extraApps(known, composioItems, directory);
+    catalog = CONNECTOR_CATALOG.concat(extra);
+    const focused = document.activeElement?.closest?.('[data-connector-id]')?.dataset.connectorId;
+    const rows = originalRows.concat(extra.map(app => appRow(template, app)));
+    const priority = row => {
+      const slug = row.dataset.composioToolkit;
+      const item = slug && pickConnection(composioItems, slug);
+      return item?.state === 'connected' ? 0 : item ? 1 : row.dataset.category === 'composio' ? 2 : 3;
+    };
+    composioList.replaceChildren(...rows.sort((a, b) => priority(a) - priority(b)));
+    applyComposioRows(document, composioConfigured, composioItems, composioReadState);
+    for (const row of rows) {
+      if (busyApps.has(row.dataset.composioToolkit)) row.querySelector('button').disabled = true;
     }
-    connectorSearch.addEventListener('input', applySearch);
-    connectorSearch.addEventListener('search', applySearch);
+    const groups = new Set(catalog.map(row => row.category));
+    const overview = document.getElementById('connectors-catalog-count');
+    if (overview) overview.textContent = text('connectors.catalog_count', {apps: catalog.length, categories: groups.size});
+    if (!extra.length && group === 'composio') group = 'all';
+    for (const choice of choices) {
+      const category = choice.dataset.connectorGroup;
+      if (category === 'composio') {
+        if (extra.length && !choice.isConnected) filters.append(choice);
+        if (!extra.length) choice.remove();
+      }
+      choice.setAttribute('aria-pressed', String(group === category));
+      choice.querySelector('[data-count]').textContent = filterConnectorCatalog('', catalog, category).length;
+    }
     applySearch();
+    if (focused) rows.find(row => row.dataset.connectorId === focused)?.querySelector('button').focus({preventScroll:true});
+  }
+
+  function searchDirectory() {
+    const sequence = ++directorySequence;
+    clearTimeout(directoryTimer);
+    const note = document.getElementById('connectors-directory-note');
+    if (!connectorSearch || !note) return;
+    note.textContent = '';
+    connectorSearch.placeholder = text(composioConfigured ? 'connectors.search_all' : 'settings.connectors.search_placeholder');
+    if (!composioConfigured || composioReadState !== 'ready' ||
+        globalThis.location?.pathname !== '/settings/connectors') return;
+    const query = connectorSearch.value.trim();
+    directoryTimer = setTimeout(async () => {
+      try {
+        const response = await request('GET', '/v1/composio/toolkits' + (query ? '?search=' + encodeURIComponent(query) : ''));
+        if (sequence !== directorySequence) return;
+        if (response.status !== 200 || !Array.isArray(response.body?.items)) throw new Error();
+        directory = response.body.items;
+        refreshRows();
+      } catch {
+        if (sequence === directorySequence) note.textContent = text('connectors.directory_failed');
+      }
+    }, query ? 300 : 0);
+  }
+
+  if (connectorSearch && filters) {
+    const extra = document.createElement('button');
+    extra.type = 'button';
+    extra.dataset.connectorGroup = 'composio';
+    extra.textContent = 'Composio ';
+    const count = document.createElement('span');
+    count.dataset.count = '';
+    extra.append(count);
+    choices.push(extra);
+    for (const choice of choices) {
+      choice.addEventListener('click', () => {
+        group = choice.dataset.connectorGroup;
+        for (const option of choices) option.setAttribute('aria-pressed', String(option === choice));
+        applySearch();
+      });
+    }
+    filters.hidden = false;
+    connectorSearch.addEventListener('input', () => { applySearch(); searchDirectory(); });
+    connectorSearch.addEventListener('search', applySearch);
+    refreshRows();
   }
 
   const addMcp = document.getElementById('add-mcp-server');

@@ -173,6 +173,56 @@ async function connectors(page) {
     page.off('request',recordRequest);
   }
   await screenshot(page,'desktop-connectors');
+  // Synthetic Composio responses. Loading a saved key never starts OAuth.
+  let configured = true;
+  const path = '**/b/api/flybot-workspace';
+  const directoryRoute = route => {
+    const {endpoint, payload} = route.request().postDataJSON();
+    if (endpoint !== 'connectors/v1') return route.fallback();
+    const reply = body => route.fulfill({json:{ok:true,value:{status:200,body}}});
+    if (payload.method !== 'GET') return route.abort();
+    if (payload.path === '/v1/composio') return reply({composio:{configured,key_hint:'••••demo'}});
+    if (payload.path === '/v1/composio/connections') return reply({sync:'ok',items:
+      ['slack','gmail','google_calendar','gmail'].map((toolkit,i) =>
+        ({toolkit,id:String(i).repeat(32),status:'ACTIVE',state:'connected'}))});
+    if (payload.path === '/v1/composio/toolkits?search=gmail') return route.abort();
+    if (payload.path === '/v1/composio/toolkits') return reply({items:[
+      {slug:'gmail',name:'Gmail',composio_managed:true},
+      {slug:'slack',name:'Slack',composio_managed:true},
+      {slug:'google_calendar',name:'Google Calendar',composio_managed:true},
+      {slug:'zoom',name:'Zoom',composio_managed:true},
+    ]});
+    return route.fallback();
+  };
+  await page.route(path,directoryRoute);
+  page.on('request',recordRequest);
+  try {
+    await page.reload();
+    await group('composio').waitFor();
+    await page.locator('[data-composio-toolkit="zoom"]').waitFor();
+    assert.match(await group('dev').innerText(),/开发/);
+    assert.equal(await page.locator('#connectors-connected-count').innerText(),'3 个已连接');
+    assert.equal(await rows.count(),42);
+    assert.equal(await rows.nth(2).locator('[data-composio-action="disconnect"]').count(),1);
+    await screenshot(page,'desktop-synced-apps');
+    const manage = page.locator('#composio-key-manage');
+    assert.equal(await page.locator('#composio-key-form').isVisible(),false);
+    await manage.click();
+    await page.waitForFunction(() => document.activeElement.id === 'composio-key-input');
+    await manage.click();
+    await search.fill('gmail');
+    await page.locator('#connectors-directory-note').getByText(/目录暂不可用/).waitFor();
+    assert.equal(await rows.count(),1);
+    assert.equal(await rows.first().locator('button').getAttribute('data-connection-id'),'1'.repeat(32));
+    configured = false;
+    await page.reload();
+    await jump.waitFor();
+    assert.equal(await rows.count(),39);
+    assert.deepEqual(writes,[]);
+  } finally {
+    await page.unroute(path,directoryRoute);
+    page.off('request',recordRequest);
+  }
 }
 
 async function meetingActionContinuity(page, account, name) {
