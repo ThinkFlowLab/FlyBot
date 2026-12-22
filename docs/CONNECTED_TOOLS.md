@@ -110,7 +110,7 @@ current runtime code and the linked docs on 2026-11-19. These stay open/unverifi
 | --- | --- |
 | Per-user app key, Connect Link, account status/disconnect | Implemented in #258; still not tested against a real Composio project. |
 | Private management chat → connected tools → model result | Implemented here in Python daemon/zipapp + container task loop, synthetic tests only. Runtime image must be rebuilt from this code; existing running images are not auto-upgraded. |
-| Full catalogue discovery / choosing multiple accounts | Bounded featured discovery: first 4 ACTIVE accounts, 20 tools each, one account per tool name. Explicit broker search is available; dynamic in-model search, pagination and account picker remain. No claim of all app tools. |
+| Full catalogue discovery / choosing multiple accounts | Bounded featured discovery: the per-user runtime checks ACTIVE accounts four at a time, then shares up to 100 featured tools across apps (up to 20 per app, one verified account per app). Explicit broker search is available; dynamic in-model search, pagination and account picker remain. No claim of all app tools. |
 | Group, automation, gateway and shared runtime personal tools | **Not granted.** Existing tasks can select a runtime owner different from the requester. A member/tenant consent model is still required; silently using the owner/admin key would violate isolation. |
 | Standalone DSH sessions | Not wired to this broker; only management infer tasks use it. No blanket Composio MCP credential is injected. |
 | Custom auth-config apps | PayPal/Vercel/Neon/Webflow/Wix UI path remains disabled; auth-config selection/setup not implemented. |

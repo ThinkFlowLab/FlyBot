@@ -466,3 +466,37 @@ test('native apps share a single pending publication and await the latest connec
 test('scrub removes credential fields and known secrets', () => {
   assert.deepEqual(scrub({ access_token: 'x', nested: ['has KEY123 inside'] }, ['KEY123']), { access_token: '[redacted]', nested: ['has [redacted] inside'] })
 })
+
+test('synced apps share featured tools beyond four connections without another authorization', async () => {
+  const { accounts, calls, transport } = fakeComposio()
+  for (let i = 0; i < 8; i++) {
+    const id = 'ca_' + i
+    accounts.set(id, { id, status: 'ACTIVE', toolkit: { slug: 'app' + i }, user_id: i === 6 ? 'someone-else' : USER })
+  }
+  let pending = 0, peak = 0
+  const { api, v1 } = make({ transport: async (...args) => {
+    const url = new URL(args[1])
+    if (!url.pathname.endsWith('/tools')) return transport(...args)
+    const slug = url.searchParams.get('toolkit_slug')
+    peak = Math.max(peak, ++pending)
+    await new Promise(resolve => setImmediate(resolve))
+    pending--
+    if (slug === 'app0') return [503, Buffer.from('{}')]
+    const items = Array.from({ length: 20 }, (_, i) => ({
+      slug: slug.toUpperCase() + '_' + i, version: '1', toolkit: { slug }, input_parameters: {},
+    }))
+    return [200, Buffer.from(JSON.stringify({ items }))]
+  } })
+  await v1('POST', '/v1/composio/key', { api_key: KEY })
+  const synced = await v1('GET', '/v1/composio/connections')
+  assert.equal(synced.body.items.length, 7)
+  const tools = await api.discover()
+  assert.equal(peak, 4)
+  assert.equal(tools.length, 100)
+  assert.deepEqual(tools.slice(0, 6).map(t => t.name), [1, 2, 3, 4, 5, 7].map(i => 'APP' + i + '_0'))
+  assert.ok(calls.every(call => call.method === 'GET'))
+  await api.callTool('APP7_0', {}, { waitMs: 0 })
+  assert.equal(api.approvals().items[0].account.account_id, 'ca_7')
+  await v1('POST', '/v1/composio/key', { api_key: null })
+  assert.deepEqual(await api.discover(), [])
+})
