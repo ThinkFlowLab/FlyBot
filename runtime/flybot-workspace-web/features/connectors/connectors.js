@@ -12,6 +12,8 @@ import { endpoint, McpClient, MAX_SERVERS, PREFIX, pinnedTransport } from './mcp
 
 const NAME = /^[A-Z][A-Z0-9_]{1,127}$/
 const LOCAL_ID = /^[0-9a-f]{32}$/
+const DISCOVERY_CONCURRENCY = 4
+const MAX_COMPOSIO_TOOLS = composio.MAX_CONNECTIONS // room for one tool per distinct app
 const MAX_ARGS = 12000
 const MAX_RESULT = 10000
 const MAX_CALLS_KEPT = 100
@@ -126,7 +128,8 @@ export function createConnectors({ dir, sealKey, identity, env = process.env, cl
       if (sync === 'ok') {
         const seen = new Set()
         for (const item of items.slice(0, composio.MAX_CONNECTIONS)) {
-          const account = item?.id
+          if (!item || ![undefined, null, '', userRef()].includes(item.user_id)) continue
+          const account = item.id
           const toolkit = typeof item?.toolkit?.slug === 'string' ? item.toolkit.slug.toLowerCase() : null
           if (typeof account !== 'string' || !composio.ACCOUNT.test(account) || !toolkit || !composio.TOOLKIT.test(toolkit)) continue
           seen.add(account)
@@ -289,21 +292,44 @@ export function createConnectors({ dir, sealKey, identity, env = process.env, cl
     const key = secretKey()
     if (key && st.composio) {
       const c = new composio.Client(key, transport)
-      const active = activeConnections(st).sort((a, b) => a.created - b.created).slice(0, 4)
-      for (const row of active) {
+      const active = activeConnections(st).sort((a, b) => a.created - b.created)
+      const byApp = new Map()
+      // Keep requests bounded and choose the first verified account for each
+      // app in connection order, independent of which HTTP request finishes first.
+      async function featured(row) {
+        const tools = new Map()
         try {
           const account = await c.getAccount(row.account_id)
-          if (account.status !== 'ACTIVE' || ![undefined, null, '', userRef()].includes(account.user_id)) continue
+          if (account.status !== 'ACTIVE' || ![undefined, null, '', userRef()].includes(account.user_id)) return tools
+          if (account.toolkit?.slug && String(account.toolkit.slug).toLowerCase() !== row.toolkit) return tools
           const page = await c.tools(row.toolkit, search)
           for (const item of (Array.isArray(page.items) ? page.items : []).slice(0, 20)) {
             const name = item?.slug, params = item?.input_parameters, version = item?.version
             if (typeof name !== 'string' || !NAME.test(name) || name.startsWith('COMPOSIO_') || name.startsWith(PREFIX)) continue
             if (!isObject(item.toolkit) || String(item.toolkit.slug ?? '').toLowerCase() !== row.toolkit || !isObject(params) || typeof version !== 'string' || !version || version.length > 100 || item.is_deprecated) continue
             const schema = scrub({ name, description: String(item.description ?? '').slice(0, 1000), inputSchema: params }, [key])
-            if (JSON.stringify(schema).length > 16000 || next.has(name)) continue
-            next.set(name, { kind: 'composio', ref: row.id, toolkit: row.toolkit, version, revision: st.composio.revision, schema })
+            if (JSON.stringify(schema).length > 16000 || tools.has(name)) continue
+            tools.set(name, { kind: 'composio', ref: row.id, toolkit: row.toolkit, version, revision: st.composio.revision, schema })
           }
         } catch { /* one failing account must not hide the others */ }
+        return tools
+      }
+      for (let i = 0; i < active.length; i += DISCOVERY_CONCURRENCY) {
+        if (st.composio.key_sealed !== state().composio?.key_sealed) break
+        const batch = active.slice(i, i + DISCOVERY_CONCURRENCY).filter(row => !byApp.has(row.toolkit))
+        const results = await Promise.all(batch.map(featured))
+        results.forEach((tools, index) => {
+          const slug = batch[index].toolkit
+          if (tools.size && !byApp.has(slug)) byApp.set(slug, [...tools])
+        })
+      }
+      // Share the schema budget fairly even when the first few apps are large.
+      for (let rank = 0; rank < 20 && next.size < MAX_COMPOSIO_TOOLS; rank++) {
+        for (const tools of byApp.values()) {
+          const entry = tools[rank]
+          if (entry && !next.has(entry[0])) next.set(...entry)
+          if (next.size === MAX_COMPOSIO_TOOLS) break
+        }
       }
     }
     for (const row of [...st.mcp_servers].sort((a, b) => a.id.localeCompare(b.id)).slice(0, MAX_SERVERS)) {
