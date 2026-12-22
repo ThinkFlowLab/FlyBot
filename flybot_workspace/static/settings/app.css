@@ -1102,7 +1102,7 @@ body.app-workspace > main > #settings-panel:has([data-settings-page="connectors"
 }
 #connectors-directory-note:not(:empty) { margin-bottom: .75rem; }
 @media (max-width: 540px) {
-  #connectors-filters:not([hidden]) { flex-wrap: nowrap; overflow-x: auto; padding-block: .2rem; }
+  #connectors-filters:not([hidden]) { flex-wrap: nowrap; overflow-x: auto; padding-block: .2rem; max-width: calc(100vw - 2rem); }
   .connectors-toolbar { gap: .4rem; }
   .connector-search-field { flex-basis: 9rem; }
   #settings-panel .connector-row { padding-inline: .6rem; gap: .5rem; }

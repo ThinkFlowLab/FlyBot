@@ -421,7 +421,7 @@ const CONNECTORS_CHOICES = {
   'connectors.disconnected': ['已断开。', 'Disconnected.'],
   'connectors.manage_key': ['管理密钥', 'Manage key'],
   'connectors.synced': ['自动同步当前账号已授权的应用。新应用需要单独授权。', 'Authorized apps sync automatically. New apps need your permission.'],
-  'connectors.search_all': ['搜索本地和 Composio 应用…', 'Search local and Composio apps…'],
+  'connectors.search_all': ['搜索应用和 Composio…', 'Search apps and Composio…'],
   'connectors.directory_failed': ['Composio 目录暂不可用，仍可查看本地应用和已同步的连接。', 'Composio directory unavailable. Local apps and synced connections are still shown.'],
   'connectors.catalog_count': ['{apps} 个应用 · {categories} 个分类', '{apps} apps · {categories} categories'],
 };
